@@ -1,0 +1,2853 @@
+//! SQLite databases in a file (or in memory), written in Aevium: the database file is SQLite's own format, and
+//! no C library is used.
+import * as bits from internal.bits
+import * as text from internal.text
+import { Pager, Cell, EngineError, treeCreate, treeClear, treeDrop, tableGet, tablePut, tableRemove, tableCells, tableLastRowid, indexPut, indexRemove, indexFind, indexCells, cellPayload, putVarint, getVarint, varintLen } from internal.sqliteBtree
+import { Parser, Stmt, Expr, Select, SelItem, FromItem, unsupported } from internal.sqliteSql
+
+/** One value of a column or a parameter: SQLite's five kinds. */
+export enum Value {
+    Null,
+    Integer(value: integer),
+    Real(value: number),
+    Text(value: string),
+    Blob(value: u8[]),
+}
+
+/**
+ * An error reported by SQLite: `message` is SQLite's message (after `sqlite: `), `code` its result code (1
+ * for most SQL errors, 19 for a broken constraint, ...).
+ */
+export class SqliteError extends Error {
+    declare {
+        code: integer
+    }
+
+    constructor(message: string, code: integer) {
+        super(`sqlite: ${message}`)
+        this.code = code
+    }
+}
+
+function fail(message: string): EngineError => new EngineError(message, 1)
+function constraint(message: string): EngineError => new EngineError(message, 19)
+
+/** The version of SQLite this engine follows, such as `"3.46.1"`. */
+export function version(): string => "3.46.1"
+
+function rank(v: Value): integer {
+    switch (v) {
+        case Value.Null: return 0
+        case Value.Integer(n): return 1
+        case Value.Real(x): return 1
+        case Value.Text(t): return 2
+        case Value.Blob(b): return 3
+    }
+}
+
+function isNull(v: Value): boolean {
+    switch (v) {
+        case Value.Null: return true
+        default: return false
+    }
+}
+
+function cmpNum(a: number, b: number): integer => if (a < b) { -1 } else if (a > b) { 1 } else { 0 }
+function cmpInt(a: integer, b: integer): integer => if (a < b) { -1 } else if (a > b) { 1 } else { 0 }
+
+/** SQLite's order of values: NULL, then numbers, then text, then blobs. */
+function compareValues(a: Value, b: Value): integer {
+    const ra = rank(a)
+    const rb = rank(b)
+    if (ra != rb) {
+        return if (ra < rb) { -1 } else { 1 }
+    }
+    switch (a) {
+        case Value.Integer(x):
+            switch (b) {
+                case Value.Integer(y):
+                    return cmpInt(x, y)
+                case Value.Real(y):
+                    return cmpNum(number(x), y)
+                default:
+                    return 0
+            }
+        case Value.Real(x):
+            switch (b) {
+                case Value.Integer(y):
+                    return cmpNum(x, number(y))
+                case Value.Real(y):
+                    return cmpNum(x, y)
+                default:
+                    return 0
+            }
+        case Value.Text(x):
+            switch (b) {
+                case Value.Text(y):
+                    return if (x < y) { -1 } else if (x > y) { 1 } else { 0 }
+                default:
+                    return 0
+            }
+        case Value.Blob(x):
+            switch (b) {
+                case Value.Blob(y):
+                    const n = if (x.length < y.length) { x.length } else { y.length }
+                    for (const i of 0..n) {
+                        if (x[i] != y[i]) {
+                            return if (x[i] < y[i]) { -1 } else { 1 }
+                        }
+                    }
+                    return cmpInt(x.length, y.length)
+                default:
+                    return 0
+            }
+        default:
+            return 0
+    }
+}
+
+function isDigitChar(c: string): boolean => c >= "0" && c <= "9"
+
+/** The number a text starts with: (the whole text is that number, the number). */
+function numericPrefix(t: string): (boolean, Value) {
+    const cs = t.chars()
+    const n = cs.length
+    let i = 0
+    while (i < n && (cs[i] == " " || cs[i] == "\t" || cs[i] == "\n" || cs[i] == "\r")) {
+        i += 1
+    }
+    const start = i
+    if (i < n && (cs[i] == "+" || cs[i] == "-")) {
+        i += 1
+    }
+    const ds = i
+    while (i < n && isDigitChar(cs[i])) {
+        i += 1
+    }
+    let digits = i - ds
+    let real = false
+    if (i < n && cs[i] == ".") {
+        let j = i + 1
+        while (j < n && isDigitChar(cs[j])) {
+            j += 1
+        }
+        digits += j - i - 1
+        real = true
+        i = j
+    }
+    if (digits == 0) {
+        return (false, Value.Integer(0))
+    }
+    if (i < n && (cs[i] == "e" || cs[i] == "E")) {
+        let j = i + 1
+        if (j < n && (cs[j] == "+" || cs[j] == "-")) {
+            j += 1
+        }
+        if (j < n && isDigitChar(cs[j])) {
+            while (j < n && isDigitChar(cs[j])) {
+                j += 1
+            }
+            real = true
+            i = j
+        }
+    }
+    const lit = t.slice(start, i)
+    let rest = i
+    while (rest < n && (cs[rest] == " " || cs[rest] == "\t" || cs[rest] == "\n" || cs[rest] == "\r")) {
+        rest += 1
+    }
+    const whole = rest == n
+    if (!real) {
+        let ok = true
+        let v = 0
+        try {
+            v = integer(if (lit.startsWith("+")) { lit.slice(1) } else { lit })
+        } catch (e) {
+            ok = false
+        }
+        if (ok) {
+            return (whole, Value.Integer(v))
+        }
+    }
+    let x = 0.0
+    try {
+        x = number(if (lit.startsWith("+")) { lit.slice(1) } else { lit })
+    } catch (e) {
+        x = 0.0
+    }
+    return (whole, Value.Real(x))
+}
+
+/** A value as a number (integer or real), as arithmetic reads it. */
+function toNum(v: Value): Value {
+    switch (v) {
+        case Value.Integer(n): return v
+        case Value.Real(x): return v
+        case Value.Text(t): return numericPrefix(t).1
+        default: return Value.Integer(0)
+    }
+}
+
+function toReal(v: Value): number {
+    switch (toNum(v)) {
+        case Value.Integer(n): return number(n)
+        case Value.Real(x): return x
+        default: return 0.0
+    }
+}
+
+function toInt(v: Value): integer {
+    switch (toNum(v)) {
+        case Value.Integer(n): return n
+        case Value.Real(x): return if (x != x) { 0 } else if (x >= 9.2233720368547758e18) { 9223372036854775807 } else if (x <= -9.2233720368547758e18) { -9223372036854775807 - 1 } else { integer(x) }
+        default: return 0
+    }
+}
+
+function toText(v: Value): string {
+    switch (v) {
+        case Value.Null: return ""
+        case Value.Integer(n): return string(n)
+        case Value.Real(x): return string(x)
+        case Value.Text(t): return t
+        case Value.Blob(b): return text.fromBytes(b)
+    }
+}
+
+/** 1 true, 0 false, -1 NULL. */
+function truth(v: Value): integer {
+    switch (v) {
+        case Value.Null: return -1
+        case Value.Integer(n): return if (n != 0) { 1 } else { 0 }
+        case Value.Real(x): return if (x != 0.0) { 1 } else { 0 }
+        case Value.Text(t): return if (toReal(v) != 0.0) { 1 } else { 0 }
+        case Value.Blob(b): return 0
+    }
+}
+
+function boolValue(t: integer): Value => if (t < 0) { Value.Null } else { Value.Integer(t) }
+
+function affinityOf(decl: string): string {
+    const u = decl.toUpperCase()
+    if (u.includes("INT")) {
+        return "INTEGER"
+    }
+    if (u.includes("CHAR") || u.includes("CLOB") || u.includes("TEXT")) {
+        return "TEXT"
+    }
+    if (u == "" || u.includes("BLOB")) {
+        return "BLOB"
+    }
+    if (u.includes("REAL") || u.includes("FLOA") || u.includes("DOUB")) {
+        return "REAL"
+    }
+    return "NUMERIC"
+}
+
+/** The value as the column's affinity stores it. */
+function applyAff(v: Value, aff: string): Value {
+    switch (v) {
+        case Value.Text(t):
+            if (aff == "INTEGER" || aff == "NUMERIC" || aff == "REAL") {
+                const (whole, n) = numericPrefix(t)
+                if (whole) {
+                    return fitNumber(n, aff)
+                }
+            }
+            return v
+        case Value.Integer(n):
+            if (aff == "REAL") {
+                return Value.Real(number(n))
+            }
+            if (aff == "TEXT") {
+                return Value.Text(string(n))
+            }
+            return v
+        case Value.Real(x):
+            if (aff == "TEXT") {
+                return Value.Text(string(x))
+            }
+            if (aff == "INTEGER" || aff == "NUMERIC") {
+                return fitNumber(v, aff)
+            }
+            return v
+        default:
+            return v
+    }
+}
+
+function fitNumber(n: Value, aff: string): Value {
+    switch (n) {
+        case Value.Real(x):
+            if (aff != "REAL" && x == Math.floor(x) && x > -9.2e18 && x < 9.2e18) {
+                return Value.Integer(integer(x))
+            }
+            return n
+        case Value.Integer(i):
+            return if (aff == "REAL") { Value.Real(number(i)) } else { n }
+        default:
+            return n
+    }
+}
+
+function serialOf(v: Value): integer {
+    switch (v) {
+        case Value.Null: return 0
+        case Value.Integer(n): return if (n == 0) { 8 } else if (n == 1) { 9 } else if (n >= -128 && n <= 127) { 1 } else if (n >= -32768 && n <= 32767) { 2 } else if (n >= -8388608 && n <= 8388607) { 3 } else if (n >= -2147483648 && n <= 2147483647) { 4 } else if (n >= -140737488355328 && n <= 140737488355327) { 5 } else { 6 }
+        case Value.Real(x): return 7
+        case Value.Text(t): return 13 + 2 * text.toBytes(t).length
+        case Value.Blob(b): return 12 + 2 * b.length
+    }
+}
+
+function putBe(out: u8[], n: integer, size: integer) {
+    let k = size - 1
+    while (k >= 0) {
+        out.push(u8((n >> (8 * k)) & 255))
+        k -= 1
+    }
+}
+
+/** A row of values as SQLite's record format. */
+function encodeRecord(vals: Value[]): u8[] {
+    const hdr: u8[] = []
+    const body: u8[] = []
+    for (const v of vals) {
+        switch (v) {
+            case Value.Null:
+                putVarint(hdr, 0)
+                break
+            case Value.Integer(n):
+                const s = serialOf(v)
+                putVarint(hdr, s)
+                if (s <= 6) {
+                    putBe(body, n, if (s == 5) { 6 } else if (s == 6) { 8 } else { s })
+                }
+                break
+            case Value.Real(x):
+                putVarint(hdr, 7)
+                const b = bits.floatBytes(x)
+                let k = 7
+                while (k >= 0) {
+                    body.push(b[k])
+                    k -= 1
+                }
+                break
+            case Value.Text(t):
+                const b = text.toBytes(t)
+                putVarint(hdr, 13 + 2 * b.length)
+                for (const c of b) {
+                    body.push(c)
+                }
+                break
+            case Value.Blob(b):
+                putVarint(hdr, 12 + 2 * b.length)
+                for (const c of b) {
+                    body.push(c)
+                }
+        }
+    }
+    let hsize = hdr.length + 1
+    if (hsize > 127) {
+        hsize = hdr.length + 2
+    }
+    const out: u8[] = []
+    putVarint(out, hsize)
+    for (const c of hdr) {
+        out.push(c)
+    }
+    for (const c of body) {
+        out.push(c)
+    }
+    return out
+}
+
+function decodeRecord(data: u8[]): Value[] {
+    const out: Value[] = []
+    if (data.length == 0) {
+        return out
+    }
+    const (hsize, hn) = getVarint(data, 0)
+    if (hsize > data.length || hsize < hn) {
+        throw new EngineError("database disk image is malformed", 11)
+    }
+    let h = hn
+    let pos = hsize
+    while (h < hsize) {
+        const (s, n) = getVarint(data, h)
+        h += n
+        if (s == 0) {
+            out.push(Value.Null)
+        } else if (s >= 1 && s <= 6 || s == 8 || s == 9) {
+            if (s == 8) {
+                out.push(Value.Integer(0))
+            } else if (s == 9) {
+                out.push(Value.Integer(1))
+            } else {
+                const size = if (s == 5) { 6 } else if (s == 6) { 8 } else { s }
+                if (pos + size > data.length) {
+                    throw new EngineError("database disk image is malformed", 11)
+                }
+                let v = 0
+                for (const k of 0..size) {
+                    v = (v << 8) | integer(data[pos + k])
+                }
+                if (size < 8 && (data[pos] & 128) != 0) {
+                    v = v - (1 << (8 * size))
+                }
+                pos += size
+                out.push(Value.Integer(v))
+            }
+        } else if (s == 7) {
+            if (pos + 8 > data.length) {
+                throw new EngineError("database disk image is malformed", 11)
+            }
+            const b: u8[] = []
+            let k = 7
+            while (k >= 0) {
+                b.push(data[pos + k])
+                k -= 1
+            }
+            pos += 8
+            out.push(Value.Real(bits.floatFromBytes(b)))
+        } else if (s >= 12) {
+            const len = if (s % 2 == 0) { (s - 12) / 2 } else { (s - 13) / 2 }
+            if (pos + len > data.length) {
+                throw new EngineError("database disk image is malformed", 11)
+            }
+            const bytes = data.slice(pos, pos + len)
+            pos += len
+            if (s % 2 == 0) {
+                out.push(Value.Blob(bytes))
+            } else {
+                out.push(Value.Text(text.fromBytes(bytes)))
+            }
+        } else {
+            throw new EngineError("database disk image is malformed", 11)
+        }
+    }
+    return out
+}
+
+/** The order of index entries: column by column, as `compareValues`. */
+function indexOrder(a: u8[], b: u8[]): integer {
+    const ra = decodeRecord(a)
+    const rb = decodeRecord(b)
+    const n = if (ra.length < rb.length) { ra.length } else { rb.length }
+    for (const i of 0..n) {
+        const c = compareValues(ra[i], rb[i])
+        if (c != 0) {
+            return c
+        }
+    }
+    return cmpInt(ra.length, rb.length)
+}
+
+class Col {
+    declare {
+        name: string
+        aff: string
+        notnull: boolean
+        dflt: Expr || null
+    }
+
+    constructor(name: string, aff: string, notnull: boolean, dflt: Expr || null) {
+        this.name = name
+        this.aff = aff
+        this.notnull = notnull
+        this.dflt = dflt
+    }
+}
+
+class Index {
+    declare {
+        name: string
+        cols: integer[]
+        root: integer
+        unique: boolean
+    }
+
+    constructor(name: string, cols: integer[], root: integer, unique: boolean) {
+        this.name = name
+        this.cols = cols
+        this.root = root
+        this.unique = unique
+    }
+}
+
+class Table {
+    declare {
+        name: string
+        cols: Col[]
+        root: integer
+        /** The column that is the row id (INTEGER PRIMARY KEY), -1 if none. */
+        ipk: integer
+        indexes: Index[]
+        uniques: string[][]
+        checks: Expr[]
+        checkTexts: string[]
+        /** A trigger is defined on it (changing the table is refused: triggers do not run here). */
+        triggers: boolean
+        autoinc: boolean
+        /** The reason this table cannot be used (a feature outside the subset), or "". */
+        bad: string
+    }
+
+    constructor(name: string, root: integer) {
+        this.name = name
+        this.cols = []
+        this.root = root
+        this.ipk = -1
+        this.indexes = []
+        this.uniques = []
+        this.checks = []
+        this.checkTexts = []
+        this.triggers = false
+        this.autoinc = false
+        this.bad = ""
+    }
+
+    function colPos(name: string): integer {
+        const l = name.toLowerCase()
+        for (const i of 0..this.cols.length) {
+            if (this.cols[i].name.toLowerCase() == l) {
+                return i
+            }
+        }
+        return -1
+    }
+}
+
+function masterTable(name: string): Table {
+    const t = new Table(name, 1)
+    for (const c of ["type", "name", "tbl_name", "rootpage", "sql"]) {
+        t.cols.push(new Col(c, "BLOB", false, null))
+    }
+    return t
+}
+
+function tableFrom(st: Stmt, root: integer): Table {
+    const t = new Table(st.name, root)
+    for (const c of st.cols) {
+        t.cols.push(new Col(c.name, affinityOf(c.decl), c.notnull, c.dflt))
+        if (c.autoinc) {
+            t.autoinc = true
+        }
+    }
+    if (st.pkcols.length == 1) {
+        const k = t.colPos(st.pkcols[0])
+        if (k >= 0 && st.cols[k].decl.toUpperCase() == "INTEGER") {
+            t.ipk = k
+        }
+    }
+    t.uniques = st.uniques
+    t.checks = st.checks
+    t.checkTexts = st.checkTexts
+    const sc = new Scope()
+    sc.sources.push(new Source(t, t.name, 0))
+    sc.width = t.cols.length + 1
+    for (const e of t.checks) {
+        resolve(e, sc)
+    }
+    return t
+}
+
+class Ctx {
+    declare {
+        vals: Value[]
+        aggs: Value[]
+        params: Value[]
+    }
+
+    constructor(vals: Value[], aggs: Value[], params: Value[]) {
+        this.vals = vals
+        this.aggs = aggs
+        this.params = params
+    }
+}
+
+class Source {
+    declare {
+        table: Table
+        qual: string
+        off: integer
+    }
+
+    constructor(table: Table, qual: string, off: integer) {
+        this.table = table
+        this.qual = qual
+        this.off = off
+    }
+}
+
+class Scope {
+    declare {
+        sources: Source[]
+        width: integer
+    }
+
+    constructor() {
+        this.sources = []
+        this.width = 0
+    }
+}
+
+function isAgg(e: Expr): boolean {
+    if (e.op != "func") {
+        return false
+    }
+    const n = e.name
+    if (n == "count" || n == "sum" || n == "avg" || n == "total" || n == "group_concat") {
+        return true
+    }
+    return (n == "min" || n == "max") && e.args.length == 1
+}
+
+// The output names of the SELECT being planned: WHERE, GROUP BY and HAVING may use them.
+let aliasNames: string[] = []
+let aliasExprs: Expr[] = []
+
+function copyExpr(d: Expr, x: Expr) {
+    d.op = x.op
+    d.args = x.args
+    d.k = x.k
+    d.i = x.i
+    d.r = x.r
+    d.s = x.s
+    d.b = x.b
+    d.tbl = x.tbl
+    d.name = x.name
+    d.flag = x.flag
+    d.star = x.star
+    d.slot = x.slot
+    d.agg = -1
+    d.aff = x.aff
+}
+
+/** Finds the column slots (and affinities) of the names in `e`. */
+function resolve(e: Expr, sc: Scope) {
+    if (e.op == "col") {
+        let found = 0
+        const l = e.name.toLowerCase()
+        for (const s of sc.sources) {
+            if (e.tbl != "" && s.qual.toLowerCase() != e.tbl.toLowerCase()) {
+                continue
+            }
+            const k = s.table.colPos(e.name)
+            if (k >= 0) {
+                e.slot = s.off + k
+                e.aff = s.table.cols[k].aff
+                found += 1
+            } else if (l == "rowid" || l == "oid" || l == "_rowid_") {
+                e.slot = s.off + s.table.cols.length
+                e.aff = "INTEGER"
+                found += 1
+            }
+        }
+        if (found == 0 && e.tbl == "") {
+            for (const k of 0..aliasNames.length) {
+                if (aliasNames[k].toLowerCase() == l) {
+                    copyExpr(e, aliasExprs[k])
+                    return
+                }
+            }
+        }
+        if (found == 0) {
+            throw fail(`no such column: ${if (e.tbl != "") { e.tbl + "." } else { "" }}${e.name}`)
+        }
+        if (found > 1) {
+            throw fail(`ambiguous column name: ${e.name}`)
+        }
+        return
+    }
+    for (const a of e.args) {
+        resolve(a, sc)
+    }
+}
+
+function collectAggs(e: Expr, out: Expr[]) {
+    if (isAgg(e)) {
+        if (e.agg < 0) {
+            e.agg = out.length
+            out.push(e)
+        }
+        return
+    }
+    for (const a of e.args) {
+        collectAggs(a, out)
+    }
+}
+
+function likeRec(p: string[], pi0: integer, s: string[], si0: integer): boolean {
+    let pi = pi0
+    let si = si0
+    while (pi < p.length) {
+        const c = p[pi]
+        if (c == "%") {
+            while (pi < p.length && p[pi] == "%") {
+                pi += 1
+            }
+            if (pi == p.length) {
+                return true
+            }
+            let k = si
+            while (k <= s.length) {
+                if (likeRec(p, pi, s, k)) {
+                    return true
+                }
+                k += 1
+            }
+            return false
+        }
+        if (si >= s.length) {
+            return false
+        }
+        if (c != "_" && c.toLowerCase() != s[si].toLowerCase()) {
+            return false
+        }
+        pi += 1
+        si += 1
+    }
+    return si == s.length
+}
+
+function addValues(a: Value, b: Value, op: string): Value {
+    const x = toNum(a)
+    const y = toNum(b)
+    switch (x) {
+        case Value.Integer(p):
+            switch (y) {
+                case Value.Integer(q):
+                    if (op == "+") {
+                        const r = p + q
+                        if ((p >= 0 && q >= 0 && r < 0) || (p < 0 && q < 0 && r >= 0)) {
+                            return Value.Real(number(p) + number(q))
+                        }
+                        return Value.Integer(r)
+                    }
+                    if (op == "-") {
+                        const r = p - q
+                        if ((p >= 0 && q < 0 && r < 0) || (p < 0 && q >= 0 && r >= 0)) {
+                            return Value.Real(number(p) - number(q))
+                        }
+                        return Value.Integer(r)
+                    }
+                    if (op == "*") {
+                        const f = number(p) * number(q)
+                        if (f >= 9.2e18 || f <= -9.2e18) {
+                            return Value.Real(f)
+                        }
+                        return Value.Integer(p * q)
+                    }
+                    if (op == "/") {
+                        if (q == 0) {
+                            return Value.Null
+                        }
+                        return Value.Integer(p / q)
+                    }
+                    if (q == 0) {
+                        return Value.Null
+                    }
+                    return Value.Integer(p % q)
+                default:
+            }
+            break
+        default:
+    }
+    const p = toReal(x)
+    const q = toReal(y)
+    if (op == "+") {
+        return Value.Real(p + q)
+    }
+    if (op == "-") {
+        return Value.Real(p - q)
+    }
+    if (op == "*") {
+        return Value.Real(p * q)
+    }
+    if (op == "/") {
+        return if (q == 0.0) { Value.Null } else { Value.Real(p / q) }
+    }
+    const qi = toInt(y)
+    return if (qi == 0) { Value.Null } else { Value.Integer(toInt(x) % qi) }
+}
+
+/** Compares two values the way a comparison operator does: a column's affinity converts the other side first. */
+function compareFor(a: Value, b: Value, ea: Expr, eb: Expr): integer {
+    let x = a
+    let y = b
+    const na = ea.aff == "INTEGER" || ea.aff == "REAL" || ea.aff == "NUMERIC"
+    const nb = eb.aff == "INTEGER" || eb.aff == "REAL" || eb.aff == "NUMERIC"
+    if (na && !nb && rank(y) == 2) {
+        y = applyAff(y, ea.aff)
+    } else if (nb && !na && rank(x) == 2) {
+        x = applyAff(x, eb.aff)
+    } else if (ea.aff == "TEXT" && rank(y) == 1 && eb.op != "col") {
+        y = Value.Text(toText(y))
+    } else if (eb.aff == "TEXT" && rank(x) == 1 && ea.op != "col") {
+        x = Value.Text(toText(x))
+    }
+    return compareValues(x, y)
+}
+
+function eval(e: Expr, c: Ctx): Value {
+    const op = e.op
+    if (op == "lit") {
+        if (e.k == 1) {
+            return Value.Integer(e.i)
+        }
+        if (e.k == 2) {
+            return Value.Real(e.r)
+        }
+        if (e.k == 3) {
+            return Value.Text(e.s)
+        }
+        if (e.k == 4) {
+            return Value.Blob(e.b)
+        }
+        return Value.Null
+    }
+    if (op == "col") {
+        if (e.slot < 0 || e.slot >= c.vals.length) {
+            throw fail(`no such column: ${e.name}`)
+        }
+        return c.vals[e.slot]
+    }
+    if (op == "param") {
+        if (e.i > c.params.length) {
+            return Value.Null
+        }
+        return c.params[e.i - 1]
+    }
+    if (op == "and") {
+        const a = truth(eval(e.args[0], c))
+        if (a == 0) {
+            return Value.Integer(0)
+        }
+        const b = truth(eval(e.args[1], c))
+        if (b == 0) {
+            return Value.Integer(0)
+        }
+        return boolValue(if (a < 0 || b < 0) { -1 } else { 1 })
+    }
+    if (op == "or") {
+        const a = truth(eval(e.args[0], c))
+        if (a == 1) {
+            return Value.Integer(1)
+        }
+        const b = truth(eval(e.args[1], c))
+        if (b == 1) {
+            return Value.Integer(1)
+        }
+        return boolValue(if (a < 0 || b < 0) { -1 } else { 0 })
+    }
+    if (op == "not") {
+        const a = truth(eval(e.args[0], c))
+        return boolValue(if (a < 0) { -1 } else { 1 - a })
+    }
+    if (op == "neg") {
+        const a = eval(e.args[0], c)
+        if (isNull(a)) {
+            return a
+        }
+        return addValues(Value.Integer(0), a, "-")
+    }
+    if (op == "bnot") {
+        const a = eval(e.args[0], c)
+        return if (isNull(a)) { a } else { Value.Integer(~toInt(a)) }
+    }
+    if (op == "is" || op == "isnot") {
+        const a = eval(e.args[0], c)
+        const b = eval(e.args[1], c)
+        let same = false
+        if (isNull(a) || isNull(b)) {
+            same = isNull(a) && isNull(b)
+        } else {
+            same = compareFor(a, b, e.args[0], e.args[1]) == 0
+        }
+        return Value.Integer(if (same == (op == "is")) { 1 } else { 0 })
+    }
+    if (op == "isnull") {
+        const a = eval(e.args[0], c)
+        return Value.Integer(if (isNull(a) != e.flag) { 1 } else { 0 })
+    }
+    if (op == "=" || op == "<>" || op == "<" || op == "<=" || op == ">" || op == ">=") {
+        const a = eval(e.args[0], c)
+        const b = eval(e.args[1], c)
+        if (isNull(a) || isNull(b)) {
+            return Value.Null
+        }
+        const r = compareFor(a, b, e.args[0], e.args[1])
+        let t = false
+        if (op == "=") {
+            t = r == 0
+        } else if (op == "<>") {
+            t = r != 0
+        } else if (op == "<") {
+            t = r < 0
+        } else if (op == "<=") {
+            t = r <= 0
+        } else if (op == ">") {
+            t = r > 0
+        } else {
+            t = r >= 0
+        }
+        return Value.Integer(if (t) { 1 } else { 0 })
+    }
+    if (op == "+" || op == "-" || op == "*" || op == "/" || op == "%") {
+        const a = eval(e.args[0], c)
+        const b = eval(e.args[1], c)
+        if (isNull(a) || isNull(b)) {
+            return Value.Null
+        }
+        return addValues(a, b, op)
+    }
+    if (op == "||") {
+        const a = eval(e.args[0], c)
+        const b = eval(e.args[1], c)
+        if (isNull(a) || isNull(b)) {
+            return Value.Null
+        }
+        return Value.Text(toText(a) + toText(b))
+    }
+    if (op == "&" || op == "|" || op == "<<" || op == ">>") {
+        const a = eval(e.args[0], c)
+        const b = eval(e.args[1], c)
+        if (isNull(a) || isNull(b)) {
+            return Value.Null
+        }
+        const x = toInt(a)
+        const y = toInt(b)
+        if (op == "&") {
+            return Value.Integer(x & y)
+        }
+        if (op == "|") {
+            return Value.Integer(x | y)
+        }
+        if (op == "<<") {
+            return Value.Integer(if (y >= 64) { 0 } else if (y < 0) { x >> (0 - y) } else { x << y })
+        }
+        return Value.Integer(if (y >= 64) { if (x < 0) { -1 } else { 0 } } else if (y < 0) { x << (0 - y) } else { x >> y })
+    }
+    if (op == "like") {
+        const a = eval(e.args[0], c)
+        const b = eval(e.args[1], c)
+        if (isNull(a) || isNull(b)) {
+            return Value.Null
+        }
+        const m = likeRec(toText(b).chars(), 0, toText(a).chars(), 0)
+        return Value.Integer(if (m != e.flag) { 1 } else { 0 })
+    }
+    if (op == "between") {
+        const a = eval(e.args[0], c)
+        const lo = eval(e.args[1], c)
+        const hi = eval(e.args[2], c)
+        if (isNull(a) || isNull(lo) || isNull(hi)) {
+            return Value.Null
+        }
+        const inside = compareFor(a, lo, e.args[0], e.args[1]) >= 0 && compareFor(a, hi, e.args[0], e.args[2]) <= 0
+        return Value.Integer(if (inside != e.flag) { 1 } else { 0 })
+    }
+    if (op == "in") {
+        const a = eval(e.args[0], c)
+        if (isNull(a)) {
+            return Value.Null
+        }
+        let sawNull = false
+        for (const k of 1..e.args.length) {
+            const b = eval(e.args[k], c)
+            if (isNull(b)) {
+                sawNull = true
+            } else if (compareFor(a, b, e.args[0], e.args[k]) == 0) {
+                return Value.Integer(if (e.flag) { 0 } else { 1 })
+            }
+        }
+        if (sawNull) {
+            return Value.Null
+        }
+        return Value.Integer(if (e.flag) { 1 } else { 0 })
+    }
+    if (op == "case") {
+        let k = 0
+        let base: Value = Value.Null
+        if (e.star) {
+            base = eval(e.args[0], c)
+            k = 1
+        }
+        const end = if (e.flag) { e.args.length - 1 } else { e.args.length }
+        while (k + 1 < end) {
+            const w = eval(e.args[k], c)
+            let hit = false
+            if (e.star) {
+                hit = !isNull(w) && !isNull(base) && compareValues(w, base) == 0
+            } else {
+                hit = truth(w) == 1
+            }
+            if (hit) {
+                return eval(e.args[k + 1], c)
+            }
+            k += 2
+        }
+        if (e.flag) {
+            return eval(e.args[e.args.length - 1], c)
+        }
+        return Value.Null
+    }
+    if (op == "func") {
+        return evalFunc(e, c)
+    }
+    throw fail(`cannot evaluate ${op}`)
+}
+
+function evalFunc(e: Expr, c: Ctx): Value {
+    if (isAgg(e)) {
+        if (e.agg < 0 || e.agg >= c.aggs.length) {
+            throw fail(`misuse of aggregate function ${e.name}()`)
+        }
+        return c.aggs[e.agg]
+    }
+    const n = e.name
+    const args: Value[] = []
+    for (const a of e.args) {
+        args.push(eval(a, c))
+    }
+    const argc = args.length
+    if (n == "coalesce" || n == "ifnull") {
+        if (argc < 2) {
+            throw fail(`wrong number of arguments to function ${n}()`)
+        }
+        for (const v of args) {
+            if (!isNull(v)) {
+                return v
+            }
+        }
+        return Value.Null
+    }
+    if (n == "typeof") {
+        if (argc != 1) {
+            throw fail("wrong number of arguments to function typeof()")
+        }
+        let value2: string
+        switch (args[0]) {
+            case Value.Null:
+                value2 = "null"
+                break
+            case Value.Integer(k):
+                value2 = "integer"
+                break
+            case Value.Real(x):
+                value2 = "real"
+                break
+            case Value.Text(t):
+                value2 = "text"
+                break
+            case Value.Blob(b):
+                value2 = "blob"
+        }
+        return Value.Text(value2)
+    }
+    if (n == "nullif") {
+        if (argc != 2) {
+            throw fail("wrong number of arguments to function nullif()")
+        }
+        return if (!isNull(args[0]) && !isNull(args[1]) && compareValues(args[0], args[1]) == 0) { Value.Null } else { args[0] }
+    }
+    if ((n == "min" || n == "max") && argc >= 2) {
+        let best = args[0]
+        for (const v of args) {
+            if (isNull(v)) {
+                return Value.Null
+            }
+            const r = compareValues(v, best)
+            if ((n == "min" && r < 0) || (n == "max" && r > 0)) {
+                best = v
+            }
+        }
+        return best
+    }
+    if (argc == 0) {
+        throw fail(`no such function: ${n}`)
+    }
+    const a0 = args[0]
+    if (n == "abs") {
+        if (isNull(a0)) {
+            return a0
+        }
+        switch (toNum(a0)) {
+            case Value.Integer(k):
+                return Value.Integer(if (k < 0) { 0 - k } else { k })
+            case Value.Real(x):
+                return Value.Real(if (x < 0.0) { 0.0 - x } else { x })
+            default:
+                return a0
+        }
+    }
+    if (n == "length") {
+        switch (a0) {
+            case Value.Null:
+                return a0
+            case Value.Blob(b):
+                return Value.Integer(b.length)
+            default:
+                return Value.Integer(toText(a0).length)
+        }
+    }
+    if (n == "lower") {
+        return if (isNull(a0)) { a0 } else { Value.Text(toText(a0).toLowerCase()) }
+    }
+    if (n == "upper") {
+        return if (isNull(a0)) { a0 } else { Value.Text(toText(a0).toUpperCase()) }
+    }
+    if (n == "trim" || n == "ltrim" || n == "rtrim") {
+        if (isNull(a0)) {
+            return a0
+        }
+        const s = toText(a0)
+        return Value.Text(if (n == "trim") { s.trim() } else if (n == "ltrim") { s.trimStart() } else { s.trimEnd() })
+    }
+    if (n == "substr" || n == "substring") {
+        if (isNull(a0) || argc < 2 || isNull(args[1])) {
+            return Value.Null
+        }
+        const s = toText(a0)
+        let start = toInt(args[1])
+        let len = if (argc >= 3) { toInt(args[2]) } else { s.length + 1 }
+        const total = s.length
+        if (start < 0) {
+            start = total + start + 1
+        } else if (start == 0) {
+            len -= 1
+            start = 1
+        }
+        if (len < 0) {
+            start = start + len
+            len = 0 - len
+        }
+        let from = start - 1
+        let to = from + len
+        if (from < 0) {
+            from = 0
+        }
+        if (to > total) {
+            to = total
+        }
+        return Value.Text(if (to <= from) { "" } else { s.slice(from, to) })
+    }
+    if (n == "round") {
+        if (isNull(a0)) {
+            return a0
+        }
+        const digits = if (argc >= 2) { toInt(args[1]) } else { 0 }
+        const x = toReal(a0)
+        let f = 1.0
+        for (const i of 0..digits) {
+            f = f * 10.0
+        }
+        const r = if (x < 0.0) { 0.0 - Math.floor(0.0 - x * f + 0.5) / f } else { Math.floor(x * f + 0.5) / f }
+        return Value.Real(r)
+    }
+    if (n == "replace") {
+        if (argc != 3 || isNull(a0) || isNull(args[1]) || isNull(args[2])) {
+            return Value.Null
+        }
+        const from = toText(args[1])
+        return Value.Text(if (from == "") { toText(a0) } else { toText(a0).replaceAll(from, toText(args[2])) })
+    }
+    if (n == "instr") {
+        if (argc != 2 || isNull(a0) || isNull(args[1])) {
+            return Value.Null
+        }
+        return Value.Integer(toText(a0).indexOf(toText(args[1])) + 1)
+    }
+    if (n == "hex") {
+        switch (a0) {
+            case Value.Blob(b):
+                return Value.Text(text.toHex(b).toUpperCase())
+            default:
+                return Value.Text(text.toHex(text.toBytes(toText(a0))).toUpperCase())
+        }
+    }
+    throw fail(`no such function: ${n}`)
+}
+
+class ResultSet {
+    declare {
+        names: string[]
+        rows: Value[][]
+    }
+
+    constructor(names: string[]) {
+        this.names = names
+        this.rows = []
+    }
+}
+
+class Acc {
+    declare {
+        n: integer
+        isum: integer
+        rsum: number
+        real: boolean
+        best: Value
+        has: boolean
+        seen: string[]
+        txt: string
+    }
+
+    constructor() {
+        this.n = 0
+        this.isum = 0
+        this.rsum = 0.0
+        this.real = false
+        this.best = Value.Null
+        this.has = false
+        this.seen = []
+        this.txt = ""
+    }
+}
+
+class Group {
+    declare {
+        first: Value[]
+        accs: Acc[]
+    }
+
+    constructor(first: Value[], accs: Acc[]) {
+        this.first = first
+        this.accs = accs
+    }
+}
+
+function keyOf(vals: Value[]): string => text.toHex(encodeRecord(vals))
+
+function splitAnd(e: Expr, out: Expr[]) {
+    if (e.op == "and") {
+        splitAnd(e.args[0], out)
+        splitAnd(e.args[1], out)
+    } else {
+        out.push(e)
+    }
+}
+
+function isConst(e: Expr): boolean {
+    if (e.op == "lit" || e.op == "param") {
+        return true
+    }
+    return false
+}
+
+/** Opens (or creates) the database in the file at `path`. `close` it when done. */
+export function open(path: string): Database {
+    let p = path
+    if (p.startsWith("file:")) {
+        p = p.slice(5)
+        const q = p.indexOf("?")
+        if (q >= 0) {
+            p = p.slice(0, q)
+        }
+    }
+    try {
+        return new Database(new Pager(if (p == ":memory:" || p == "") { "" } else { p }), path)
+    } catch (e: EngineError) {
+        throw new SqliteError(e.message, e.code)
+    }
+}
+
+/** Opens a new, empty database that lives in memory only (and is gone after `close`). */
+export function openMemory(): Database => open(":memory:")
+
+/** An open database, from `open` or `openMemory`. */
+export class Database {
+    declare {
+        /** 1 while the database is open; 0 after `close`. */
+        handle: usize
+        /** The file name given to `open` (`":memory:"` for `openMemory`). */
+        path: string
+        pager: Pager
+        private schema: Map<string, Table>
+        private savepoints: integer
+        private inTx: boolean
+        private spNames: string[]
+        private spDepths: integer[]
+        private spBegan: boolean
+        private lastId: integer
+        private nchanges: integer
+    }
+
+    constructor(pager: Pager, path: string) {
+        this.handle = usize(1)
+        this.path = path
+        this.pager = pager
+        this.schema = new Map()
+        this.savepoints = 0
+        this.inTx = false
+        this.spNames = []
+        this.spDepths = []
+        this.spBegan = false
+        this.lastId = 0
+        this.nchanges = 0
+        this.loadSchema()
+    }
+
+    private function live() {
+        if (this.handle == usize(0)) {
+            throw new SqliteError(`the database \`${this.path}\` is closed`, 21)
+        }
+    }
+
+    /** Reads the table and index definitions from `sqlite_schema` (page 1). */
+    private function loadSchema() {
+        this.schema = new Map()
+        if (this.pager.count() == 0) {
+            return
+        }
+        const cells = tableCells(this.pager, 1)
+        const rows: Value[][] = []
+        for (const c of cells) {
+            rows.push(decodeRecord(cellPayload(this.pager, c)))
+        }
+        for (const r of rows) {
+            if (r.length < 5 || toText(r[0]) != "table") {
+                continue
+            }
+            const name = toText(r[1])
+            const sqltext = toText(r[4])
+            const root = toInt(r[3])
+            let st: Stmt || null = null
+            try {
+                st = new Parser(sqltext).nextStatement()
+            } catch (e: EngineError) {
+                const bad = new Table(name, root)
+                bad.bad = e.message
+                this.schema.set(name.toLowerCase(), bad)
+                continue
+            }
+            if (st == null || st.kind != "create_table") {
+                throw new EngineError(`malformed database schema (${name})`, 11)
+            }
+            st.name = name
+            this.schema.set(name.toLowerCase(), tableFrom(st, root))
+        }
+        for (const r of rows) {
+            if (r.length >= 5 && toText(r[0]) == "trigger") {
+                const t = this.schema.get(toText(r[2]).toLowerCase())
+                if (t != null) {
+                    t.triggers = true
+                }
+            }
+        }
+        for (const r of rows) {
+            if (r.length < 5 || toText(r[0]) != "index") {
+                continue
+            }
+            const name = toText(r[1])
+            const tname = toText(r[2])
+            const root = toInt(r[3])
+            const t = this.schema.get(tname.toLowerCase())
+            if (t == null || t.bad != "") {
+                continue
+            }
+            let cols: integer[] = []
+            let unique = false
+            if (isNull(r[4])) {
+                // An index made by a UNIQUE or PRIMARY KEY: `sqlite_autoindex_<table>_<n>`
+                const k = name.lastIndexOf("_")
+                const n = integer(name.slice(k + 1))
+                if (n < 1 || n > t.uniques.length) {
+                    throw new EngineError(`malformed database schema (${name})`, 11)
+                }
+                for (const cn of t.uniques[n - 1]) {
+                    cols.push(t.colPos(cn))
+                }
+                unique = true
+            } else {
+                const st = new Parser(toText(r[4])).nextStatement()
+                if (st == null || st.kind != "create_index") {
+                    throw new EngineError(`malformed database schema (${name})`, 11)
+                }
+                for (const cn of st.pkcols) {
+                    cols.push(t.colPos(cn))
+                }
+                unique = st.unique
+            }
+            t.indexes.push(new Index(name, cols, root, unique))
+        }
+    }
+
+    private function findTable(name: string): Table {
+        const l = name.toLowerCase()
+        if (l == "sqlite_master" || l == "sqlite_schema") {
+            return masterTable(name)
+        }
+        const t = this.schema.get(l)
+        if (t == null) {
+            throw fail(`no such table: ${name}`)
+        }
+        if (t.bad != "") {
+            throw fail(`${t.bad} (table ${name})`)
+        }
+        return t
+    }
+
+    private function decodeRow(t: Table, c: Cell): Value[] {
+        const rec = decodeRecord(cellPayload(this.pager, c))
+        const row: Value[] = []
+        for (const i of 0..t.cols.length) {
+            let v: Value = Value.Null
+            if (i < rec.length) {
+                v = rec[i]
+            } else {
+                const d = t.cols[i].dflt
+                if (d != null) {
+                    v = eval(d, new Ctx([], [], []))
+                }
+            }
+            if (i == t.ipk) {
+                v = Value.Integer(c.rowid)
+            } else if (t.cols[i].aff == "REAL") {
+                switch (v) {
+                    case Value.Integer(k):
+                        v = Value.Real(number(k))
+                        break
+                    default:
+                }
+            }
+            row.push(v)
+        }
+        row.push(Value.Integer(c.rowid))
+        return row
+    }
+
+    private function allRows(t: Table): Value[][] {
+        const out: Value[][] = []
+        if (this.pager.count() == 0) {
+            return out
+        }
+        for (const c of tableCells(this.pager, t.root)) {
+            out.push(this.decodeRow(t, c))
+        }
+        return out
+    }
+
+    /**
+     * The rows of a table that may match `where`, using the row id or an index when `where` asks for equality
+     * with a constant; `where` is still to be applied to them.
+     */
+    private function candidates(t: Table, where: Expr || null, params: Value[]): Value[][] {
+        if (this.pager.count() == 0) {
+            return []
+        }
+        if (where != null && t.root != 1) {
+            const parts: Expr[] = []
+            splitAnd(where, parts)
+            const slots: integer[] = []
+            const vals: Value[] = []
+            for (const cj of parts) {
+                if (cj.op == "=" && cj.args[0].op == "col" && isConst(cj.args[1])) {
+                    const v = eval(cj.args[1], new Ctx([], [], params))
+                    if (!isNull(v)) {
+                        slots.push(cj.args[0].slot)
+                        vals.push(v)
+                    }
+                } else if (cj.op == "=" && cj.args[1].op == "col" && isConst(cj.args[0])) {
+                    const v = eval(cj.args[0], new Ctx([], [], params))
+                    if (!isNull(v)) {
+                        slots.push(cj.args[1].slot)
+                        vals.push(v)
+                    }
+                }
+            }
+            for (const k of 0..slots.length) {
+                if (slots[k] == t.cols.length || slots[k] == t.ipk) {
+                    switch (applyAff(vals[k], "INTEGER")) {
+                        case Value.Integer(rid):
+                            const c = tableGet(this.pager, t.root, rid)
+                            const out: Value[][] = []
+                            if (c != null) {
+                                out.push(this.decodeRow(t, c))
+                            }
+                            return out
+                        default:
+                    }
+                }
+            }
+            let best: Index || null = null
+            let bestLen = 0
+            for (const ix of t.indexes) {
+                let n = 0
+                while (n < ix.cols.length) {
+                    let has = false
+                    for (const s of slots) {
+                        if (s == ix.cols[n]) {
+                            has = true
+                        }
+                    }
+                    if (!has) {
+                        break
+                    }
+                    n += 1
+                }
+                if (n > bestLen) {
+                    best = ix
+                    bestLen = n
+                }
+            }
+            if (best != null) {
+                const target: Value[] = []
+                for (const n of 0..bestLen) {
+                    let v: Value = Value.Null
+                    for (const k of 0..slots.length) {
+                        if (slots[k] == best.cols[n]) {
+                            v = applyAff(vals[k], t.cols[best.cols[n]].aff)
+                        }
+                    }
+                    target.push(v)
+                }
+                const found = indexFind(this.pager, best.root, (payload: u8[]): integer => {
+                    const rec = decodeRecord(payload)
+                    for (const i of 0..target.length) {
+                        const r = compareValues(rec[i], target[i])
+                        if (r != 0) {
+                            return r
+                        }
+                    }
+                    return 0
+                })
+                const out: Value[][] = []
+                for (const f of found) {
+                    const rec = decodeRecord(cellPayload(this.pager, f))
+                    const c = tableGet(this.pager, t.root, toInt(rec[rec.length - 1]))
+                    if (c != null) {
+                        out.push(this.decodeRow(t, c))
+                    }
+                }
+                return out
+            }
+        }
+        return this.allRows(t)
+    }
+
+    private function sourceScope(s: Select): Scope {
+        const sc = new Scope()
+        for (const f of s.from) {
+            const t = this.findTable(f.table)
+            sc.sources.push(new Source(t, if (f.alias != "") { f.alias } else { f.table }, sc.width))
+            sc.width += t.cols.length + 1
+        }
+        return sc
+    }
+
+    private function selectNames(s: Select, sc: Scope): string[] {
+        const names: string[] = []
+        for (const it of s.items) {
+            if (it.star) {
+                let any = false
+                for (const src of sc.sources) {
+                    if (it.tbl == "" || src.qual.toLowerCase() == it.tbl.toLowerCase()) {
+                        any = true
+                        for (const c of src.table.cols) {
+                            names.push(c.name)
+                        }
+                    }
+                }
+                if (!any) {
+                    throw fail(if (it.tbl == "") { "no tables specified" } else { `no such table: ${it.tbl}` })
+                }
+            } else if (it.alias != "") {
+                names.push(it.alias)
+            } else {
+                const e = it.expr!
+                names.push(if (e.op == "col") { e.name } else { it.text })
+            }
+        }
+        return names
+    }
+
+    private function runSelect(s: Select, params: Value[]): ResultSet {
+        const sc = this.sourceScope(s)
+        const names = this.selectNames(s, sc)
+        const rs = new ResultSet(names)
+        // The output expressions (stars expanded)
+        const outs: Expr[] = []
+        for (const it of s.items) {
+            if (it.star) {
+                for (const src of sc.sources) {
+                    if (it.tbl == "" || src.qual.toLowerCase() == it.tbl.toLowerCase()) {
+                        for (const k of 0..src.table.cols.length) {
+                            const e = new Expr("col")
+                            e.slot = src.off + k
+                            e.name = src.table.cols[k].name
+                            e.aff = src.table.cols[k].aff
+                            outs.push(e)
+                        }
+                    }
+                }
+            } else {
+                const e = it.expr!
+                resolve(e, sc)
+                outs.push(e)
+            }
+        }
+        aliasNames = []
+        aliasExprs = []
+        for (const it of s.items) {
+            if (!it.star && it.alias != "") {
+                aliasNames.push(it.alias)
+                aliasExprs.push(it.expr!)
+            }
+        }
+        for (const f of s.from) {
+            const on = f.on
+            if (on != null) {
+                resolve(on, sc)
+            }
+        }
+        const where = s.where
+        if (where != null) {
+            resolve(where, sc)
+        }
+        for (const g of s.group) {
+            resolve(g, sc)
+        }
+        const having = s.having
+        if (having != null) {
+            resolve(having, sc)
+        }
+        aliasNames = []
+        aliasExprs = []
+        // ORDER BY: a column number, an output name, or an expression
+        const keys: Expr[] = []
+        for (const o of s.order) {
+            const e = o.expr
+            if (e.op == "lit" && e.k == 1) {
+                if (e.i < 1 || e.i > outs.length) {
+                    throw fail(`${e.i}${if (e.i % 10 == 1 && e.i != 11) { "st" } else if (e.i % 10 == 2 && e.i != 12) { "nd" } else if (e.i % 10 == 3 && e.i != 13) { "rd" } else { "th" }} ORDER BY term out of range - should be between 1 and ${outs.length}`)
+                }
+                keys.push(outs[e.i - 1])
+                continue
+            }
+            let hit = -1
+            if (e.op == "col" && e.tbl == "") {
+                for (const k of 0..names.length) {
+                    if (names[k].toLowerCase() == e.name.toLowerCase()) {
+                        hit = k
+                    }
+                }
+            }
+            if (hit >= 0) {
+                keys.push(outs[hit])
+            } else {
+                resolve(e, sc)
+                keys.push(e)
+            }
+        }
+        const rows = this.sourceRows(s, sc, where, params)
+        const aggs: Expr[] = []
+        for (const e of outs) {
+            collectAggs(e, aggs)
+        }
+        if (having != null) {
+            collectAggs(having, aggs)
+        }
+        for (const e of keys) {
+            collectAggs(e, aggs)
+        }
+        const grouped = aggs.length > 0 || s.group.length > 0
+        const outRows: Value[][] = []
+        const outKeys: Value[][] = []
+        if (!grouped) {
+            for (const r of rows) {
+                const ctx = new Ctx(r, [], params)
+                const o: Value[] = []
+                for (const e of outs) {
+                    o.push(eval(e, ctx))
+                }
+                const k: Value[] = []
+                for (const e of keys) {
+                    k.push(eval(e, ctx))
+                }
+                outRows.push(o)
+                outKeys.push(k)
+            }
+        } else {
+            const groups: Group[] = []
+            const index: Map<string, integer> = new Map()
+            for (const r of rows) {
+                const ctx = new Ctx(r, [], params)
+                const gk: Value[] = []
+                for (const g of s.group) {
+                    gk.push(eval(g, ctx))
+                }
+                const ks = keyOf(gk)
+                let at = index.get(ks) ?? -1
+                if (at < 0) {
+                    const accs: Acc[] = []
+                    for (const a of aggs) {
+                        accs.push(new Acc())
+                    }
+                    groups.push(new Group(r, accs))
+                    at = groups.length - 1
+                    index.set(ks, at)
+                }
+                const g = groups[at]
+                for (const k of 0..aggs.length) {
+                    this.accumulate(aggs[k], g.accs[k], ctx)
+                }
+            }
+            if (groups.length == 0 && s.group.length == 0) {
+                const accs: Acc[] = []
+                for (const a of aggs) {
+                    accs.push(new Acc())
+                }
+                const nulls: Value[] = []
+                for (const i of 0..sc.width) {
+                    nulls.push(Value.Null)
+                }
+                groups.push(new Group(nulls, accs))
+            }
+            for (const g of groups) {
+                const results: Value[] = []
+                for (const k of 0..aggs.length) {
+                    results.push(this.finish(aggs[k], g.accs[k], params))
+                }
+                const ctx = new Ctx(g.first, results, params)
+                if (having != null && truth(eval(having, ctx)) != 1) {
+                    continue
+                }
+                const o: Value[] = []
+                for (const e of outs) {
+                    o.push(eval(e, ctx))
+                }
+                const k: Value[] = []
+                for (const e of keys) {
+                    k.push(eval(e, ctx))
+                }
+                outRows.push(o)
+                outKeys.push(k)
+            }
+        }
+        // DISTINCT, ORDER BY, LIMIT
+        let order: integer[] = []
+        if (s.distinct) {
+            const seen: Map<string, boolean> = new Map()
+            for (const i of 0..outRows.length) {
+                const ks = keyOf(outRows[i])
+                if (!seen.has(ks)) {
+                    seen.set(ks, true)
+                    order.push(i)
+                }
+            }
+        } else {
+            for (const i of 0..outRows.length) {
+                order.push(i)
+            }
+        }
+        if (s.order.length > 0) {
+            order.sort((a: integer, b: integer): integer => {
+                for (const k of 0..s.order.length) {
+                    let r = compareValues(outKeys[a][k], outKeys[b][k])
+                    if (s.order[k].desc) {
+                        r = 0 - r
+                    }
+                    if (r != 0) {
+                        return r
+                    }
+                }
+                return cmpInt(a, b)
+            })
+        }
+        let skip = 0
+        let take = order.length
+        const lim = s.limit
+        if (lim != null) {
+            const n = toInt(eval(lim, new Ctx([], [], params)))
+            if (n >= 0) {
+                take = n
+            }
+        }
+        const off = s.offset
+        if (off != null) {
+            skip = toInt(eval(off, new Ctx([], [], params)))
+            if (skip < 0) {
+                skip = 0
+            }
+        }
+        let i = skip
+        while (i < order.length && i - skip < take) {
+            rs.rows.push(outRows[order[i]])
+            i += 1
+        }
+        return rs
+    }
+
+    /** The rows of the FROM clause (joined) that satisfy WHERE. */
+    private function sourceRows(s: Select, sc: Scope, where: Expr || null, params: Value[]): Value[][] {
+        const out: Value[][] = []
+        if (sc.sources.length == 0) {
+            const empty: Value[] = []
+            if (where == null || truth(eval(where, new Ctx(empty, [], params))) == 1) {
+                out.push(empty)
+            }
+            return out
+        }
+        let rows: Value[][] = []
+        if (sc.sources.length == 1) {
+            rows = this.candidates(sc.sources[0].table, where, params)
+        } else {
+            rows = this.allRows(sc.sources[0].table)
+        }
+        for (const k of 1..sc.sources.length) {
+            const right = this.allRows(sc.sources[k].table)
+            const f = s.from[k]
+            const rw = sc.sources[k].table.cols.length + 1
+            const next: Value[][] = []
+            for (const l of rows) {
+                let matched = false
+                for (const r of right) {
+                    const row = l.concat(r)
+                    let ok = true
+                    const on = f.on
+                    if (on != null) {
+                        ok = truth(eval(on, new Ctx(row, [], params))) == 1
+                    }
+                    if (ok) {
+                        matched = true
+                        next.push(row)
+                    }
+                }
+                if (!matched && f.join == "left") {
+                    const row = l.copy()
+                    for (const i of 0..rw) {
+                        row.push(Value.Null)
+                    }
+                    next.push(row)
+                }
+            }
+            rows = next
+        }
+        if (where == null) {
+            return rows
+        }
+        for (const r of rows) {
+            if (truth(eval(where, new Ctx(r, [], params))) == 1) {
+                out.push(r)
+            }
+        }
+        return out
+    }
+
+    private function accumulate(e: Expr, a: Acc, ctx: Ctx) {
+        if (e.name == "count" && e.star) {
+            a.n += 1
+            return
+        }
+        if (e.args.length == 0) {
+            throw fail(`wrong number of arguments to function ${e.name}()`)
+        }
+        const v = eval(e.args[0], ctx)
+        if (isNull(v)) {
+            return
+        }
+        if (e.flag) {
+            const k = keyOf([v])
+            if (a.seen.includes(k)) {
+                return
+            }
+            a.seen.push(k)
+        }
+        a.n += 1
+        a.has = true
+        const n = e.name
+        if (n == "sum" || n == "total" || n == "avg") {
+            switch (toNum(v)) {
+                case Value.Integer(x):
+                    const r = a.isum + x
+                    if ((a.isum >= 0 && x >= 0 && r < 0) || (a.isum < 0 && x < 0 && r >= 0)) {
+                        a.real = true
+                        a.rsum += number(x)
+                    } else {
+                        a.isum = r
+                    }
+                    break
+                case Value.Real(x):
+                    a.real = true
+                    a.rsum += x
+                    break
+                default:
+            }
+            switch (v) {
+                case Value.Text(t):
+                    a.real = true
+                    break
+                default:
+            }
+        } else if (n == "min") {
+            if (a.n == 1 || compareValues(v, a.best) < 0) {
+                a.best = v
+            }
+        } else if (n == "max") {
+            if (a.n == 1 || compareValues(v, a.best) > 0) {
+                a.best = v
+            }
+        } else if (n == "group_concat") {
+            const sep = if (e.args.length > 1) { toText(eval(e.args[1], ctx)) } else { "," }
+            a.txt = if (a.n == 1) { toText(v) } else { a.txt + sep + toText(v) }
+        }
+    }
+
+    private function finish(e: Expr, a: Acc, params: Value[]): Value {
+        const n = e.name
+        if (n == "count") {
+            return Value.Integer(a.n)
+        }
+        if (n == "sum") {
+            return if (!a.has) { Value.Null } else if (a.real) { Value.Real(number(a.isum) + a.rsum) } else { Value.Integer(a.isum) }
+        }
+        if (n == "total") {
+            return Value.Real(number(a.isum) + a.rsum)
+        }
+        if (n == "avg") {
+            return if (!a.has) { Value.Null } else { Value.Real((number(a.isum) + a.rsum) / number(a.n)) }
+        }
+        if (n == "group_concat") {
+            return if (!a.has) { Value.Null } else { Value.Text(a.txt) }
+        }
+        return if (!a.has) { Value.Null } else { a.best }
+    }
+
+    private function indexKey(t: Table, ix: Index, row: Value[], rowid: integer): Value[] {
+        const k: Value[] = []
+        for (const c of ix.cols) {
+            k.push(row[c])
+        }
+        k.push(Value.Integer(rowid))
+        return k
+    }
+
+    private function uniqueError(t: Table, ix: Index): EngineError {
+        const parts: string[] = []
+        for (const c of ix.cols) {
+            parts.push(`${t.name}.${t.cols[c].name}`)
+        }
+        return constraint(`UNIQUE constraint failed: ${parts.join(", ")}`)
+    }
+
+    /** Stores one row (all columns, the row id chosen), keeping the indexes. */
+    private function putRow(t: Table, rowid: integer, row: Value[]) {
+        for (const i of 0..t.cols.length) {
+            if (t.cols[i].notnull && isNull(row[i]) && i != t.ipk) {
+                throw constraint(`NOT NULL constraint failed: ${t.name}.${t.cols[i].name}`)
+            }
+        }
+        if (tableGet(this.pager, t.root, rowid) != null) {
+            const col = if (t.ipk >= 0) { t.cols[t.ipk].name } else { "rowid" }
+            throw constraint(`UNIQUE constraint failed: ${t.name}.${col}`)
+        }
+        for (const ix of t.indexes) {
+            if (!ix.unique) {
+                continue
+            }
+            let hasNull = false
+            const target: Value[] = []
+            for (const c of ix.cols) {
+                target.push(row[c])
+                if (isNull(row[c])) {
+                    hasNull = true
+                }
+            }
+            if (hasNull) {
+                continue
+            }
+            const found = indexFind(this.pager, ix.root, (payload: u8[]): integer => {
+                const rec = decodeRecord(payload)
+                for (const i of 0..target.length) {
+                    const r = compareValues(rec[i], target[i])
+                    if (r != 0) {
+                        return r
+                    }
+                }
+                return 0
+            })
+            if (found.length > 0) {
+                throw this.uniqueError(t, ix)
+            }
+        }
+        if (t.checks.length > 0) {
+            const all = row.copy()
+            all.push(Value.Integer(rowid))
+            const ctx = new Ctx(all, [], [])
+            for (const k of 0..t.checks.length) {
+                if (truth(eval(t.checks[k], ctx)) == 0) {
+                    throw constraint(`CHECK constraint failed: ${t.checkTexts[k]}`)
+                }
+            }
+        }
+        const rec: Value[] = []
+        for (const i of 0..t.cols.length) {
+            rec.push(if (i == t.ipk) { Value.Null } else { row[i] })
+        }
+        tablePut(this.pager, t.root, rowid, encodeRecord(rec))
+        for (const ix of t.indexes) {
+            indexPut(this.pager, ix.root, encodeRecord(this.indexKey(t, ix, row, rowid)), indexOrder)
+        }
+    }
+
+    private function removeRow(t: Table, rowid: integer, row: Value[]) {
+        for (const ix of t.indexes) {
+            indexRemove(this.pager, ix.root, encodeRecord(this.indexKey(t, ix, row, rowid)), indexOrder)
+        }
+        tableRemove(this.pager, t.root, rowid)
+    }
+
+    private function writable(name: string): Table {
+        const l = name.toLowerCase()
+        if (l == "sqlite_master" || l == "sqlite_schema") {
+            throw fail(`table ${name} may not be modified`)
+        }
+        const t = this.findTable(name)
+        if (t.triggers) {
+            throw unsupported(`changing table ${name}, which has a trigger`)
+        }
+        return t
+    }
+
+    private function doInsert(st: Stmt, params: Value[]): integer {
+        const t = this.writable(st.table)
+        if (t.autoinc) {
+            throw unsupported("AUTOINCREMENT (writing a table that has it)")
+        }
+        const pos: integer[] = []
+        if (st.names.length == 0) {
+            for (const i of 0..t.cols.length) {
+                pos.push(i)
+            }
+        } else {
+            for (const n of st.names) {
+                const k = t.colPos(n)
+                if (k < 0) {
+                    if (n.toLowerCase() == "rowid" || n.toLowerCase() == "oid" || n.toLowerCase() == "_rowid_") {
+                        pos.push(-2)
+                        continue
+                    }
+                    throw fail(`table ${t.name} has no column named ${n}`)
+                }
+                pos.push(k)
+            }
+        }
+        const source: Value[][] = []
+        const sel = st.sel
+        if (sel != null) {
+            for (const r of this.runSelect(sel, params).rows) {
+                source.push(r)
+            }
+        } else if (st.rows.length == 1 && st.rows[0].length == 0 && st.names.length == 0) {
+            const none: Value[] = []
+            source.push(none)
+        } else {
+            for (const r of st.rows) {
+                const vals: Value[] = []
+                const ctx = new Ctx([], [], params)
+                for (const e of r) {
+                    vals.push(eval(e, ctx))
+                }
+                source.push(vals)
+            }
+        }
+        let count = 0
+        for (const vals of source) {
+            if (vals.length != pos.length && !(vals.length == 0 && st.names.length == 0 && st.sel == null)) {
+                if (st.names.length == 0) {
+                    throw fail(`table ${t.name} has ${t.cols.length} columns but ${vals.length} values were supplied`)
+                }
+                throw fail(`${vals.length} values for ${pos.length} columns`)
+            }
+            const row: Value[] = []
+            for (const i of 0..t.cols.length) {
+                const d = t.cols[i].dflt
+                row.push(if (d != null) { eval(d, new Ctx([], [], [])) } else { Value.Null })
+            }
+            let rowid = 0
+            let haveRowid = false
+            for (const k of 0..vals.length) {
+                if (pos[k] == -2) {
+                    switch (applyAff(vals[k], "INTEGER")) {
+                        case Value.Integer(n):
+                            rowid = n; haveRowid = true
+                            break
+                        case Value.Null:
+                            break
+                        default:
+                            throw new EngineError("datatype mismatch", 20)
+                    }
+                } else {
+                    row[pos[k]] = applyAff(vals[k], t.cols[pos[k]].aff)
+                }
+            }
+            if (t.ipk >= 0) {
+                switch (row[t.ipk]) {
+                    case Value.Integer(n):
+                        rowid = n; haveRowid = true
+                        break
+                    case Value.Null:
+                        break
+                    default:
+                        throw new EngineError("datatype mismatch", 20)
+                }
+            }
+            if (!haveRowid) {
+                rowid = tableLastRowid(this.pager, t.root) + 1
+            }
+            if (t.ipk >= 0) {
+                row[t.ipk] = Value.Integer(rowid)
+            }
+            this.putRow(t, rowid, row)
+            this.lastId = rowid
+            count += 1
+        }
+        return count
+    }
+
+    private function matching(t: Table, where: Expr || null, params: Value[]): Value[][] {
+        const sc = new Scope()
+        sc.sources.push(new Source(t, t.name, 0))
+        sc.width = t.cols.length + 1
+        if (where == null) {
+            return this.allRows(t)
+        }
+        resolve(where, sc)
+        const out: Value[][] = []
+        for (const r of this.candidates(t, where, params)) {
+            if (truth(eval(where, new Ctx(r, [], params))) == 1) {
+                out.push(r)
+            }
+        }
+        return out
+    }
+
+    private function doUpdate(st: Stmt, params: Value[]): integer {
+        const t = this.writable(st.table)
+        const sc = new Scope()
+        sc.sources.push(new Source(t, t.name, 0))
+        sc.width = t.cols.length + 1
+        const targets: integer[] = []
+        for (const s of st.sets) {
+            const k = t.colPos(s.col)
+            if (k < 0) {
+                throw fail(`no such column: ${s.col}`)
+            }
+            targets.push(k)
+            resolve(s.expr, sc)
+        }
+        const rows = this.matching(t, st.where, params)
+        for (const old of rows) {
+            const row = old.slice(0, t.cols.length)
+            const ctx = new Ctx(old, [], params)
+            let rowid = toInt(old[t.cols.length])
+            const fresh: Value[] = []
+            for (const s of st.sets) {
+                fresh.push(eval(s.expr, ctx))
+            }
+            for (const k of 0..targets.length) {
+                row[targets[k]] = applyAff(fresh[k], t.cols[targets[k]].aff)
+            }
+            const oldid = rowid
+            if (t.ipk >= 0) {
+                switch (row[t.ipk]) {
+                    case Value.Integer(n):
+                        rowid = n
+                        break
+                    default:
+                        throw new EngineError("datatype mismatch", 20)
+                }
+            }
+            this.removeRow(t, oldid, old.slice(0, t.cols.length))
+            this.putRow(t, rowid, row)
+        }
+        return rows.length
+    }
+
+    private function doDelete(st: Stmt, params: Value[]): integer {
+        const t = this.writable(st.table)
+        if (st.where == null) {
+            if (this.pager.count() == 0) {
+                return 0
+            }
+            const n = tableCells(this.pager, t.root).length
+            treeClear(this.pager, t.root)
+            for (const ix of t.indexes) {
+                treeClear(this.pager, ix.root)
+            }
+            return n
+        }
+        const rows = this.matching(t, st.where, params)
+        for (const r of rows) {
+            this.removeRow(t, toInt(r[t.cols.length]), r.slice(0, t.cols.length))
+        }
+        return rows.length
+    }
+
+    private function addSchemaRow(kind: string, name: string, tbl: string, root: integer, sqltext: string || null) {
+        const rowid = tableLastRowid(this.pager, 1) + 1
+        const rec: Value[] = [Value.Text(kind), Value.Text(name), Value.Text(tbl), Value.Integer(root), if (sqltext == null) { Value.Null } else { Value.Text(sqltext) }]
+        tablePut(this.pager, 1, rowid, encodeRecord(rec))
+    }
+
+    private function doCreateTable(st: Stmt) {
+        const l = st.name.toLowerCase()
+        if (this.schema.has(l) || l == "sqlite_master" || l == "sqlite_schema") {
+            if (st.ifFlag) {
+                return
+            }
+            throw fail(`table ${st.name} already exists`)
+        }
+        if (l.startsWith("sqlite_")) {
+            throw fail(`object name reserved for internal use: ${st.name}`)
+        }
+        for (const c of st.cols) {
+            if (c.autoinc) {
+                throw unsupported("AUTOINCREMENT")
+            }
+        }
+        for (const i of 0..st.cols.length) {
+            for (const j of 0..i) {
+                if (st.cols[i].name.toLowerCase() == st.cols[j].name.toLowerCase()) {
+                    throw fail(`duplicate column name: ${st.cols[i].name}`)
+                }
+            }
+        }
+        const root = treeCreate(this.pager, false)
+        const t = tableFrom(st, root)
+        for (const u of st.uniques) {
+            const cols: integer[] = []
+            for (const cn of u) {
+                const k = t.colPos(cn)
+                if (k < 0) {
+                    throw fail(`no such column: ${cn}`)
+                }
+                cols.push(k)
+            }
+            const name = `sqlite_autoindex_${st.name}_${t.indexes.length + 1}`
+            t.indexes.push(new Index(name, cols, treeCreate(this.pager, true), true))
+        }
+        this.addSchemaRow("table", st.name, st.name, root, st.sql)
+        for (const ix of t.indexes) {
+            this.addSchemaRow("index", ix.name, st.name, ix.root, null)
+        }
+        this.pager.bumpSchema()
+        this.schema.set(l, t)
+    }
+
+    private function doCreateIndex(st: Stmt) {
+        for (const t of this.schema.values()) {
+            for (const ix of t.indexes) {
+                if (ix.name.toLowerCase() == st.name.toLowerCase()) {
+                    if (st.ifFlag) {
+                        return
+                    }
+                    throw fail(`index ${st.name} already exists`)
+                }
+            }
+        }
+        const t = this.writable(st.table)
+        const cols: integer[] = []
+        for (const cn of st.pkcols) {
+            const k = t.colPos(cn)
+            if (k < 0) {
+                throw fail(`no such column: ${cn}`)
+            }
+            cols.push(k)
+        }
+        const ix = new Index(st.name, cols, treeCreate(this.pager, true), st.unique)
+        for (const row of this.allRows(t)) {
+            const rowid = toInt(row[t.cols.length])
+            if (ix.unique) {
+                let hasNull = false
+                for (const c of cols) {
+                    if (isNull(row[c])) {
+                        hasNull = true
+                    }
+                }
+                if (!hasNull) {
+                    const target: Value[] = []
+                    for (const c of cols) {
+                        target.push(row[c])
+                    }
+                    const found = indexFind(this.pager, ix.root, (payload: u8[]): integer => {
+                        const rec = decodeRecord(payload)
+                        for (const i of 0..target.length) {
+                            const r = compareValues(rec[i], target[i])
+                            if (r != 0) {
+                                return r
+                            }
+                        }
+                        return 0
+                    })
+                    if (found.length > 0) {
+                        throw this.uniqueError(t, ix)
+                    }
+                }
+            }
+            indexPut(this.pager, ix.root, encodeRecord(this.indexKey(t, ix, row, rowid)), indexOrder)
+        }
+        this.addSchemaRow("index", st.name, t.name, ix.root, st.sql)
+        this.pager.bumpSchema()
+        t.indexes.push(ix)
+    }
+
+    private function removeSchemaRows(matchTable: string, matchIndex: string) {
+        for (const c of tableCells(this.pager, 1)) {
+            const r = decodeRecord(cellPayload(this.pager, c))
+            const kind = toText(r[0])
+            if ((kind == "table" && matchTable != "" && toText(r[1]).toLowerCase() == matchTable) || (kind == "index" && ((matchTable != "" && toText(r[2]).toLowerCase() == matchTable) || (matchIndex != "" && toText(r[1]).toLowerCase() == matchIndex)))) {
+                tableRemove(this.pager, 1, c.rowid)
+            }
+        }
+    }
+
+    private function doDropTable(st: Stmt) {
+        const l = st.name.toLowerCase()
+        const t = this.schema.get(l)
+        if (t == null || l.startsWith("sqlite_")) {
+            if (t == null && st.ifFlag) {
+                return
+            }
+            if (l.startsWith("sqlite_")) {
+                throw fail(`table ${st.name} may not be dropped`)
+            }
+            throw fail(`no such table: ${st.name}`)
+        }
+        for (const ix of t.indexes) {
+            treeDrop(this.pager, ix.root)
+        }
+        treeDrop(this.pager, t.root)
+        this.removeSchemaRows(l, "")
+        this.pager.bumpSchema()
+        this.schema.delete(l)
+    }
+
+    private function doDropIndex(st: Stmt) {
+        const l = st.name.toLowerCase()
+        for (const t of this.schema.values()) {
+            for (const k of 0..t.indexes.length) {
+                const ix = t.indexes[k]
+                if (ix.name.toLowerCase() == l) {
+                    if (l.startsWith("sqlite_autoindex_")) {
+                        throw fail("index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped")
+                    }
+                    treeDrop(this.pager, ix.root)
+                    this.removeSchemaRows("", l)
+                    this.pager.bumpSchema()
+                    t.indexes.remove(k)
+                    return
+                }
+            }
+        }
+        if (!st.ifFlag) {
+            throw fail(`no such index: ${st.name}`)
+        }
+    }
+
+    private function findSavepoint(name: string): integer {
+        let k = this.spNames.length - 1
+        while (k >= 0) {
+            if (this.spNames[k].toLowerCase() == name.toLowerCase()) {
+                return k
+            }
+            k -= 1
+        }
+        throw fail(`no such savepoint: ${name}`)
+    }
+
+    private function run(st: Stmt, params: Value[]): ResultSet {
+        const kind = st.kind
+        if (kind == "select") {
+            return this.runSelect(st.sel!, params)
+        }
+        const rs = new ResultSet([])
+        if (kind == "begin") {
+            if (this.inTx) {
+                throw fail("cannot start a transaction within a transaction")
+            }
+            this.pager.mark()
+            this.inTx = true
+            this.spBegan = false
+            return rs
+        }
+        if (kind == "commit") {
+            if (!this.inTx) {
+                throw fail("cannot commit - no transaction is active")
+            }
+            this.pager.commit()
+            this.inTx = false
+            this.spNames = []
+            this.spDepths = []
+            return rs
+        }
+        if (kind == "rollback") {
+            if (!this.inTx) {
+                throw fail("cannot rollback - no transaction is active")
+            }
+            this.pager.undo(0)
+            this.inTx = false
+            this.spNames = []
+            this.spDepths = []
+            this.loadSchema()
+            return rs
+        }
+        if (kind == "savepoint") {
+            if (!this.inTx) {
+                this.inTx = true
+                this.spBegan = true
+            }
+            this.spDepths.push(this.pager.mark())
+            this.spNames.push(st.name)
+            return rs
+        }
+        if (kind == "release") {
+            const k = this.findSavepoint(st.name)
+            const depth = this.spDepths[k]
+            while (this.spNames.length > k) {
+                this.spNames.pop()
+                this.spDepths.pop()
+            }
+            if (depth == 0 && this.spBegan) {
+                this.pager.commit()
+                this.inTx = false
+                this.spBegan = false
+            } else {
+                this.pager.release(depth)
+            }
+            return rs
+        }
+        if (kind == "rollback_to") {
+            const k = this.findSavepoint(st.name)
+            const depth = this.spDepths[k]
+            this.pager.undo(depth)
+            this.pager.mark()
+            while (this.spNames.length > k + 1) {
+                this.spNames.pop()
+                this.spDepths.pop()
+            }
+            this.loadSchema()
+            return rs
+        }
+        // A statement that changes the database: all of it, or none of it
+        this.pager.init()
+        const depth = this.pager.mark()
+        try {
+            if (kind == "insert") {
+                this.nchanges = this.doInsert(st, params)
+            } else if (kind == "update") {
+                this.nchanges = this.doUpdate(st, params)
+            } else if (kind == "delete") {
+                this.nchanges = this.doDelete(st, params)
+            } else if (kind == "create_table") {
+                this.doCreateTable(st)
+            } else if (kind == "create_index") {
+                this.doCreateIndex(st)
+            } else if (kind == "drop_table") {
+                this.doDropTable(st)
+            } else if (kind == "drop_index") {
+                this.doDropIndex(st)
+            } else {
+                throw unsupported(kind)
+            }
+        } catch (e) {
+            this.pager.undo(depth)
+            if (this.inTx) {
+                this.pager.mark()
+            }
+            this.loadSchema()
+            throw e
+        }
+        if (this.inTx) {
+            this.pager.release(depth)
+        } else {
+            this.pager.commit()
+        }
+        return rs
+    }
+
+    /** Runs a parsed statement; engine errors become `SqliteError`s. */
+    function runner(st: Stmt, params: Value[]): Value[][] {
+        this.live()
+        try {
+            return this.run(st, params).rows
+        } catch (e: EngineError) {
+            aliasNames = []
+            aliasExprs = []
+            throw new SqliteError(e.message, e.code)
+        }
+    }
+
+    /** The column names of a parsed `SELECT`. */
+    function namesOf(st: Stmt): string[] {
+        this.live()
+        const sel = st.sel
+        if (st.kind != "select" || sel == null) {
+            return []
+        }
+        try {
+            return this.selectNames(sel, this.sourceScope(sel))
+        } catch (e: EngineError) {
+            throw new SqliteError(e.message, e.code)
+        }
+    }
+
+    /** Compiles one SQL statement, to be bound and run with its methods. `finalize` it when done. */
+    function prepare(sql: string): Statement {
+        this.live()
+        let st: Stmt || null = null
+        try {
+            st = new Parser(sql).nextStatement()
+        } catch (e: EngineError) {
+            throw new SqliteError(e.message, e.code)
+        }
+        if (st == null) {
+            throw new SqliteError(`no SQL statement in \`${sql}\``, 21)
+        }
+        return new Statement(this, st, sql)
+    }
+
+    /**
+     * Runs SQL that gives no rows (`CREATE`, `INSERT`, `UPDATE`, ...), with its parameters bound to the `?`s
+     * in order. Without parameters, `sql` may hold several statements separated by `;`. Gives the number of
+     * rows changed by the last statement.
+     */
+    function execute(sql: string, params: Value[] = []): integer {
+        this.live()
+        if (params.length > 0) {
+            const st = this.prepare(sql)
+            try {
+                st.bindAll(params)
+                while (st.step()) {
+                }
+            } finally {
+                st.finalize()
+            }
+            return this.changes()
+        }
+        const parser = new Parser(sql)
+        while (true) {
+            let next: Stmt || null = null
+            try {
+                next = parser.nextStatement()
+            } catch (e: EngineError) {
+                throw new SqliteError(e.message, e.code)
+            }
+            if (next == null) {
+                break
+            }
+            const st = new Statement(this, next, sql)
+            try {
+                // A `?` with no value would quietly be NULL
+                st.bindAll(params)
+                while (st.step()) {
+                }
+            } finally {
+                st.finalize()
+            }
+        }
+        return this.changes()
+    }
+
+    /** Runs a query and gives all its rows; each row has one `Value` per column, in the order of the `SELECT`. */
+    function query(sql: string, params: Value[] = []): Value[][] {
+        const st = this.prepare(sql)
+        const rows: Value[][] = []
+        try {
+            st.bindAll(params)
+            while (st.step()) {
+                rows.push(st.row())
+            }
+        } finally {
+            st.finalize()
+        }
+        return rows
+    }
+
+    /** The names of the columns a query gives (without running it). */
+    function columns(sql: string): string[] {
+        const st = this.prepare(sql)
+        const names: string[] = []
+        for (const i of 0..st.columnCount()) {
+            names.push(st.columnName(i))
+        }
+        st.finalize()
+        return names
+    }
+
+    /** The row id of the last row inserted through this connection (0 if none). */
+    function lastInsertId(): integer {
+        this.live()
+        return this.lastId
+    }
+
+    /** The number of rows changed by the last `INSERT`, `UPDATE` or `DELETE`. */
+    function changes(): integer {
+        this.live()
+        return this.nchanges
+    }
+
+    /** Whether a transaction is open (after `begin`, before `commit` or `rollback`). */
+    function inTransaction(): boolean {
+        this.live()
+        return this.inTx
+    }
+
+    /**
+     * Starts a transaction: the changes after it become visible together at `commit`, or not at all after
+     * `rollback`.
+     */
+    function begin() {
+        this.execute("BEGIN")
+    }
+
+    /** Makes the changes since `begin` permanent. */
+    function commit() {
+        this.execute("COMMIT")
+    }
+
+    /** Undoes the changes since `begin`. */
+    function rollback() {
+        this.execute("ROLLBACK")
+    }
+
+    /** For `transaction`: a numbered savepoint inside an open transaction. */
+    function nextSavepoint(): string {
+        this.savepoints += 1
+        return `av_${this.savepoints}`
+    }
+
+    /** Closes the database; an open transaction is rolled back. Using the database afterwards is an error. */
+    function close() {
+        if (this.handle != usize(0)) {
+            if (this.inTx) {
+                this.pager.undo(0)
+                this.inTx = false
+            }
+            this.handle = usize(0)
+        }
+    }
+}
+
+/**
+ * Runs `f` inside a transaction: commits when it returns, rolls back (and throws the error on) when it
+ * throws. Inside another transaction it uses a savepoint, so only `f`'s changes are undone.
+ */
+export function transaction(db: Database, f: () => void) {
+    if (db.inTransaction()) {
+        const name = db.nextSavepoint()
+        db.execute(`SAVEPOINT ${name}`)
+        try {
+            f()
+        } catch (e) {
+            db.execute(`ROLLBACK TO ${name}`)
+            db.execute(`RELEASE ${name}`)
+            throw e
+        }
+        db.execute(`RELEASE ${name}`)
+        return
+    }
+    db.begin()
+    try {
+        f()
+    } catch (e) {
+        if (db.inTransaction()) {
+            db.rollback()
+        }
+        throw e
+    }
+    db.commit()
+}
+
+/**
+ * A compiled SQL statement, from `db.prepare(sql)`: bind the parameters, `step` through the rows, read the
+ * columns, `reset` to run it again, `finalize` when done.
+ */
+export class Statement {
+    declare {
+        /** 1 until `finalize`, then 0. */
+        handle: usize
+        /** The SQL text. */
+        sql: string
+        private db: Database
+        private st: Stmt
+        private params: Value[]
+        private rows: Value[][]
+        private names: string[]
+        private pos: integer
+        private started: boolean
+        private current: Value[]
+    }
+
+    constructor(db: Database, st: Stmt, sql: string) {
+        this.db = db
+        this.st = st
+        this.sql = sql
+        this.handle = usize(1)
+        this.params = []
+        for (const i of 0..st.nparams) {
+            this.params.push(Value.Null)
+        }
+        this.rows = []
+        this.names = db.namesOf(st)
+        this.pos = 0
+        this.started = false
+        this.current = []
+    }
+
+    private function live() {
+        if (this.handle == usize(0)) {
+            throw new SqliteError(`the statement \`${this.sql}\` is finalized`, 21)
+        }
+    }
+
+    /** The number of parameters (`?`, `?NNN`, `:name`, `@name`, `$name`). */
+    function parameterCount(): integer {
+        this.live()
+        return this.st.nparams
+    }
+
+    /**
+     * The position (from 1) of the named parameter `name` (written with its `:`, `@` or `$`), or 0 if there
+     * is none.
+     */
+    function parameterIndex(name: string): integer {
+        this.live()
+        for (const i of 0..this.st.pnames.length) {
+            if (this.st.pnames[i] == name) {
+                return i + 1
+            }
+        }
+        return 0
+    }
+
+    /** Binds `value` to the parameter at `index` (counted from 1, as in SQLite). */
+    function bind(index: integer, value: Value) {
+        this.live()
+        if (index < 1 || index > this.params.length) {
+            throw new SqliteError("column index out of range", 25)
+        }
+        this.params[index - 1] = value
+    }
+
+    /** Binds a parameter by its name (`":id"`). */
+    function bindNamed(name: string, value: Value) {
+        const i = this.parameterIndex(name)
+        if (i == 0) {
+            throw new SqliteError(`the statement has no parameter \`${name}\`: \`${this.sql}\``, 25)
+        }
+        this.bind(i, value)
+    }
+
+    /** Binds `params` to the parameters 1, 2, 3, ... Error if the counts differ. */
+    function bindAll(params: Value[]) {
+        const want = this.parameterCount()
+        if (params.length != want) {
+            throw new SqliteError(`the statement has ${want} parameter(s) but ${params.length} value(s) were given: \`${this.sql}\``, 25)
+        }
+        for (const k of 0..params.length) {
+            this.bind(k + 1, params[k])
+        }
+    }
+
+    /**
+     * Runs the statement up to its next row: `true` when a row is ready to read, `false` when the statement
+     * is done.
+     */
+    function step(): boolean {
+        this.live()
+        if (!this.started) {
+            this.started = true
+            this.pos = 0
+            this.rows = this.db.runner(this.st, this.params)
+        }
+        if (this.pos < this.rows.length) {
+            this.current = this.rows[this.pos]
+            this.pos += 1
+            return true
+        }
+        return false
+    }
+
+    /** The number of columns of a row. */
+    function columnCount(): integer {
+        this.live()
+        return this.names.length
+    }
+
+    /** The name of column `i` (from 0). */
+    function columnName(i: integer): string {
+        this.live()
+        return if (i < 0 || i >= this.names.length) { "" } else { this.names[i] }
+    }
+
+    /** Column `i` (from 0) of the current row, as the kind of value it holds. */
+    function column(i: integer): Value {
+        this.live()
+        if (i < 0 || i >= this.current.length) {
+            return Value.Null
+        }
+        return this.current[i]
+    }
+
+    /** Column `i` as an integer (SQLite converts: text `"12"` gives 12, `NULL` gives 0). */
+    function columnInteger(i: integer): integer => toInt(this.column(i))
+
+    /** Column `i` as a `number`. */
+    function columnReal(i: integer): number => toReal(this.column(i))
+
+    /** Column `i` as text (`NULL` gives `""`). */
+    function columnText(i: integer): string => toText(this.column(i))
+
+    /** Column `i` as bytes. */
+    function columnBlob(i: integer): u8[] {
+        switch (this.column(i)) {
+            case Value.Blob(b): return b
+            case Value.Null: return []
+            case v: return text.toBytes(toText(v))
+        }
+    }
+
+    /** Whether column `i` is `NULL`. */
+    function columnIsNull(i: integer): boolean => isNull(this.column(i))
+
+    /** The whole current row: one `Value` per column. */
+    function row(): Value[] {
+        this.live()
+        return this.current.copy()
+    }
+
+    /** Makes the statement ready to run again; the bound values stay (see `clear`). */
+    function reset() {
+        this.live()
+        this.started = false
+        this.pos = 0
+        this.rows = []
+    }
+
+    /** Sets every parameter back to `NULL`. */
+    function clear() {
+        this.live()
+        for (const i of 0..this.params.length) {
+            this.params[i] = Value.Null
+        }
+    }
+
+    /** Frees the statement. Using it afterwards is an error; finalizing twice does nothing. */
+    function finalize() {
+        this.handle = usize(0)
+    }
+}
+
+/** A `Value` as text, for printing: `NULL`, `42`, `2.5`, `'it''s'` (quoted as SQL does), `x'01ff'`. */
+export function show(v: Value): string {
+    switch (v) {
+        case Value.Null: return "NULL"
+        case Value.Integer(n): return string(n)
+        case Value.Real(x): return string(x)
+        case Value.Text(t): return "'" + t.replaceAll("'", "''") + "'"
+        case Value.Blob(d): return "x'" + text.toHex(d) + "'"
+    }
+}

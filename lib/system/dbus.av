@@ -1,0 +1,1876 @@
+//! D-Bus written in Aevium (no libdbus): the wire format of the D-Bus specification (little-endian), the
+//! address of the session bus, the EXTERNAL sign-in, a `Connection` that makes method calls and receives
+//! signals, and a `Server` that puts objects on the bus.
+"use manual memory"
+
+import * as net from internal.net
+import * as text from internal.text
+import * as time from internal.time
+import * as fs from internal.fs
+import * as process from internal.process
+import { Writer, Reader } from internal.pack
+
+/**
+ * One D-Bus value. `List` is an array and names the signature of its elements (`"s"`, `"(yu)"`, `"{sv}"`) so
+ * that an empty one still has a type; a dictionary is a `List` of `Entry`s with the element signature
+ * `"{sv}"` and so on. `Struct` is `( )`, `Variant` is `v`.
+ */
+export enum Value {
+    Byte(v: integer),
+    Bool(v: boolean),
+    Int16(v: integer),
+    Uint16(v: integer),
+    Int32(v: integer),
+    Uint32(v: integer),
+    Int64(v: integer),
+    Uint64(v: integer),
+    Double(v: number),
+    Str(v: string),
+    ObjectPath(v: string),
+    Signature(v: string),
+    List(elem: string, items: Value[]),
+    Struct(items: Value[]),
+    Entry(key: Value, value: Value),
+    Variant(inner: Value),
+}
+
+/**
+ * Something went wrong: damaged input, a refusal, a closed connection, or an error reply of the other side
+ * (then `errorName` is its D-Bus name, such as `org.freedesktop.DBus.Error.UnknownMethod`; it is `""` for
+ * local errors).
+ */
+export class DbusError extends Error {
+    declare {
+        errorName: string
+    }
+
+    constructor(message: string, errorName: string = "") {
+        super(`dbus: ${message}`)
+        this.errorName = errorName
+    }
+}
+
+export const METHOD_CALL = 1
+export const METHOD_RETURN = 2
+export const ERROR = 3
+export const SIGNAL = 4
+export const NO_REPLY_EXPECTED = 1
+
+const FIELD_PATH = 1
+const FIELD_INTERFACE = 2
+const FIELD_MEMBER = 3
+const FIELD_ERROR_NAME = 4
+const FIELD_REPLY_SERIAL = 5
+const FIELD_DESTINATION = 6
+const FIELD_SENDER = 7
+const FIELD_SIGNATURE = 8
+
+// The limits of the specification.
+const MAX_ARRAY = 67108864
+const MAX_MESSAGE = 134217728
+const MAX_NAME = 255
+const MAX_ARRAY_DEPTH = 32
+const MAX_STRUCT_DEPTH = 32
+const MAX_DEPTH = 64
+const MAX_PENDING = 1000
+const BASIC_TYPES = "ybnqiuxtdsog"
+
+function fail(message: string): DbusError => new DbusError(message)
+
+/** The signature of a value (`"i"`, `"a{sv}"`, `"(yu)"`). */
+export function signatureOf(v: Value): string {
+    switch (v) {
+        case Value.Byte(_): return "y"
+        case Value.Bool(_): return "b"
+        case Value.Int16(_): return "n"
+        case Value.Uint16(_): return "q"
+        case Value.Int32(_): return "i"
+        case Value.Uint32(_): return "u"
+        case Value.Int64(_): return "x"
+        case Value.Uint64(_): return "t"
+        case Value.Double(_): return "d"
+        case Value.Str(_): return "s"
+        case Value.ObjectPath(_): return "o"
+        case Value.Signature(_): return "g"
+        case Value.List(elem, _): return "a" + elem
+        case Value.Struct(items): return "(" + signatureOfAll(items) + ")"
+        case Value.Entry(k, x): return "{" + signatureOf(k) + signatureOf(x) + "}"
+        case Value.Variant(_): return "v"
+    }
+}
+
+/** The signatures of values one after the other (the signature of a message body). */
+export function signatureOfAll(items: Value[]): string {
+    let s = ""
+    for (const item of items) {
+        s += signatureOf(item)
+    }
+    return s
+}
+
+/**
+ * Where the complete type that starts at `start` of `sig` ends. Throws for anything the specification does
+ * not allow, including arrays nested deeper than 32 and structs deeper than 32.
+ */
+function typeEnd(sig: string, start: integer, arrays: integer, structs: integer): integer {
+    if (start >= sig.length) {
+        throw fail("the signature ends inside a type")
+    }
+    const k = sig.slice(start, start + 1)
+    if (BASIC_TYPES.includes(k) || k == "v") {
+        return start + 1
+    }
+    if (k == "a") {
+        if (arrays >= MAX_ARRAY_DEPTH) {
+            throw fail("the signature nests arrays deeper than 32")
+        }
+        if (start + 1 < sig.length && sig.slice(start + 1, start + 2) == "{") {
+            if (structs >= MAX_STRUCT_DEPTH) {
+                throw fail("the signature nests structs deeper than 32")
+            }
+            const keyAt = start + 2
+            if (keyAt >= sig.length || !BASIC_TYPES.includes(sig.slice(keyAt, keyAt + 1))) {
+                throw fail("a dictionary entry needs a basic type as its key")
+            }
+            const valueEnd = typeEnd(sig, keyAt + 1, arrays + 1, structs + 1)
+            if (valueEnd >= sig.length || sig.slice(valueEnd, valueEnd + 1) != "}") {
+                throw fail("a dictionary entry needs exactly a key and a value")
+            }
+            return valueEnd + 1
+        }
+        return typeEnd(sig, start + 1, arrays + 1, structs)
+    }
+    if (k == "(") {
+        if (structs >= MAX_STRUCT_DEPTH) {
+            throw fail("the signature nests structs deeper than 32")
+        }
+        let i = start + 1
+        if (i < sig.length && sig.slice(i, i + 1) == ")") {
+            throw fail("a struct cannot be empty")
+        }
+        while (i < sig.length && sig.slice(i, i + 1) != ")") {
+            i = typeEnd(sig, i, arrays, structs + 1)
+        }
+        if (i >= sig.length) {
+            throw fail("a struct in the signature is not closed")
+        }
+        return i + 1
+    }
+    throw fail(`the signature has the character \`${k}\`, which is not a type`)
+}
+
+/**
+ * The complete types of a signature, one text each (`"sa{sv}i"` is `["s", "a{sv}", "i"]`). Throws when it is
+ * not a valid signature (or is longer than 255).
+ */
+export function splitSignature(sig: string): string[] {
+    if (sig.length > MAX_NAME) {
+        throw fail("a signature is at most 255 bytes")
+    }
+    const out: string[] = []
+    let i = 0
+    while (i < sig.length) {
+        const e = typeEnd(sig, i, 0, 0)
+        out.push(sig.slice(i, e))
+        i = e
+    }
+    return out
+}
+
+/** The same as `splitSignature` for a text that must be one complete type (a variant's). */
+function singleType(sig: string): string {
+    const parts = splitSignature(sig)
+    if (parts.length != 1) {
+        throw fail("a variant holds exactly one value")
+    }
+    return parts[0]
+}
+
+function alignmentOf(type: string): integer {
+    const k = type.slice(0, 1)
+    if (k == "y" || k == "g" || k == "v") {
+        return 1
+    }
+    if (k == "n" || k == "q") {
+        return 2
+    }
+    if (k == "x" || k == "t" || k == "d" || k == "(" || k == "{") {
+        return 8
+    }
+    return 4
+}
+
+/**
+ * Whether `s` is a valid object path: `/`, or `/` and names of letters, digits and `_` between single
+ * slashes, with no slash at the end.
+ */
+export function validPath(s: string): boolean {
+    if (s == "/") {
+        return true
+    }
+    if (!s.startsWith("/") || s.endsWith("/")) {
+        return false
+    }
+    for (const part of s.slice(1, s.length).split("/")) {
+        if (part == "") {
+            return false
+        }
+        for (const b of text.toBytes(part)) {
+            const c = integer(b)
+            const ok = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+            if (!ok) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+function pad(w: Writer, n: integer) {
+    while (w.length % n != 0) {
+        w.u8(0)
+    }
+}
+
+function checkRange(v: integer, low: integer, high: integer, what: string) {
+    if (v < low || v > high) {
+        throw fail(`${v} does not fit ${what}`)
+    }
+}
+
+function putString(w: Writer, s: string) {
+    if (s.includes("\0")) {
+        throw fail("a string cannot hold a NUL character")
+    }
+    const bytes = text.toBytes(s)
+    pad(w, 4)
+    w.u32(u32(bytes.length))
+    w.raw(bytes)
+    w.u8(0)
+}
+
+function putSignature(w: Writer, s: string) {
+    splitSignature(s)
+    w.u8(u8(s.length))
+    w.raw(text.toBytes(s))
+    w.u8(0)
+}
+
+/**
+ * Writes `v` at the end of `w`, aligned as the specification says (the alignment counts from the start of
+ * `w`, which is the start of the message body, or of the message for the header).
+ */
+function putValue(w: Writer, v: Value, depth: integer) {
+    if (depth > MAX_DEPTH) {
+        throw fail("values nested deeper than 64")
+    }
+    switch (v) {
+        case Value.Byte(n):
+            checkRange(n, 0, 255, "a byte")
+            w.u8(u8(n))
+            break
+        case Value.Bool(b):
+            pad(w, 4)
+            w.u32(if (b) { u32(1) } else { u32(0) })
+            break
+        case Value.Int16(n):
+            checkRange(n, -32768, 32767, "int16")
+            pad(w, 2)
+            w.i16(i16(n))
+            break
+        case Value.Uint16(n):
+            checkRange(n, 0, 65535, "uint16")
+            pad(w, 2)
+            w.u16(u16(n))
+            break
+        case Value.Int32(n):
+            checkRange(n, -2147483648, 2147483647, "int32")
+            pad(w, 4)
+            w.i32(i32(n))
+            break
+        case Value.Uint32(n):
+            checkRange(n, 0, 4294967295, "uint32")
+            pad(w, 4)
+            w.u32(u32(n))
+            break
+        case Value.Int64(n):
+            pad(w, 8)
+            w.i64(n)
+            break
+        case Value.Uint64(n):
+            pad(w, 8)
+            w.u64(u64(n))
+            break
+        case Value.Double(x):
+            pad(w, 8)
+            w.f64(x)
+            break
+        case Value.Str(s):
+            putString(w, s)
+            break
+        case Value.ObjectPath(s):
+            if (!validPath(s)) {
+                throw fail(`\`${s}\` is not a valid object path`)
+            }
+            putString(w, s)
+            break
+        case Value.Signature(s):
+            putSignature(w, s)
+            break
+        case Value.List(elem, items):
+            singleType("a" + elem)
+            pad(w, 4)
+            const lengthAt = w.length
+            w.u32(u32(0))
+            pad(w, alignmentOf(elem))
+            const start = w.length
+            for (const item of items) {
+                if (signatureOf(item) != elem) {
+                    throw fail(`an array of \`${elem}\` holds a value of \`${signatureOf(item)}\``)
+                }
+                putValue(w, item, depth + 1)
+            }
+            const size = w.length - start
+            if (size > MAX_ARRAY) {
+                throw fail("an array is larger than 64 MiB")
+            }
+            for (const k of 0..4) {
+                w.bytes[lengthAt + k] = u8((size >> (8 * k)) & 0xFF)
+            }
+            break
+        case Value.Struct(items):
+            if (items.length == 0) {
+                throw fail("a struct cannot be empty")
+            }
+            pad(w, 8)
+            for (const item of items) {
+                putValue(w, item, depth + 1)
+            }
+            break
+        case Value.Entry(k, x):
+            pad(w, 8)
+            putValue(w, k, depth + 1)
+            putValue(w, x, depth + 1)
+            break
+        case Value.Variant(inner):
+            putSignature(w, signatureOf(inner))
+            putValue(w, inner, depth + 1)
+            break
+    }
+}
+
+/** The bytes of values one after the other, as a message body holds them. */
+export function marshal(values: Value[]): u8[] {
+    const w = new Writer()
+    for (const v of values) {
+        putValue(w, v, 0)
+    }
+    return w.bytes
+}
+
+/** A place in bytes being read: the next byte and the end that reading may not pass. */
+class Cursor {
+    declare {
+        data: u8[]
+        pos: integer
+        end: integer
+    }
+
+    constructor(data: u8[], pos: integer, end: integer) {
+        this.data = data
+        this.pos = pos
+        this.end = end
+    }
+}
+
+function need(c: Cursor, n: integer) {
+    if (n < 0 || n > c.end - c.pos) {
+        throw fail("the message ends too soon")
+    }
+}
+
+function skipPadding(c: Cursor, n: integer) {
+    while (c.pos % n != 0) {
+        need(c, 1)
+        if (c.data[c.pos] != 0) {
+            throw fail("a padding byte is not zero")
+        }
+        c.pos += 1
+    }
+}
+
+/** An unsigned little-endian number of `n` bytes (up to 8; the 8-byte ones as a bit pattern). */
+function takeNumber(c: Cursor, n: integer): integer {
+    need(c, n)
+    let v = 0
+    for (const i of 0..n) {
+        v = v | (integer(c.data[c.pos + i]) << (8 * i))
+    }
+    c.pos += n
+    return v
+}
+
+function numberAt(data: u8[], pos: integer, n: integer): integer {
+    let v = 0
+    for (const i of 0..n) {
+        v = v | (integer(data[pos + i]) << (8 * i))
+    }
+    return v
+}
+
+function sameBytes(a: u8[], b: u8[]): boolean {
+    if (a.length != b.length) {
+        return false
+    }
+    for (const i of 0..a.length) {
+        if (a[i] != b[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+/** A string of `len` bytes followed by a NUL, which must be well-formed UTF-8 without NULs. */
+function takeText(c: Cursor, len: integer): string {
+    need(c, len + 1)
+    const bytes = c.data.slice(c.pos, c.pos + len)
+    if (c.data[c.pos + len] != 0) {
+        throw fail("a string does not end with a NUL byte")
+    }
+    c.pos += len + 1
+    for (const b of bytes) {
+        if (b == 0) {
+            throw fail("a string holds a NUL byte")
+        }
+    }
+    const s = text.fromBytes(bytes)
+    if (!sameBytes(text.toBytes(s), bytes)) {
+        throw fail("a string is not valid UTF-8")
+    }
+    return s
+}
+
+function takeValue(c: Cursor, type: string, depth: integer): Value {
+    if (depth > MAX_DEPTH) {
+        throw fail("values nested deeper than 64")
+    }
+    const k = type.slice(0, 1)
+    if (k == "y") {
+        return Value.Byte(takeNumber(c, 1))
+    }
+    if (k == "b") {
+        skipPadding(c, 4)
+        const n = takeNumber(c, 4)
+        if (n > 1) {
+            throw fail("a boolean is neither 0 nor 1")
+        }
+        return Value.Bool(n == 1)
+    }
+    if (k == "n") {
+        skipPadding(c, 2)
+        const n = takeNumber(c, 2)
+        return Value.Int16(if (n >= 32768) { n - 65536 } else { n })
+    }
+    if (k == "q") {
+        skipPadding(c, 2)
+        return Value.Uint16(takeNumber(c, 2))
+    }
+    if (k == "i") {
+        skipPadding(c, 4)
+        const n = takeNumber(c, 4)
+        return Value.Int32(if (n >= 2147483648) { n - 4294967296 } else { n })
+    }
+    if (k == "u") {
+        skipPadding(c, 4)
+        return Value.Uint32(takeNumber(c, 4))
+    }
+    if (k == "x") {
+        skipPadding(c, 8)
+        return Value.Int64(takeNumber(c, 8))
+    }
+    if (k == "t") {
+        skipPadding(c, 8)
+        return Value.Uint64(takeNumber(c, 8))
+    }
+    if (k == "d") {
+        skipPadding(c, 8)
+        need(c, 8)
+        const x = new Reader(c.data.slice(c.pos, c.pos + 8)).f64()
+        c.pos += 8
+        return Value.Double(x)
+    }
+    if (k == "s") {
+        skipPadding(c, 4)
+        const len = takeNumber(c, 4)
+        return Value.Str(takeText(c, len))
+    }
+    if (k == "o") {
+        skipPadding(c, 4)
+        const len = takeNumber(c, 4)
+        const s = takeText(c, len)
+        if (!validPath(s)) {
+            throw fail(`\`${s}\` is not a valid object path`)
+        }
+        return Value.ObjectPath(s)
+    }
+    if (k == "g") {
+        const len = takeNumber(c, 1)
+        const s = takeText(c, len)
+        splitSignature(s)
+        return Value.Signature(s)
+    }
+    if (k == "v") {
+        const len = takeNumber(c, 1)
+        const inner = singleType(takeText(c, len))
+        return Value.Variant(takeValue(c, inner, depth + 1))
+    }
+    if (k == "a") {
+        const elem = type.slice(1, type.length)
+        skipPadding(c, 4)
+        const len = takeNumber(c, 4)
+        if (len > MAX_ARRAY) {
+            throw fail("an array is larger than 64 MiB")
+        }
+        skipPadding(c, alignmentOf(elem))
+        need(c, len)
+        const items: Value[] = []
+        const end = c.pos + len
+        const outer = c.end
+        c.end = end
+        while (c.pos < end) {
+            items.push(takeValue(c, elem, depth + 1))
+        }
+        c.end = outer
+        return Value.List(elem, items)
+    }
+    if (k == "(") {
+        skipPadding(c, 8)
+        const items: Value[] = []
+        for (const part of splitSignature(type.slice(1, type.length - 1))) {
+            items.push(takeValue(c, part, depth + 1))
+        }
+        return Value.Struct(items)
+    }
+    // "{": a dictionary entry
+    skipPadding(c, 8)
+    const parts = splitSignature(type.slice(1, type.length - 1))
+    const key = takeValue(c, parts[0], depth + 1)
+    const value = takeValue(c, parts[1], depth + 1)
+    return Value.Entry(key, value)
+}
+
+/**
+ * Reads values of a signature from bytes, which must hold exactly them. Every length is checked against the
+ * bytes there are (and 64 MiB for an array), so damaged input gives a `DbusError`.
+ */
+export function unmarshal(signature: string, data: u8[]): Value[] {
+    const c = new Cursor(data, 0, data.length)
+    const out: Value[] = []
+    for (const type of splitSignature(signature)) {
+        out.push(takeValue(c, type, 0))
+    }
+    if (c.pos != data.length) {
+        throw fail("the body is longer than its signature says")
+    }
+    return out
+}
+
+/**
+ * One message. Header fields that are not set are `""` (`replySerial` 0: none). The body is `body`; its
+ * signature is worked out from it when the message is encoded, and is read from the header when one is
+ * decoded.
+ */
+export class Message {
+    declare {
+        kind: integer = 1
+        flags: integer = 0
+        serial: integer = 0
+        path: string = ""
+        interface_: string = ""
+        member: string = ""
+        errorName: string = ""
+        replySerial: integer = 0
+        destination: string = ""
+        sender: string = ""
+        signature: string = ""
+        body: Value[] = []
+    }
+}
+
+function field(code: integer, v: Value): Value => Value.Struct([Value.Byte(code), Value.Variant(v)])
+
+function headerFields(m: Message, signature: string): Value[] {
+    const f: Value[] = []
+    if (m.path != "") { f.push(field(FIELD_PATH, Value.ObjectPath(m.path))) }
+    if (m.interface_ != "") { f.push(field(FIELD_INTERFACE, Value.Str(m.interface_))) }
+    if (m.member != "") { f.push(field(FIELD_MEMBER, Value.Str(m.member))) }
+    if (m.errorName != "") { f.push(field(FIELD_ERROR_NAME, Value.Str(m.errorName))) }
+    if (m.replySerial != 0) { f.push(field(FIELD_REPLY_SERIAL, Value.Uint32(m.replySerial))) }
+    if (m.destination != "") { f.push(field(FIELD_DESTINATION, Value.Str(m.destination))) }
+    if (m.sender != "") { f.push(field(FIELD_SENDER, Value.Str(m.sender))) }
+    if (signature != "") { f.push(field(FIELD_SIGNATURE, Value.Signature(signature))) }
+    return f
+}
+
+/** What a message of its kind must name: `""` when it does, else the missing field. */
+function missingField(m: Message): string {
+    if (m.kind == METHOD_CALL) {
+        if (m.path == "") { return "PATH" }
+        if (m.member == "") { return "MEMBER" }
+    } else if (m.kind == SIGNAL) {
+        if (m.path == "") { return "PATH" }
+        if (m.interface_ == "") { return "INTERFACE" }
+        if (m.member == "") { return "MEMBER" }
+    } else if (m.kind == ERROR) {
+        if (m.errorName == "") { return "ERROR_NAME" }
+        if (m.replySerial == 0) { return "REPLY_SERIAL" }
+    } else if (m.kind == METHOD_RETURN) {
+        if (m.replySerial == 0) { return "REPLY_SERIAL" }
+    }
+    return ""
+}
+
+/**
+ * The bytes of a message: the 16 fixed bytes, the header fields as an `a(yv)` in the order PATH, INTERFACE,
+ * MEMBER, ERROR_NAME, REPLY_SERIAL, DESTINATION, SENDER, SIGNATURE, padding to 8, and the body.
+ */
+export function encode(m: Message): u8[] {
+    if (m.serial < 1 || m.serial > 4294967295) {
+        throw fail("a message needs a serial from 1 to 4294967295")
+    }
+    const missing = missingField(m)
+    if (missing != "") {
+        throw fail(`a message of this kind needs the header field ${missing}`)
+    }
+    const body = marshal(m.body)
+    const w = new Writer()
+    w.u8(0x6C)
+    w.u8(u8(m.kind))
+    w.u8(u8(m.flags))
+    w.u8(1)
+    w.u32(u32(body.length))
+    w.u32(u32(m.serial))
+    putValue(w, Value.List("(yv)", headerFields(m, signatureOfAll(m.body))), 0)
+    pad(w, 8)
+    w.raw(body)
+    if (w.length > MAX_MESSAGE) {
+        throw fail("a message is larger than 128 MiB")
+    }
+    return w.bytes
+}
+
+/**
+ * The size of the whole message whose first 16 bytes are `head`, checked against the limits (fields 64 MiB,
+ * message 128 MiB). Throws for big-endian messages and for a wrong version.
+ */
+export function messageLength(head: u8[]): integer {
+    if (head.length < 16) {
+        throw fail("a message starts with 16 fixed bytes")
+    }
+    if (head[0] == 0x42) {
+        throw fail("big-endian messages are not supported")
+    }
+    if (head[0] != 0x6C) {
+        throw fail("a message starts with `l` or `B`")
+    }
+    if (head[1] == 0) {
+        throw fail("message kind 0 is not valid")
+    }
+    if (head[3] != 1) {
+        throw fail("only protocol version 1 is known")
+    }
+    const bodyLength = numberAt(head, 4, 4)
+    if (numberAt(head, 8, 4) == 0) {
+        throw fail("a message needs a serial other than 0")
+    }
+    const fieldsLength = numberAt(head, 12, 4)
+    if (fieldsLength > MAX_ARRAY) {
+        throw fail("the header fields are larger than 64 MiB")
+    }
+    const total = 16 + fieldsLength + (8 - fieldsLength % 8) % 8 + bodyLength
+    if (total > MAX_MESSAGE) {
+        throw fail("a message is larger than 128 MiB")
+    }
+    return total
+}
+
+function wantString(v: Value, what: string): string {
+    switch (v) {
+        case Value.Str(s): return s
+        case Value.ObjectPath(s): return s
+        case Value.Signature(s): return s
+        default: throw fail(`the header field ${what} is not a string`)
+    }
+}
+
+/**
+ * Reads one whole message (exactly its bytes). Unknown header fields are skipped; the fields each kind needs
+ * are checked.
+ */
+export function decode(data: u8[]): Message {
+    const total = messageLength(data)
+    if (total != data.length) {
+        throw fail(`a message of ${total} bytes was given ${data.length} bytes`)
+    }
+    const m = new Message()
+    m.kind = integer(data[1])
+    m.flags = integer(data[2])
+    m.serial = numberAt(data, 8, 4)
+    const c = new Cursor(data, 12, data.length)
+    const fields = takeValue(c, "a(yv)", 0)
+    skipPadding(c, 8)
+    const bodyLength = numberAt(data, 4, 4)
+    if (data.length - c.pos != bodyLength) {
+        throw fail("the body length does not fit the message")
+    }
+    switch (fields) {
+        case Value.List(_, items):
+            for (const item of items) {
+                switch (item) {
+                    case Value.Struct(parts):
+                        setField(m, parts[0], parts[1])
+                        break
+                    default:
+                        throw fail("a header field is not a struct")
+                }
+            }
+            break
+        default:
+            throw fail("the header fields are not an array")
+    }
+    if (m.kind >= METHOD_CALL && m.kind <= SIGNAL) {
+        const missing = missingField(m)
+        if (missing != "") {
+            throw fail(`a message of this kind needs the header field ${missing}`)
+        }
+    }
+    if (bodyLength == 0) {
+        return m
+    }
+    if (m.signature == "") {
+        throw fail("a message with a body needs the header field SIGNATURE")
+    }
+    m.body = unmarshal(m.signature, data.slice(c.pos, data.length))
+    return m
+}
+
+function setField(m: Message, codeValue: Value, wrapped: Value) {
+    let code = 0
+    switch (codeValue) {
+        case Value.Byte(n):
+            code = n
+            break
+        default: throw fail("a header field has no code")
+    }
+    let inner = wrapped
+    switch (wrapped) {
+        case Value.Variant(v):
+            inner = v
+            break
+        default: throw fail("a header field has no variant")
+    }
+    if (code == FIELD_REPLY_SERIAL) {
+        switch (inner) {
+            case Value.Uint32(n):
+                m.replySerial = n
+                break
+            default: throw fail("the header field REPLY_SERIAL is not a uint32")
+        }
+        return
+    }
+    const wantPath = code == FIELD_PATH
+    const wantSignature = code == FIELD_SIGNATURE
+    const isText = code == FIELD_INTERFACE || code == FIELD_MEMBER || code == FIELD_ERROR_NAME || code == FIELD_DESTINATION || code == FIELD_SENDER
+    if (!wantPath && !wantSignature && !isText) {
+        return
+    }
+    // The type of the field is its code's: path `o`, signature `g`, the others `s`
+    const type = signatureOf(inner)
+    const expected = if (wantPath) { "o" } else if (wantSignature) { "g" } else { "s" }
+    if (type != expected) {
+        throw fail(`the header field ${code} has the type ${type}, not ${expected}`)
+    }
+    const s = wantString(inner, `${code}`)
+    if (code == FIELD_PATH) { m.path = s }
+    else if (code == FIELD_INTERFACE) { m.interface_ = s }
+    else if (code == FIELD_MEMBER) { m.member = s }
+    else if (code == FIELD_ERROR_NAME) { m.errorName = s }
+    else if (code == FIELD_DESTINATION) { m.destination = s }
+    else if (code == FIELD_SENDER) { m.sender = s }
+    else { m.signature = s }
+}
+
+/**
+ * One address of a bus address list: `transport` (`unix`, `tcp`), and its keys. `path` and `abstract` are for
+ * `unix`, `host` and `port` for `tcp`; `guid` is the bus's, if given.
+ */
+export class Address {
+    declare {
+        transport: string = ""
+        path: string = ""
+        abstract: string = ""
+        host: string = ""
+        port: integer = 0
+        guid: string = ""
+    }
+}
+
+function allDigits(s: string): boolean {
+    if (s == "") {
+        return false
+    }
+    for (const ch of s.split("")) {
+        if (!"0123456789".includes(ch)) {
+            return false
+        }
+    }
+    return true
+}
+
+function unescape(s: string): string {
+    const bytes = text.toBytes(s)
+    const out: u8[] = []
+    let i = 0
+    while (i < bytes.length) {
+        if (bytes[i] == 0x25) {
+            if (i + 2 >= bytes.length) {
+                throw fail("an address has a `%` without two hex digits")
+            }
+            const hex = text.fromBytes(bytes.slice(i + 1, i + 3))
+            for (const ch of hex.split("")) {
+                if (!"0123456789abcdefABCDEF".includes(ch)) {
+                    throw fail("an address has a `%` without two hex digits")
+                }
+            }
+            out.push(text.fromHex(hex)[0])
+            i += 3
+        } else {
+            out.push(bytes[i])
+            i += 1
+        }
+    }
+    return text.fromBytes(out)
+}
+
+/**
+ * The addresses of a bus address text such as `unix:path=/run/user/1000/bus,guid=ab12;tcp:host=h,port=1`: a
+ * list divided by `;`, each `transport:key=value,key=value`, values with `%xx` escapes. Addresses of other
+ * transports are kept with only their name.
+ */
+export function parseAddress(address: string): Address[] {
+    const out: Address[] = []
+    for (const entry of address.split(";")) {
+        if (entry == "") {
+            continue
+        }
+        const colon = entry.indexOf(":")
+        if (colon < 1) {
+            throw fail(`\`${entry}\` is not a bus address (transport:key=value,...)`)
+        }
+        const a = new Address()
+        a.transport = entry.slice(0, colon)
+        const rest = entry.slice(colon + 1, entry.length)
+        if (rest != "") {
+            for (const pair of rest.split(",")) {
+                const eq = pair.indexOf("=")
+                if (eq < 1) {
+                    throw fail(`\`${pair}\` is not key=value`)
+                }
+                const key = pair.slice(0, eq)
+                const value = unescape(pair.slice(eq + 1, pair.length))
+                if (key == "path") { a.path = value }
+                else if (key == "abstract") { a.abstract = value }
+                else if (key == "host") { a.host = value }
+                else if (key == "guid") { a.guid = value }
+                else if (key == "port") {
+                    if (!allDigits(value) || value.length > 5) {
+                        throw fail(`\`${value}\` is not a port`)
+                    }
+                    a.port = integer(value)
+                }
+            }
+        }
+        out.push(a)
+    }
+    return out
+}
+
+/**
+ * The address of the session bus: the value of `DBUS_SESSION_BUS_ADDRESS` when it is set, else
+ * `unix:path=<XDG_RUNTIME_DIR>/bus`. Both texts are given (`""` for a variable that is not set) so that this
+ * is a plain function.
+ */
+export function sessionBusAddress(envAddress: string, runtimeDir: string): string {
+    if (envAddress != "") {
+        return envAddress
+    }
+    if (runtimeDir != "") {
+        return `unix:path=${runtimeDir}/bus`
+    }
+    throw fail("no session bus: DBUS_SESSION_BUS_ADDRESS and XDG_RUNTIME_DIR are not set")
+}
+
+/** The user number out of the text of `/proc/self/status` (its `Uid:` line, the real user). */
+export function uidFromStatus(status: string): string {
+    for (const line of status.split("\n")) {
+        if (line.startsWith("Uid:")) {
+            const fields = line.slice(4, line.length).trim().split("\t")
+            if (fields.length > 0 && fields[0] != "" && text.isDigit(fields[0].slice(0, 1))) {
+                return fields[0]
+            }
+        }
+    }
+    throw fail("the user number is not in /proc/self/status")
+}
+
+/**
+ * The user number of this process as text, for the EXTERNAL sign-in (`process.uid`). Windows has none: a
+ * `DbusError`.
+ */
+export function currentUid(): string {
+    const uid = process.uid()
+    if (uid < 0) {
+        throw fail("this system has no user numbers for the EXTERNAL sign-in")
+    }
+    return `${uid}`
+}
+
+/**
+ * What a `Connection` talks over. `busRead(max, ms)` gives at most `max` bytes, `null` when none came within
+ * `ms` milliseconds, and an empty array when the other side closed. The names have a `bus` prefix because a
+ * call through an interface counts as a call of every method of that name.
+ */
+export interface Transport {
+    function busWrite(data: u8[])
+    function busRead(max: integer, ms: integer): u8[] || null
+    function busClose()
+}
+
+/** An `internal.net` TCP socket as a `Transport`. */
+export class TcpTransport {
+    declare {
+        socket: integer
+    }
+
+    constructor(socket: integer) {
+        this.socket = socket
+    }
+    function busWrite(data: u8[]) {
+        net.writeBytes(this.socket, data)
+    }
+    function busRead(max: integer, ms: integer): u8[] || null => net.readWithin(this.socket, max, ms)
+    function busClose() {
+        net.close(this.socket)
+    }
+}
+
+/**
+ * A connected Unix domain socket as a `Transport` (`net.connectUnix`; see `connectUnix`). `fd` is the
+ * socket's `internal.net` handle; in native code that is the system's socket number, for a program that waits
+ * on it with others (`poll`).
+ */
+export class UnixTransport {
+    declare {
+        fd: integer
+    }
+
+    constructor(fd: integer) {
+        this.fd = fd
+    }
+
+    function busWrite(data: u8[]) {
+        if (this.fd < 0) {
+            throw fail("write to a closed connection")
+        }
+        try {
+            net.writeBytes(this.fd, data)
+        } catch (e) {
+            throw fail("write to the bus failed: the connection was closed")
+        }
+    }
+
+    function busRead(max: integer, ms: integer): u8[] || null {
+        if (this.fd < 0) {
+            return []
+        }
+        try {
+            // 0: only what is there now
+            return net.readWithin(this.fd, max, Math.max(ms, 0))
+        } catch (e) {
+            return []
+        }
+    }
+
+    function busClose() {
+        if (this.fd >= 0) {
+            net.close(this.fd)
+            this.fd = -1
+        }
+    }
+}
+
+/**
+ * Connects to a `unix:path=...` or `unix:abstract=...` address (abstract names: Linux only) over
+ * `net.connectUnix`: a `UnixTransport` (its `fd` is the socket).
+ */
+export function connectUnix(a: Address): Transport {
+    if (comptime target.name == "js" || target.name == "wasm") {
+        throw fail(`cannot connect to a unix socket on the ${target.name} target: it has no sockets (run with \`av run\` or \`-t native\`)`)
+    } else {
+        if (a.path == "" && a.abstract == "") {
+            throw fail("the unix address has no path")
+        }
+        // `net.connectUnix` writes an abstract name with a leading `@`
+        const name = if (a.path != "") { a.path } else { "@" + a.abstract }
+        try {
+            return new UnixTransport(net.connectUnix(name))
+        } catch (e) {
+            throw fail(`cannot connect to the bus at ${name}`)
+        }
+    }
+}
+
+/** Opens a connection to an address: `unix:` (`connectUnix`) or `tcp:`. */
+export function openTransport(a: Address): Transport {
+    if (a.transport == "tcp") {
+        if (a.host == "" || a.port == 0) {
+            throw fail("a tcp address needs host and port")
+        }
+        try {
+            return new TcpTransport(net.connect(a.host, a.port))
+        } catch (e) {
+            throw fail(`cannot connect to ${a.host}:${a.port}: ${e.message}`)
+        }
+    }
+    if (a.transport == "unix") {
+        return connectUnix(a)
+    }
+    throw fail(`the address transport \`${a.transport}\` is not supported`)
+}
+
+/** A connection to a bus: signed in with EXTERNAL and with its unique name (`uniqueName`). */
+export class Connection {
+    declare {
+        transport: Transport
+        uniqueName: string = ""
+        timeout: integer = 25000
+        serial: integer = 0
+        buffer: u8[] = []
+        pending: Message[] = []
+        server: Server || null = null
+    }
+
+    constructor(transport: Transport) {
+        this.transport = transport
+    }
+
+    function nextSerial(): integer {
+        this.serial += 1
+        if (this.serial > 4294967295) {
+            this.serial = 1
+        }
+        return this.serial
+    }
+
+    function send(m: Message) {
+        this.transport.busWrite(encode(m))
+    }
+
+    /**
+     * Reads the next whole message, waiting at most `ms`; `null` when none came whole in that time. Throws
+     * when the other side closed.
+     */
+    function receive(ms: integer): Message || null {
+        const started = time.clock()
+        while (true) {
+            if (this.buffer.length >= 16) {
+                const total = messageLength(this.buffer)
+                if (this.buffer.length >= total) {
+                    const data = this.buffer.slice(0, total)
+                    this.buffer = this.buffer.slice(total, this.buffer.length)
+                    return decode(data)
+                }
+            }
+            const left = ms - integer(time.clock() - started)
+            const got = this.transport.busRead(65536, if (left > 0) { left } else { 0 })
+            if (got == null) {
+                return null
+            }
+            if (got.length == 0) {
+                throw fail("the connection was closed")
+            }
+            for (const b of got) {
+                this.buffer.push(b)
+            }
+        }
+    }
+
+    function queue(m: Message) {
+        this.pending.push(m)
+        if (this.pending.length > MAX_PENDING) {
+            this.pending.remove(0)
+        }
+    }
+
+    /**
+     * Calls a method and gives the values of the reply. `signature` must be the signature of `args`. An error
+     * reply is thrown as a `DbusError` whose `errorName` is the reply's.
+     */
+    function call(destination: string, path: string, interfaceName: string, member: string, signature: string, args: Value[]): Value[] {
+        if (signatureOfAll(args) != signature) {
+            throw fail(`the arguments have the signature \`${signatureOfAll(args)}\`, not \`${signature}\``)
+        }
+        const m = Message { kind: METHOD_CALL, serial: this.nextSerial(), path: path, interface_: interfaceName, member: member, destination: destination, body: args }
+        this.send(m)
+        const started = time.clock()
+        while (true) {
+            const left = this.timeout - integer(time.clock() - started)
+            const r = this.receive(if (left > 0) { left } else { 0 })
+            if (r == null) {
+                throw fail(`no reply to ${interfaceName}.${member} within ${this.timeout} ms`)
+            }
+            if ((r.kind == METHOD_RETURN || r.kind == ERROR) && r.replySerial == m.serial) {
+                if (r.kind == ERROR) {
+                    let why = r.errorName
+                    if (r.body.length > 0) {
+                        switch (r.body[0]) {
+                            case Value.Str(s):
+                                why = `${r.errorName}: ${s}`
+                                break
+                            default:
+                                why = r.errorName
+                        }
+                    }
+                    throw new DbusError(why, r.errorName)
+                }
+                return r.body
+            }
+            this.take(r)
+        }
+    }
+
+    /**
+     * A message that is not the one waited for: a method call goes to the `server` (answered now), anything
+     * else to the queue.
+     */
+    function take(m: Message) {
+        const s = this.server
+        if (m.kind == METHOD_CALL && s != null) {
+            s.dispatch(m)
+            return
+        }
+        this.queue(m)
+    }
+
+    /**
+     * Asks the bus to send the signals that match a rule (`"type='signal',interface='org.freedesktop.Notifications'"`).
+     */
+    function addMatch(rule: string) {
+        this.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", [Value.Str(rule)])
+    }
+
+    /**
+     * The next signal, waiting at most `ms`; `null` when none came. Method calls that come meanwhile go to
+     * the `server` or stay queued for one; stray replies are dropped.
+     */
+    function nextSignal(ms: integer): Message || null {
+        for (const i of 0..this.pending.length) {
+            if (this.pending[i].kind == SIGNAL) {
+                return this.pending.remove(i)
+            }
+        }
+        const started = time.clock()
+        while (true) {
+            const left = ms - integer(time.clock() - started)
+            const r = this.receive(if (left > 0) { left } else { 0 })
+            if (r == null) {
+                return null
+            }
+            if (r.kind == SIGNAL) {
+                return r
+            }
+            if (r.kind == METHOD_CALL) {
+                this.take(r)
+            }
+        }
+    }
+
+    function close() {
+        this.transport.busClose()
+    }
+}
+
+/**
+ * Signs in on a transport (the `\0` byte, `AUTH EXTERNAL <hex of the user number>`, `BEGIN`; no file
+ * descriptor passing) and says `Hello` to learn the unique name.
+ */
+export function connectOver(transport: Transport, uid: string): Connection {
+    const c = new Connection(transport)
+    const hello: u8[] = [0]
+    for (const b of text.toBytes(`AUTH EXTERNAL ${text.toHex(text.toBytes(uid))}\r\n`)) {
+        hello.push(b)
+    }
+    transport.busWrite(hello)
+    // The answer is one line; whatever follows it stays in the buffer
+    const started = time.clock()
+    let line = ""
+    while (true) {
+        const nl = findLineEnd(c.buffer)
+        if (nl >= 0) {
+            line = text.fromBytes(c.buffer.slice(0, nl))
+            c.buffer = c.buffer.slice(nl + 2, c.buffer.length)
+            break
+        }
+        if (c.buffer.length > 4096) {
+            throw fail("the sign-in answer is too long")
+        }
+        const left = c.timeout - integer(time.clock() - started)
+        const got = transport.busRead(4096, if (left > 0) { left } else { 0 })
+        if (got == null) {
+            throw fail("no answer to the sign-in")
+        }
+        if (got.length == 0) {
+            throw fail("the connection was closed during the sign-in")
+        }
+        for (const b of got) {
+            c.buffer.push(b)
+        }
+    }
+    if (!line.startsWith("OK ") && line != "OK") {
+        throw fail(`the bus refused the sign-in: ${line}`)
+    }
+    transport.busWrite(text.toBytes("BEGIN\r\n"))
+    const reply = c.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", [])
+    if (reply.length != 1) {
+        throw fail("Hello gave no name")
+    }
+    switch (reply[0]) {
+        case Value.Str(name):
+            c.uniqueName = name
+            break
+        default: throw fail("Hello gave a name that is not a string")
+    }
+    return c
+}
+
+function findLineEnd(b: u8[]): integer {
+    for (const i of 0..b.length - 1) {
+        if (b[i] == 13 && b[i + 1] == 10) {
+            return i
+        }
+    }
+    return -1
+}
+
+/**
+ * The addresses of this user's session bus: `DBUS_SESSION_BUS_ADDRESS`, else `$XDG_RUNTIME_DIR/bus`. Throws a
+ * `DbusError` when there is neither.
+ */
+export function sessionAddresses(): Address[] => parseAddress(sessionBusAddress(process.env("DBUS_SESSION_BUS_ADDRESS") ?? "", process.env("XDG_RUNTIME_DIR") ?? ""))
+
+/**
+ * Connects to the session bus of this user (`sessionAddresses`), the first of its addresses that works (a
+ * `unix:` address needs native code, see `connectUnix`).
+ */
+export function connectSession(): Connection {
+    let last = fail("the bus address list is empty")
+    for (const a of sessionAddresses()) {
+        try {
+            return connectOver(openTransport(a), currentUid())
+        } catch (e: DbusError) {
+            last = e
+        }
+    }
+    throw last
+}
+
+const ERR_UNKNOWN_METHOD = "org.freedesktop.DBus.Error.UnknownMethod"
+const ERR_UNKNOWN_OBJECT = "org.freedesktop.DBus.Error.UnknownObject"
+const ERR_UNKNOWN_INTERFACE = "org.freedesktop.DBus.Error.UnknownInterface"
+const ERR_UNKNOWN_PROPERTY = "org.freedesktop.DBus.Error.UnknownProperty"
+const ERR_READ_ONLY = "org.freedesktop.DBus.Error.PropertyReadOnly"
+const ERR_INVALID_ARGS = "org.freedesktop.DBus.Error.InvalidArgs"
+const ERR_FAILED = "org.freedesktop.DBus.Error.Failed"
+const PEER = "org.freedesktop.DBus.Peer"
+const INTROSPECTABLE = "org.freedesktop.DBus.Introspectable"
+const PROPERTIES = "org.freedesktop.DBus.Properties"
+const BUS_NAME = "org.freedesktop.DBus"
+const BUS_PATH = "/org/freedesktop/DBus"
+
+/**
+ * A method of a `BusInterface`: its name, the signatures of its arguments (`inSig`) and of its answer
+ * (`outSig`), and `run`, which gets the call (`m.body` are the arguments, `m.sender` who called) and gives
+ * the answer's values.
+ */
+export class BusMethod {
+    declare {
+        name: string
+        inSig: string = ""
+        outSig: string = ""
+        run: (Message) => Value[]
+    }
+}
+
+function readOnlyProperty(v: Value) { }
+
+/**
+ * A property of a `BusInterface`: its name, signature, `get` for its value now, and, when `writable`, `set`
+ * for a new value (the `Set` call of `org.freedesktop.DBus.Properties`).
+ */
+export class BusProperty {
+    declare {
+        name: string
+        sig: string
+        get: () => Value
+        writable: boolean = false
+        set: (Value) => void = readOnlyProperty
+    }
+}
+
+/** A signal a `BusInterface` sends (named in its introspection data; sent with `Server.emit`). */
+export class BusSignal {
+    declare {
+        name: string
+        sig: string = ""
+    }
+}
+
+/** One interface of an object: its name with its methods, properties and signals. */
+export class BusInterface {
+    declare {
+        name: string
+        methods: BusMethod[] = []
+        properties: BusProperty[] = []
+        signals: BusSignal[] = []
+    }
+}
+
+/**
+ * The objects under a path that a program finds itself (`Server.addTree`): `find(path)` gives the interfaces
+ * of the object at `path` (empty: no such object), `children(path)` the names of the objects one level below
+ * it (for introspection).
+ */
+export class BusTree {
+    declare {
+        prefix: string
+        find: (string) => BusInterface[]
+        children: (string) => string[]
+    }
+}
+
+/**
+ * Puts objects on the bus through a connection: each object path has its interfaces (`add`), and the server
+ * answers the calls made to them, `org.freedesktop.DBus.Properties` (`Get`, `GetAll`, `Set`),
+ * `org.freedesktop.DBus.Introspectable` and `org.freedesktop.DBus.Peer` for every object.
+ */
+export class Server {
+    declare {
+        conn: Connection
+        paths: string[] = []
+        objects: BusInterface[][] = []
+        trees: BusTree[] = []
+    }
+
+    constructor(conn: Connection) {
+        this.conn = conn
+        conn.server = this
+    }
+
+    /** Puts an object at `path` with these interfaces (an object already there is replaced). */
+    function add(path: string, interfaces: BusInterface[]) {
+        if (!validPath(path)) {
+            throw fail(`\`${path}\` is not an object path`)
+        }
+        const at = this.paths.indexOf(path)
+        if (at >= 0) {
+            this.objects[at] = interfaces
+            return
+        }
+        this.paths.push(path)
+        this.objects.push(interfaces)
+    }
+
+    /** Takes the object at `path` away. */
+    function remove(path: string) {
+        const at = this.paths.indexOf(path)
+        if (at >= 0) {
+            this.paths.remove(at)
+            this.objects.remove(at)
+        }
+    }
+
+    /**
+     * Objects below `prefix` that the program finds when they are called (for many objects that come and go,
+     * such as the parts of a page for a screen reader).
+     */
+    function addTree(prefix: string, find: (string) => BusInterface[], children: (string) => string[]) {
+        this.trees.push(BusTree { prefix: prefix, find: find, children: children })
+    }
+
+    /** The interfaces of the object at `path`; empty when there is none. */
+    function interfacesAt(path: string): BusInterface[] {
+        const at = this.paths.indexOf(path)
+        if (at >= 0) {
+            return this.objects[at]
+        }
+        for (const t of this.trees) {
+            if (path == t.prefix || path.startsWith(if (t.prefix.endsWith("/")) { t.prefix } else { t.prefix + "/" })) {
+                const find = t.find
+                return find(path)
+            }
+        }
+        return []
+    }
+
+    /** The names of the objects one level below `path` (for introspection). */
+    function childNames(path: string): string[] {
+        const out: string[] = []
+        const base = if (path == "/") { "/" } else { path + "/" }
+        for (const p of this.paths) {
+            if (p.length > base.length && p.startsWith(base)) {
+                const rest = p.slice(base.length)
+                const slash = rest.indexOf("/")
+                const name = if (slash >= 0) { rest.slice(0, slash) } else { rest }
+                if (!out.includes(name)) {
+                    out.push(name)
+                }
+            }
+        }
+        for (const t of this.trees) {
+            if (t.prefix == path) {
+                const children = t.children
+                for (const name of children(path)) {
+                    if (!out.includes(name)) {
+                        out.push(name)
+                    }
+                }
+            } else if (t.prefix.length > base.length && t.prefix.startsWith(base)) {
+                const rest = t.prefix.slice(base.length)
+                const slash = rest.indexOf("/")
+                const name = if (slash >= 0) { rest.slice(0, slash) } else { rest }
+                if (!out.includes(name)) {
+                    out.push(name)
+                }
+            } else if (path.startsWith(t.prefix + "/")) {
+                const children = t.children
+                for (const name of children(path)) {
+                    if (!out.includes(name)) {
+                        out.push(name)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /**
+     * Asks the bus for a well-known name (`org.example.App`); gives whether this connection now owns it
+     * (false: another program has it; the request is not queued).
+     */
+    function requestName(name: string): boolean {
+        // flags: DBUS_NAME_FLAG_DO_NOT_QUEUE; answers 1 primary owner, 4 already the owner
+        const r = this.conn.call(BUS_NAME, BUS_PATH, BUS_NAME, "RequestName", "su", [Value.Str(name), Value.Uint32(4)])
+        if (r.length == 1) {
+            switch (r[0]) {
+                case Value.Uint32(code): return code == 1 || code == 4
+                default: return false
+            }
+        }
+        return false
+    }
+
+    /** Gives a well-known name back. */
+    function releaseName(name: string) {
+        this.conn.call(BUS_NAME, BUS_PATH, BUS_NAME, "ReleaseName", "s", [Value.Str(name)])
+    }
+
+    /**
+     * Sends a signal from the object at `path` (`destination` "": to everyone who asked for it with a match rule).
+     */
+    function emit(path: string, interfaceName: string, member: string, body: Value[], destination: string = "") {
+        this.conn.send(Message { kind: SIGNAL, serial: this.conn.nextSerial(), path: path, interface_: interfaceName, member: member, destination: destination, body: body })
+    }
+
+    /** Sends `org.freedesktop.DBus.Properties.PropertiesChanged` with the new values of these properties. */
+    function propertiesChanged(path: string, interfaceName: string, names: string[]) {
+        const changed: Value[] = []
+        for (const i of this.interfacesAt(path)) {
+            if (i.name != interfaceName) {
+                continue
+            }
+            for (const p of i.properties) {
+                if (names.includes(p.name)) {
+                    const get = p.get
+                    changed.push(hint(p.name, get()))
+                }
+            }
+        }
+        this.emit(path, PROPERTIES, "PropertiesChanged", [Value.Str(interfaceName), Value.List("{sv}", changed), Value.List("s", [])])
+    }
+
+    /**
+     * Answers the calls that are queued and those that come within `ms` milliseconds (0: only what is there
+     * now); gives how many were answered. Signals stay queued for `nextSignal`. Throws a `DbusError` when the
+     * connection is closed.
+     */
+    function pump(ms: integer): integer {
+        let done = 0
+        let i = 0
+        while (i < this.conn.pending.length) {
+            if (this.conn.pending[i].kind == METHOD_CALL) {
+                this.dispatch(this.conn.pending.remove(i))
+                done += 1
+            } else {
+                i += 1
+            }
+        }
+        const started = time.clock()
+        while (true) {
+            const left = ms - integer(time.clock() - started)
+            const m = this.conn.receive(if (left > 0) { left } else { 0 })
+            if (m == null) {
+                return done
+            }
+            if (m.kind == METHOD_CALL) {
+                this.dispatch(m)
+                done += 1
+            } else if (m.kind == SIGNAL) {
+                this.conn.queue(m)
+            }
+        }
+    }
+
+    function reply(m: Message, body: Value[]) {
+        if ((m.flags & NO_REPLY_EXPECTED) != 0) {
+            return
+        }
+        this.conn.send(Message { kind: METHOD_RETURN, serial: this.conn.nextSerial(), replySerial: m.serial, destination: m.sender, body: body })
+    }
+
+    function refuse(m: Message, name: string, why: string) {
+        if ((m.flags & NO_REPLY_EXPECTED) != 0) {
+            return
+        }
+        this.conn.send(Message { kind: ERROR, serial: this.conn.nextSerial(), replySerial: m.serial, destination: m.sender, errorName: name, body: [Value.Str(why)] })
+    }
+
+    /** Answers one method call (what `pump` does with each). */
+    function dispatch(m: Message) {
+        if (m.kind != METHOD_CALL) {
+            return
+        }
+        const sig = signatureOfAll(m.body)
+        if (m.interface_ == PEER || (m.interface_ == "" && (m.member == "Ping" || m.member == "GetMachineId"))) {
+            if (m.member == "Ping") {
+                this.reply(m, [])
+            } else if (m.member == "GetMachineId") {
+                this.reply(m, [Value.Str(machineId())])
+            } else {
+                this.refuse(m, ERR_UNKNOWN_METHOD, `${PEER} has no method ${m.member}`)
+            }
+            return
+        }
+        const ifaces = this.interfacesAt(m.path)
+        if (m.interface_ == INTROSPECTABLE || (m.interface_ == "" && m.member == "Introspect")) {
+            if (m.member != "Introspect") {
+                this.refuse(m, ERR_UNKNOWN_METHOD, `${INTROSPECTABLE} has no method ${m.member}`)
+                return
+            }
+            this.reply(m, [Value.Str(introspectionXml(ifaces, this.childNames(m.path)))])
+            return
+        }
+        if (ifaces.length == 0) {
+            this.refuse(m, ERR_UNKNOWN_OBJECT, `no object at ${m.path}`)
+            return
+        }
+        if (m.interface_ == PROPERTIES) {
+            this.properties(m, ifaces, sig)
+            return
+        }
+        for (const i of ifaces) {
+            if (m.interface_ != "" && m.interface_ != i.name) {
+                continue
+            }
+            for (const method of i.methods) {
+                if (method.name != m.member) {
+                    continue
+                }
+                if (sig != method.inSig) {
+                    this.refuse(m, ERR_INVALID_ARGS, `${i.name}.${m.member} takes \`${method.inSig}\`, not \`${sig}\``)
+                    return
+                }
+                let out: Value[] = []
+                try {
+                    const run = method.run
+                    out = run(m)
+                } catch (e) {
+                    let name = ERR_FAILED
+                    // (a DbusError's text without its `dbus: `: the caller sees the error as the method gave it)
+                    let why = e.message
+                    if (e is DbusError) {
+                        if (e.errorName != "") {
+                            name = e.errorName
+                        }
+                        if (why.startsWith("dbus: ")) {
+                            why = why.slice(6)
+                        }
+                    }
+                    this.refuse(m, name, why)
+                    return
+                }
+                if (signatureOfAll(out) != method.outSig) {
+                    this.refuse(m, ERR_FAILED, `${i.name}.${m.member} answered \`${signatureOfAll(out)}\`, not \`${method.outSig}\``)
+                    return
+                }
+                this.reply(m, out)
+                return
+            }
+            if (m.interface_ != "") {
+                this.refuse(m, ERR_UNKNOWN_METHOD, `${i.name} has no method ${m.member}`)
+                return
+            }
+        }
+        if (m.interface_ != "") {
+            this.refuse(m, ERR_UNKNOWN_INTERFACE, `the object at ${m.path} has no interface ${m.interface_}`)
+        } else {
+            this.refuse(m, ERR_UNKNOWN_METHOD, `the object at ${m.path} has no method ${m.member}`)
+        }
+    }
+
+    function properties(m: Message, ifaces: BusInterface[], sig: string) {
+        const want = if (m.member == "Get") { "ss" } else if (m.member == "GetAll") { "s" } else if (m.member == "Set") { "ssv" } else { "" }
+        if (want == "") {
+            this.refuse(m, ERR_UNKNOWN_METHOD, `${PROPERTIES} has no method ${m.member}`)
+            return
+        }
+        if (sig != want) {
+            this.refuse(m, ERR_INVALID_ARGS, `${PROPERTIES}.${m.member} takes \`${want}\`, not \`${sig}\``)
+            return
+        }
+        const ifaceName = stringOf(m.body[0])
+        let iface: BusInterface || null = null
+        for (const i of ifaces) {
+            if (i.name == ifaceName) {
+                iface = i
+            }
+        }
+        if (iface == null) {
+            // An interface without properties, or `GetAll` of one the object does not have, gives none
+            if (m.member == "GetAll") {
+                this.reply(m, [Value.List("{sv}", [])])
+            } else {
+                this.refuse(m, ERR_UNKNOWN_INTERFACE, `the object at ${m.path} has no interface ${ifaceName}`)
+            }
+            return
+        }
+        try {
+            if (m.member == "GetAll") {
+                const all: Value[] = []
+                for (const p of iface!.properties) {
+                    const get = p.get
+                    all.push(hint(p.name, get()))
+                }
+                this.reply(m, [Value.List("{sv}", all)])
+                return
+            }
+            const name = stringOf(m.body[1])
+            for (const p of iface!.properties) {
+                if (p.name != name) {
+                    continue
+                }
+                if (m.member == "Get") {
+                    const get = p.get
+                    this.reply(m, [Value.Variant(get())])
+                    return
+                }
+                if (!p.writable) {
+                    this.refuse(m, ERR_READ_ONLY, `${ifaceName}.${name} is read only`)
+                    return
+                }
+                let v = m.body[2]
+                switch (m.body[2]) {
+                    case Value.Variant(inner):
+                        v = inner
+                        break
+                    default:
+                        break
+                }
+                if (signatureOf(v) != p.sig) {
+                    this.refuse(m, ERR_INVALID_ARGS, `${ifaceName}.${name} is \`${p.sig}\`, not \`${signatureOf(v)}\``)
+                    return
+                }
+                const set = p.set
+                set(v)
+                this.reply(m, [])
+                return
+            }
+            this.refuse(m, ERR_UNKNOWN_PROPERTY, `${ifaceName} has no property ${name}`)
+        } catch (e) {
+            this.refuse(m, ERR_FAILED, e.message)
+        }
+    }
+}
+
+function stringOf(v: Value): string {
+    switch (v) {
+        case Value.Str(s): return s
+        case Value.ObjectPath(s): return s
+        default: return ""
+    }
+}
+
+/** This computer's D-Bus machine id (`/etc/machine-id`), for `org.freedesktop.DBus.Peer.GetMachineId`. */
+function machineId(): string {
+    // Windows has no such files: there the paths would be ones on the current drive
+    const files: string[] = if (process.platform() == "windows") { [] } else { ["/etc/machine-id", "/var/lib/dbus/machine-id"] }
+    for (const p of files) {
+        try {
+            const id = fs.readFile(p).trim()
+            if (id != "") {
+                return id
+            }
+        } catch (e) {
+        }
+    }
+    return "00000000000000000000000000000000"
+}
+
+function xmlText(s: string): string => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll("\"", "&quot;")
+
+const STANDARD_XML = "  <interface name=\"org.freedesktop.DBus.Peer\">\n    <method name=\"Ping\"/>\n    <method name=\"GetMachineId\"><arg type=\"s\" direction=\"out\"/></method>\n  </interface>\n  <interface name=\"org.freedesktop.DBus.Introspectable\">\n    <method name=\"Introspect\"><arg type=\"s\" direction=\"out\"/></method>\n  </interface>\n  <interface name=\"org.freedesktop.DBus.Properties\">\n    <method name=\"Get\"><arg type=\"s\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"out\"/></method>\n    <method name=\"GetAll\"><arg type=\"s\" direction=\"in\"/><arg type=\"a{sv}\" direction=\"out\"/></method>\n    <method name=\"Set\"><arg type=\"s\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/><arg type=\"v\" direction=\"in\"/></method>\n    <signal name=\"PropertiesChanged\"><arg type=\"s\"/><arg type=\"a{sv}\"/><arg type=\"as\"/></signal>\n  </interface>\n"
+
+function argsXml(sig: string, direction: string): string {
+    let out = ""
+    for (const t of splitSignature(sig)) {
+        out = out + `<arg type="${xmlText(t)}"${if (direction == "") { "" } else { ` direction="${direction}"` }}/>`
+    }
+    return out
+}
+
+/**
+ * The introspection XML of an object with these interfaces (none: a node that only has objects below it) and
+ * these child nodes.
+ */
+export function introspectionXml(ifaces: BusInterface[], children: string[]): string {
+    let out = "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\" \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">\n<node>\n"
+    if (ifaces.length > 0) {
+        out = out + STANDARD_XML
+    } else {
+        out = out + "  <interface name=\"org.freedesktop.DBus.Introspectable\">\n    <method name=\"Introspect\"><arg type=\"s\" direction=\"out\"/></method>\n  </interface>\n"
+    }
+    for (const i of ifaces) {
+        out = out + `  <interface name="${xmlText(i.name)}">\n`
+        for (const m of i.methods) {
+            out = out + `    <method name="${xmlText(m.name)}">${argsXml(m.inSig, "in")}${argsXml(m.outSig, "out")}</method>\n`
+        }
+        for (const s of i.signals) {
+            out = out + `    <signal name="${xmlText(s.name)}">${argsXml(s.sig, "")}</signal>\n`
+        }
+        for (const p of i.properties) {
+            out = out + `    <property name="${xmlText(p.name)}" type="${xmlText(p.sig)}" access="${if (p.writable) { "readwrite" } else { "read" }}"/>\n`
+        }
+        out = out + "  </interface>\n"
+    }
+    for (const c of children) {
+        out = out + `  <node name="${xmlText(c)}"/>\n`
+    }
+    return out + "</node>\n"
+}
+
+const NOTIFY_NAME = "org.freedesktop.Notifications"
+const NOTIFY_PATH = "/org/freedesktop/Notifications"
+
+/** One entry of a hints dictionary (`a{sv}`): `hint("urgency", Value.Byte(2))`. */
+export function hint(key: string, v: Value): Value => Value.Entry(Value.Str(key), Value.Variant(v))
+
+/**
+ * Shows a notification: `appName`, the id of the one it `replaces` (0: none), an `icon` name or path (`""`:
+ * none), `summary` (the title), `body`, `actions`, `hints` (made with `hint`), and `expireMs`. Gives the
+ * notification's id.
+ */
+export function notifyFull(c: Connection, appName: string, replaces: integer, icon: string, summary: string, body: string, actions: string[], hints: Value[], expireMs: integer): integer {
+    const actionValues: Value[] = []
+    for (const a of actions) {
+        actionValues.push(Value.Str(a))
+    }
+    const reply = c.call(NOTIFY_NAME, NOTIFY_PATH, NOTIFY_NAME, "Notify", "susssasa{sv}i", [
+        Value.Str(appName),
+        Value.Uint32(replaces),
+        Value.Str(icon),
+        Value.Str(summary),
+        Value.Str(body),
+        Value.List("s", actionValues),
+        Value.List("{sv}", hints),
+        Value.Int32(expireMs),
+    ])
+    if (reply.length == 1) {
+        switch (reply[0]) {
+            case Value.Uint32(id): return id
+            default: throw fail("Notify gave an id that is not a uint32")
+        }
+    }
+    throw fail("Notify gave no id")
+}
+
+/**
+ * A notification with a title and a text, as `app.notify(title, text)` of the windows: no actions, the
+ * server's own time. Gives the id.
+ */
+export function notify(c: Connection, title: string, body: string): integer => notifyFull(c, "Aevium", 0, "", title, body, [], [], -1)
+
+/** Takes a notification away (or ends one with `reason` 3 in its `NotificationClosed`). */
+export function closeNotification(c: Connection, id: integer) {
+    c.call(NOTIFY_NAME, NOTIFY_PATH, NOTIFY_NAME, "CloseNotification", "u", [Value.Uint32(id)])
+}
+
+/** Asks the bus for the notification signals (`ActionInvoked`, `NotificationClosed`). */
+export function watchNotifications(c: Connection) {
+    c.addMatch(`type='signal',interface='${NOTIFY_NAME}'`)
+}
+
+/**
+ * What happened to a notification: `kind` is `"action"` (`detail` is the action's identifier) or `"closed"`
+ * (`detail` is the reason: 1 expired, 2 dismissed, 3 closed by a call, 4 undefined).
+ */
+export class NotificationEvent {
+    declare {
+        id: integer
+        kind: string
+        detail: string
+    }
+}
+
+/** The next `ActionInvoked` or `NotificationClosed` signal, waiting at most `ms`; `null` when none came. */
+export function nextNotificationEvent(c: Connection, ms: integer): NotificationEvent || null {
+    const started = time.clock()
+    while (true) {
+        const left = ms - integer(time.clock() - started)
+        const s = c.nextSignal(if (left > 0) { left } else { 0 })
+        if (s == null) {
+            return null
+        }
+        if (s.interface_ != NOTIFY_NAME || s.body.length != 2) {
+            continue
+        }
+        let id = 0
+        switch (s.body[0]) {
+            case Value.Uint32(n):
+                id = n
+                break
+            default:
+                continue
+        }
+        if (s.member == "ActionInvoked") {
+            switch (s.body[1]) {
+                case Value.Str(key): return NotificationEvent { id: id, kind: "action", detail: key }
+                default: continue
+            }
+        }
+        if (s.member == "NotificationClosed") {
+            switch (s.body[1]) {
+                case Value.Uint32(reason): return NotificationEvent { id: id, kind: "closed", detail: `${reason}` }
+                default: continue
+            }
+        }
+    }
+}

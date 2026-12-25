@@ -1,0 +1,1142 @@
+// The package fetcher: talks git's smart HTTP protocol (version 0, stateless) to any git host, for
+// `av install`, `av fetch` and `av update` (and the standalone Python and Node downloads of `av install`)
+// (docs/guide/sharing-code.md).
+
+import * as net from internal.net
+import * as tls from internal.tls
+import * as text from internal.text
+import * as fs from internal.fs
+import * as process from internal.process
+import * as compress from internal.compress
+import * as digest from internal.digest
+import * as time from internal.time
+import * as websocket from internal.websocket
+
+/** The most bytes one answer of the server may have (the pack, the list of refs). */
+const MAX_ANSWER: integer = 128 * 1024 * 1024
+/** The most bytes one object (a file, a tree) may unpack to. */
+const MAX_OBJECT: integer = 64 * 1024 * 1024
+/** The most bytes of all the files of a package together. */
+const MAX_TOTAL: integer = 256 * 1024 * 1024
+/** The most bytes all the objects of a pack may unpack to together (deltas included). */
+const MAX_UNPACKED: integer = 512 * 1024 * 1024
+/** The most objects in a pack, and files, folders and left-out entries of a package together. */
+const MAX_OBJECTS: integer = 200000
+const MAX_ENTRIES: integer = 50000
+/** The longest relative path (characters) and the deepest folder. */
+const MAX_PATH: integer = 400
+const MAX_DEPTH: integer = 32
+/** Milliseconds: to connect, and to wait for more of an answer. */
+const CONNECT_MS: integer = 20000
+const READ_MS: integer = 60000
+/** The least bytes of an answer in each READ_MS, and the milliseconds one request may take in all. */
+const LEAST_BYTES: integer = 1024
+const REQUEST_MS: integer = 1800000
+
+class Address {
+    declare {
+        secure: boolean
+        host: string
+        port: integer
+        path: string
+    }
+
+    function text(): string {
+        const scheme = if (this.secure) { "https" } else { "http" }
+        const standard = (this.secure && this.port == 443) || (!this.secure && this.port == 80)
+        const h = if (this.host.includes(":")) { `[${this.host}]` } else { this.host }
+        const p = if (standard) { "" } else { `:${this.port}` }
+        return `${scheme}://${h}${p}${this.path}`
+    }
+}
+
+function loopback(host: string): boolean => host == "127.0.0.1" || host == "::1" || host == "localhost"
+
+/** `url` as messages show it: a user name or password before `@` becomes `***`. */
+function shown(url: string): string {
+    const scheme = url.indexOf("://")
+    if (scheme < 0) {
+        return url
+    }
+    const rest = url.slice(scheme + 3)
+    const slash = rest.indexOf("/")
+    const authority = if (slash < 0) { rest } else { rest.slice(0, slash) }
+    const at = authority.lastIndexOf("@")
+    if (at < 0) {
+        return url
+    }
+    return `${url.slice(0, scheme + 3)}***@${rest.slice(at + 1)}`
+}
+
+function parseAddress(raw: string): Address {
+    // Every message below names the address without a user name or password
+    const url = shown(raw)
+    let secure = false
+    let rest = ""
+    if (raw.startsWith("https://")) {
+        secure = true
+        rest = raw.slice(8)
+    } else if (raw.startsWith("http://")) {
+        rest = raw.slice(7)
+    } else {
+        throw new Error(`\`${url}\` is not an https:// address`)
+    }
+    const slash = rest.indexOf("/")
+    const authority = if (slash < 0) { rest } else { rest.slice(0, slash) }
+    const path = if (slash < 0) { "/" } else { rest.slice(slash) }
+    if (authority.includes("@")) {
+        throw new Error(`\`${url}\`: an address with a user name or password is not supported (it would be written into the lock file)`)
+    }
+    let host = authority
+    let port = if (secure) { 443 } else { 80 }
+    if (authority.startsWith("[")) {
+        const close = authority.indexOf("]")
+        if (close < 0) {
+            throw new Error(`\`${url}\`: a \`[\` without \`]\` in the address`)
+        }
+        host = authority.slice(1, close)
+        if (authority.length > close + 1) {
+            port = integer(authority.slice(close + 2)) else -1
+        }
+    } else {
+        const colon = authority.indexOf(":")
+        if (colon >= 0) {
+            host = authority.slice(0, colon)
+            port = integer(authority.slice(colon + 1)) else -1
+        }
+    }
+    if (host == "" || port < 1 || port > 65535) {
+        throw new Error(`\`${url}\` is not a valid address`)
+    }
+    for (const c of text.toBytes(raw)) {
+        if (c <= 32 || c >= 127) {
+            throw new Error(`\`${url}\`: an address must not have spaces or other special characters`)
+        }
+    }
+    if (!secure && !loopback(host)) {
+        throw new Error(`\`${url}\`: only https:// addresses can be used (plain http:// only to this computer)`)
+    }
+    return Address { secure: secure, host: host, port: port, path: path }
+}
+
+class Answer {
+    declare {
+        status: integer
+        headers: Map<string, string>
+        body: u8[]
+        url: string
+    }
+
+    function header(name: string): string => this.headers.get(name) ?? ""
+}
+
+/** A connection: a plain socket, or TLS over one; bytes are read into `buf`. */
+class Wire {
+    declare {
+        socket: integer
+        secure: tls.Connection || null
+        buf: u8[]
+        pos: integer
+        ended: boolean
+        /** When the request began, when the present READ_MS did, and the bytes that came in it. */
+        started: number
+        since: number
+        came: integer
+    }
+
+    constructor(socket: integer, secure: tls.Connection || null) {
+        this.socket = socket
+        this.secure = secure
+        this.buf = []
+        this.pos = 0
+        this.ended = false
+        this.started = time.clock()
+        this.since = this.started
+        this.came = 0
+    }
+
+    /** Reads more into `buf`; false at the end of the connection. */
+    function more(): boolean {
+        if (this.ended) {
+            return false
+        }
+        let part: u8[] = []
+        const s = this.secure
+        if (s != null) {
+            part = s.readBytes(65536)
+        } else {
+            part = net.readWithin(this.socket, 65536, READ_MS) ?? throw new Error(`the server sent nothing for ${READ_MS / 1000} s`)
+        }
+        if (part.length == 0) {
+            this.ended = true
+            return false
+        }
+        // A server that sends a byte now and then would hold the tool for ever
+        this.came += part.length
+        const now = time.clock()
+        if (now - this.started > number(REQUEST_MS)) {
+            throw new Error(`the server's answer took longer than ${REQUEST_MS / 60000} minutes`)
+        }
+        if (now - this.since >= number(READ_MS)) {
+            if (this.came < LEAST_BYTES) {
+                throw new Error(`the server sent only ${this.came} bytes in ${READ_MS / 1000} s`)
+            }
+            this.since = now
+            this.came = 0
+        }
+        // What was used goes, so `buf` holds only what is still to be read
+        if (this.pos > 0) {
+            this.buf = this.buf.slice(this.pos)
+            this.pos = 0
+        }
+        for (const b of part) {
+            this.buf.push(b)
+        }
+        return true
+    }
+
+    function available(): integer => this.buf.length - this.pos
+
+    /** The next line (without its CR LF), at most `max` bytes long. */
+    function line(max: integer): string {
+        while (true) {
+            let i = this.pos
+            while (i < this.buf.length) {
+                if (this.buf[i] == 10) {
+                    let end = i
+                    if (end > this.pos && this.buf[end - 1] == 13) {
+                        end -= 1
+                    }
+                    const s = text.fromBytes(this.buf.slice(this.pos, end))
+                    this.pos = i + 1
+                    return s
+                }
+                i += 1
+            }
+            if (this.available() > max) {
+                throw new Error("the server sent a line that is too long")
+            }
+            if (!this.more()) {
+                throw new Error("the server closed the connection in the middle of an answer")
+            }
+        }
+        throw new Error("unreachable")
+    }
+
+    /** Exactly `n` bytes, added to `into`. */
+    function take(n: integer, into: u8[]) {
+        let left = n
+        while (left > 0) {
+            if (this.available() == 0 && !this.more()) {
+                throw new Error("the server closed the connection before the end of its answer")
+            }
+            const k = if (this.available() < left) { this.available() } else { left }
+            for (const i of this.pos..this.pos + k) {
+                into.push(this.buf[i])
+            }
+            this.pos += k
+            left -= k
+        }
+    }
+
+    function write(data: u8[]) {
+        const s = this.secure
+        if (s != null) {
+            s.writeBytes(data)
+        } else {
+            websocket.writeFully(this.socket, data, READ_MS)
+        }
+    }
+
+    function close() {
+        const s = this.secure
+        try {
+            if (s != null) {
+                s.close()
+            } else {
+                net.close(this.socket)
+            }
+        } catch (e) {
+            // Already closed
+        }
+    }
+}
+
+function connect(a: Address): Wire {
+    let socket = -1
+    try {
+        socket = net.connectWithin(a.host, a.port, CONNECT_MS) ?? throw new Error(`no answer within ${CONNECT_MS / 1000} s`)
+    } catch (e) {
+        throw new Error(`could not connect to ${a.host} port ${a.port}: ${e.message}`)
+    }
+    const w = new Wire(socket, null)
+    if (a.secure) {
+        try {
+            w.secure = tls.clientOn(socket, a.host, tls.Options { alpn: ["http/1.1"], readTimeout: READ_MS })
+        } catch (e) {
+            w.close()
+            throw new Error(`a secure connection to ${a.host} failed: ${e.message}`)
+        }
+    }
+    return w
+}
+
+/** One request on a connection of its own, and its whole answer (at most MAX_ANSWER bytes). */
+function exchange(method: string, a: Address, body: u8[], extra: string): Answer {
+    const standard = (a.secure && a.port == 443) || (!a.secure && a.port == 80)
+    const hostName = if (a.host.includes(":")) { `[${a.host}]` } else { a.host }
+    const hostPort = if (standard) { hostName } else { `${hostName}:${a.port}` }
+    let head = `${method} ${a.path} HTTP/1.1\r\nHost: ${hostPort}\r\nUser-Agent: git/aevium\r\n${extra}`
+    if (method == "POST") {
+        head += `Content-Length: ${body.length}\r\n`
+    }
+    head += "Connection: close\r\n\r\n"
+    const w = connect(a)
+    try {
+        w.write(text.toBytes(head).concat(body))
+        const status = w.line(8192)
+        const parts = status.split(" ")
+        if (parts.length < 2 || !parts[0].startsWith("HTTP/1.")) {
+            throw new Error("the server's answer is not HTTP")
+        }
+        const code = integer(parts[1]) else 0
+        const headers: Map<string, string> = new Map()
+        let size = 0
+        while (true) {
+            const l = w.line(8192)
+            size += l.length
+            if (size > 65536) {
+                throw new Error("the server's answer has too many headers")
+            }
+            if (l == "") {
+                break
+            }
+            const colon = l.indexOf(":")
+            if (colon > 0) {
+                headers.set(l.slice(0, colon).trim().toLowerCase(), l.slice(colon + 1).trim())
+            }
+        }
+        const out: u8[] = []
+        const te = (headers.get("transfer-encoding") ?? "").toLowerCase()
+        const cl = headers.get("content-length") ?? ""
+        if (method == "HEAD" || code == 204 || code == 304) {
+            // No body
+        } else if (te.includes("chunked")) {
+            while (true) {
+                const sizeLine = w.line(1024)
+                const semi = sizeLine.indexOf(";")
+                const hexPart = (if (semi >= 0) { sizeLine.slice(0, semi) } else { sizeLine }).trim()
+                const n = hexValue(hexPart)
+                if (n < 0) {
+                    throw new Error("the server's answer has a damaged chunk")
+                }
+                if (n == 0) {
+                    break
+                }
+                if (out.length + n > MAX_ANSWER) {
+                    throw new Error(`the server's answer is larger than ${MAX_ANSWER / 1048576} MiB`)
+                }
+                w.take(n, out)
+                w.line(16)
+            }
+        } else if (cl != "") {
+            const n = integer(cl) else -1
+            if (n < 0) {
+                throw new Error("the server's answer has a damaged Content-Length")
+            }
+            if (n > MAX_ANSWER) {
+                throw new Error(`the server's answer is larger than ${MAX_ANSWER / 1048576} MiB (${n} bytes)`)
+            }
+            w.take(n, out)
+        } else {
+            while (w.available() > 0 || w.more()) {
+                if (out.length + w.available() > MAX_ANSWER) {
+                    throw new Error(`the server's answer is larger than ${MAX_ANSWER / 1048576} MiB`)
+                }
+                w.take(w.available(), out)
+            }
+        }
+        w.close()
+        return Answer { status: code, headers: headers, body: out, url: a.text() }
+    } catch (e) {
+        w.close()
+        throw e
+    }
+}
+
+/** A request that follows redirects (at most 5): only to https, or within this computer. */
+function request(method: string, url: string, body: u8[], extra: string): Answer {
+    let a = parseAddress(url)
+    let hops = 0
+    while (true) {
+        const r = exchange(method, a, body, extra)
+        const location = r.header("location")
+        const redirect = r.status == 301 || r.status == 302 || r.status == 303 || r.status == 307 || r.status == 308
+        if (!redirect || location == "") {
+            return r
+        }
+        hops += 1
+        if (hops > 5 || method != "GET") {
+            throw new Error(`${a.text()} sends the request on to ${location} (a redirect that is not followed)`)
+        }
+        const next = if (location.startsWith("/")) { Address { secure: a.secure, host: a.host, port: a.port, path: location } } else { parseAddress(location) }
+        if (!next.secure && !(loopback(a.host) && loopback(next.host))) {
+            throw new Error(`a redirect to ${location} is refused: only https:// addresses are followed`)
+        }
+        a = next
+    }
+    throw new Error("unreachable")
+}
+
+/** The value of hexadecimal digits, or -1 when `s` is not that. */
+function hexValue(s: string): integer {
+    if (s == "" || s.length > 12) {
+        return -1
+    }
+    let n = 0
+    for (const c of text.toBytes(s)) {
+        let d = -1
+        if (c >= 48 && c <= 57) {
+            d = integer(c) - 48
+        } else if (c >= 97 && c <= 102) {
+            d = integer(c) - 87
+        } else if (c >= 65 && c <= 70) {
+            d = integer(c) - 55
+        }
+        if (d < 0) {
+            return -1
+        }
+        n = n * 16 + d
+    }
+    return n
+}
+
+function pkt(s: string): u8[] {
+    const data = text.toBytes(s)
+    return text.toBytes(text.toBase(data.length + 4, 16, 4)).concat(data)
+}
+
+/**
+ * Reads the pkt-lines of `data` from `pos`: each is (kind, payload) with kind "data", "flush" (0000), "delim"
+ * (0001) or "end" (no more data).
+ */
+class PktReader {
+    declare {
+        data: u8[]
+        pos: integer
+    }
+
+    function next(): (string, u8[]) {
+        if (this.pos >= this.data.length) {
+            return ("end", [])
+        }
+        if (this.pos + 4 > this.data.length) {
+            throw new Error("the server's answer ends in the middle of a line")
+        }
+        const n = hexValue(text.fromBytes(this.data.slice(this.pos, this.pos + 4)))
+        if (n < 0) {
+            throw new Error("the server's answer is not in git's format")
+        }
+        this.pos += 4
+        if (n == 0) {
+            return ("flush", [])
+        }
+        if (n < 4) {
+            return ("delim", [])
+        }
+        if (this.pos + n - 4 > this.data.length) {
+            throw new Error("the server's answer ends in the middle of a line")
+        }
+        const payload = this.data.slice(this.pos, this.pos + n - 4)
+        this.pos += n - 4
+        return ("data", payload)
+    }
+}
+
+function lineText(b: u8[]): string {
+    const s = text.fromBytes(b)
+    return if (s.endsWith("\n")) { s.slice(0, s.length - 1) } else { s }
+}
+
+class Refs {
+    declare {
+        base: string
+        caps: string[]
+        refs: (string, string)[]
+    }
+}
+
+function repoBase(url: string): string {
+    let u = url
+    while (u.endsWith("/")) {
+        u = u.slice(0, u.length - 1)
+    }
+    return u
+}
+
+function listRefs(url: string): Refs {
+    const base = repoBase(url)
+    const r = request("GET", `${base}/info/refs?service=git-upload-pack`, [], "Accept: */*\r\n")
+    if (r.status == 404 || r.status == 401 || r.status == 403) {
+        throw new Error(`${base} has no git repository that can be read without signing in (the server answered ${r.status})`)
+    }
+    if (r.status != 200) {
+        throw new Error(`${base}: the server answered ${r.status}`)
+    }
+    if (!r.header("content-type").startsWith("application/x-git-upload-pack-advertisement")) {
+        throw new Error(`${base} is not a git repository served over git's smart HTTP protocol`)
+    }
+    // After a redirect, the requests go to where it led
+    let finalBase = base
+    const suffix = "/info/refs?service=git-upload-pack"
+    if (r.url.endsWith(suffix)) {
+        finalBase = r.url.slice(0, r.url.length - suffix.length)
+    }
+    const p = PktReader { data: r.body, pos: 0 }
+    const (k0, first) = p.next()
+    if (k0 != "data" || !lineText(first).startsWith("# service=git-upload-pack")) {
+        throw new Error(`${base}: the list of refs does not start as git's protocol says`)
+    }
+    const refs: (string, string)[] = []
+    let caps: string[] = []
+    let firstRef = true
+    while (true) {
+        const (kind, payload) = p.next()
+        if (kind == "end") {
+            break
+        }
+        if (kind != "data") {
+            if (firstRef) {
+                continue
+            }
+            break
+        }
+        let line = lineText(payload)
+        const nul = line.indexOf(text.fromCode(0))
+        if (nul >= 0) {
+            caps = line.slice(nul + 1).split(" ")
+            line = line.slice(0, nul)
+        }
+        firstRef = false
+        const sp = line.indexOf(" ")
+        if (sp != 40) {
+            continue
+        }
+        const id = line.slice(0, 40)
+        const name = line.slice(41)
+        // `HEAD`: the commit of an index, for `av add <name>`; tags are the versions of a package
+        if (name.startsWith("refs/tags/") || name == "HEAD") {
+            refs.push((id, name))
+        }
+    }
+    return Refs { base: finalBase, caps: caps, refs: refs }
+}
+
+/** Object types of a pack. */
+const COMMIT: integer = 1
+const TREE: integer = 2
+const BLOB: integer = 3
+const TAG: integer = 4
+const OFS_DELTA: integer = 6
+const REF_DELTA: integer = 7
+
+function typeName(t: integer): string {
+    if (t == COMMIT) {
+        return "commit"
+    } else if (t == TREE) {
+        return "tree"
+    } else if (t == BLOB) {
+        return "blob"
+    } else if (t == TAG) {
+        return "tag"
+    }
+    return "?"
+}
+
+class Entry {
+    declare {
+        offset: integer
+        kind: integer
+        data: u8[]
+        baseOffset: integer
+        baseId: string
+        resolved: boolean
+    }
+}
+
+class Pack {
+    declare {
+        entries: Entry[]
+        byOffset: Map<integer, integer>
+        byId: Map<string, integer>
+    }
+
+    function object(id: string): Entry {
+        const i = this.byId.get(id) ?? throw new Error(`the server's pack lacks the object ${id}`)
+        return this.entries[i]
+    }
+}
+
+function objectId(kind: integer, data: u8[]): string {
+    const h = digest.hasher("sha1")
+    h.update(text.toBytes(`${typeName(kind)} ${data.length}`))
+    h.update([0])
+    h.update(data)
+    return digest.hex(h.finish())
+}
+
+function deltaSize(d: u8[], at: integer): (integer, integer) {
+    let p = at
+    let n = 0
+    let shift = 0
+    while (true) {
+        if (p >= d.length || shift > 56) {
+            throw new Error("a damaged delta in the server's pack")
+        }
+        const c = integer(d[p])
+        p += 1
+        n = n | ((c & 127) << shift)
+        shift += 7
+        if ((c & 128) == 0) {
+            break
+        }
+    }
+    return (n, p)
+}
+
+function applyDelta(base: u8[], d: u8[]): u8[] {
+    const (srcSize, p1) = deltaSize(d, 0)
+    const (dstSize, p2) = deltaSize(d, p1)
+    if (srcSize != base.length) {
+        throw new Error("a delta in the server's pack does not fit its base")
+    }
+    if (dstSize > MAX_OBJECT) {
+        throw new Error(`an object in the server's pack is larger than ${MAX_OBJECT / 1048576} MiB`)
+    }
+    const out: u8[] = []
+    out.reserve(dstSize)
+    let p = p2
+    while (p < d.length) {
+        const op = integer(d[p])
+        p += 1
+        if ((op & 128) != 0) {
+            let off = 0
+            let size = 0
+            for (const bit of 0..4) {
+                if ((op & (1 << bit)) != 0) {
+                    off = off | (integer(d[p]) << (8 * bit))
+                    p += 1
+                }
+            }
+            for (const bit of 0..3) {
+                if ((op & (16 << bit)) != 0) {
+                    size = size | (integer(d[p]) << (8 * bit))
+                    p += 1
+                }
+            }
+            if (size == 0) {
+                size = 65536
+            }
+            if (off + size > base.length || out.length + size > dstSize) {
+                throw new Error("a delta in the server's pack reaches past its base")
+            }
+            for (const k of off..off + size) {
+                out.push(base[k])
+            }
+        } else if (op != 0) {
+            if (p + op > d.length || out.length + op > dstSize) {
+                throw new Error("a damaged delta in the server's pack")
+            }
+            for (const k of p..p + op) {
+                out.push(d[k])
+            }
+            p += op
+        } else {
+            throw new Error("a damaged delta in the server's pack")
+        }
+    }
+    if (out.length != dstSize) {
+        throw new Error("a delta in the server's pack gives the wrong size")
+    }
+    return out
+}
+
+function readPack(data: u8[]): Pack {
+    if (data.length < 32 || text.fromBytes(data.slice(0, 4)) != "PACK") {
+        throw new Error("the server did not send a pack")
+    }
+    const version = (integer(data[4]) << 24) | (integer(data[5]) << 16) | (integer(data[6]) << 8) | integer(data[7])
+    if (version != 2 && version != 3) {
+        throw new Error(`the server sent a pack of version ${version}, which is not known`)
+    }
+    const count = (integer(data[8]) << 24) | (integer(data[9]) << 16) | (integer(data[10]) << 8) | integer(data[11])
+    if (count > MAX_OBJECTS) {
+        throw new Error(`the server's pack has ${count} objects (at most ${MAX_OBJECTS})`)
+    }
+    // The last 20 bytes: the SHA-1 of all before them
+    const end = data.length - 20
+    if (digest.hex(digest.sha1(data.slice(0, end))) != digest.hex(data.slice(end))) {
+        throw new Error("the server's pack is damaged (its SHA-1 does not match)")
+    }
+    const entries: Entry[] = []
+    const byOffset: Map<integer, integer> = new Map()
+    let unpacked = 0
+    let p = 12
+    for (const i of 0..count) {
+        const start = p
+        if (p >= end) {
+            throw new Error("the server's pack ends too early")
+        }
+        let c = integer(data[p])
+        p += 1
+        const kind = (c >> 4) & 7
+        let size = c & 15
+        let shift = 4
+        while ((c & 128) != 0) {
+            if (p >= end || shift > 56) {
+                throw new Error("the server's pack is damaged")
+            }
+            c = integer(data[p])
+            p += 1
+            size = size | ((c & 127) << shift)
+            shift += 7
+        }
+        if (size > MAX_OBJECT || size < 0) {
+            throw new Error(`an object in the server's pack is larger than ${MAX_OBJECT / 1048576} MiB`)
+        }
+        let baseOffset = -1
+        let baseId = ""
+        if (kind == OFS_DELTA) {
+            c = integer(data[p])
+            p += 1
+            let ofs = c & 127
+            while ((c & 128) != 0) {
+                if (p >= end) {
+                    throw new Error("the server's pack is damaged")
+                }
+                c = integer(data[p])
+                p += 1
+                ofs = ((ofs + 1) << 7) | (c & 127)
+            }
+            baseOffset = start - ofs
+            if (baseOffset < 12 || baseOffset >= start) {
+                throw new Error("a delta in the server's pack points outside it")
+            }
+        } else if (kind == REF_DELTA) {
+            if (p + 20 > end) {
+                throw new Error("the server's pack ends too early")
+            }
+            baseId = digest.hex(data.slice(p, p + 20))
+            p += 20
+        } else if (kind < 1 || kind > 4) {
+            throw new Error(`the server's pack has an object of unknown type ${kind}`)
+        }
+        const (body, next) = compress.zlibDecompressAt(data, p, size + 1)
+        if (body.length != size) {
+            throw new Error("an object in the server's pack does not have the size it says")
+        }
+        unpacked += size
+        if (unpacked > MAX_UNPACKED) {
+            throw new Error(`the server's pack unpacks to more than ${MAX_UNPACKED / 1048576} MiB`)
+        }
+        p = next
+        byOffset.set(start, entries.length)
+        entries.push(Entry { offset: start, kind: kind, data: body, baseOffset: baseOffset, baseId: baseId, resolved: kind < 5 })
+    }
+    if (p != end) {
+        throw new Error("the server's pack has data after its last object")
+    }
+    const pack = Pack { entries: entries, byOffset: byOffset, byId: new Map() }
+    // deltas: each one waits for its base, by the base's place (OFS) or id (REF)
+    const byBase: Map<integer, integer[]> = new Map()
+    const byBaseId: Map<string, integer[]> = new Map()
+    const ready: integer[] = []
+    let left = 0
+    for (const i of 0..entries.length) {
+        const e = entries[i]
+        if (e.resolved) {
+            ready.push(i)
+        } else if (e.kind == OFS_DELTA) {
+            const bi = byOffset.get(e.baseOffset) ?? throw new Error("a delta in the server's pack points between objects")
+            const w = byBase.get(bi) ?? []
+            w.push(i)
+            byBase.set(bi, w)
+            left += 1
+        } else {
+            const w = byBaseId.get(e.baseId) ?? []
+            w.push(i)
+            byBaseId.set(e.baseId, w)
+            left += 1
+        }
+    }
+    let next = 0
+    while (next < ready.length) {
+        const bi = ready[next]
+        next += 1
+        const b = entries[bi]
+        const id = objectId(b.kind, b.data)
+        pack.byId.set(id, bi)
+        // No `delete`: it rebuilds the whole map on the own backends
+        const waiting = (byBase.get(bi) ?? []).concat(byBaseId.get(id) ?? [])
+        for (const i of waiting) {
+            const e = entries[i]
+            if (e.resolved) {
+                continue
+            }
+            e.data = applyDelta(b.data, e.data)
+            unpacked += e.data.length
+            if (unpacked > MAX_UNPACKED) {
+                throw new Error(`the server's pack unpacks to more than ${MAX_UNPACKED / 1048576} MiB`)
+            }
+            e.kind = b.kind
+            e.resolved = true
+            left -= 1
+            ready.push(i)
+        }
+    }
+    if (left > 0) {
+        throw new Error("the server's pack has deltas whose base it does not hold (a thin pack)")
+    }
+    return pack
+}
+
+function fetchPack(r: Refs, want: string): u8[] {
+    const caps = r.caps
+    let wanted = `want ${want}`
+    for (const c of ["side-band-64k", "ofs-delta", "no-progress"]) {
+        if (caps.includes(c)) {
+            wanted += ` ${c}`
+        }
+    }
+    if (!caps.includes("side-band-64k") && caps.includes("side-band")) {
+        wanted += " side-band"
+    }
+    wanted += " agent=git/aevium"
+    let body = pkt(`${wanted}\n`)
+    if (caps.includes("shallow")) {
+        body = body.concat(pkt("deepen 1\n"))
+    }
+    body = body.concat(text.toBytes("0000")).concat(pkt("done\n"))
+    const a = request("POST", `${r.base}/git-upload-pack`, body, "Content-Type: application/x-git-upload-pack-request\r\nAccept: application/x-git-upload-pack-result\r\n")
+    if (a.status != 200) {
+        throw new Error(`${r.base}: the server answered ${a.status} to the request for the files`)
+    }
+    const sideband = caps.includes("side-band-64k") || caps.includes("side-band")
+    const p = PktReader { data: a.body, pos: 0 }
+    const pack: u8[] = []
+    while (true) {
+        // A pack without side-band follows the NAK as it is
+        if (!sideband && p.pos + 4 <= a.body.length && text.fromBytes(a.body.slice(p.pos, p.pos + 4)) == "PACK") {
+            return a.body.slice(p.pos)
+        }
+        const (kind, payload) = p.next()
+        if (kind == "end") {
+            break
+        }
+        if (kind != "data") {
+            if (pack.length > 0) {
+                break
+            }
+            continue
+        }
+        const head = text.fromBytes(payload.slice(0, if (payload.length < 8) { payload.length } else { 8 }))
+        if (pack.length == 0 && (head.startsWith("shallow ") || head.startsWith("unshallo") || head.startsWith("NAK") || head.startsWith("ACK "))) {
+            continue
+        }
+        if (head.startsWith("ERR ")) {
+            throw new Error(`the server refused: ${lineText(payload.slice(4))}`)
+        }
+        if (!sideband) {
+            throw new Error("the server's answer is not in git's format")
+        }
+        const band = integer(payload[0])
+        if (band == 1) {
+            for (const i of 1..payload.length) {
+                pack.push(payload[i])
+            }
+        } else if (band == 3) {
+            throw new Error(`the server stopped: ${lineText(payload.slice(1))}`)
+        }
+    }
+    return pack
+}
+
+const RESERVED: string[] = ["con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9", "com\u{b9}", "com\u{b2}", "com\u{b3}", "lpt\u{b9}", "lpt\u{b2}", "lpt\u{b3}", "conin$", "conout$"]
+
+/** Why a name in a tree cannot be written, or "" when it can. */
+function badName(raw: u8[]): string {
+    if (raw.length == 0) {
+        return "an empty name"
+    }
+    for (const c of raw) {
+        if (c < 32 || c == 127 || c == 47 || c == 92 || c == 58 || c == 42 || c == 63 || c == 34 || c == 60 || c == 62 || c == 124) {
+            return "a name with `/`, `\\`, `:`, a control character or another character Windows refuses"
+        }
+    }
+    const name = text.fromBytes(raw)
+    if (text.toBytes(name).length != raw.length || text.toBytes(name) != raw) {
+        return "a name that is not UTF-8"
+    }
+    if (name == "." || name == "..") {
+        return "a name that leads out of its folder"
+    }
+    if (name.endsWith(".") || name.endsWith(" ")) {
+        return "a name that ends with a dot or a space"
+    }
+    const lower = name.toLowerCase()
+    if (lower == ".git" || lower == "git~1") {
+        return "a `.git` folder"
+    }
+    // `nul .txt` is the device too
+    const stem = (if (lower.includes(".")) { lower.slice(0, lower.indexOf(".")) } else { lower }).trim()
+    if (RESERVED.includes(stem)) {
+        return "a name Windows keeps for a device"
+    }
+    return ""
+}
+
+class Writer {
+    declare {
+        pack: Pack
+        /** The first pass looks at every folder's list and writes nothing, the second writes. */
+        writes: boolean
+        /** Files, folders, and entries left out or refused. */
+        entries: integer
+        bytes: integer
+        skipped: string[]
+        /** An index is read leniently: an entry the checks refuse is left out (and named), the rest is kept. */
+        lenient: boolean
+        refused: string[]
+    }
+
+    function refuse(path: string, why: string) {
+        // At most 200 are listed: a hostile index must not fill the result
+        if (this.refused.length < 200) {
+            this.refused.push(`${path} (${why})`)
+        }
+    }
+
+    function tree(id: string, dir: string, rel: string, depth: integer) {
+        if (depth > MAX_DEPTH) {
+            throw new Error(`the package's folders are nested more than ${MAX_DEPTH} deep`)
+        }
+        const t = this.pack.object(id)
+        if (t.kind != TREE) {
+            throw new Error(`the package's tree ${id} is not a tree`)
+        }
+        if (this.writes) {
+            fs.mkdir(dir)
+        }
+        const seen: Set<string> = new Set()
+        const d = t.data
+        let p = 0
+        while (p < d.length) {
+            let sp = p
+            while (sp < d.length && d[sp] != 32) {
+                sp += 1
+            }
+            let nul = sp + 1
+            while (nul < d.length && d[nul] != 0) {
+                nul += 1
+            }
+            if (nul + 21 > d.length) {
+                throw new Error("a damaged tree in the server's pack")
+            }
+            const mode = text.fromBytes(d.slice(p, sp))
+            const raw = d.slice(sp + 1, nul)
+            const child = digest.hex(d.slice(nul + 1, nul + 21))
+            p = nul + 21
+            // Every entry counts: a tree may name one other tree many times, which doubles the folders at
+            // each level of a pack of a few hundred bytes
+            this.entries += 1
+            if (this.entries > MAX_ENTRIES) {
+                throw new Error(`the package has more than ${MAX_ENTRIES} files and folders`)
+            }
+            const name = text.fromBytes(raw)
+            const path = if (rel == "") { name } else { `${rel}/${name}` }
+            const why = badName(raw)
+            if (why != "") {
+                if (this.lenient) {
+                    this.refuse(path, why)
+                    continue
+                }
+                throw new Error(`the package has ${why}: \`${path}\` (it is refused)`)
+            }
+            if (path.length > MAX_PATH) {
+                if (this.lenient) {
+                    this.refuse(path, "a path that is too long")
+                    continue
+                }
+                throw new Error(`the package has a path longer than ${MAX_PATH} characters: \`${path.slice(0, 60)}...\``)
+            }
+            const key = name.toLowerCase()
+            if (seen.has(key)) {
+                if (this.lenient) {
+                    this.refuse(path, "a name that differs from another only in upper and lower case")
+                    continue
+                }
+                throw new Error(`the package has two names that differ only in upper and lower case: \`${path}\``)
+            }
+            seen.add(key)
+            const target = `${dir}/${name}`
+            if (mode == "40000" || mode == "040000") {
+                this.tree(child, target, path, depth + 1)
+            } else if (!this.writes) {
+                // What it is made of is looked at when it is written
+            } else if (mode == "100644" || mode == "100755" || mode == "100664") {
+                const b = this.pack.object(child)
+                if (b.kind != BLOB) {
+                    throw new Error(`the package's file \`${path}\` is not a file in the pack`)
+                }
+                this.bytes += b.data.length
+                if (this.bytes > MAX_TOTAL) {
+                    throw new Error(`the package's files are larger than ${MAX_TOTAL / 1048576} MiB together`)
+                }
+                fs.writeBytes(target, b.data)
+            } else if (mode == "120000") {
+                // A link could point outside the package: it is left out
+                this.skipped.push(`${path} (a symbolic link)`)
+            } else if (mode == "160000") {
+                this.skipped.push(`${path} (a git submodule)`)
+            } else {
+                throw new Error(`the package has \`${path}\` of an unknown kind (mode ${mode})`)
+            }
+        }
+    }
+}
+
+function textAfter(data: u8[], key: string): string {
+    for (const l of text.fromBytes(data).split("\n")) {
+        if (l.startsWith(`${key} `)) {
+            return l.slice(key.length + 1).trim()
+        }
+        if (l == "") {
+            break
+        }
+    }
+    return ""
+}
+
+function isId(s: string): boolean {
+    if (s.length != 40) {
+        return false
+    }
+    for (const c of text.toBytes(s)) {
+        if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) {
+            return false
+        }
+    }
+    return true
+}
+
+function get(base: string, caps: string, want: string, dir: string, lenient: boolean): string {
+    if (!isId(want)) {
+        throw new Error(`\`${want}\` is not a git object id`)
+    }
+    if (fs.exists(dir) && fs.readDir(dir).length > 0) {
+        throw new Error(`the folder \`${dir}\` is not empty`)
+    }
+    parseAddress(base)
+    const refs = Refs { base: repoBase(base), caps: caps.split(" "), refs: [] }
+    const pack = readPack(fetchPack(refs, want))
+    let id = want
+    let o = pack.object(id)
+    // An annotated tag: the object it names
+    let hops = 0
+    while (o.kind == TAG) {
+        hops += 1
+        if (hops > 5) {
+            throw new Error("a tag of tags of tags...")
+        }
+        id = textAfter(o.data, "object")
+        o = pack.object(id)
+    }
+    if (o.kind != COMMIT) {
+        throw new Error(`${want} does not name a commit`)
+    }
+    const treeId = textAfter(o.data, "tree")
+    const looked = Writer { pack: pack, writes: false, entries: 0, bytes: 0, skipped: [], lenient: lenient, refused: [] }
+    looked.tree(treeId, dir, "", 0)
+    const w = Writer { pack: pack, writes: true, entries: 0, bytes: 0, skipped: [], lenient: lenient, refused: [] }
+    w.tree(treeId, dir, "", 0)
+    let out = `commit ${id}\n`
+    for (const s of w.refused) {
+        out += `refused ${oneLine(s)}\n`
+    }
+    for (const s of w.skipped) {
+        out += `skipped ${oneLine(s)}\n`
+    }
+    return out
+}
+
+/** `download <address> <file>`: the body of one GET written into the new file `file`. */
+function download(url: string, file: string): string {
+    if (fs.exists(file)) {
+        throw new Error(`\`${file}\` exists already`)
+    }
+    const r = request("GET", url, [], "")
+    if (r.status != 200) {
+        throw new Error(`${shown(url)} answered with status ${r.status}`)
+    }
+    fs.writeBytes(file, r.body)
+    return `size ${r.body.length}\n`
+}
+
+/**
+ * `locate <address>`: where one GET of the address sends us on (the `Location` of a redirect, which is not
+ * followed): `to <address>`.
+ */
+function locate(url: string): string {
+    const r = exchange("GET", parseAddress(url), [], "")
+    const location = r.header("location")
+    const redirect = r.status == 301 || r.status == 302 || r.status == 303 || r.status == 307 || r.status == 308
+    if (!redirect || location == "") {
+        throw new Error(`${shown(url)} did not send us on anywhere (status ${r.status})`)
+    }
+    return `to ${oneLine(location)}\n`
+}
+
+/** `s` with a space for every control character: what a server or a package says is shown to the user. */
+function oneLine(s: string): string {
+    let out = ""
+    for (const c of s) {
+        const b = text.toBytes(c)
+        const control = (b.length == 1 && (b[0] < 32 || b[0] == 127)) || (b.length == 2 && b[0] == 0xC2 && b[1] < 0xA0)
+        out += if (control) { " " } else { c }
+    }
+    return out
+}
+
+export function toolMain(args: string[]) {
+    if (args.length < 3) {
+        print("usage: pkg refs <address> <result> | pkg get <base> <caps> <want> <folder> <result>")
+        return
+    }
+    const result = args[args.length - 1]
+    let out = ""
+    try {
+        if (args[0] == "refs" && args.length == 3) {
+            const r = listRefs(args[1])
+            out = `base ${oneLine(r.base)}\ncaps ${oneLine(r.caps.join(" "))}\n`
+            for (const (id, name) of r.refs) {
+                // Git refuses a name with a control character too
+                if (isId(id) && oneLine(name) == name) {
+                    out += `ref ${id} ${name}\n`
+                }
+            }
+        } else if (args[0] == "get" && args.length == 6) {
+            out = get(args[1], args[2], args[3], args[4], false)
+        } else if (args[0] == "index" && args.length == 6) {
+            out = get(args[1], args[2], args[3], args[4], true)
+        } else if (args[0] == "download" && args.length == 4) {
+            out = download(args[1], args[2])
+        } else if (args[0] == "locate" && args.length == 3) {
+            out = locate(args[1])
+        } else {
+            out = "error the package tool was called with the wrong arguments\n"
+        }
+    } catch (e) {
+        out = `error ${oneLine(e.message)}\n`
+    }
+    fs.writeFile(result, out)
+}

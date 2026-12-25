@@ -1,0 +1,608 @@
+// Debug information for `av debug -t x86`: where each statement and call of the program starts, and the
+// variables there. Made only when `set(true)` was called before `generate`.
+
+import { Info, Ty, showTy } from "../check.av"
+import { Expr, ExprKind } from "../ast.av"
+import { Gen, Place, Var, sym } from "../x86.av"
+import { Sources, Span, demangle } from "../source.av"
+import { layout as ffiLayout } from "./ffi.av"
+import * as m64 from "./m64.av"
+import * as m64Tasks from "./m64_tasks.av"
+import * as tasks from "./tasks.av"
+import { add as dwarfAdd } from "./dwarf.av"
+
+// The prefix of a mark's name in the finished text (`avdbg_12`).
+export const MARK: string = "avdbg_"
+const LOCAL: string = ".Lavdbg"
+
+export class Mark {
+    declare {
+        file: integer = 0
+        line: integer = 0
+        col: integer = 0
+        func: integer = 0
+        // The label before a `call` (not a stop point).
+        call: boolean = false
+        // The variables visible here (indexes into `Table.vars`), innermost scope first.
+        vars: integer[] = []
+    }
+}
+
+export class FnDebug {
+    declare {
+        // The code's label (`f_add`, `m_Point_area`, `lam_3`).
+        label: string = ""
+        // As frames show it (`add`, `Point.area`, `<lambda>`).
+        name: string = ""
+        file: integer = 0
+        line: integer = 0
+        lambda: boolean = false
+        // A lambda's captured variables, in the order of its block (name, type, where declared).
+        captured: (string, Ty, integer)[] = []
+    }
+}
+
+export enum VarPlace {
+    // A `ref`: its three words (base, index, path) start at this frame offset.
+    Ref(off: integer)
+    // Bytes from the frame pointer, as the 32-bit text says (`-20` is `-20(%ebp)`).
+    Frame(off: integer)
+    // The frame slot holds the address of a box with the value.
+    Boxed(off: integer)
+    // A top-level variable at this label.
+    Global(label: string)
+}
+
+export class VarDebug {
+    declare {
+        name: string = ""
+        ty: Ty = Ty.Err
+        place: VarPlace = VarPlace.Frame(0)
+        // 0: a local; 1: a parameter (or `this`); 2: a variable a lambda captured.
+        role: integer = 0
+    }
+}
+
+export class Table {
+    declare {
+        marks: Mark[] = []
+        fns: FnDebug[] = []
+        vars: VarDebug[] = []
+        // The labels whose addresses `avdbg_data` holds, in order.
+        data: string[] = []
+        // The records of the types `any` values hold and the types, as the checker writes them.
+        anyTypes: (string, Ty)[] = []
+        // Runtime variables each thread has a copy of (a program with tasks): their offsets in the thread's
+        // block, which `%gs` names (see `m64_tasks`)
+        ctx: (string, integer)[] = []
+        // The thread's block is not at the `%gs` base but in the word at `%gs:-4`.
+        ctxInTls: boolean = false
+        // The instances of generic types the program uses: `Tuple2<integer, string>` -> (`Tuple2`, its arguments).
+        instances: Map<string, (string, Ty[])> = new Map()
+        // The class records of generic class instances:; the labels are in `data` too.
+        instanceClasses: (string, string)[] = []
+        // The fields (name, offset, bytes) of each `raw` type as this build lays them out.
+        rawFields: Map<string, (string, integer, integer)[]> = new Map()
+    }
+}
+
+// A function being compiled: its id in `Table.fns`, its parameters' order and the variables seen so far: ->
+// index in `vars`.
+class OpenFn {
+    declare {
+        id: integer = -1
+        params: string[] = []
+        seen: Map<string, integer> = new Map()
+    }
+}
+
+class State {
+    declare {
+        table: Table = new Table()
+        // The functions being compiled (a lambda inside a function: both).
+        open: OpenFn[] = []
+        // The calls being compiled (innermost last).
+        calls: Span[] = []
+        // The variables the lambda about to be compiled captures (`dbgCaptures`).
+        captured: (string, Ty, integer, integer)[] = []
+        // The `ref` names of the functions being compiled, by function like `open`.
+        refs: (string, integer, integer)[][] = []
+        // The captured variables' names, declaration places and scope depths of the functions being compiled,
+        // by function like `open`.
+        caps: (string, integer, integer)[][] = []
+    }
+}
+
+let ON = false
+let DWARF = false
+let STATE = new State()
+
+// Debug information on (or off) for the next `generate` of this thread.
+export function set(isOn: boolean) {
+    ON = isOn
+    DWARF = false
+    STATE = new State()
+}
+
+// After `set(true)`: a Linux program also gets the DWARF sections for outside debuggers (`av build --debug`;
+// `x86/dwarf.av`). `av debug`'s own builds do not need them.
+export function setDwarf(isOn: boolean) {
+    DWARF = isOn
+}
+
+export function on(): boolean {
+    return ON
+}
+
+// The end of the `generate` debug information was asked for: off for the next one (the table stays for
+// `take`).
+export function done() {
+    ON = false
+    DWARF = false
+}
+
+// The table of the last `generate` (debug information must have been on).
+export function take(): Table {
+    const t = STATE.table
+    STATE.table = new Table()
+    return t
+}
+
+// Notes an instance of a generic type for the debugger (`Tuple2<integer, string>` -> its type and arguments).
+export function instance(key: string, base: string, args: Ty[]) {
+    if (on()) {
+        if (!STATE.table.instances.has(key)) {
+            STATE.table.instances.set(key, (base, args.slice(0)))
+        }
+    }
+}
+
+function placeOf(p: Place): VarPlace {
+    switch (p) {
+        case Place.Frame(o): return VarPlace.Frame(o)
+        case Place.Boxed(o): return VarPlace.Boxed(o)
+        case Place.Global(l): return VarPlace.Global(l)
+    }
+}
+
+function placeKey(p: VarPlace): string {
+    switch (p) {
+        case VarPlace.Ref(o): return `Ref ${o}`
+        case VarPlace.Frame(o): return `Frame ${o}`
+        case VarPlace.Boxed(o): return `Boxed ${o}`
+        case VarPlace.Global(l): return `Global ${l}`
+    }
+}
+
+// The place of a call as the interpreter's frames say: after the last `.` of the callee's text.
+function calleeSpan(e: Expr, callee: Expr, sources: Sources): Span {
+    if (callee.kind is ExprKind.Field(_, f)) {
+        return f.span
+    }
+    const sp = callee.span
+    const sf = sources.get(sp.file)
+    if (sp.lo > sp.hi || sp.hi > sf.bytes.length) {
+        return e.span
+    }
+    let k = sp.hi - 1
+    while (k >= sp.lo) {
+        if (sf.bytes[k] == 46) {
+            return Span { file: sp.file, lo: k + 1, hi: sp.hi }
+        }
+        k -= 1
+    }
+    return e.span
+}
+
+// An expression starts: a call is noted (for the place of the calls it makes). Says whether `leaveExpr` must
+// take it off again.
+export function enterExpr(e: Expr, sources: Sources): boolean {
+    if (!on()) {
+        return false
+    }
+    // Where the interpreter's frames say a call is: a method's name, else the called name after its module's
+    // (`hash.crc32Text`), else the call's start
+    let at = e.span
+    switch (e.kind) {
+        case ExprKind.MethodCall(_, m, _):
+            at = m.span
+            break
+        case ExprKind.OptMethodCall(_, m, _):
+            at = m.span
+            break
+        case ExprKind.Call(callee, _):
+            at = calleeSpan(e, callee, sources)
+            break
+        case ExprKind.New(_, _):
+            at = e.span
+            break
+        default:
+            return false
+    }
+    STATE.calls.push(at)
+    return true
+}
+
+export function leaveExpr(pushed: boolean) {
+    if (pushed) {
+        STATE.calls.pop()
+    }
+}
+
+// The runtime's variables `av debug` reads (where a panic is, the `try` list, the error thrown).
+export const RUNTIME_DATA: string[] = ["av_pos", "av_handler", "av_thrown", "av_thrown_pos", "av_to_stderr", "av_on_panic"]
+
+// The collector's "inside the collector" count: while it is not 0 no step of a collection runs and a request
+// that finds no room takes more memory from the system.
+export const CALL_GC: string = "av_gc_in"
+// The `int3` a call made by the debugger returns to.
+export const CALL_RET: string = "avdbg_ret"
+
+// The size of `avdbg_scratch`, where the debugger puts the strings of `set`.
+export const SCRATCH: integer = 65536
+
+// The label of a top-level variable (`g_counter`).
+export function globalLabel(name: string): string {
+    return `g_${sym(name)}`
+}
+
+function hasSpace(s: string): boolean {
+    for (let i = 0; i < s.length; i++) {
+        const c = s.codePointAt(i)
+        if (c == 32 || (c >= 9 && c <= 13)) {
+            return true
+        }
+    }
+    return false
+}
+
+function cmpText(a: string, b: string): integer {
+    const xs = a.chars()
+    const ys = b.chars()
+    const n = if (xs.length < ys.length) { xs.length } else { ys.length }
+    for (let i = 0; i < n; i++) {
+        const x = xs[i].codePointAt(0)
+        const y = ys[i].codePointAt(0)
+        if (x != y) { return x - y }
+    }
+    return xs.length - ys.length
+}
+
+// The finished text: marks named so that they reach the symbol table, and at the end of the code
+// `avdbg_data`, the addresses of the runtime's variables and of the top-level variables that are there.
+export function finish(text: string, sources: Sources, info: Info, linux: boolean): string {
+    if (!on()) {
+        return text
+    }
+    const raws: Map<string, (string, integer, integer)[]> = new Map()
+    for (const (n, _) of info.rawTypes) {
+        if (!info.valueTypes.has(n)) {
+            const l = ffiLayout(info, n)
+            if (l != null) {
+                raws.set(n, l!.fields)
+            }
+        }
+    }
+    for (const n of info.valueTypes.values()) {
+        const l = ffiLayout(info, n)
+        if (l != null) {
+            raws.set(n, l!.fields)
+        }
+    }
+    STATE.table.rawFields = raws
+    const marked = finishMarks(text)
+    if (!linux || !DWARF) {
+        return marked
+    }
+    return dwarfAdd(marked, STATE.table, sources, info, m64.on())
+}
+
+function finishMarks(text0: string): string {
+    let text = text0.replaceAll(LOCAL, MARK)
+    // Linux threads of tasks are made with CLONE_UNTRACED (0x800000): the debugger's `PTRACE_O_TRACECLONE`
+    // would not reach them
+    text = text.replaceAll("movl $0x850F00, %edi", "movl $0x50F00, %edi")
+    // The 32-bit text's `clone` also sets the thread's `%gs` segment: CLONE_SETTLS, 0x80000
+    text = text.replaceAll("movl $0x8D0F00, %ebx", "movl $0x0D0F00, %ebx")
+    const defined: Set<string> = new Set()
+    for (const l of text.lines()) {
+        const t = l.trim()
+        if (t.endsWith(":") && !t.includes(" ")) {
+            const x = t.slice(0, t.length - 1)
+            if (!hasSpace(x)) {
+                defined.add(x)
+            }
+        }
+    }
+    const names: string[] = []
+    for (const n of RUNTIME_DATA) {
+        if (defined.has(n)) {
+            names.push(n)
+        }
+    }
+    const globals: string[] = []
+    for (const l of defined.values()) {
+        if (l.startsWith("g_")) {
+            globals.push(l)
+        }
+    }
+    globals.sort()
+    for (const g of globals) {
+        names.push(g)
+    }
+    // The records of the `any` types: their labels are on lines of data, `label: .long ...`
+    const kinds: string[] = []
+    for (const t of STATE.table.anyTypes) {
+        kinds.push(t.0)
+    }
+    for (const k of kinds) {
+        if ((defined.has(k) || text.includes(`\n${k}: .long`)) && names.indexOf(k) < 0) {
+            names.push(k)
+        }
+    }
+    if (defined.has("av_ty_object")) {
+        names.push("av_ty_object")
+    }
+    // The class records of generic instances: an object in an `any` names only its record
+    const inst: string[] = []
+    for (const (k, _) of STATE.table.instances) {
+        inst.push(k)
+    }
+    inst.sort()
+    const instClasses: (string, string)[] = []
+    for (const k of inst) {
+        const l = `cls_${sym(k)}`
+        if ((defined.has(l) || text.includes(`\n${l}: .long`)) && names.indexOf(l) < 0) {
+            names.push(l)
+            instClasses.push((l, k))
+        }
+    }
+    STATE.table.instanceClasses = instClasses
+    // per-thread variables have no label of their own: the debugger finds each thread's copy
+    if (defined.has("av_ctx_main")) {
+        // And the record of the task the thread runs: `tasks` shows its state
+        const ctx: (string, integer)[] = []
+        const wanted: string[] = []
+        for (const n of RUNTIME_DATA) { wanted.push(n) }
+        wanted.push("av_tk_me")
+        wanted.push("av_tk_busy")
+        wanted.push("av_gc_off")
+        for (const n of wanted) {
+            if (defined.has(n)) { continue }
+            const off = if (m64.on()) { m64Tasks.ctxOffset(n) } else { tasks.ctxOffset(n) }
+            if (off != null) {
+                ctx.push((n, off!))
+            }
+        }
+        STATE.table.ctx = ctx
+        STATE.table.ctxInTls = !m64.on() && tasks.gsIsC()
+    }
+    // Room for the strings `set` makes: the debugger writes them there
+    names.push("avdbg_scratch")
+    // A call inside `print`: the collector is held off by its own flag meanwhile, and the call returns to an
+    // `int3` of its own, `avdbg_ret`
+    if (defined.has(CALL_GC)) {
+        names.push(CALL_GC)
+    }
+    names.push(CALL_RET)
+    const quad = if (m64.on()) { ".quad" } else { ".long" }
+    const table: string[] = ["\n.text\n.align 8\navdbg_data:\n"]
+    for (const n of names) {
+        table.push(`    ${quad} ${n}\n`)
+    }
+    table.push(`${CALL_RET}:\n    int3\n.bss\n.align 16\navdbg_scratch:\n    .skip ${SCRATCH}\n.text\n`)
+    text += table.join("")
+    STATE.table.data = names
+    return text
+}
+
+// A function's (or lambda's) code starts (`params`: its parameters' names in order).
+export function dbgFnBegin(g: Gen, label: string, name: string, at: Span, params: string[], lambda: boolean) {
+    if (!on()) {
+        return
+    }
+    const (line, _) = g.sources.get(at.file).lineCol(at.lo)
+    const user = !g.inLib && !(at.file == 0 && at.lo == 0 && at.hi == 0)
+    const list = STATE.captured
+    const fresh: (string, Ty, integer, integer)[] = []
+    STATE.captured = fresh
+    const caps: (string, integer, integer)[] = []
+    const captured: (string, Ty, integer)[] = []
+    for (const c of list) {
+        caps.push((c.0, c.2, c.3))
+        captured.push((c.0, c.1, c.2))
+    }
+    STATE.caps.push(caps)
+    let id = -1
+    if (user) {
+        const f = new FnDebug()
+        f.label = label
+        f.name = name
+        f.file = at.file
+        f.line = line
+        f.lambda = lambda
+        f.captured = captured
+        STATE.table.fns.push(f)
+        id = STATE.table.fns.length - 1
+    }
+    const o = new OpenFn()
+    o.id = id
+    o.params = params
+    STATE.open.push(o)
+    const noRefs: (string, integer, integer)[] = []
+    STATE.refs.push(noRefs)
+}
+
+export function dbgFnEnd(g: Gen) {
+    if (on()) {
+        STATE.open.pop()
+        STATE.refs.pop()
+        STATE.caps.pop()
+    }
+}
+
+// The lambda about to be compiled captures these variables (the order of its block): name, type, where
+// declared, the scope it was found in (innermost 0).
+export function dbgCaptures(g: Gen, list: (string, Ty, integer, integer)[]) {
+    if (on()) {
+        STATE.captured = list
+    }
+}
+
+// A `ref` name is declared: its hidden box is the frame slot `zero`, its three words start at `at`.
+export function dbgRef(g: Gen, name: string, zero: integer, at: integer) {
+    if (on()) {
+        if (STATE.refs.length > 0) {
+            STATE.refs[STATE.refs.length - 1].push((name, zero, at))
+        }
+    }
+}
+
+// An `any` type's record was made.
+export function dbgAnyType(g: Gen, label: string, t: Ty) {
+    if (on()) {
+        const d = g.denorm(t)
+        STATE.table.anyTypes.push((label, d))
+    }
+}
+
+// A stop point (a statement, a block's last expression) starts here.
+export function dbgMark(g: Gen, at: Span) {
+    if (on()) {
+        markAt(g, at, false)
+    }
+}
+
+// A `call` instruction comes next (from `emit`).
+export function dbgCall(g: Gen) {
+    if (STATE.calls.length == 0) {
+        return
+    }
+    markAt(g, STATE.calls[STATE.calls.length - 1], true)
+}
+
+// A variable of a scope, with where it sorts: parameters in their order, `this` first.
+class Cand {
+    declare {
+        name: string = ""
+        v: Var = Var { place: Place.Frame(0), ty: Ty.Err }
+        rank: integer = 0
+    }
+}
+
+function markAt(g: Gen, at: Span, call: boolean) {
+    if (at.lo == at.hi || g.inLib) {
+        return
+    }
+    if (STATE.open.length == 0) {
+        return
+    }
+    const top = STATE.open[STATE.open.length - 1]
+    if (top.id < 0) {
+        return
+    }
+    const func = top.id
+    const (line, col) = g.sources.get(at.file).lineCol(at.lo)
+    // The variables seen here: innermost scope first, each in the order they were declared
+    const vars: integer[] = []
+    if (!call) {
+        const params = top.params
+        const seen = top.seen
+        const shown: string[] = []
+        for (let depth = g.scopes.length - 1; depth >= 0; depth--) {
+            const scope = g.scopes[depth]
+            const list: integer[] = []
+            // Parameters in their order, `this` first
+            const caps: (string, integer, integer)[] = if (STATE.caps.length > 0) { STATE.caps[STATE.caps.length - 1] } else { [] }
+            const cands: Cand[] = []
+            for (const (name, v) of scope) {
+                const c = new Cand()
+                c.name = name
+                c.v = v
+                if (name == "this") {
+                    c.rank = 0
+                } else {
+                    let rank = 9223372036854775807
+                    const pi = params.indexOf(name)
+                    if (pi >= 0) {
+                        rank = pi + 1
+                    } else {
+                        for (const cp of caps) {
+                            if (cp.0 == name) {
+                                rank = 1000 + (cp.2 << 32) + cp.1
+                                break
+                            }
+                        }
+                    }
+                    c.rank = rank
+                }
+                cands.push(c)
+            }
+            cands.sort((a, b) => if (a.rank != b.rank) { if (a.rank < b.rank) { -1 } else { 1 } } else { cmpText(a.name, b.name) })
+            for (const c of cands) {
+                const name = c.name
+                if (name.startsWith("__")) {
+                    continue
+                }
+                let p = placeOf(c.v.place)
+                if (p is VarPlace.Boxed(o)) {
+                    if (STATE.refs.length > 0) {
+                        const rs = STATE.refs[STATE.refs.length - 1]
+                        for (let k = rs.length - 1; k >= 0; k--) {
+                            if (rs[k].0 == name && rs[k].1 == o) {
+                                p = VarPlace.Ref(rs[k].2)
+                                break
+                            }
+                        }
+                    }
+                }
+                // (with its type: sibling blocks may give a slot to a variable of the same name and another type)
+                const key = `${depth}\u{0}${name}\u{0}${placeKey(p)} ${showTy(c.v.ty)}`
+                let id = -1
+                const found = seen.get(key)
+                if (found != null) {
+                    id = found!
+                } else {
+                    let role = 1
+                    if (depth > 0) {
+                        role = 0
+                    } else if (p is VarPlace.Boxed && params.indexOf(name) < 0 && name != "this") {
+                        role = 2
+                    }
+                    const vd = new VarDebug()
+                    vd.name = demangle(name)
+                    vd.ty = c.v.ty
+                    vd.place = p
+                    vd.role = role
+                    STATE.table.vars.push(vd)
+                    id = STATE.table.vars.length - 1
+                    seen.set(key, id)
+                }
+                list.push(id)
+            }
+            list.sort()
+            for (const id of list) {
+                const n = STATE.table.vars[id].name
+                if (shown.indexOf(n) < 0) {
+                    shown.push(n)
+                    vars.push(id)
+                }
+            }
+        }
+    }
+    const m = new Mark()
+    m.file = at.file
+    m.line = line
+    m.col = col
+    m.func = func
+    m.call = call
+    m.vars = vars
+    STATE.table.marks.push(m)
+    const id = STATE.table.marks.length - 1
+    g.out.push(`${LOCAL}${id}:`)
+    // A stop point has an instruction of its own: a loop's label right after it would make every round stop
+    // on the loop's line
+    if (!call) {
+        g.out.push("    nop")
+    }
+}

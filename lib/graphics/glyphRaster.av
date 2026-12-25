@@ -1,0 +1,2483 @@
+//! A glyph cache and system fonts, on top of `internal.ttf`: it finds the installed fonts, draws
+//! glyphs and lines of text, and keeps the drawn glyphs for the next time.
+
+import * as fs from internal.fs
+import * as process from internal.process
+import * as random from internal.random
+import * as time from internal.time
+import * as ttf from internal.ttf
+import { Font, Bitmap, ColorBitmap } from internal.ttf
+import * as scripts from internal.scripts
+
+/** Quarter-pixel positions: the cache keeps four bitmaps per glyph and size. */
+export const SUBPIXEL_STEPS = 4
+
+/** What a `GlyphCache` keeps at most unless it is told otherwise: 64 MB, some pages of text at any usual size. */
+const MAX_CACHE_BYTES = 1 << 26
+/** The most that a font's ascent and descent count for, in ems (real fonts stay under 3). */
+const MAX_EMS = 4.0
+/** How many variable-font instances (a font at a weight, a width, a size) stay loaded: a page that moves an axis makes one a frame. */
+const MAX_INSTANCES = 64
+
+/** A name that tells fonts apart in a cache key: family, style, glyph count and file size, and where it was loaded from (`Font.source`). */
+export function fontKey(font: Font): string {
+    // `source`: a page's font may say it is another one, and would get its glyphs
+    const key = `${font.family}/${font.style}/${font.numGlyphs}/${font.data.length}${font.source}`
+    // An instance of a variable font away from its default: its coordinates too
+    return if (font.coords.length == 0) { key } else { `${key}@${font.coords.join(",")}` }
+}
+
+/** The quarter (0 to 3) that pen position `x` falls on: floor of its fraction times 4. */
+export function subpixelBucket(x: number): integer {
+    const frac = x - Math.floor(x)
+    return Math.min(SUBPIXEL_STEPS - 1, integer(Math.floor(frac * number(SUBPIXEL_STEPS))))
+}
+
+/**
+ * Glyph `g` of `font` at `size` pixels per em, moved right by `shiftX` pixels and slanted: each point moves
+ * right by `slant` times its height above the baseline; `squeeze`: how wide it is, of its usual width; `bold`:
+ * how many pixels it is thickened on every side, with `rightUp` on its right and at the top only.
+ */
+export function rasterizeSlanted(font: Font, g: integer, size: number, shiftX: number, slant: number, squeeze: number = 1.0, bold: number = 0.0, rightUp: boolean = false): Bitmap {
+    if (bold > 0.0 && (!font.hasOutlines || font.hasStrike(size))) { return widened(font.rasterize(g, size, shiftX), if (rightUp) { 1 } else { integer(Math.ceil(2.0 * bold)) }) }
+    if ((slant == 0.0 && squeeze == 1.0 && bold == 0.0) || !font.hasOutlines) {
+        return font.rasterize(g, size, shiftX)
+    }
+    if (!(size > 0.0) || size > 10000.0) {
+        return font.rasterize(g, size, shiftX)
+    }
+    const o = font.outline(g)
+    if (o.xs.length == 0) {
+        // No outline: nothing to slant, or a colour glyph, drawn upright
+        return font.rasterize(g, size, shiftX)
+    }
+    for (const i of 0..o.xs.length) {
+        o.xs[i] = (o.xs[i] + slant * o.ys[i]) * squeeze
+    }
+    const scale = size / number(font.unitsPerEm)
+    return if (bold > 0.0) { thickened(o, scale, shiftX, bold, rightUp) } else { ttf.rasterOutline(o, scale, shiftX) }
+}
+
+/** How many points each step of an outline has (`TextFonts.outlines`). */
+const OUTLINE_POINTS = [1, 1, 2, 3, 0]
+/** Letters made bold on every side, and on the right and at the top with more room for each, as Windows does it for fonts that also have pictures of their letters. */
+const BOLD_ROUND = 1
+const BOLD_RIGHT = 2
+
+/** How many pixels made-up bold letters of `size` are thickened on every side: less of a large size, as in Skia. */
+function boldOf(size: number): number => size / 2.0 * (1.0 / 24.0 - Math.max(0.0, Math.min(1.0, (size - 9.0) / 27.0)) / 96.0)
+
+// Outline `o` thickened by `bold` pixels on every side (`rightUp`: on two): where any of its copies moved in eight directions covers.
+function thickened(o: ttf.Outline, scale: number, shiftX: number, bold: number, rightUp: boolean): Bitmap {
+    const plain = ttf.rasterOutline(o, scale, shiftX)
+    const more = integer(Math.ceil(bold)) + 1
+    const w = plain.width + 2 * more
+    const h = plain.height + 2 * more
+    const out: u8[] = []
+    for (const _ of 0..w * h) { out.push(u8(0)) }
+    blit(plain, out, w, h, more, more, true)
+    let dx = 0.0
+    let dy = 0.0
+    for (const k of 0..8) {
+        const turn = number(k) * Math.PI / 4.0
+        const toX = bold / scale * (if (rightUp) { (1.0 + Math.sign(Math.round(4.0 * Math.cos(turn)))) / 2.0 } else { Math.cos(turn) })
+        const toY = bold / scale * (if (rightUp) { (1.0 + Math.sign(Math.round(4.0 * Math.sin(turn)))) * 0.4 } else { Math.sin(turn) })
+        for (const i of 0..o.xs.length) {
+            o.xs[i] += toX - dx
+            o.ys[i] += toY - dy
+        }
+        dx = toX
+        dy = toY
+        const c = ttf.rasterOutline(o, scale, shiftX)
+        blit(c, out, w, h, c.left - plain.left + more, c.top - plain.top + more, true)
+    }
+    return new Bitmap(w, h, plain.left - more, plain.top - more, out)
+}
+
+// The glyph of a font of pictures made bolder: with copies of it up to `by` pixels to the right.
+function widened(b: Bitmap, by: integer): Bitmap {
+    const w = b.width + by
+    const out: u8[] = []
+    for (const _ of 0..w * b.height) { out.push(u8(0)) }
+    for (const k of 0..by + 1) { blit(b, out, w, b.height, k, 0, true) }
+    return new Bitmap(w, b.height, b.left, b.top, out)
+}
+
+/**
+ * Keeps rendered glyphs by (font, glyph, size, quarter pixel, slant), at most `limit` of them: when full, the
+ * glyph used longest ago makes room (least recently used). `hits` and `misses` count. The coverage of each
+ * glyph goes through `setCurve`'s gamma and contrast as it is drawn into the cache (by default unchanged).
+ */
+export class GlyphCache {
+    declare {
+        limit: integer
+        /** The bytes its bitmaps may take together (a glyph of 2000 pixels has 4 million): over it the oldest are forgotten. */
+        maxBytes: integer
+        bytes: integer
+        hits: integer
+        misses: integer
+        /** The coverage curve (`setCurve`): gamma 1 and contrast 0 leave coverage as the rasterizer made it. */
+        gamma: number
+        contrast: number
+        // Key -> slot; per slot its key, bitmap and the slots used before and after it (-1 none)
+        items: Map<string, integer>
+        keys: string[]
+        bitmaps: Bitmap[]
+        colors: ColorBitmap[]
+        older: integer[]
+        newer: integer[]
+        oldest: integer
+        newest: integer
+        curve: u8[]
+        // Slots whose glyph was forgotten
+        free: integer[]
+    }
+
+    constructor(limit: integer = 1024, maxBytes: integer = MAX_CACHE_BYTES) {
+        this.limit = Math.max(1, limit)
+        this.maxBytes = maxBytes
+        this.bytes = 0
+        this.free = []
+        this.hits = 0
+        this.misses = 0
+        this.gamma = 1.0
+        this.contrast = 0.0
+        this.items = new Map<string, integer>()
+        this.keys = []
+        this.bitmaps = []
+        this.colors = []
+        this.older = []
+        this.newer = []
+        this.oldest = -1
+        this.newest = -1
+        this.curve = []
+    }
+
+    /**
+     * The glyph at the quarter pixel that `shiftX` (0 to 1) falls on; the bitmap is drawn at that quarter.
+     * `slant`, `squeeze`, `bold` and `rightUp` as for `rasterizeSlanted` (0, 1 and 0: as the font has it). One that cannot be drawn (damaged,
+     * or over the limits of `ttf`) is an empty bitmap: the other glyphs of the text still show.
+     */
+    function get(font: Font, g: integer, size: number, shiftX: number = 0.0, slant: number = 0.0, squeeze: number = 1.0, bold: number = 0.0, rightUp: boolean = false): Bitmap {
+        const bucket = subpixelBucket(shiftX)
+        const key = if (slant == 0.0 && squeeze == 1.0 && bold == 0.0) { `${fontKey(font)}|${g}|${size}|${bucket}` } else { `${fontKey(font)}|${g}|${size}|${bucket}|${slant}|${squeeze}|${bold}|${rightUp}` }
+        const have = this.items.get(key)
+        if (have != null) {
+            this.hits += 1
+            this.touch(have)
+            return this.bitmaps[have]
+        }
+        this.misses += 1
+        const b = this.curved(drawnOrEmpty(font, g, size, number(bucket) / number(SUBPIXEL_STEPS), slant, squeeze, bold, rightUp))
+        this.keep(key, b, noColor())
+        return b
+    }
+
+    /**
+     * The colour glyph (`Font.rasterizeColor`) at the quarter pixel that `shiftX` falls on, painted with the
+     * text colour `foreground` (0xRRGGBBAA) and the font's palette.
+     */
+    function getColor(font: Font, g: integer, size: number, shiftX: number, foreground: integer): ColorBitmap || null {
+        const bucket = subpixelBucket(shiftX)
+        const key = `c|${fontKey(font)}|${g}|${size}|${bucket}|${foreground}|${font.palette}|${font.paletteAsk}`
+        const have = this.items.get(key)
+        if (have != null) {
+            this.hits += 1
+            this.touch(have)
+            const c = this.colors[have]
+            return if (c.width < 0) { null } else { c }
+        }
+        this.misses += 1
+        const c = colorOrNull(font, g, size, number(bucket) / number(SUBPIXEL_STEPS), foreground)
+        this.keep(key, new Bitmap(0, 0, 0, 0, []), c ?? noColor())
+        return c
+    }
+
+    // Forgets the glyph used the longest time ago; its slot is free.
+    function dropOldest() {
+        const slot = this.oldest
+        this.items.delete(this.keys[slot])
+        this.unlink(slot)
+        this.bytes -= this.bitmaps[slot].coverage.length + this.colors[slot].pixels.length
+        this.keys[slot] = ""
+        this.bitmaps[slot] = new Bitmap(0, 0, 0, 0, [])
+        this.colors[slot] = noColor()
+        this.free.push(slot)
+    }
+
+    // Puts a glyph in a slot: a new one, or the oldest when the cache is full.
+    function keep(key: string, b: Bitmap, c: ColorBitmap) {
+        const size = b.coverage.length + c.pixels.length
+        if (size > this.maxBytes) { return }
+        while (this.items.size >= this.limit || (this.bytes + size > this.maxBytes && this.items.size > 0)) { this.dropOldest() }
+        this.bytes += size
+        let slot = this.keys.length
+        if (this.free.length > 0) {
+            slot = this.free.pop()
+            this.keys[slot] = key
+            this.bitmaps[slot] = b
+            this.colors[slot] = c
+        } else {
+            this.keys.push(key)
+            this.bitmaps.push(b)
+            this.colors.push(c)
+            this.older.push(-1)
+            this.newer.push(-1)
+        }
+        this.items.set(key, slot)
+        this.append(slot)
+    }
+
+    function size(): integer => this.items.size
+
+    /**
+     * Sets the coverage curve for the glyphs drawn from now on (the cache is emptied): each coverage value c (0..1)
+     * becomes c^(1/gamma), then is pushed away from one half by `contrast` (0 none, 1 twice as far), clamped to 0..1.
+     * A gamma above 1 makes thin, light strokes darker (as for dark text on a light background), below 1 lighter.
+     */
+    function setCurve(gamma: number, contrast: number) {
+        this.gamma = gamma
+        this.contrast = contrast
+        this.curve = []
+        if (gamma != 1.0 || contrast != 0.0) {
+            const gm = if (gamma > 0.0) { gamma } else { 1.0 }
+            for (const i of 0..256) {
+                const c = Math.pow(number(i) / 255.0, 1.0 / gm)
+                const d = Math.max(0.0, Math.min(1.0, 0.5 + (c - 0.5) * (1.0 + contrast)))
+                this.curve.push(u8(Math.round(d * 255.0)))
+            }
+            // No coverage stays none
+            this.curve[0] = u8(0)
+        }
+        this.items = new Map<string, integer>()
+        this.keys = []
+        this.bitmaps = []
+        this.colors = []
+        this.older = []
+        this.newer = []
+        this.oldest = -1
+        this.newest = -1
+        this.bytes = 0
+        this.free = []
+    }
+
+    // The bitmap with the coverage curve applied: a copy, the rasterizer's bitmap untouched.
+    function curved(b: Bitmap): Bitmap {
+        if (this.curve.length == 0) {
+            return b
+        }
+        const cov: u8[] = []
+        cov.reserve(b.coverage.length)
+        for (const v of b.coverage) {
+            cov.push(this.curve[integer(v)])
+        }
+        return new Bitmap(b.width, b.height, b.left, b.top, cov)
+    }
+
+    function unlink(slot: integer) {
+        const o = this.older[slot]
+        const n = this.newer[slot]
+        if (o >= 0) { this.newer[o] = n } else { this.oldest = n }
+        if (n >= 0) { this.older[n] = o } else { this.newest = o }
+        this.older[slot] = -1
+        this.newer[slot] = -1
+    }
+
+    function append(slot: integer) {
+        this.older[slot] = this.newest
+        this.newer[slot] = -1
+        if (this.newest >= 0) { this.newer[this.newest] = slot } else { this.oldest = slot }
+        this.newest = slot
+    }
+
+    function touch(slot: integer) {
+        if (slot != this.newest) {
+            this.unlink(slot)
+            this.append(slot)
+        }
+    }
+}
+
+/** The descriptors of an `@font-face` rule. */
+export class FaceRule {
+    declare {
+        /** `src: local()`: names of installed fonts that go before the file. */
+        locals: string[]
+        /** `unicode-range`: the first and last character of each part; empty: all characters. */
+        ranges: integer[]
+        /** Whether the file gives the weights and the widths (no descriptor does). */
+        anyWeight: boolean
+        anyStretch: boolean
+        anySlope: boolean
+        /** The degrees its letters lean: 0 upright, 14 italic. */
+        minSlope: number
+        maxSlope: number
+        /** `size-adjust`: how many times as large its letters are. */
+        grown: number
+        /** `ascent-override`, `descent-override` and `line-gap-override` as parts of the size (-1: as the font says). */
+        metrics: number[]
+        /** `font-feature-settings` and `font-variation-settings`, as `TextFonts` takes them. */
+        features: string[]
+        settings: string[]
+    }
+
+    /** Whether the face is for character `cp`. */
+    function takes(cp: integer): boolean {
+        if (this.ranges.length == 0) { return true }
+        for (let i = 0; i + 1 < this.ranges.length; i += 2) { if (cp >= this.ranges[i] && cp <= this.ranges[i + 1]) { return true } }
+        return false
+    }
+}
+
+/** How far italic letters lean, in degrees. */
+export const ITALIC_SLOPE = 14.0
+
+/**
+ * One font found on disk: a `.ttc` gives one per font in the collection (`index`). `pages` says which
+ * characters its character map lists, coarsely: pairs `[first, last, ...]` of 256-character pages (`code
+ * point >> 8`); empty when not known.
+ */
+export class FontFile {
+    declare {
+        path: string
+        index: integer
+        family: string
+        style: string
+        weight: integer
+        italic: boolean
+        pages: integer[]
+        bytes: u8[]
+        /** A variable font's axes as `variationAxes` writes them ("wght:100:900 ital:0:1"); "" for other fonts. */
+        axes: string
+        /** The weights the font draws: a variable font's `wght` range, else `weight` alone. */
+        minWeight: integer
+        maxWeight: integer
+        /** Whether an `ital` axis can make the font italic. */
+        italicAxis: boolean
+        /** The widths the font draws, in percent of normal (CSS `font-stretch`): a variable font's `wdth` range, else its own. */
+        minStretch: number
+        maxStretch: number
+        /** What the `@font-face` rule of a page's font says; null for an installed font. */
+        face: FaceRule || null
+    }
+
+    constructor(path: string, index: integer, family: string, style: string, weight: integer, italic: boolean, pages: integer[] = [], bytes: u8[] = [], axes: string = "", stretch: number = 100.0) {
+        this.path = path
+        this.index = index
+        this.family = family
+        this.style = style
+        this.weight = weight
+        this.italic = italic
+        this.pages = pages
+        this.bytes = bytes
+        this.axes = axes
+        this.minWeight = weight
+        this.maxWeight = weight
+        this.italicAxis = false
+        this.minStretch = stretch
+        this.maxStretch = stretch
+        this.face = null
+        for (const a of axes.split(" ")) {
+            const p = a.split(":")
+            if (p.length != 3) {
+                continue
+            }
+            if (p[0] == "wght") {
+                this.minWeight = integer(Math.ceil(number(p[1])))
+                this.maxWeight = integer(Math.floor(number(p[2])))
+            } else if (p[0] == "ital" && number(p[2]) >= 1.0) {
+                this.italicAxis = true
+            } else if (p[0] == "wdth") {
+                this.minStretch = number(p[1])
+                this.maxStretch = number(p[2])
+            }
+        }
+    }
+
+    /** The weight of the font nearest to `want` (within a variable font's range). */
+    function nearestWeight(want: integer): integer => Math.min(this.maxWeight, Math.max(this.minWeight, want))
+
+    /** The width of the font nearest to `want` percent (within its range). */
+    function nearestStretch(want: number): number => Math.min(this.maxStretch, Math.max(this.minStretch, want))
+
+    /** Reads the file (or takes `bytes`) and makes the font. */
+    function load(): Font => ttf.load(if (this.bytes.length > 0) { this.bytes } else { fs.readBytes(this.path) }, this.index)
+
+    /** Whether the character map lists the page of code point `cp` (false when `pages` is not known). */
+    function covers(cp: integer): boolean {
+        const p = cp >> 8
+        for (let i = 0; i + 1 < this.pages.length; i += 2) {
+            if (p >= this.pages[i] && p <= this.pages[i + 1]) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+/**
+ * The pages (256 code points each) that character ranges `[first, last, ...]` touch (see `Font.cmapRanges`),
+ * as pairs `[first page, last page, ...]`, neighbouring pages merged.
+ */
+export function pagesOf(ranges: integer[]): integer[] {
+    const out: integer[] = []
+    for (let i = 0; i + 1 < ranges.length; i += 2) {
+        const lo = ranges[i] >> 8
+        const hi = ranges[i + 1] >> 8
+        const n = out.length
+        if (n > 0 && lo >= out[n - 2] && lo <= out[n - 1] + 1) {
+            if (hi > out[n - 1]) {
+                out[n - 1] = hi
+            }
+        } else {
+            out.push(lo)
+            out.push(hi)
+        }
+    }
+    return out
+}
+
+/** The folders that hold fonts on this system (they may not all exist). */
+export function systemFontDirs(): string[] {
+    const home = process.env("HOME") ?? process.env("USERPROFILE") ?? ""
+    const os = process.platform()
+    if (os == "windows") {
+        const root = process.env("SystemRoot") ?? process.env("windir") ?? "C:\\Windows"
+        const dirs = [`${root}\\Fonts`]
+        const local = process.env("LOCALAPPDATA")
+        if (local != null) {
+            dirs.push(`${local}\\Microsoft\\Windows\\Fonts`)
+        }
+        return dirs
+    }
+    if (os == "macos") {
+        return ["/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts", `${home}/Library/Fonts`]
+    }
+    return ["/usr/share/fonts", "/usr/local/share/fonts", `${home}/.local/share/fonts`, `${home}/.fonts`]
+}
+
+function isFontName(name: string): boolean {
+    const lower = name.toLowerCase()
+    return lower.endsWith(".ttf") || lower.endsWith(".otf") || lower.endsWith(".ttc") || lower.endsWith(".otc")
+}
+
+/** A file read in pieces, as they are asked for: what was read is kept. */
+class Pieces {
+    declare {
+        path: string
+        size: integer
+        starts: integer[] = []
+        blocks: u8[][] = []
+    }
+
+    constructor(path: string, size: integer) {
+        this.path = path
+        this.size = size
+    }
+
+    /** Adds the `n` bytes at `at` to `out` (an error when the file does not have them). */
+    function add(out: u8[], at: integer, n: integer) {
+        if (at < 0 || n < 0 || at + n > this.size) {
+            throw new Error("outside the file")
+        }
+        let k = 0
+        while (k < this.starts.length && (at < this.starts[k] || at + n > this.starts[k] + this.blocks[k].length)) {
+            k += 1
+        }
+        if (k == this.starts.length) {
+            this.starts.push(at)
+            this.blocks.push(fs.readBytes(this.path, at, Math.max(n, 32768)))
+        }
+        const block = this.blocks[k]
+        const from = at - this.starts[k]
+        if (from + n > block.length) {
+            throw new Error("the file became shorter")
+        }
+        for (const i of 0..n) {
+            out.push(block[from + i])
+        }
+    }
+
+    function bytes(at: integer, n: integer): u8[] {
+        const out: u8[] = []
+        this.add(out, at, n)
+        return out
+    }
+}
+
+function big16(d: u8[], at: integer): integer => (integer(d[at]) << 8) | integer(d[at + 1])
+function big32(d: u8[], at: integer): integer => (big16(d, at) << 16) | big16(d, at + 2)
+function push32(out: u8[], v: integer) {
+    out.push(u8((v >> 24) & 255))
+    out.push(u8((v >> 16) & 255))
+    out.push(u8((v >> 8) & 255))
+    out.push(u8(v & 255))
+}
+
+/**
+ * The font whose table directory is at `dir`, with only what the list of fonts needs: its names, weight,
+ * characters and axes, and one empty glyph. (The outlines are nearly all of a font file: reading the 400
+ * fonts of a PC whole takes seconds.) Null for a font this does not fit (a bitmap font): that one is read
+ * whole.
+ */
+function fontHead(file: Pieces, dir: integer): u8[] || null {
+    const first = file.bytes(dir, 12)
+    const version = big32(first, 0)
+    if (version != 0x00010000 && version != 0x74727565 && version != 0x4F54544F) {
+        return null
+    }
+    const n = big16(first, 4)
+    const recs = file.bytes(dir + 12, 16 * n)
+    const tags: integer[] = []
+    const ats: integer[] = []
+    const lengths: integer[] = []
+    let outlines = false
+    // Head, hhea, maxp, cmap, name, OS/2, fvar
+    const wanted = [0x68656164, 0x68686561, 0x6D617870, 0x636D6170, 0x6E616D65, 0x4F532F32, 0x66766172]
+    for (const i of 0..n) {
+        const tag = big32(recs, 16 * i)
+        // `glyf`, `CFF `, `CFF2`
+        if (tag == 0x676C7966 || tag == 0x43464620 || tag == 0x43464632) {
+            outlines = true
+        }
+        if (wanted.includes(tag)) {
+            tags.push(tag)
+            ats.push(big32(recs, 16 * i + 8))
+            lengths.push(big32(recs, 16 * i + 12))
+        }
+    }
+    if (!outlines) {
+        return null
+    }
+    const out: u8[] = []
+    push32(out, 0x00010000)
+    push32(out, (tags.length + 3) << 16)
+    push32(out, 0)
+    // Hmtx, loca and glyf: eight zero bytes after the directory
+    const zeros = 12 + 16 * (tags.length + 3)
+    let at = zeros + 8
+    for (const i of 0..tags.length) {
+        push32(out, tags[i])
+        push32(out, 0)
+        push32(out, at)
+        push32(out, lengths[i])
+        at += lengths[i]
+    }
+    for (const tag of [0x686D7478, 0x6C6F6361, 0x676C7966]) {
+        push32(out, tag)
+        push32(out, 0)
+        push32(out, zeros)
+        push32(out, 8)
+    }
+    push32(out, 0)
+    push32(out, 0)
+    for (const i of 0..tags.length) {
+        const start = out.length
+        file.add(out, ats[i], lengths[i])
+        // One glyph, one width
+        if (tags[i] == 0x6D617870 && lengths[i] >= 6) {
+            out[start + 4] = u8(0)
+            out[start + 5] = u8(1)
+        } else if (tags[i] == 0x68686561 && lengths[i] >= 36) {
+            out[start + 34] = u8(0)
+            out[start + 35] = u8(1)
+        }
+    }
+    return out
+}
+
+/** The fonts of one file (none when it is too large, unreadable or damaged; fonts `ttf.load` refuses are left out). */
+function fontsOfFile(p: string): FontFile[] {
+    const found: FontFile[] = []
+    try {
+        const size = fs.size(p)
+        if (size > 100000000) {
+            return found
+        }
+        const file = new Pieces(p, size)
+        const first = file.bytes(0, 12)
+        const many = big32(first, 0) == 0x74746366
+        const n = if (many) { big32(first, 8) } else { 1 }
+        if (n < 1 || n > 10000) {
+            return found
+        }
+        for (const i of 0..n) {
+            try {
+                const dir = if (many) { big32(file.bytes(12 + 4 * i, 4), 0) } else { 0 }
+                const head = fontHead(file, dir)
+                const f = if (head != null) { ttf.load(head!) } else { ttf.load(fs.readBytes(p), i) }
+                if (f.family != "") {
+                    found.push(new FontFile(p, i, f.family, f.style, f.weight, f.italic, pagesOf(f.cmapRanges()), [], variationAxes(f), widthPercent(f.widthClass)))
+                }
+            } catch (e) {
+                // A font this reader cannot use: skipped
+            }
+        }
+    } catch (e) {
+        // An unreadable or damaged file: skipped
+    }
+    return found
+}
+
+/** The characters of fonts that were asked for one (`mayHave`), by `path#index`; empty: not known. */
+const charRanges = new Map<string, integer[]>()
+
+/** Whether the font of `file` may have the character `cp`: its character map says so, which is read without the rest of the file. */
+function mayHave(file: FontFile, cp: integer): boolean {
+    const key = `${file.path}#${file.index}`
+    if (file.bytes.length > 0 || loadedFonts.has(key)) {
+        return true
+    }
+    let ranges = charRanges.get(key)
+    if (ranges == null) {
+        ranges = []
+        try {
+            const parts = new Pieces(file.path, fs.size(file.path))
+            const many = big32(parts.bytes(0, 12), 0) == 0x74746366
+            const head = fontHead(parts, if (many) { big32(parts.bytes(12 + 4 * file.index, 4), 0) } else { 0 })
+            if (head != null) {
+                ranges = ttf.load(head!).cmapRanges()
+            }
+        } catch (e) {
+            ranges = []
+        }
+        charRanges.set(key, ranges!)
+    }
+    const all = ranges!
+    for (let i = 0; i + 1 < all.length; i += 2) {
+        if (cp >= all[i] && cp <= all[i + 1]) {
+            return true
+        }
+    }
+    return all.length == 0
+}
+
+/** The width of an `OS/2` width class (1 to 9) in percent of normal, as CSS `font-stretch` names them (50% to 200%). */
+export function widthPercent(widthClass: integer): number {
+    const all = [50.0, 62.5, 75.0, 87.5, 100.0, 112.5, 125.0, 150.0, 200.0]
+    return if (widthClass >= 1 && widthClass <= 9) { all[widthClass - 1] } else { 100.0 }
+}
+
+/**
+ * The variation axes of `font` as `FontFile.axes` keeps them: "tag:min:max" for each axis, separated by
+ * spaces ("" for a font that is not variable).
+ */
+export function variationAxes(font: Font): string {
+    const parts: string[] = []
+    for (const a of font.axes) {
+        parts.push(`${a.tag}:${a.minValue}:${a.maxValue}`)
+    }
+    return parts.join(" ")
+}
+
+/** The font files under `dirs`, in path order; the folders and when each was changed are added to `folders`. */
+function fontPaths(dirs: string[], folders: string[] = []): string[] {
+    const files: string[] = []
+    for (const d of dirs) {
+        folders.push(folderLine(d))
+        collect(d, 0, files, folders)
+    }
+    files.sort()
+    return files
+}
+
+/**
+ * Reads the names, weights and character pages of every font file under `dirs` (folders are searched up to 8
+ * deep; missing folders, unreadable files, files over 100 MB and fonts `ttf.load` refuses are skipped). The
+ * list is in path order.
+ */
+export function scanFonts(dirs: string[]): FontFile[] {
+    const found: FontFile[] = []
+    for (const p of fontPaths(dirs)) {
+        for (const f of fontsOfFile(p)) {
+            found.push(f)
+        }
+    }
+    return found
+}
+
+/** What the kept list says of a folder: when it was changed (-1: there is none). */
+function folderLine(dir: string): string {
+    let at = -1
+    try {
+        at = fs.modified(dir)
+    } catch (e) {
+        at = -1
+    }
+    return `folder\t${at}\t${dir}`
+}
+
+function collect(dir: string, depth: integer, out: string[], folders: string[]) {
+    if (depth > 8 || !fs.isDir(dir)) {
+        return
+    }
+    let names: string[] = []
+    try {
+        names = fs.readDir(dir)
+    } catch (e) {
+        return
+    }
+    for (const name of names) {
+        const full = `${dir}/${name}`
+        if (fs.isDir(full)) {
+            folders.push(folderLine(full))
+            collect(full, depth + 1, out, folders)
+        } else if (isFontName(name)) {
+            out.push(full)
+        }
+    }
+}
+
+// 4: ttf reads more fonts (CFF2, bitmap-only fonts, more character maps, colour bitmap fonts) and the list
+// keeps variable fonts' axes, so a list made before is made again.
+const INDEX_HEAD = "aevium fonts 5"
+
+/**
+ * Where `installedFonts` keeps what it read between runs: Linux `$XDG_CACHE_HOME/aevium/fonts.idx`, macOS
+ * `~/Library/Caches/aevium/fonts.idx`, Windows `%LOCALAPPDATA%\aevium\fonts.idx`; null without a home folder.
+ */
+export function fontIndexPath(): string || null {
+    const os = process.platform()
+    if (os == "windows") {
+        const local = process.env("LOCALAPPDATA")
+        return if (local == null || local == "") { null } else { `${local}\\aevium\\fonts.idx` }
+    }
+    const home = process.env("HOME") ?? ""
+    if (os == "macos") {
+        return if (home == "") { null } else { `${home}/Library/Caches/aevium/fonts.idx` }
+    }
+    const xdg = process.env("XDG_CACHE_HOME") ?? ""
+    if (xdg != "") {
+        return `${xdg}/aevium/fonts.idx`
+    }
+    return if (home == "") { null } else { `${home}/.cache/aevium/fonts.idx` }
+}
+
+function plain(s: string): string => s.replaceAll("\t", " ").replaceAll("\n", " ").replaceAll("\r", " ")
+
+function pagesText(pages: integer[]): string {
+    const parts: string[] = []
+    for (let i = 0; i + 1 < pages.length; i += 2) {
+        parts.push(`${pages[i]}-${pages[i + 1]}`)
+    }
+    return parts.join(",")
+}
+
+function pagesFrom(t: string): integer[] {
+    const out: integer[] = []
+    if (t == "") {
+        return out
+    }
+    for (const part of t.split(",")) {
+        const ab = part.split("-")
+        if (ab.length == 2) {
+            out.push(integer(ab[0]))
+            out.push(integer(ab[1]))
+        }
+    }
+    return out
+}
+
+/**
+ * `scanFonts(dirs)`, reading again only the files that are new or changed since the list was kept in the file
+ * `index` (by size and change time; a file with no usable font is remembered too). While no folder has changed
+ * the files are not looked at. The list is written back
+ * when it changed (failing to write it is not an error). `index` null: nothing is kept.
+ */
+export function scanFontsKept(dirs: string[], index: string || null): FontFile[] {
+    // (what the list says: per path, its lines `size, time, index, weight, italic, pages, axes, family, style, path`)
+    const kept = new Map<string, string[][]>()
+    const keptPaths: string[] = []
+    const keptFolders: string[] = []
+    if (index != null) {
+        try {
+            const lines = fs.readLines(index!)
+            if (lines.length > 0 && lines[0] == INDEX_HEAD) {
+                for (const l of lines.slice(1)) {
+                    const parts = l.split("\t")
+                    if (parts.length < 10) {
+                        if (parts[0] == "folder" || parts[0] == "dirs") {
+                            keptFolders.push(l)
+                        }
+                        continue
+                    }
+                    const p = parts.slice(9).join("\t")
+                    const have = kept.get(p)
+                    if (have == null) {
+                        kept.set(p, [parts])
+                        keptPaths.push(p)
+                    } else {
+                        have.push(parts)
+                    }
+                }
+            }
+        } catch (e) {
+            // No list yet, or one that cannot be read: everything is read
+        }
+    }
+    const found: FontFile[] = []
+    const out: string[] = [INDEX_HEAD]
+    let changed = false
+    let reused = 0
+    const asked = "dirs\t" + dirs.join("|")
+    let still = keptFolders.length > 0 && keptFolders[0] == asked
+    for (const i of 1..keptFolders.length) {
+        still = still && folderLine(keptFolders[i].split("\t").slice(2).join("\t")) == keptFolders[i]
+    }
+    const folders: string[] = [asked]
+    const paths = if (still) { keptPaths } else { fontPaths(dirs, folders) }
+    if (!still && settled(folders)) {
+        changed = folders != keptFolders
+        for (const f of folders) {
+            out.push(f)
+        }
+    }
+    for (const p of paths) {
+        const old = kept.get(p)
+        let stamp = ""
+        if (still && old != null) {
+            stamp = `${old[0][0]}\t${old[0][1]}`
+        } else {
+            try {
+                stamp = `${fs.size(p)}\t${fs.modified(p)}`
+            } catch (e) {
+                continue
+            }
+        }
+        let fromList = false
+        if (old != null && `${old[0][0]}\t${old[0][1]}` == stamp) {
+            try {
+                const these: FontFile[] = []
+                for (const parts of old) {
+                    const i = integer(parts[2])
+                    if (i >= 0) {
+                        // The weight and, after "/", the width in percent
+                        const ws = parts[3].split("/")
+                        these.push(new FontFile(p, i, parts[7], parts[8], integer(ws[0]), parts[4] == "1", pagesFrom(parts[5]), [], parts[6], if (ws.length > 1) { number(ws[1]) } else { 100.0 }))
+                    }
+                }
+                for (const f of these) {
+                    found.push(f)
+                }
+                for (const parts of old) {
+                    out.push(parts.join("\t"))
+                }
+                fromList = true
+                reused += 1
+            } catch (e) {
+                fromList = false
+            }
+        }
+        if (!fromList) {
+            changed = true
+            const these = fontsOfFile(p)
+            for (const f of these) {
+                found.push(f)
+                // A variable font's width range is in its axes; a static font's width after its weight
+                const width = if (f.axes.includes("wdth:")) { 100.0 } else { f.minStretch }
+                out.push(`${stamp}\t${f.index}\t${f.weight}/${width}\t${if (f.italic) { "1" } else { "0" }}\t${pagesText(f.pages)}\t${f.axes}\t${plain(f.family)}\t${plain(f.style)}\t${p}`)
+            }
+            if (these.length == 0) {
+                out.push(`${stamp}\t-1\t0\t0\t\t\t\t\t${p}`)
+            }
+        }
+    }
+    if (reused != kept.size) {
+        changed = true
+    }
+    if (changed && index != null) {
+        try {
+            const at = index!
+            const cut = Math.max(at.lastIndexOf("/"), at.lastIndexOf("\\"))
+            if (cut > 0) {
+                fs.mkdir(at.slice(0, cut))
+            }
+            const temp = `${at}.${random.uuid()}.tmp`
+            fs.writeFile(temp, out.join("\n") + "\n")
+            fs.rename(temp, at)
+        } catch (e) {
+            // A read-only home: the list is made again next time
+        }
+    }
+    return found
+}
+
+/** Whether no folder of these lines was changed in the last minute: a change after that has another time. */
+function settled(folders: string[]): boolean {
+    const now = time.now()
+    for (const i of 1..folders.length) {
+        if (integer(folders[i].split("\t")[1]) > now - 60000) {
+            return false
+        }
+    }
+    return true
+}
+
+let installed: FontFile[] || null = null
+
+/** The fonts of `systemFontDirs()`, scanned on the first call of the run (through the list `fontIndexPath()` keeps) and kept. */
+export function installedFonts(): FontFile[] {
+    if (installed == null) {
+        installed = scanFontsKept(systemFontDirs(), fontIndexPath())
+    }
+    return installed
+}
+
+/**
+ * The real families a CSS family name stands for on system `os`, tried in order: the generic names give the
+ * families the browsers use there; any other name stands for itself.
+ */
+export function genericFamiliesFor(os: string, name: string): string[] {
+    const n = name.trim().toLowerCase()
+    let kind = n
+    if (n == "system-ui" || n == "-apple-system" || n == "blinkmacsystemfont" || n == "ui-sans-serif") {
+        kind = "system-ui"
+    } else if (n == "ui-serif") {
+        kind = "serif"
+    } else if (n == "ui-monospace") {
+        kind = "monospace"
+    } else if (n == "ui-rounded") {
+        kind = "system-ui"
+    }
+    if (os == "windows") {
+        switch (kind) {
+            case "system-ui": return ["Segoe UI", "Arial"]
+            case "sans-serif": return ["Arial", "Segoe UI"]
+            case "serif": return ["Times New Roman", "Georgia"]
+            case "monospace": return ["Consolas", "Courier New"]
+            case "cursive": return ["Comic Sans MS", "Arial"]
+            case "fantasy": return ["Impact", "Arial"]
+            default: return [name.trim()]
+        }
+    }
+    if (os == "macos") {
+        // The system names take Helvetica Neue, whose weights are separate fonts: San Francisco, the system
+        // font, is a variable font
+        switch (kind) {
+            case "system-ui": return ["Helvetica Neue", "Helvetica", "Arial"]
+            case "sans-serif": return ["Helvetica", "Helvetica Neue", "Arial"]
+            case "serif": return ["Times", "Times New Roman", "Georgia"]
+            case "monospace": return ["Menlo", "Monaco", "Courier New", "Courier"]
+            case "cursive": return ["Apple Chancery", "Snell Roundhand", "Helvetica"]
+            case "fantasy": return ["Papyrus", "Impact", "Helvetica"]
+            default: return [name.trim()]
+        }
+    }
+    // Linux: what fontconfig's usual settings give, for the fonts most systems have
+    switch (kind) {
+        case "system-ui":
+        case "sans-serif":
+            return ["DejaVu Sans", "Noto Sans", "Liberation Sans", "Arimo", "FreeSans", "Arial", "Nimbus Sans"]
+        case "serif":
+            return ["DejaVu Serif", "Noto Serif", "Liberation Serif", "Tinos", "FreeSerif", "Times New Roman", "Nimbus Roman"]
+        case "monospace":
+            return ["DejaVu Sans Mono", "Noto Sans Mono", "Liberation Mono", "Cousine", "FreeMono", "Noto Mono", "Nimbus Mono PS"]
+        case "cursive":
+            return ["Comic Neue", "Comic Sans MS", "Z003", "DejaVu Sans", "Noto Sans", "Liberation Sans"]
+        case "fantasy":
+            return ["Impact", "URW Gothic", "DejaVu Sans", "Noto Sans", "Liberation Sans"]
+        default:
+            return [name.trim()]
+    }
+}
+
+/**
+ * The families tried, in order, for a character that none of a text's own fonts has (after them, any
+ * installed font whose character map lists it): broad fonts first, then Chinese, Japanese and Korean, then
+ * symbols.
+ */
+export function fallbackFamilies(os: string): string[] {
+    if (os == "windows") {
+        return ["Segoe UI", "Arial", "Microsoft YaHei", "Yu Gothic", "Malgun Gothic", "Microsoft JhengHei", "Nirmala UI", "Ebrima", "Segoe UI Symbol", "Segoe UI Historic", "Arial Unicode MS", "Cambria Math"]
+    }
+    if (os == "macos") {
+        return ["Helvetica Neue", "Lucida Grande", "Geneva", "PingFang SC", "Hiragino Sans", "Hiragino Sans GB", "Apple SD Gothic Neo", "Kohinoor Devanagari", "Apple Symbols", "Arial Unicode MS", "STIXGeneral", "Menlo"]
+    }
+    return ["DejaVu Sans", "Noto Sans", "Liberation Sans", "Noto Sans CJK SC", "Noto Sans CJK JP", "Noto Sans CJK KR", "Noto Sans CJK TC", "Source Han Sans SC", "WenQuanYi Zen Hei", "WenQuanYi Micro Hei", "Droid Sans Fallback", "Noto Sans Symbols", "Noto Sans Symbols2", "Noto Sans Math", "Symbola", "DejaVu Sans Mono", "FreeSerif", "OpenSymbol", "Unifont"]
+}
+
+/**
+ * The colour emoji families of system `os`: tried before `fallbackFamilies` for an emoji (`isEmoji`) that no
+ * font of a text has, after them for other characters.
+ */
+export function emojiFamilies(os: string): string[] {
+    if (os == "windows") {
+        return ["Segoe UI Emoji"]
+    }
+    if (os == "macos") {
+        return []
+    }
+    return ["Noto Color Emoji"]
+}
+
+/** Whether code point `cp` is drawn as a colour emoji when nothing says otherwise (✅, 😀; not ❤ or 🌡). */
+export function isEmoji(cp: integer): boolean {
+    if (cp < EMOJI[0]) { return false }
+    const at = rangeOf(EMOJI, cp)
+    return cp <= EMOJI[at + 1]
+}
+
+/** Whether `cp` colors the skin of the emoji before it. */
+function isSkinTone(cp: integer): boolean => cp >= 0x1F3FB && cp <= 0x1F3FF
+
+// First and last characters of the ranges that `isEmoji` holds for.
+const EMOJI: integer[] = [
+    0x231A, 0x231B, 0x23E9, 0x23EC, 0x23F0, 0x23F0, 0x23F3, 0x23F3, 0x25FD, 0x25FE, 0x2614, 0x2615, 0x261D, 0x261D, 0x2648, 0x2653, 0x267F, 0x267F,
+    0x2693, 0x2693, 0x26A1, 0x26A1, 0x26AA, 0x26AB, 0x26BD, 0x26BE, 0x26C4, 0x26C5, 0x26CE, 0x26CE, 0x26D4, 0x26D4, 0x26EA, 0x26EA, 0x26F2, 0x26F3,
+    0x26F5, 0x26F5, 0x26F9, 0x26FA, 0x26FD, 0x26FD, 0x2705, 0x2705, 0x270A, 0x270D, 0x2728, 0x2728, 0x274C, 0x274C, 0x274E, 0x274E, 0x2753, 0x2755,
+    0x2757, 0x2757, 0x2795, 0x2797, 0x27B0, 0x27B0, 0x27BF, 0x27BF, 0x2B1B, 0x2B1C, 0x2B50, 0x2B50, 0x2B55, 0x2B55, 0x1F004, 0x1F004, 0x1F0CF, 0x1F0CF,
+    0x1F18E, 0x1F18E, 0x1F191, 0x1F19A, 0x1F1E6, 0x1F1FF, 0x1F201, 0x1F201, 0x1F21A, 0x1F21A, 0x1F22F, 0x1F22F, 0x1F232, 0x1F236, 0x1F238, 0x1F23A, 0x1F250, 0x1F251,
+    0x1F300, 0x1F320, 0x1F32D, 0x1F335, 0x1F337, 0x1F37C, 0x1F37E, 0x1F393, 0x1F3A0, 0x1F3CC, 0x1F3CF, 0x1F3D3, 0x1F3E0, 0x1F3F0, 0x1F3F4, 0x1F3F4,
+    0x1F3F8, 0x1F3FA, 0x1F400, 0x1F43E, 0x1F440, 0x1F440, 0x1F442, 0x1F4FC, 0x1F4FF, 0x1F53D, 0x1F54B, 0x1F567, 0x1F574, 0x1F575, 0x1F57A, 0x1F57A,
+    0x1F590, 0x1F590, 0x1F595, 0x1F596, 0x1F5A4, 0x1F5A4, 0x1F5FB, 0x1F64F, 0x1F680, 0x1F6C5, 0x1F6CC, 0x1F6CC, 0x1F6D0, 0x1F6DF, 0x1F6EB, 0x1F6EC,
+    0x1F6F4, 0x1F6FC, 0x1F7E0, 0x1F7F0, 0x1F90C, 0x1F93A, 0x1F93C, 0x1F9FF, 0x1FA70, 0x1FAFF
+]
+
+// The index in `pairs` of the last pair that begins at or before `cp`.
+function rangeOf(pairs: integer[], cp: integer): integer {
+    let low = 0
+    let high = pairs.length / 2
+    while (high - low > 1) {
+        const mid = (low + high) / 2
+        if (pairs[mid * 2] <= cp) { low = mid } else { high = mid }
+    }
+    return low * 2
+}
+
+const NO_FAMILIES: string[] = []
+
+const OPENING = 1
+const CLOSING = 2
+const MIDDLE = 3
+/** Which half of a mark of Chinese or Japanese is empty: the left one of an opening bracket, the right one of a closing one, some of both. */
+function markSort(cp: integer): integer {
+    if (cp == 0x2018 || cp == 0x201C || cp == 0xFF08 || cp == 0xFF3B || cp == 0xFF5B || cp == 0xFF5F) { return OPENING }
+    if (cp == 0x2019 || cp == 0x201D || cp == 0xFF09 || cp == 0xFF0C || cp == 0xFF0E || cp == 0xFF3D || cp == 0xFF5D || cp == 0xFF60 || cp == 0x3001 || cp == 0x3002) { return CLOSING }
+    if (cp == 0x30FB || cp == 0xFF1A || cp == 0xFF1B) { return MIDDLE }
+    if ((cp >= 0x3008 && cp <= 0x3011) || (cp >= 0x3014 && cp <= 0x301B)) { return if (cp % 2 == 0) { OPENING } else { CLOSING } }
+    return if (cp == 0x301D) { OPENING } else if (cp == 0x301E || cp == 0x301F) { CLOSING } else { 0 }
+}
+
+/** The families for generic name `kind` ("": no name) in text of writing `script`: `jpan`, `kore`, `hans`, `hant`, `cyrl`, `arab`, `aran`, `deva`. */
+export function familiesOfScript(os: string, script: string, kind: string): string[] {
+    const known = ["", "serif", "sans-serif", "monospace", "cursive"].includes(kind)
+    if (!known) { return NO_FAMILIES }
+    const mono = kind == "monospace"
+    if (os == "windows") {
+        switch (script) {
+            case "jpan": return if (kind == "serif") { ["Noto Serif JP", "Yu Mincho", "MS PMincho"] } else if (mono) { ["BIZ UDGothic", "MS Gothic"] } else if (kind == "cursive") { NO_FAMILIES } else { ["Noto Sans JP", "Meiryo", "Yu Gothic", "MS PGothic"] }
+            case "kore": return ["Malgun Gothic"]
+            case "hans": return if (kind == "serif") { ["SimSun", "Microsoft YaHei"] } else if (mono) { ["NSimSun", "Microsoft YaHei"] } else if (kind == "cursive") { ["KaiTi", "Microsoft YaHei"] } else { ["Microsoft YaHei"] }
+            case "hant": return if (kind == "serif") { ["PMingLiU", "Microsoft JhengHei"] } else if (mono) { ["MingLiU", "Microsoft JhengHei"] } else if (kind == "cursive") { ["DFKai-SB", "Microsoft JhengHei"] } else { ["Microsoft JhengHei"] }
+            case "cyrl": return if (mono) { ["Courier New"] } else { NO_FAMILIES }
+            case "arab": return if (mono) { ["Courier New"] } else if (kind == "sans-serif") { ["Segoe UI"] } else { NO_FAMILIES }
+            case "aran": return if (mono) { ["Courier New"] } else if (kind == "cursive") { NO_FAMILIES } else { ["Segoe UI"] }
+            case "deva": return if (mono || kind == "cursive") { NO_FAMILIES } else { ["Nirmala UI"] }
+            default: return NO_FAMILIES
+        }
+    }
+    if (os == "macos") {
+        switch (script) {
+            case "jpan": return if (kind == "serif") { ["Hiragino Mincho ProN"] } else { ["Hiragino Sans", "Hiragino Kaku Gothic ProN"] }
+            case "kore": return if (kind == "serif") { ["AppleMyungjo"] } else { ["Apple SD Gothic Neo"] }
+            case "hans": return if (kind == "serif") { ["Songti SC"] } else { ["PingFang SC", "Hiragino Sans GB"] }
+            case "hant": return if (kind == "serif") { ["Songti TC"] } else { ["PingFang TC"] }
+            default: return NO_FAMILIES
+        }
+    }
+    const at = ["jpan", "kore", "hans", "hant"].indexOf(script)
+    if (at < 0) { return NO_FAMILIES }
+    const place = ["JP", "KR", "SC", "TC"][at]
+    return [if (kind == "serif") { `Noto Serif CJK ${place}` } else if (mono) { `Noto Sans Mono CJK ${place}` } else { `Noto Sans CJK ${place}` }]
+}
+
+// The installed font text of writing `script` takes for the generic name `name`; null when any will do.
+function fontOfScript(all: FontFile[], name: string, script: string, weight: integer, italic: boolean, os: string, stretch: number): FontFile || null {
+    if (script == "") { return null }
+    for (const fam of familiesOfScript(os, script, name.trim().toLowerCase())) {
+        const f = bestOfFamily(all, fam.toLowerCase(), weight, italic, stretch)
+        if (f != null) { return f }
+    }
+    return null
+}
+
+// Whether `cp` is a character that the languages of East Asia share and draw each in their own way.
+function isEastAsian(cp: integer): boolean => (cp >= 0x2E80 && cp < 0xA000) || (cp >= 0x2460 && cp < 0x2500) || (cp >= 0xF900 && cp < 0xFB00) || (cp >= 0xFE30 && cp < 0xFE50) || (cp >= 0xFF00 && cp < 0xFFF0) || (cp >= 0x20000 && cp < 0x30000)
+
+/** The families tried before `fallbackFamilies` for character `cp`: those Windows itself picks for its script. */
+export function scriptFamilies(os: string, cp: integer): string[] {
+    if (os != "windows" || cp < WINDOWS_RANGES[0]) { return [] }
+    const own = WINDOWS_FONTS[WINDOWS_RANGES[rangeOf(WINDOWS_RANGES, cp) + 1]]
+    return if (cp >= 0x2190 && cp < 0x2C00) { ["Times New Roman", own] } else { [own] }
+}
+
+const WINDOWS_FONTS: string[] = [
+    "Times New Roman", "Segoe UI Historic", "MV Boli", "Ebrima", "Sans Serif Collection", "Nirmala UI", "Tahoma", "Leelawadee UI", "Microsoft Himalaya",
+    "Myanmar Text", "Sylfaen", "Malgun Gothic", "Gadugi", "Mongolian Baiti", "Microsoft Tai Le", "Microsoft New Tai Lue", "Segoe UI", "Segoe UI Symbol",
+    "Cambria Math", "Lucida Sans Unicode", "MS PGothic", "Microsoft YaHei", "SimSun", "Noto Sans JP", "Microsoft JhengHei UI", "Yu Gothic UI",
+    "Microsoft Yi Baiti", "Microsoft Sans Serif", "Microsoft PhagsPa", "Javanese Text", "Calibri", "SimSun-ExtB"
+]
+
+// The first character of each range and the index of its family in `WINDOWS_FONTS`.
+const WINDOWS_RANGES: integer[] = [
+    0x250, 0, 0x700, 1, 0x750, 0, 0x780, 2, 0x7C0, 3, 0x800, 4, 0x8A0, 0, 0x904, 5, 0xE01, 6, 0xE81, 7, 0xF00, 8, 0x1000, 9, 0x10A0, 10, 0x1100, 11,
+    0x1200, 3, 0x13A0, 12, 0x1681, 1, 0x1700, 4, 0x1780, 7, 0x1800, 13, 0x18B0, 12, 0x1900, 4, 0x1950, 14, 0x1980, 15, 0x19E0, 7, 0x1A20, 4, 0x1C50, 5,
+    0x1C80, 4, 0x1C90, 16, 0x1CC0, 4, 0x1CD3, 5, 0x1D00, 0, 0x2196, 17, 0x219C, 18, 0x21A9, 17, 0x21AB, 18, 0x2328, 17, 0x2330, 18, 0x23CF, 17,
+    0x23DC, 18, 0x23E1, 17, 0x2400, 19, 0x2425, 17, 0x2460, 20, 0x24C2, 17, 0x24C3, 20, 0x24FF, 16, 0x2501, 19, 0x2596, 17, 0x25A2, 18, 0x25B6, 17,
+    0x25B7, 18, 0x25C0, 17, 0x25C1, 18, 0x25FB, 17, 0x27C0, 18, 0x2800, 17, 0x2900, 18, 0x2934, 17, 0x2936, 18, 0x2B00, 17, 0x2C00, 1, 0x2C60, 0,
+    0x2C80, 17, 0x2D00, 10, 0x2D30, 3, 0x2E00, 0, 0x2E43, 6, 0x2E45, 17, 0x2E80, 21, 0x2FF0, 22, 0x3001, 21, 0x3030, 17, 0x3031, 21, 0x303D, 17,
+    0x303E, 21, 0x3041, 23, 0x3105, 24, 0x3131, 11, 0x3190, 25, 0x31A0, 24, 0x31C0, 22, 0x31F0, 23, 0x3200, 11, 0x3220, 20, 0x3244, 17, 0x3250, 25,
+    0x3251, 20, 0x3260, 11, 0x3280, 20, 0x3297, 17, 0x329A, 20, 0x32CC, 25, 0x32D0, 23, 0x3358, 20, 0x3377, 25, 0x337B, 20, 0x33FF, 25, 0x3400, 21,
+    0x4DC0, 17, 0x4F00, 21, 0xA000, 26, 0xA4D0, 16, 0xA500, 3, 0xA640, 27, 0xA6A0, 3, 0xA700, 16, 0xA717, 0, 0xA800, 4, 0xA830, 5, 0xA840, 28, 0xA882, 4,
+    0xA8F2, 5, 0xA900, 4, 0xA960, 11, 0xA984, 29, 0xA9E0, 9, 0xAA00, 4, 0xAA60, 9, 0xAA80, 4, 0xAB01, 3, 0xAB30, 0, 0xAB70, 12, 0xABC0, 5, 0xAC00, 11,
+    0xF900, 24, 0xFB00, 0, 0xFE10, 22, 0xFE45, 20, 0xFE47, 24, 0xFE49, 22, 0xFE70, 0, 0xFF60, 20, 0xFF66, 23, 0xFF9E, 20, 0xFFA0, 11, 0xFFE0, 20,
+    0xFFFC, 0, 0xFFFD, 6, 0x10000, 4, 0x10280, 1, 0x102E1, 4, 0x10300, 1, 0x10350, 4, 0x10380, 1, 0x10400, 17, 0x10450, 1, 0x10480, 3, 0x104B0, 12,
+    0x10500, 4, 0x10800, 1, 0x10860, 4, 0x10900, 1, 0x10980, 4, 0x109A0, 1, 0x109C0, 4, 0x10A00, 1, 0x10A80, 4, 0x10B40, 1, 0x10B80, 4, 0x10C00, 1,
+    0x10C80, 4, 0x11003, 1, 0x11083, 4, 0x110D0, 5, 0x11150, 4, 0x111E1, 5, 0x11200, 4, 0x11660, 13, 0x11680, 4, 0x11AB0, 12, 0x11AC0, 4, 0x12000, 1,
+    0x12F90, 4, 0x13000, 1, 0x14400, 4, 0x16800, 1, 0x16A40, 4, 0x1D100, 17, 0x1D200, 4, 0x1D300, 17, 0x1D400, 18, 0x1DF00, 30, 0x1DF05, 4, 0x1E7E0, 3,
+    0x1E800, 4, 0x1E900, 3, 0x1EC71, 4, 0x1F000, 17, 0x1F210, 20, 0x1F237, 17, 0x1F240, 20, 0x1F260, 17, 0x20000, 31
+]
+
+/**
+ * How far weight `have` is from the wanted weight `want` by the CSS rules: lower is better. Wanted below 400:
+ * lighter first (nearest), then heavier; above 500: heavier first, then lighter; from 400 to 500: up to 500
+ * first, then lighter, then heavier.
+ */
+export function weightRank(want: integer, have: integer): integer {
+    if (want < 400) {
+        return have <= want ? want - have : 1000 + have - want
+    }
+    if (want > 500) {
+        return have >= want ? have - want : 1000 + want - have
+    }
+    if (have >= want && have <= 500) {
+        return have - want
+    }
+    if (have < want) {
+        return 1000 + want - have
+    }
+    return 2000 + have - 500
+}
+
+/**
+ * How far width `have` (percent) is from the wanted `font-stretch` `want` by the CSS rules: lower is better.
+ * Wanted 100% or less: narrower first (nearest), then wider; above 100%: wider first, then narrower.
+ */
+export function stretchRank(want: number, have: number): number {
+    if (have == want) {
+        return 0.0
+    }
+    if (want <= 100.0) {
+        return if (have < want) { want - have } else { 1000.0 + have - want }
+    }
+    return if (have > want) { have - want } else { 1000.0 + want - have }
+}
+
+// The best font of `fonts` whose family is `want` (in small letters), or null: CSS font matching, the width
+// (`font-stretch`) first, then the style, then the weight.
+function bestOfFamily(fonts: FontFile[], want: string, weight: integer, italic: boolean, stretch: number = 100.0): FontFile || null {
+    let best: FontFile || null = null
+    let bestWidth = 0.0
+    let bestStyle = 0
+    let bestRank = 0
+    for (const f of fonts) {
+        if (f.family.toLowerCase() != want) {
+            continue
+        }
+        const width = stretchRank(stretch, f.nearestStretch(stretch))
+        // A variable font draws every weight of its range, and italic too with an `ital` axis
+        const style = f.italic == italic || (italic && f.italicAxis) ? 0 : 1
+        const rank = weightRank(weight, f.nearestWeight(weight))
+        // Equal width, style and weight: the plainer style name wins, "Bold" before "Narrow Bold"
+        const plainer = best != null && f.style.length < best!.style.length
+        const better = width < bestWidth || (width == bestWidth && (style < bestStyle || (style == bestStyle && (rank < bestRank || (rank == bestRank && plainer)))))
+        if (best == null || better) {
+            best = f
+            bestWidth = width
+            bestStyle = style
+            bestRank = rank
+        }
+    }
+    return best
+}
+
+/** How far the leaning of a face is from the wanted one: lower is better. */
+function slopeRank(want: number, face: FaceRule): number {
+    if (want >= face.minSlope && want <= face.maxSlope) { return 0.0 }
+    if (want >= ITALIC_SLOPE) { return if (face.minSlope > want) { face.minSlope - want } else { 1000.0 + want - face.maxSlope } }
+    return if (face.minSlope > want) { 1000.0 + face.minSlope - want } else if (face.maxSlope >= 0.0) { want - face.maxSlope } else { 2000.0 - face.maxSlope }
+}
+
+/**
+ * The page's faces of family `want` (in small letters) that draw such a text: the rules that say the same weights, widths and
+ * leaning as the best one, the last one first.
+ */
+function facesOf(own: FontFile[], want: string, weight: integer, slope: number, stretch: number): FontFile[] {
+    let out: FontFile[] = []
+    let best: number[] = []
+    for (const f of own) {
+        const face = f.face
+        if (face == null || f.family.toLowerCase() != want) { continue }
+        const rank = [stretchRank(stretch, f.nearestStretch(stretch)), slopeRank(slope, face!), number(weightRank(weight, f.nearestWeight(weight)))]
+        let at = 0
+        while (at < best.length && rank[at] == best[at]) { at += 1 }
+        if (at < best.length && rank[at] > best[at]) { continue }
+        const same = out.length > 0 && out[0].minWeight == f.minWeight && out[0].maxWeight == f.maxWeight && out[0].minStretch == f.minStretch && out[0].maxStretch == f.maxStretch &&
+            out[0].face!.minSlope == face!.minSlope && out[0].face!.maxSlope == face!.maxSlope
+        out = if (same) { [f].concat(out) } else { [f] }
+        best = rank
+    }
+    return out
+}
+
+/** The installed font whose full or PostScript name is `name` (`src: local()`), or null. */
+export function findFontNamed(fonts: FontFile[], name: string): FontFile || null {
+    const want = name.trim().toLowerCase()
+    const bare = (s: string): string => s.toLowerCase().replaceAll(" ", "").replaceAll("-", "")
+    for (const f of fonts) {
+        if (f.family == "" || !bare(want).startsWith(bare(f.family))) { continue }
+        try {
+            const font = f.load()
+            if ([font.nameText(4), font.nameText(6)].some((n) => n.toLowerCase() == want)) { return f }
+            for (const i of font.instances()) { if (`${f.family} ${i.name}`.toLowerCase() == want) { return f } }
+        } catch (e) {
+            // (a file that cannot be read has no such name)
+        }
+    }
+    return null
+}
+
+/**
+ * The font of `fonts` for CSS `font-family: family; font-weight: weight; font-style: italic or normal`, or
+ * null when no font has that family.
+ */
+export function findFontIn(fonts: FontFile[], family: string, weight: integer = 400, italic: boolean = false, os: string = process.platform(), stretch: number = 100.0): FontFile || null {
+    for (const name of genericFamiliesFor(os, family)) {
+        const best = bestOfFamily(fonts, name.toLowerCase(), weight, italic, stretch)
+        if (best != null) {
+            return best
+        }
+    }
+    return null
+}
+
+/** `findFontIn(installedFonts(), family, weight, italic)`. */
+export function findFont(family: string, weight: integer = 400, italic: boolean = false): FontFile || null {
+    return findFontIn(installedFonts(), family, weight, italic)
+}
+
+/** The names of a CSS `font-family` list (`"Inter", system-ui, 'Noto Sans'`), quotes and spaces taken off. */
+export function familyNames(list: string): string[] {
+    const out: string[] = []
+    for (const part of list.split(",")) {
+        const name = part.trim().replaceAll("\"", "").replaceAll("'", "").trim()
+        if (name != "") {
+            out.push(name)
+        }
+    }
+    return out
+}
+
+/**
+ * The fonts read so far, by `path#index`, and the files' bytes by path: a font file is read once per run
+ * (also when several fonts of a collection are used), failures are remembered too.
+ */
+const loadedFonts = new Map<string, Font>()
+/** The instances of variable fonts among them, in the order they were made (`loadAt`). */
+const instances = new Map<string, Font>()
+const failedFonts = new Map<string, boolean>()
+const fileBytes = new Map<string, u8[]>()
+
+/** `file.load()`, once per run for each file and font (the fonts of one `.ttc` share its bytes); null when it cannot be read. */
+export function loadOnce(file: FontFile): Font || null {
+    if (file.face != null && file.face!.locals.length > 0) { useLocal(file) }
+    const key = `${file.path}#${file.index}`
+    const have = loadedFonts.get(key)
+    if (have != null) {
+        return have
+    }
+    if (failedFonts.has(key)) {
+        return null
+    }
+    try {
+        let data = file.bytes
+        if (data.length == 0) {
+            const kept = fileBytes.get(file.path)
+            if (kept != null) {
+                data = kept
+            } else {
+                data = fs.readBytes(file.path)
+                fileBytes.set(file.path, data)
+            }
+        }
+        const f = ttf.load(data, file.index)
+        f.source = `/${loadedFonts.size}`
+        loadedFonts.set(key, f)
+        return f
+    } catch (e) {
+        failedFonts.set(key, true)
+        return null
+    }
+}
+
+/** Puts the first installed font that `src: local()` names in place of the file. */
+function useLocal(file: FontFile) {
+    const names = file.face!.locals
+    file.face!.locals = []
+    for (const name of names) {
+        const f = findFontNamed(installedFonts(), name)
+        if (f == null) { continue }
+        file.path = f.path
+        file.index = f.index
+        file.bytes = []
+        return
+    }
+}
+
+/** The font of a page's face for a text: `file` with the axes its rule allows. */
+function loadFace(file: FontFile, face: FaceRule, weight: integer, italic: boolean, slope: number, size: number, settings: string[], stretch: number): Font || null {
+    const base = loadOnce(file)
+    // An installed font that a rule names is taken as it is
+    if (base == null || base.axes.length == 0 || file.bytes.length == 0) { return base }
+    const lean = if (face.anySlope) { slope } else { Math.min(face.maxSlope, Math.max(face.minSlope, slope)) }
+    const real = italic && base.axes.some((a) => a.tag == "ital")
+    const set = [`wght=${if (face.anyWeight) { weight } else { file.nearestWeight(weight) }}`, `wdth=${if (face.anyStretch) { stretch } else { file.nearestStretch(stretch) }}`]
+    if (real) { set.push("ital=1") } else if (lean != 0.0) { set.push(`slnt=${-lean}`) }
+    if (!settings.includes("opsz=none")) { set.push(`opsz=${size}`) }
+    return instanceOf(file, base!, set.concat(face.settings).concat(settings))
+}
+
+/** The font `base` of `file` with its axes set ("wght=650"), made once. */
+function instanceOf(file: FontFile, base: Font, set: string[]): Font {
+    const key = `${file.path}#${file.index}@${set.join(",")}`
+    const have = instances.get(key)
+    if (have != null) { return have! }
+    try {
+        const f = ttf.load(base.data, file.index)
+        f.source = base.source
+        for (const one of set) {
+            const kv = one.split("=")
+            if (kv.length == 2 && kv[1].trim() != "none") { f.setVariation(kv[0].trim(), number(kv[1].trim())) }
+        }
+        if (instances.size >= MAX_INSTANCES) { instances.delete(instances.keys()[0]) }
+        instances.set(key, f)
+        return f
+    } catch (e) {
+        return base
+    }
+}
+
+/**
+ * The font of `file` for a CSS font of `weight`, `italic` and `size` pixels: `loadOnce(file)` for a font that
+ * is not variable. Null when the file cannot be read.
+ */
+export function loadAt(file: FontFile, weight: integer, italic: boolean, size: number, settings: string[] = [], stretch: number = 100.0): Font || null {
+    const base = loadOnce(file)
+    if (base == null || file.axes == "") {
+        return base
+    }
+    const key = `${file.path}#${file.index}@${weight}/${italic}/${size}/${stretch}/${settings.join(",")}`
+    const have = instances.get(key)
+    if (have != null) {
+        return have
+    }
+    try {
+        const f = ttf.load(base!.data, file.index)
+        f.source = base!.source
+        // "opsz=none": CSS `font-optical-sizing: none`, the size does not set `opsz`
+        const sized = !settings.includes("opsz=none")
+        for (const a of f.axes) {
+            if (a.tag == "wght") {
+                // Within the font's weights: its axis, or the range its `@font-face` gives
+                f.setVariation("wght", number(file.nearestWeight(weight)))
+            } else if (a.tag == "ital") {
+                f.setVariation("ital", if (italic) { 1.0 } else { 0.0 })
+            } else if (a.tag == "opsz" && sized) {
+                f.setVariation("opsz", size)
+            } else if (a.tag == "wdth") {
+                f.setVariation("wdth", file.nearestStretch(stretch))
+            }
+        }
+        for (const set of settings) {
+            const kv = set.split("=")
+            if (kv.length == 2 && kv[1].trim() != "none") {
+                f.setVariation(kv[0].trim(), number(kv[1].trim()))
+            }
+        }
+        // What uses an instance keeps it: only the next use of its key loads it again
+        if (instances.size >= MAX_INSTANCES) { instances.delete(instances.keys()[0]) }
+        instances.set(key, f)
+        return f
+    } catch (e) {
+        return base
+    }
+}
+
+/** Characters drawn by no glyph (soft hyphen, zero-width space and joiners, direction marks and controls, variation selectors, BOM). */
+export function isIgnorable(cp: integer): boolean {
+    return cp == 0xAD || (cp >= 0x200B && cp <= 0x200F) || (cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2060 && cp <= 0x2064) || cp == 0xFEFF || (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0xE0100 && cp <= 0xE01EF) || cp == 0x34F
+}
+
+/** Combining marks that go with the letter before them (and are drawn by its font when it has them). */
+export function isMark(cp: integer): boolean => ttf.isMark(cp)
+
+const LIGATURES = ["ccmp", "liga", "clig", "calt", "kern", "dist", "mark", "mkmk"]
+// letter-spacing turns ligatures off, as in CSS.
+const SPACED = ["ccmp", "kern", "dist", "mark", "mkmk"]
+/** What shapes characters that stand upright in vertical text. */
+const STANDING = ["ccmp", "vert", "mark", "mkmk"]
+
+/** The characters that stand upright in vertical text (`Vertical_Orientation` other than R): from, to, ... */
+const UPRIGHT = [
+    0xA7, 0xA7, 0xA9, 0xA9, 0xAE, 0xAE, 0xB1, 0xB1, 0xBC, 0xBE, 0xD7, 0xD7, 0xF7, 0xF7, 0x2EA, 0x2EB, 0x1100, 0x11FF, 0x1401, 0x167F, 0x18B0, 0x18FF,
+    0x2016, 0x2016, 0x2020, 0x2021, 0x2030, 0x2031, 0x203B, 0x203C, 0x2042, 0x2042, 0x2047, 0x2049, 0x2051, 0x2051, 0x2065, 0x2065, 0x20DD, 0x20E0,
+    0x20E2, 0x20E4, 0x2100, 0x2101, 0x2103, 0x2109, 0x210F, 0x210F, 0x2113, 0x2114, 0x2116, 0x2117, 0x211E, 0x2123, 0x2125, 0x2125, 0x2127, 0x2127,
+    0x2129, 0x2129, 0x212E, 0x212E, 0x2135, 0x213F, 0x2145, 0x214A, 0x214C, 0x214D, 0x214F, 0x2189, 0x218C, 0x218F, 0x221E, 0x221E, 0x2234, 0x2235,
+    0x2300, 0x2307, 0x230C, 0x231F, 0x2324, 0x232B, 0x237D, 0x239A, 0x23BE, 0x23CD, 0x23CF, 0x23CF, 0x23D1, 0x23DB, 0x23E2, 0x2422, 0x2424, 0x24FF,
+    0x25A0, 0x2619, 0x2620, 0x2767, 0x2776, 0x2793, 0x2B12, 0x2B2F, 0x2B50, 0x2B59, 0x2B97, 0x2B97, 0x2BB8, 0x2BD1, 0x2BD3, 0x2BEB, 0x2BF0, 0x2BFF,
+    0x2E50, 0x2E51, 0x2E80, 0xA4CF, 0xA960, 0xA97F, 0xAC00, 0xD7FF, 0xE000, 0xFAFF, 0xFE10, 0xFE1F, 0xFE30, 0xFE48, 0xFE50, 0xFE57, 0xFE59, 0xFE62,
+    0xFE67, 0xFE6F, 0xFF01, 0xFF0C, 0xFF0E, 0xFF1B, 0xFF1F, 0xFF60, 0xFFE0, 0xFFE7, 0xFFF0, 0xFFF8, 0xFFFC, 0xFFFD, 0x13000, 0x1345F, 0x14400, 0x1467F,
+    0x16FE0, 0x18DFF, 0x1AFF0, 0x1B2FF, 0x1CF00, 0x1CFCF, 0x1D000, 0x1D37F, 0x1D800, 0x1DAAF, 0x1F000, 0x1F7FF, 0x1F900, 0x1FAFF, 0x20000, 0x3FFFD,
+]
+
+/** Whether character `c` stands upright in vertical text of `text-orientation: mixed`. */
+function standsUpright(c: integer): boolean {
+    if (c < 0xA7) { return false }
+    let lo = 0
+    let hi = UPRIGHT.length / 2 - 1
+    while (lo <= hi) {
+        const at = (lo + hi) / 2
+        if (c < UPRIGHT[2 * at]) { hi = at - 1 } else if (c > UPRIGHT[2 * at + 1]) { lo = at + 1 } else { return true }
+    }
+    return false
+}
+
+/** Text of one direction: upright characters, or a part turned with its line. */
+class Stretch {
+    declare {
+        text: string
+        upright: boolean
+    }
+}
+
+/** Whether a character goes with the one before it: a mark, a joiner, a variation. */
+function goesWith(c: integer): boolean => c == 0x200D || (c >= 0x1F3FB && c <= 0x1F3FF) || isMark(c) || ttf.isVariationSelector(c)
+
+const NO_GAPS: integer[] = []
+
+// Whether the letters of `cp`'s writing join, so that `letter-spacing` leaves them together.
+function isJoined(cp: integer): boolean => cp >= 0x600 && ((cp < 0x780 || (cp >= 0x7C0 && cp < 0x800) || (cp >= 0x840 && cp < 0x900)) || (cp >= 0x1800 && cp < 0x18B0) || (cp >= 0xA840 && cp < 0xA880) || (cp >= 0xFB50 && cp < 0xFE00) || (cp >= 0xFE70 && cp < 0xFEFF) || (cp >= 0x10D00 && cp < 0x10D40) || (cp >= 0x11660 && cp < 0x11680))
+
+// How many letters that take `letter-spacing` end before each glyph of a line, and in all; `clusters`: the character each glyph starts at.
+function lettersBefore(text: string, clusters: integer[]): integer[] {
+    // Letters without marks, a glyph each
+    const each = [0]
+    for (const ch of text) {
+        const cp = ch.codePointAt(0)
+        const i = each.length - 1
+        if (cp >= 0x300 || cp == 0xAD || i >= clusters.length || clusters[i] != i) { break }
+        each.push(i + 1)
+    }
+    if (each.length == clusters.length + 1 && each.length > text.length) { return each }
+    const drawn = new Set<integer>()
+    for (const c of clusters) { drawn.add(c) }
+    // For each character the one its letter starts at, and whether that letter takes room
+    const lead: integer[] = []
+    const takes: boolean[] = []
+    let joined = false
+    let last = 0
+    for (const ch of text) {
+        const cp = ch.codePointAt(0)
+        const i = lead.length
+        const pair = cp >= 0x1F1E6 && cp <= 0x1F1FF && last >= 0x1F1E6 && last <= 0x1F1FF && lead[i - 1] == i - 1
+        const goes = i > 0 && (!drawn.has(i) || goesWith(cp) || pair || scripts.isAttached(cp) || (last == 0x200D && isEmoji(cp)))
+        lead.push(if (goes) { lead[i - 1] } else { i })
+        last = cp
+        if (isJoined(cp)) { joined = true } else if (ch.toUpperCase() != ch.toLowerCase() || (cp >= 0x590 && !(cp >= 0x2000 && cp < 0x2E80) && !(cp >= 0x3000 && cp < 0x3040))) { joined = false }
+        takes.push(!(joined && cp != 0x20 && cp != 0xA0) && !isIgnorable(cp))
+    }
+    const out: integer[] = []
+    let count = 0
+    for (const i of 0..clusters.length) {
+        if (i > 0 && lead[clusters[i]] != lead[clusters[i - 1]] && takes[lead[clusters[i - 1]]]) { count += 1 }
+        out.push(count)
+    }
+    if (clusters.length > 0 && takes[lead[clusters[clusters.length - 1]]]) { count += 1 }
+    out.push(count)
+    return out
+}
+
+/** The parts of `text` that stand upright and that are turned; `how`: its `text-orientation`. */
+function runsIn(text: string, how: string): Stretch[] {
+    if (how != "mixed") { return [Stretch { text: text, upright: how == "upright" }] }
+    const out: Stretch[] = []
+    let last: Stretch || null = null
+    for (const c of text.chars()) {
+        const cp = c.codePointAt(0)
+        const up = if (last != null && goesWith(cp)) { last!.upright } else { standsUpright(cp) }
+        if (last != null && last!.upright == up) {
+            last!.text += c
+        } else {
+            last = Stretch { text: c, upright: up }
+            out.push(last!)
+        }
+    }
+    return out
+}
+
+/** The letters of upright text, each with its marks. */
+function clusters(text: string): string[] {
+    const out: string[] = []
+    let joins = false
+    for (const c of text.chars()) {
+        const cp = c.codePointAt(0)
+        if (out.length > 0 && (joins || goesWith(cp))) { out[out.length - 1] += c } else { out.push(c) }
+        joins = cp == 0x200D
+    }
+    return out
+}
+
+/**
+ * A line placed by `TextFonts.place`: glyph `glyphs[i]` of font `fonts[i]` has its pen at `xs[i]` pixels from
+ * the start and its origin `ys[i]` pixels below the baseline (0 but for marks); `width` is where the pen
+ * ends.
+ */
+export class Placed {
+    declare {
+        glyphs: integer[]
+        fonts: integer[]
+        xs: number[]
+        ys: number[]
+        /** The size of each glyph where not all are as large as the text (small capitals); else empty. */
+        sizes: number[]
+        /** Whether each glyph stands upright in a line that is turned to be vertical, so lies on its side here; empty: none does. */
+        upright: boolean[]
+        /** How wide those are drawn, of their usual width. */
+        squeeze: number
+        width: number
+    }
+
+    constructor() {
+        this.glyphs = []
+        this.fonts = []
+        this.xs = []
+        this.ys = []
+        this.sizes = []
+        this.upright = []
+        this.squeeze = 1.0
+        this.width = 0.0
+    }
+}
+
+/**
+ * The ascent, the descent (below 0) and the gap between lines of `font` in its units, as browsers on system
+ * `os` take them: on Windows the typographic metrics of a font that says so, else the ones made for Windows.
+ */
+export function lineMetrics(font: Font, os: string): integer[] {
+    if (os != "windows" || (font.winAscent == 0 && font.winDescent == 0)) { return [font.ascent, font.descent, font.lineGap] }
+    if (font.useTypo) { return [font.typoAscent, font.typoDescent, font.typoGap] }
+    const asked = font.ascent - font.descent + font.lineGap
+    return [font.winAscent, font.winDescent, Math.max(0, asked - font.winAscent + font.winDescent)]
+}
+
+/**
+ * A CSS font at a size (pixels per em): the fonts that draw it, the ones the family list named first, then
+ * fallback fonts added as characters need them (`fontFor`). Each font may be drawn slanted (an italic was
+ * asked for and the family has none) or made bolder (a weight of 600 or more and the family has no bold).
+ */
+export class TextFonts {
+    declare {
+        size: number
+        weight: integer
+        italic: boolean
+        os: string
+        /** The installed fonts that fallbacks come from. */
+        pool: FontFile[]
+        files: FontFile[]
+        fonts: Font[]
+        /** The fonts of the family list, in order, and where each is in `fonts` (-1: not read yet, -2: it cannot be read). */
+        chain: FontFile[]
+        chainAt: integer[]
+        /** How many times as large as the text the letters of each font are (`size-adjust`), and whether any is not 1. */
+        scales: number[]
+        scaled: boolean
+        /** The degrees of `font-style: oblique`; -1: it says `normal` or `italic`. */
+        slope: number
+        slants: number[]
+        /** How each font's letters are thickened, for one without a bold face: 0 not, `BOLD_ROUND` or `BOLD_RIGHT`. */
+        bolds: integer[]
+        /** Characters looked up already: the index of the font that draws each (-1: none has it). */
+        known: Map<integer, integer>
+        /** The index of the font read for each installed family that fallbacks asked for (-2: not installed). */
+        families: Map<string, integer>
+        /** Whether marks of Chinese and Japanese beside each other close up. */
+        trims: boolean
+        /** The writing of the text's language, which picks its fonts (`familiesOfScript`). */
+        script: string
+        /** The first font's ascent and descent in whole pixels (the line's, whatever font draws a character). */
+        ascent: integer
+        descent: integer
+        /** OpenType features added to the usual ones (CSS `font-feature-settings`): "salt=2", "smcp", "liga=0"... (see `ttf.Font.layout`). */
+        features: string[]
+        /** What `ttf.Font.usePalette` takes and the OpenType language system, given to each font as it is used. */
+        palette: string
+        language: string
+        /** Axis values for variable fonts (CSS `font-variation-settings`): "wght=650", "wdth=80" (see `loadAt`). */
+        variations: string[]
+        /** CSS `font-stretch` in percent: picks the width among a family's fonts, and sets a variable font's `wdth`. */
+        stretch: number
+        /**
+         * True: an emoji goes to a colour font even when a text font of the chain has a plain glyph for it
+         * (as browsers draw emoji): a colour font of the chain, else `emojiFamilies`; false (the default):
+         * the chain's glyph.
+         */
+        preferColorEmoji: boolean
+        /** Every symbol that has a picture is one, not only those that usually are (`font-variant-emoji: emoji`). */
+        allEmoji: boolean
+        /** What is not made up when the family has none: "w" bold, "s" italic. */
+        synthesis: string
+        /** Capitals made smaller, for a font without its own: "small" letters, "capitals", or "all" of them ("": none). */
+        caps: string
+        /** For vertical lines, which characters stand upright: "mixed", "upright" (all) or "combine" (the text as one); "": none. */
+        stands: string
+        // While `rooms` works: how much room each character takes, and which ones the run being placed has
+        taken: number[] || null
+        places: integer[]
+    }
+
+    constructor(size: number, weight: integer, italic: boolean, os: string, pool: FontFile[]) {
+        this.size = size
+        this.weight = weight
+        this.italic = italic
+        this.os = os
+        this.pool = pool
+        this.files = []
+        this.fonts = []
+        this.chain = []
+        this.chainAt = []
+        this.scales = []
+        this.scaled = false
+        this.slope = -1.0
+        this.slants = []
+        this.bolds = []
+        this.known = new Map<integer, integer>()
+        this.families = new Map<string, integer>()
+        this.script = ""
+        this.trims = true
+        this.ascent = 0
+        this.descent = 0
+        this.features = []
+        this.palette = ""
+        this.language = ""
+        this.variations = []
+        this.stretch = 100.0
+        this.preferColorEmoji = false
+        this.allEmoji = false
+        this.synthesis = ""
+        this.caps = ""
+        this.stands = ""
+        this.taken = null
+        this.places = []
+    }
+
+    /** The degrees the text asks its letters to lean. */
+    function leaning(): number => if (this.slope >= 0.0) { this.slope } else if (this.italic) { ITALIC_SLOPE } else { 0.0 }
+
+    /** Where font `i` of the family list is in `fonts`, read when first asked for (-2: it cannot be read). */
+    function chained(i: integer): integer {
+        if (this.chainAt[i] != -1) { return this.chainAt[i] }
+        const file = this.chain[i]
+        const face = file.face
+        const font = if (face == null) { loadAt(file, this.weight, this.italic, this.size, this.variations, this.stretch) } else { loadFace(file, face!, this.weight, this.italic && this.slope < 0.0, this.leaning(), this.size, this.variations, this.stretch) }
+        this.chainAt[i] = if (font == null) { -2 } else { this.adopt(file, font!) }
+        return this.chainAt[i]
+    }
+
+    /** Whether font `fi` is for character `cp` and has a glyph for it. */
+    function draws(fi: integer, cp: integer): boolean => (this.files[fi].face?.takes(cp) ?? true) && glyphOf(this.fonts[fi], cp) != 0
+
+    /** The size of the letters of font `fi`. */
+    function sizeOf(fi: integer): number => this.size * this.scales[fi]
+
+    /** The gap between lines the first font asks for, in pixels. */
+    function gap(): number {
+        const face = this.files[0].face
+        const own = if (face == null) { -1.0 } else { face!.metrics[2] }
+        return if (own >= 0.0) { own * this.sizeOf(0) } else { number(lineMetrics(this.fonts[0], this.os)[2]) * this.sizeOf(0) / number(this.fonts[0].unitsPerEm) }
+    }
+
+    /** How far above and below the base line a line of font `at` reaches, with the gap between lines shared out. */
+    function reach(at: integer): (number, number) {
+        const m = lineMetrics(this.fonts[at], this.os)
+        const k = this.sizeOf(at) / number(this.fonts[at].unitsPerEm)
+        const gap = Math.round(Math.max(0.0, number(m[2]) * k))
+        const lead = Math.floor(gap / 2.0)
+        return (Math.round(number(m[0]) * k) + lead, Math.round(-number(m[1]) * k) + gap - lead)
+    }
+
+    /** Adds a font (once): its index. */
+    function adopt(file: FontFile, font: Font): integer {
+        for (const i of 0..this.files.length) {
+            if (this.files[i] == file || (file.face == null && this.files[i].face == null && this.files[i].path == file.path && this.files[i].index == file.index)) {
+                return i
+            }
+        }
+        this.files.push(file)
+        this.fonts.push(font)
+        this.scales.push(file.face?.grown ?? 1.0)
+        if (this.scales[this.scales.length - 1] != 1.0) { this.scaled = true }
+        // A font of colour pictures is neither slanted nor made bolder
+        const pictures = font.hasColorGlyphs && !font.hasOutlines
+        const face = file.face
+        const upright = if (face == null) { this.italic && !file.italic } else { this.leaning() >= ITALIC_SLOPE && face!.maxSlope < ITALIC_SLOPE && !font.axes.some((a) => a.tag == "slnt") }
+        this.slants.push(if (upright && !font.italic && !pictures && !this.synthesis.includes("s")) { 0.25 } else { 0.0 })
+        const heavier = this.weight >= 600 && font.weight < 600 && (if (face == null) { file.weight } else { file.maxWeight }) < 600 && !pictures && !this.synthesis.includes("w")
+        const size = this.sizeOf(this.fonts.length - 1)
+        this.bolds.push(if (!heavier) { 0 } else if (this.os == "windows" && font.strikeAt.length > 0) { BOLD_RIGHT } else { BOLD_ROUND })
+        if (this.fonts.length == 1) {
+            // (a font that says its letters are 1,000 times as high as its size would make pictures of that height)
+            const most = MAX_EMS * size
+            const m = lineMetrics(font, this.os)
+            const own = face?.metrics ?? [-1.0, -1.0]
+            const high = (at: integer, by: integer): integer => integer(Math.round(Math.max(-most, Math.min(most, if (own[at] >= 0.0) { own[at] * size } else { number(by) * size / number(font.unitsPerEm) }))))
+            this.ascent = high(0, m[0])
+            this.descent = high(1, -m[1])
+        }
+        return this.fonts.length - 1
+    }
+
+    /** The line's height in whole pixels: ascent and descent of the first font. */
+    function height(): integer => this.ascent + this.descent
+
+    /** The index of the font that draws code point `cp`: the first of the chain that has it, else a fallback (-1: none). */
+    function fontFor(cp: integer): integer {
+        const k = this.known.get(cp)
+        if (k != null) {
+            return k
+        }
+        let at = -1
+        if (this.preferColorEmoji && isEmoji(cp)) {
+            at = this.colorEmojiFor(cp)
+        }
+        for (const i of 0..this.chain.length) {
+            if (at >= 0) { break }
+            if (!(this.chain[i].face?.takes(cp) ?? true)) { continue }
+            const fi = this.chained(i)
+            if (fi >= 0 && this.draws(fi, cp)) { at = fi }
+        }
+        // (control characters are drawn by no font)
+        if (at < 0 && cp >= 32 && (cp < 127 || cp >= 160)) {
+            at = this.fallback(cp)
+        }
+        this.known.set(cp, at)
+        return at
+    }
+
+    // A colour font for emoji `cp`: one of the chain that has a colour glyph for it, else one of
+    // `emojiFamilies` (added to the chain); -1 for none.
+    function colorEmojiFor(cp: integer): integer {
+        for (const i of 0..this.chain.length) { if (this.chain[i].face?.takes(cp) ?? true) { this.chained(i) } }
+        for (const i of 0..this.fonts.length) {
+            const f = this.fonts[i]
+            if (f.hasColorGlyphs && (this.files[i].face?.takes(cp) ?? true)) {
+                const g = glyphOf(f, cp)
+                if (g != 0 && hasColorGlyph(f, g)) {
+                    return i
+                }
+            }
+        }
+        for (const fam of emojiFamilies(this.os)) {
+            const at = this.ofFamily(fam, cp)
+            if (at >= 0) { return at }
+        }
+        return -1
+    }
+
+    // The font of installed family `fam` when it draws `cp` (added to the fonts); -1 otherwise.
+    function ofFamily(fam: string, cp: integer): integer {
+        const known = this.families.get(fam)
+        if (known != null && known >= 0) { return if (glyphOf(this.fonts[known], cp) != 0) { known } else { -1 } }
+        if (known == -2) { return -1 }
+        const f = bestOfFamily(this.pool, fam.toLowerCase(), this.weight, this.italic, this.stretch)
+        if (f == null) {
+            this.families.set(fam, -2)
+            return -1
+        }
+        if ((f!.pages.length > 0 && !f!.covers(cp)) || !mayHave(f!, cp)) { return -1 }
+        const font = loadAt(f!, this.weight, this.italic, this.size, this.variations, this.stretch)
+        if (font == null || glyphOf(font!, cp) == 0) { return -1 }
+        const at = this.adopt(f!, font!)
+        this.families.set(fam, at)
+        return at
+    }
+
+    // Finds a font for `cp` outside the chain: the system's fallback families in order, then any installed
+    // font whose character map lists its page; adds it to the chain.
+    function fallback(cp: integer): integer {
+        const emoji = emojiFamilies(this.os)
+        const usual = (if (this.script != "" && isEastAsian(cp)) { familiesOfScript(this.os, this.script, "") } else { NO_FAMILIES }).concat(scriptFamilies(this.os, cp)).concat(fallbackFamilies(this.os))
+        const families: string[] = if (isEmoji(cp)) { emoji.concat(usual) } else { usual.concat(emoji) }
+        for (const fam of families) {
+            const at = this.ofFamily(fam, cp)
+            if (at >= 0) { return at }
+        }
+        for (const i of 0..this.fonts.length) { if (this.draws(i, cp)) { return i } }
+        let tries = 0
+        for (const f of this.pool) {
+            if (tries >= 12) {
+                break
+            }
+            if (!f.covers(cp)) {
+                continue
+            }
+            const best = bestOfFamily(this.pool, f.family.toLowerCase(), this.weight, this.italic, this.stretch) ?? f
+            for (const c of [best, f]) {
+                if (!c.covers(cp)) {
+                    continue
+                }
+                tries += 1
+                if (!mayHave(c, cp)) {
+                    continue
+                }
+                const font = loadAt(c, this.weight, this.italic, this.size, this.variations, this.stretch)
+                if (font != null && glyphOf(font, cp) != 0) {
+                    return this.adopt(c, font)
+                }
+            }
+        }
+        return -1
+    }
+
+    /**
+     * Places `text` in one line: each character goes to the first font that has it (`fontFor`). Each run of
+     * one font is shaped by `Font.layout` (ligatures and kerning, Arabic joining; no ligatures when `spacing`
+     * is not 0), `spacing` pixels are added after each letter with its marks (CSS `letter-spacing`).
+     */
+    function place(text: string, spacing: number, rtl: boolean = false): Placed {
+        const out = new Placed()
+        if (this.fonts.length == 0) {
+            return out
+        }
+        if (this.caps != "") {
+            return this.placeCaps(text, spacing, rtl)
+        }
+        if (this.stands != "") { return this.placeStanding(text, spacing, rtl) }
+        return this.placeRuns(text, spacing, rtl, this.usual(spacing))
+    }
+
+    // The OpenType features of ordinary text.
+    function usual(spacing: number): string[] {
+        const own = if (spacing == 0.0) { LIGATURES } else { SPACED }
+        return (if (this.language != "") { own.concat(["locl"]) } else { own }).concat(this.features)
+    }
+
+    // `place` with these OpenType features.
+    function placeRuns(text: string, spacing: number, rtl: boolean, features: string[]): Placed {
+        const out = new Placed()
+        const runs: string[] = []
+        const runFonts: integer[] = []
+        const run: string[] = []
+        let runFont = -1
+        const chars = text.chars()
+        const kept: integer[] = []
+        // The letter so far, with the marks it was put together with
+        let letter = 0
+        for (const at of 0..chars.length) {
+            const ch = chars[at]
+            const cp = ch.codePointAt(0)
+            // (a variation selector goes with its character, whose font picks the variant: `ttf.Font.variantGlyph`)
+            const whole = if (cp >= 0x300) { scripts.letterOf(letter, cp) } else { 0 }
+            letter = if (whole != 0) { whole } else { cp }
+            const stays = runFont >= 0 && ((whole != 0 && this.draws(runFont, whole)) || ((isMark(cp) || cp == 0x200C || cp == 0x200D) && this.draws(runFont, cp)) || ttf.isVariationSelector(cp) || (isSkinTone(cp) && this.fonts[runFont].hasColorGlyphs))
+            if (isIgnorable(cp) && !stays) {
+                continue
+            }
+            let f = runFont
+            if (!stays) {
+                // (a character asked to be an emoji by VS16 after it (❤️): a colour font's glyph, where one has it)
+                const asEmoji = (this.allEmoji && cp >= 0xA9) || (this.preferColorEmoji && at + 1 < chars.length && chars[at + 1].codePointAt(0) == 0xFE0F)
+                f = if (asEmoji) { this.colorEmojiFor(cp) } else { -1 }
+                if (f < 0) {
+                    f = this.fontFor(cp)
+                }
+                if (f < 0) {
+                    f = if (runFont >= 0 && isMark(cp)) { runFont } else { 0 }
+                }
+            }
+            if (f != runFont && run.length > 0) {
+                runs.push(run.join(""))
+                runFonts.push(runFont)
+                run.clear()
+            }
+            runFont = f
+            run.push(ch)
+            if (this.taken != null) { kept.push(at) }
+        }
+        if (run.length > 0) {
+            runs.push(run.join(""))
+            runFonts.push(runFont)
+        }
+        let pen = 0.0
+        for (const k of 0..runs.length) {
+            const r = if (rtl) { runs.length - 1 - k } else { k }
+            if (k > 0 && !rtl) { pen -= this.closed(runs[r - 1].codePointAt(runs[r - 1].length - 1), runs[r].codePointAt(0), runFonts[r - 1], runFonts[r]) }
+            if (this.taken != null) {
+                let from = 0
+                for (const q of 0..r) { from += runs[q].chars().length }
+                this.places = kept.slice(from, from + runs[r].chars().length)
+            }
+            pen = this.addRun(out, runs[r], runFonts[r], pen, spacing, if (spacing == 0.0) { LIGATURES } else { SPACED }, features, rtl)
+        }
+        out.width = pen
+        return out
+    }
+
+    // Places `text` with capitals for some of its letters (`caps`), at 7 tenths of the size.
+    function placeCaps(text: string, spacing: number, rtl: boolean): Placed {
+        const parts: string[] = []
+        const smalls: boolean[] = []
+        for (const ch of text) {
+            const low = ch.toUpperCase() != ch
+            const high = ch.toLowerCase() != ch
+            const last = smalls.length - 1
+            const small = if (last >= 0 && isMark(ch.codePointAt(0))) { smalls[last] } else { (low && this.caps != "capitals") || (high && this.caps != "small") }
+            if (last >= 0 && smalls[last] == small) {
+                parts[last] += ch
+            } else {
+                parts.push(ch)
+                smalls.push(small)
+            }
+        }
+        const out = new Placed()
+        const caps = this.caps
+        const size = this.size
+        this.caps = ""
+        for (const k of 0..parts.length) {
+            const i = if (rtl) { parts.length - 1 - k } else { k }
+            this.size = if (smalls[i]) { size * 0.7 } else { size }
+            const p = this.place(if (smalls[i]) { parts[i].toUpperCase() } else { parts[i] }, spacing, rtl)
+            for (const g of 0..p.glyphs.length) {
+                out.glyphs.push(p.glyphs[g])
+                out.fonts.push(p.fonts[g])
+                out.xs.push(out.width + p.xs[g])
+                out.ys.push(p.ys[g])
+                out.sizes.push(if (p.sizes.length > 0) { p.sizes[g] } else { this.size })
+            }
+            for (const u of p.upright) { out.upright.push(u) }
+            out.width += p.width
+        }
+        this.size = size
+        this.caps = caps
+        return out
+    }
+
+    // Places `text` for a vertical line that is turned to lie across: characters that stand upright in it lie on their side.
+    function placeStanding(text: string, spacing: number, rtl: boolean): Placed {
+        const out = new Placed()
+        const own = this.usual(spacing)
+        if (this.stands == "combine") {
+            const p = this.placeRuns(text, 0.0, false, own)
+            out.squeeze = if (p.width > this.size) { this.size / p.width } else { 1.0 }
+            const above = number(this.ascent - this.descent) / 2.0
+            this.stand(out, p, this.size / 2.0 + above, above)
+            out.width = this.size
+            return out
+        }
+        const runs = runsIn(text, this.stands)
+        if (rtl) { runs.reverse() }
+        for (const r of runs) {
+            if (!r.upright) {
+                const p = this.placeRuns(r.text, spacing, rtl, own)
+                for (const i of 0..p.glyphs.length) {
+                    out.glyphs.push(p.glyphs[i])
+                    out.fonts.push(p.fonts[i])
+                    out.xs.push(out.width + p.xs[i])
+                    out.ys.push(p.ys[i])
+                    out.upright.push(false)
+                }
+                out.width += p.width
+                continue
+            }
+            for (const c of clusters(r.text)) {
+                const p = this.placeRuns(c, 0.0, false, STANDING.concat(this.features))
+                if (p.glyphs.length == 0) { continue }
+                const (origin, advance, above) = this.vertical(p.fonts[0], p.glyphs[0])
+                this.stand(out, p, origin, above)
+                out.width += advance + spacing
+            }
+        }
+        return out
+    }
+
+    // Adds the glyphs of `p` to `out`, upright and centred `above` pixels over the base line, their own base line `down` pixels after the pen.
+    function stand(out: Placed, p: Placed, down: number, above: number) {
+        const left = p.width * out.squeeze / 2.0 - above
+        for (const i of 0..p.glyphs.length) {
+            out.glyphs.push(p.glyphs[i])
+            out.fonts.push(p.fonts[i])
+            out.xs.push(out.width + down + p.ys[i])
+            out.ys.push(left - p.xs[i] * out.squeeze)
+            out.upright.push(true)
+        }
+    }
+
+    // How far below the pen the base line of an upright glyph is, how far the pen goes down, and how far the middle of its font is over the base line.
+    function vertical(fi: integer, g: integer): (number, number, number) {
+        const font = this.fonts[fi]
+        const k = this.size / number(font.unitsPerEm)
+        const m = lineMetrics(font, this.os)
+        const up = Math.round(number(m[0]) * k)
+        const low = Math.round(number(-m[1]) * k)
+        try {
+            if (font.hasVertical) { return (number(font.verticalOrigin(g)) * k, number(font.verticalAdvance(g)) * k, (up - low) / 2.0) }
+        } catch (e) {
+            // (a damaged glyph: as in a font without vertical metrics)
+        }
+        return (up, up + low, (up - low) / 2.0)
+    }
+
+    /**
+     * The outlines of a placed line, in pixels from its start and its base line (y down): 0 (go to), 1 (a line to), 2 (a curve with one
+     * control point), 3 (with two), 4 (close), each followed by its points.
+     */
+    function outlines(p: Placed): number[] {
+        const out: number[] = []
+        for (const i of 0..p.glyphs.length) {
+            const font = this.fonts[p.fonts[i]]
+            const k = (if (p.sizes.length > 0) { p.sizes[i] } else { this.size }) / number(font.unitsPerEm)
+            const slant = this.slants[p.fonts[i]]
+            try {
+                addOutline(out, font.outline(p.glyphs[i]), k, slant, p.xs[i], p.ys[i], p.upright.length > 0 && p.upright[i], p.squeeze)
+            } catch (e) {
+                // (a damaged glyph has none)
+            }
+        }
+        return out
+    }
+
+    /** The outline of glyph `g` of font `fi` at `size` pixels from its own place on, as `outlines` gives it. */
+    function outlineOf(fi: integer, g: integer, size: number): number[] {
+        const out: number[] = []
+        try {
+            addOutline(out, this.fonts[fi].outline(g), size / number(this.fonts[fi].unitsPerEm), this.slants[fi], 0.0, 0.0, false, 1.0)
+        } catch (e) {
+            // (a damaged glyph has none)
+        }
+        return out
+    }
+
+    /** The same as Windows draws it, `high` and `wide` pixels large: in whole sizes when the font says so, its points at 64ths of a pixel. */
+    function drawnOutline(fi: integer, g: integer, high: number, wide: number): number[] {
+        const whole = this.fonts[fi].wholeSizes
+        const size = if (whole) { Math.max(1.0, Math.round(high)) } else { high }
+        const k = (if (whole) { Math.max(1.0, Math.round(wide)) } else { wide }) / size
+        const out = this.outlineOf(fi, g, size)
+        let i = 0
+        while (i < out.length) {
+            const n = OUTLINE_POINTS[integer(out[i])]
+            for (const j of 0..n) {
+                out[i + 1 + 2 * j] = Math.round(out[i + 1 + 2 * j] * k * 64.0) / 64.0
+                out[i + 2 + 2 * j] = Math.round(out[i + 2 + 2 * j] * 64.0) / 64.0
+            }
+            i += 1 + 2 * n
+        }
+        return out
+    }
+
+    /** How many pixels the letters of font `fi` are thickened on every side at `size` pixels: 0 with a bold face. */
+    function boldness(fi: integer, size: number): number => if (this.bolds[fi] == 0) { 0.0 } else if (this.bolds[fi] == BOLD_RIGHT) { size / 100.0 } else { boldOf(size) }
+
+    function addRun(out: Placed, text: string, fi: integer, pen: number, spacing: number, usual: string[], features: string[], rtl: boolean): number {
+        this.fonts[fi].language = this.language
+        const own = this.files[fi].face?.features ?? []
+        // The rule's features come before those of the element; `letter-spacing` turns ligatures off in between
+        const all = if (own.length == 0) { features } else { usual.concat(own).concat(if (spacing == 0.0) { [] } else { ["liga=0", "clig=0"] }).concat(features.slice(usual.length)) }
+        if (this.taken != null) { this.fonts[fi].rooms = this.places.map((_) => -1.0) }
+        const line = layoutOrPlain(this.fonts[fi], text, this.sizeOf(fi), all, rtl)
+        const n = line.glyphs.length
+        if (this.scaled) { for (const _ of 0..n) { out.sizes.push(this.sizeOf(fi)) } }
+        // (two marks of Chinese or Japanese beside each other share their empty halves)
+        const cs = if (n > 1 && !rtl) { text.chars() } else { NO_FAMILIES }
+        let less = 0.0
+        const gaps = if (spacing != 0.0) { lettersBefore(text, line.clusters) } else { NO_GAPS }
+        const em = this.fonts[fi].unitsPerEm
+        const wide = if (this.bolds[fi] != BOLD_RIGHT) { 0.0 } else if (this.fonts[fi].hasStrike(this.sizeOf(fi))) { 1.0 } else { Math.round(number(em) / 50.0) * this.sizeOf(fi) / number(em) }
+        for (const i of 0..n) {
+            out.glyphs.push(line.glyphs[i])
+            out.fonts.push(fi)
+            if (i > 0 && n == cs.length) { less += this.closed(cs[i - 1].codePointAt(0), cs[i].codePointAt(0), fi, fi) }
+            out.xs.push(pen + line.xs[i] + wide * number(i) + (if (spacing != 0.0) { spacing * number(gaps[i]) } else { 0.0 }) - less)
+            out.ys.push(line.ys[i])
+        }
+        if (this.taken != null) { this.take(line, fi, spacing, gaps) }
+        return pen + line.width + wide * number(n) + (if (spacing != 0.0) { spacing * number(gaps[n]) } else { 0.0 }) - less
+    }
+
+    // Notes in `taken` how much room the characters of `line` take, those at `places`.
+    function take(line: ttf.Line, fi: integer, spacing: number, gaps: integer[]) {
+        const rooms = this.fonts[fi].rooms ?? []
+        this.fonts[fi].rooms = null
+        if (spacing != 0.0) {
+            for (const i of 0..line.clusters.length) { rooms[line.clusters[i]] += spacing * number(gaps[i + 1] - gaps[i]) }
+        }
+        for (const i of 0..rooms.length) { this.taken![this.places[i]] = rooms[i] }
+    }
+
+    /** How much room each character of a line takes that `place` places so; -1: it is drawn with the one before. */
+    function rooms(text: string, spacing: number, rtl: boolean): number[] {
+        const out = text.chars().map((_) => -1.0)
+        this.taken = out
+        this.place(text, spacing, rtl)
+        this.taken = null
+        return out
+    }
+
+    // How much closer than their widths marks `a` and `b` beside each other stand, in the fonts `fa` and `fb` (`text-spacing-trim`).
+    function closed(a: integer, b: integer, fa: integer, fb: integer): number {
+        if (b < 0x3001 || a < 0x2018 || !this.trims) { return 0.0 }
+        const (x, y) = (markSort(a), markSort(b))
+        const first = x == CLOSING && y != 0
+        if (!first && !(y == OPENING && (x == OPENING || x == MIDDLE))) { return 0.0 }
+        const f = if (first) { fa } else { fb }
+        return if (this.fonts[f].halves) { this.sizeOf(f) / 2.0 } else { 0.0 }
+    }
+
+    /** How wide `text` is (`place(text, spacing, rtl).width`). */
+    function measure(text: string, spacing: number, rtl: boolean = false): number => this.place(text, spacing, rtl).width
+
+    /**
+     * Draws a placed line into `out`, a `w` x `h` coverage picture (row after row), its pen starting at `x`,
+     * the baseline at row `baseline`. Glyphs come from `cache` (drawn on quarter pixels); where glyphs
+     * overlap their coverage adds up (to 255 at most). Pixels outside the picture are dropped.
+     */
+    function draw(p: Placed, out: u8[], w: integer, h: integer, x: number, baseline: integer, cache: GlyphCache) {
+        for (const i of 0..p.glyphs.length) {
+            const fi = p.fonts[i]
+            if (p.upright.length > 0 && p.upright[i]) {
+                const (at, part) = sideways(p.ys[i])
+                const b = this.glyph(p, i, part, cache)
+                blit(onItsSide(b), out, w, h, integer(Math.floor(x + p.xs[i] + 0.5)) + b.top, baseline - at - b.left - b.width, false)
+                continue
+            }
+            const pen = x + p.xs[i]
+            const whole = Math.floor(pen)
+            const b = this.glyph(p, i, pen - whole, cache)
+            blit(b, out, w, h, integer(whole) + b.left, baseline + b.top + integer(Math.floor(p.ys[i] + 0.5)), false)
+        }
+    }
+
+    // The coverage of glyph `i` of `p`, `shift` of a pixel after a whole one.
+    function glyph(p: Placed, i: integer, shift: number, cache: GlyphCache): Bitmap {
+        const fi = p.fonts[i]
+        const size = if (p.sizes.length > 0) { p.sizes[i] } else { this.size }
+        const squeeze = if (p.upright.length > 0 && p.upright[i]) { p.squeeze } else { 1.0 }
+        return cache.get(this.fonts[fi], p.glyphs[i], size, shift, this.slants[fi], squeeze, if (this.bolds[fi] == 0) { 0.0 } else if (this.bolds[fi] == BOLD_RIGHT) { size / 50.0 } else { boldOf(size) }, this.bolds[fi] == BOLD_RIGHT)
+    }
+
+    /**
+     * Draws a placed line in colour into `out`, a `w` x `h` picture of 4 bytes a pixel, over what it holds:
+     * colour glyphs (emoji) as their pictures, the others in the text colour `foreground` (0xRRGGBBAA) by
+     * their coverage. The pen starts at `x`, the baseline at row `baseline`; glyphs come from `cache`.
+     */
+    function drawColor(p: Placed, out: u8[], w: integer, h: integer, x: number, baseline: integer, cache: GlyphCache, foreground: integer) {
+        const fr = (foreground >> 24) & 255
+        const fg = (foreground >> 16) & 255
+        const fb = (foreground >> 8) & 255
+        const fa = foreground & 255
+        for (const i of 0..p.glyphs.length) {
+            const fi = p.fonts[i]
+            const font = this.fonts[fi]
+            if (p.upright.length > 0 && p.upright[i]) {
+                this.drawColorUpright(p, i, out, w, h, x, baseline, cache, foreground)
+                continue
+            }
+            const pen = x + p.xs[i]
+            const whole = Math.floor(pen)
+            const dy = integer(Math.floor(p.ys[i] + 0.5))
+            if (font.hasColorGlyphs) {
+                font.usePalette(this.palette)
+                const c = cache.getColor(font, p.glyphs[i], if (p.sizes.length > 0) { p.sizes[i] } else { this.size }, pen - whole, foreground)
+                if (c != null) {
+                    blitColor(c!, out, w, h, integer(whole) + c!.left, baseline + c!.top + dy)
+                    continue
+                }
+            }
+            const b = this.glyph(p, i, pen - whole, cache)
+            const px: u8[] = []
+            px.reserve(4 * b.coverage.length)
+            for (const v of b.coverage) {
+                const a = fa * integer(v)
+                px.push(u8((fr * a + 32512) / 65025))
+                px.push(u8((fg * a + 32512) / 65025))
+                px.push(u8((fb * a + 32512) / 65025))
+                px.push(u8((a + 127) / 255))
+            }
+            blitColor(new ColorBitmap(b.width, b.height, b.left, b.top, px), out, w, h, integer(whole) + b.left, baseline + b.top + dy)
+        }
+    }
+
+    // Draws glyph `i` of `p`, which stands upright, in colour.
+    function drawColorUpright(p: Placed, i: integer, out: u8[], w: integer, h: integer, x: number, baseline: integer, cache: GlyphCache, foreground: integer) {
+        const fi = p.fonts[i]
+        const font = this.fonts[fi]
+        const size = if (p.sizes.length > 0) { p.sizes[i] } else { this.size }
+        const (at, part) = sideways(p.ys[i])
+        const down = integer(Math.floor(x + p.xs[i] + 0.5))
+        const c = if (font.hasColorGlyphs) { cache.getColor(font, p.glyphs[i], size, part, foreground) } else { null }
+        if (c != null) {
+            const px: u8[] = []
+            px.reserve(c!.pixels.length)
+            for (const row of 0..c!.width) { for (const col of 0..c!.height) { for (const k of 0..4) { px.push(c!.pixels[4 * (col * c!.width + c!.width - 1 - row) + k]) } } }
+            blitColor(new ColorBitmap(c!.height, c!.width, 0, 0, px), out, w, h, down + c!.top, baseline - at - c!.left - c!.width)
+            return
+        }
+        const b = this.glyph(p, i, part, cache)
+        const lying = onItsSide(b)
+        const px: u8[] = []
+        px.reserve(4 * lying.coverage.length)
+        for (const v of lying.coverage) {
+            const a = (foreground & 255) * integer(v)
+            for (const shift of [24, 16, 8]) { px.push(u8((((foreground >> shift) & 255) * a + 32512) / 65025)) }
+            px.push(u8((a + 127) / 255))
+        }
+        blitColor(new ColorBitmap(lying.width, lying.height, 0, 0, px), out, w, h, down + b.top, baseline - at - b.left - b.width)
+    }
+}
+
+// The whole pixel and the part of one that an upright glyph starts at to the right of the base line of its line, `y` pixels below it when that lies across.
+function sideways(y: number): (integer, number) {
+    const at = Math.floor(-y)
+    return (integer(at), -y - at)
+}
+
+// The picture of a glyph turned a quarter to the left.
+function onItsSide(b: Bitmap): Bitmap {
+    const cover: u8[] = []
+    cover.reserve(b.coverage.length)
+    for (const row of 0..b.width) { for (const col of 0..b.height) { cover.push(b.coverage[col * b.width + b.width - 1 - row]) } }
+    return new Bitmap(b.height, b.width, 0, 0, cover)
+}
+
+// Adds a glyph's outline to `out` as `TextFonts.outlines` gives it, with its origin at (x, y).
+function addOutline(out: number[], o: ttf.Outline, k: number, slant: number, x: number, y: number, upright: boolean, squeeze: number) {
+    const put = (op: number, points: number[]) => {
+        out.push(op)
+        let j = 0
+        while (j + 1 < points.length) {
+            const across = (points[j] + slant * points[j + 1]) * k
+            out.push(if (upright) { x - points[j + 1] * k } else { x + across })
+            out.push(if (upright) { y - across * squeeze } else { y - points[j + 1] * k })
+            j += 2
+        }
+    }
+    let from = 0
+    for (const end of o.ends) {
+        const n = end + 1 - from
+        const px = (i: integer): number => o.xs[from + (i + n) % n]
+        const py = (i: integer): number => o.ys[from + (i + n) % n]
+        const on = (i: integer): boolean => o.on[from + (i + n) % n]
+        let start = 0
+        while (start < n && !on(start)) { start += 1 }
+        if (n < 2) {
+            // (a point draws nothing)
+        } else if (o.cubic) {
+            put(0.0, [px(start), py(start)])
+            let i = start + 1
+            while (i <= start + n) {
+                if (on(i)) {
+                    put(1.0, [px(i), py(i)])
+                    i += 1
+                } else {
+                    put(3.0, [px(i), py(i), px(i + 1), py(i + 1), px(i + 2), py(i + 2)])
+                    i += 3
+                }
+            }
+            out.push(4.0)
+        } else {
+            // Between two control points is a point of the curve
+            const all = start == n
+            if (all) { start = 0 }
+            put(0.0, if (all) { [(px(-1) + px(0)) / 2.0, (py(-1) + py(0)) / 2.0] } else { [px(start), py(start)] })
+            let i = if (all) { 0 } else { start + 1 }
+            const stop = if (all) { n } else { start + n + 1 }
+            while (i < stop) {
+                if (on(i)) {
+                    put(1.0, [px(i), py(i)])
+                } else if (on(i + 1)) {
+                    put(2.0, [px(i), py(i), px(i + 1), py(i + 1)])
+                    i += 1
+                } else {
+                    put(2.0, [px(i), py(i), (px(i) + px(i + 1)) / 2.0, (py(i) + py(i + 1)) / 2.0])
+                }
+                i += 1
+            }
+            out.push(4.0)
+        }
+        from = end + 1
+    }
+}
+
+// A page's own font may be damaged, or ask for more than `ttf` allows, in a glyph or a rule nobody noticed
+// when it was loaded.
+
+// The glyph of `cp`, 0 when there is none or the character map is damaged there.
+function glyphOf(font: Font, cp: integer): integer {
+    try {
+        return font.glyphIndex(cp)
+    } catch (e) {
+        return 0
+    }
+}
+
+/** `Font.hasColor`, false for a damaged glyph. */
+export function hasColorGlyph(font: Font, g: integer): boolean {
+    try {
+        return font.hasColor(g)
+    } catch (e) {
+        return false
+    }
+}
+
+function drawnOrEmpty(font: Font, g: integer, size: number, shiftX: number, slant: number, squeeze: number, bold: number, rightUp: boolean): Bitmap {
+    try {
+        return rasterizeSlanted(font, g, size, shiftX, slant, squeeze, bold, rightUp)
+    } catch (e) {
+        return new Bitmap(0, 0, 0, 0, [])
+    }
+}
+
+function colorOrNull(font: Font, g: integer, size: number, shiftX: number, foreground: integer): ColorBitmap || null {
+    try {
+        return font.rasterizeColor(g, size, shiftX, foreground)
+    } catch (e) {
+        return null
+    }
+}
+
+function layoutOrPlain(font: Font, text: string, size: number, features: string[], rtl: boolean): ttf.Line {
+    try {
+        return font.layout(text, size, features, rtl)
+    } catch (e) {
+        return plainLine(font, text, size, rtl)
+    }
+}
+
+// The font's rules cannot be used: a glyph a character, each as wide as the font says.
+function plainLine(font: Font, text: string, size: number, rtl: boolean): ttf.Line {
+    const line = new ttf.Line()
+    const k = size / number(font.unitsPerEm)
+    const chars = text.chars()
+    if (rtl) { chars.reverse() }
+    for (const i of 0..chars.length) {
+        const ch = chars[i]
+        let g = 0
+        let wide = 0
+        try {
+            g = font.glyphIndex(ch.codePointAt(0))
+            wide = font.advance(g)
+        } catch (e) {
+            g = 0
+        }
+        line.glyphs.push(g)
+        line.clusters.push(if (rtl) { chars.length - 1 - i } else { i })
+        if (font.rooms != null) { font.rooms![line.clusters[i]] = number(wide) * k }
+        line.xs.push(line.width)
+        line.ys.push(0.0)
+        line.width += number(wide) * k
+    }
+    return line
+}
+
+// Puts colour glyph `c` (premultiplied) over the picture `out` (4 bytes a pixel, premultiplied) with its top
+// left pixel at (ox, oy).
+function blitColor(c: ColorBitmap, out: u8[], w: integer, h: integer, ox: integer, oy: integer) {
+    for (const row of 0..c.height) {
+        const y = oy + row
+        if (y < 0 || y >= h) {
+            continue
+        }
+        for (const col of 0..c.width) {
+            const xx = ox + col
+            if (xx < 0 || xx >= w) {
+                continue
+            }
+            const s = 4 * (row * c.width + col)
+            const sa = integer(c.pixels[s + 3])
+            if (sa == 0) {
+                continue
+            }
+            const d = 4 * (y * w + xx)
+            for (const k of 0..4) {
+                const v = integer(c.pixels[s + k]) + (integer(out[d + k]) * (255 - sa) + 127) / 255
+                out[d + k] = u8(Math.min(255, v))
+            }
+        }
+    }
+}
+
+// The colour of "none" in the cache; a function, not a const: a library const may not hold an object, which
+// tasks would share (E0483).
+function noColor(): ColorBitmap => new ColorBitmap(-1, 0, 0, 0, [])
+
+// Puts glyph `b` into the coverage picture with its top left pixel at (ox, oy): adding (capped at 255), or
+// keeping the larger value.
+function blit(b: Bitmap, out: u8[], w: integer, h: integer, ox: integer, oy: integer, keepMax: boolean) {
+    for (const row of 0..b.height) {
+        const y = oy + row
+        if (y < 0 || y >= h) {
+            continue
+        }
+        const src = row * b.width
+        const dst = y * w
+        for (const col of 0..b.width) {
+            const xx = ox + col
+            if (xx < 0 || xx >= w) {
+                continue
+            }
+            const c = integer(b.coverage[src + col])
+            if (c != 0) {
+                const at = dst + xx
+                const was = integer(out[at])
+                out[at] = u8(if (keepMax) { Math.max(was, c) } else { Math.min(255, was + c) })
+            }
+        }
+    }
+}
+
+/** A CSS font: `familyList` as `font-family` writes it, `size` pixels per em, `weight`, `italic`. */
+export function openFonts(familyList: string, size: number, weight: integer, italic: boolean, own: FontFile[] = [], pool: FontFile[] || null = null, os: string = process.platform(), variations: string[] = [], stretch: number = 100.0, synthesis: string = "", slope: number = -1.0, script: string = ""): TextFonts || null {
+    const all = pool ?? installedFonts()
+    const t = new TextFonts(size, weight, italic, os, all)
+    t.variations = variations
+    t.stretch = stretch
+    t.synthesis = synthesis
+    t.slope = slope
+    t.script = script
+    // The first font that is for spaces and can be read gives the line its height; the others are read when a character needs them
+    const take = (f: FontFile || null) => {
+        if (f == null) { return }
+        t.chain.push(f!)
+        t.chainAt.push(-1)
+        if (t.fonts.length == 0 && (f!.face?.takes(0x20) ?? true)) { t.chained(t.chain.length - 1) }
+    }
+    for (const name of familyNames(familyList)) {
+        const mine = facesOf(own, name.toLowerCase(), weight, t.leaning(), stretch)
+        for (const f of mine) { take(f) }
+        if (mine.length > 0) { continue }
+        const own1 = bestOfFamily(own, name.toLowerCase(), weight, italic, stretch) ?? fontOfScript(all, name, script, weight, italic, os, stretch)
+        take(own1 ?? findFontIn(all, name, weight, italic, os, stretch))
+    }
+    if (t.fonts.length == 0) { take(fontOfScript(all, "", script, weight, italic, os, stretch)) }
+    for (const backup of ["serif", "sans-serif"]) {
+        if (t.fonts.length == 0) {
+            take(findFontIn(all, backup, weight, italic, os, stretch))
+        }
+    }
+    for (const f of all) {
+        if (t.fonts.length > 0) {
+            break
+        }
+        take(f)
+    }
+    return if (t.fonts.length == 0) { null } else { t }
+}

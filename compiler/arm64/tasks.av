@@ -1,0 +1,2863 @@
+// Tasks and channels on the arm64 target (`spawn`, `Task.wait()`, `Channel`, `parallel`, `sleep`, `select`,
+// `cancel`) for Linux programs, the design of the x86 target's tasks.
+import * as process from internal.process
+import * as fs from internal.fs
+import * as strings from internal.strings
+import { toBytes, fromBytes } from internal.text
+import { Gen, Place, Loc, aapcs, sym, norm, layout } from "../arm64.av"
+import { Expr, Arg, SPAWN, CHANNEL_TYPE, TASK_TYPE } from "../ast.av"
+import { Info, Ty, NumKind, isNumKind } from "../check.av"
+import { hasCancelledClass, CANCELLED, CANCELLED_MESSAGE, MAIN_TASK, SELECT, SELECTED } from "../check_tasks.av"
+import { Span, demangle } from "../source.av"
+import * as pathbuf from "../pathbuf.av"
+import { WINAPI } from "../x86/os.av"
+import * as enums from "./enums.av"
+import * as ffi from "./ffi.av"
+import * as gcinc from "./gcinc.av"
+import * as generics from "./generics.av"
+import * as heap from "./heap.av"
+import * as os from "./os.av"
+import { Os } from "./os.av"
+import * as osys from "./osys.av"
+import * as rtlib from "./rtlib.av"
+import * as smp from "./smp.av"
+
+let ON = false
+
+// Does the program being compiled use tasks (on this thread)?
+export function on(): boolean {
+    return ON
+}
+
+export function set(v: boolean) {
+    ON = v
+}
+
+let DYNAMIC = false
+
+// A program with tasks that calls C libraries: the C library owns TPIDR_EL0 (its thread
+// block).
+export function dynamic(): boolean {
+    return DYNAMIC
+}
+
+export function setDynamic(v: boolean) {
+    DYNAMIC = v
+}
+
+let FOREIG4 = false
+
+// macOS / Windows: the program hands C a callback (`mem.callback`), which C may call on a thread of its own:
+// the callback's entry checks the block's slot.
+export function foreign(): boolean {
+    return FOREIG4
+}
+
+export function setForeign(v: boolean) {
+    FOREIG4 = v
+}
+
+// `_start` (see `START`); in a dynamic program the block's address goes to the thread-local word.
+export function start(): string {
+    switch (os.current()) {
+        case Os.Linux:
+            if (dynamic()) {
+                return replaceFirst(START, "    msr tpidr_el0, x0\n", "    mrs x1, tpidr_el0\n    str x0, [x1, #16]\n")
+            }
+            return START
+        // (Windows: the block's address in the TEB's ArbitraryUserPointer; the program ends through ExitProcess)
+        case Os.Windows:
+            return replaceFirst(START, "    msr tpidr_el0, x0\n", "    str x0, [x18, #0x28]\n").replaceAll("    mov x0, #0\n    mov x8, #94\n    svc #0\n", "    mov x0, #0\n    b av_os_exit\n")
+        // macOS: dyld's argv in x1; a pthread key, its TSD slot holds the block's address
+        case Os.Macos:
+            const key = `    sub x19, x1, #8\n    adrp x0, av_tsd_key\n    add x0, x0, :lo12:av_tsd_key\n    mov x1, #0\n${osCall("pthread_key_create")}    adrp x9, av_tsd_key\n    ldr x9, [x9, :lo12:av_tsd_key]\n    lsl x9, x9, #3\n    adrp x10, av_tsd_off\n    str x9, [x10, :lo12:av_tsd_off]\n`
+            const setIt = `    mov x20, x0\n    adrp x0, av_tsd_key\n    ldr x0, [x0, :lo12:av_tsd_key]\n    mov x1, x20\n${osCall("pthread_setspecific")}    mov x0, x20\n`
+            return replaceFirst(replaceFirst(replaceFirst(START, "_start:\n", `_start:\n${key}`), "    msr tpidr_el0, x0\n", setIt), "    mov x9, sp\n", "    mov x9, x19\n")
+                .replaceAll("    mov x0, #0\n    mov x8, #94\n    svc #0\n", "    mov x0, #0\n    b av_os_exit\n")
+    }
+}
+
+// A call of a function of the system through its import slot (x16).
+function osCall(name: string): string {
+    return `    adrp x16, __imp_${name}\n    ldr x16, [x16, :lo12:__imp_${name}]\n    blr x16\n`
+}
+
+// A task's stack (with its context block at the top), reserved with MAP_NORESERVE.
+const STACK: integer = 0x40_0000
+
+// The variables of a context block, from its start (name, bytes); then `av_ctx_own_heap`, then the other
+// variables of the runtime found in the .bss.
+const CTX_HEAD: (string, integer)[] = [
+    ("av_ctx_heap", 8),
+    ("av_gc_off", 8),
+    ("av_tk_me", 8),
+    ("av_dead", 8),
+    ("av_is_main", 8),
+    ("av_tk_arg", 8),
+    ("av_tk_stack_lo", 8),
+    ("av_line_len", 8),
+    ("av_handler", 8),
+    ("av_thrown", 8),
+    ("av_thrown_at", 8),
+    ("av_argv0", 8),
+]
+
+// The offset of a variable of `CTX_HEAD` in a thread's context block (`av debug`: dbg.av).
+export function ctxOffset(name: string): integer || null {
+    let sum = 0
+    for (const (n, s) of CTX_HEAD) {
+        if (n == name) {
+            return sum
+        }
+        sum += s
+    }
+    return null
+}
+
+// The state of one heap (name, bytes): core.av's variables, then the place of its memory, the handles made in
+// it, and its kind (0: a task's heap, 1: a message).
+const HEAP: (string, integer)[] = [
+    ("rg_heap_lo", 8),
+    ("rg_heap_top", 8),
+    ("rg_heap_end", 8),
+    ("rg_free_bits", 8),
+    ("rg_bins", 8),
+    ("rg_bump", 8),
+    ("av_heap_base", 8),
+    ("av_heap_handles", 8),
+    ("av_heap_kind", 8),
+    ("av_heap_spare", 8),
+]
+
+// The line buffer of a thread (bytes).
+const LINE: integer = 512
+
+// Variables of the runtime (other than `rg_*`) that are one per thread.
+const PER_THREAD: string[] = ["av_thrown", "av_thrown_at", "av_handler", "av_mark_room", "av_fm_area", "av_argv0", "av_heap_base", "av_exec_last"]
+
+// HEAP, and the collector in steps' variables when it is on (gcinc.av `HEAP_VARS`).
+function heapVars(): (string, integer)[] {
+    const v: (string, integer)[] = []
+    for (const h of HEAP) { v.push(h) }
+    if (gcinc.active()) {
+        for (const n of gcinc.HEAP_VARS) { v.push((n, 8)) }
+    }
+    return v
+}
+
+function heapSize(): integer {
+    let sum = 0
+    for (const (_, s) of heapVars()) { sum += s }
+    return sum
+}
+
+function TASKS_AV(): string => fromBytes(embedBytes("../../runtime/x86/tasks.av"))
+
+// What `source` puts in front of the adapted tasks.av.
+const PREAMBLE: string = [
+    `\n`,
+    `// From runtime/x86/tasks.av.\n`,
+    `extern function av_is_windows(): boolean\n`,
+    `extern function av_is_wide(): boolean\n`,
+    `extern function av_sys(n: u32, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize): i32\n`,
+    `extern function av_w_GetProcessHeap(): usize\n`,
+    `extern function av_w_HeapAlloc(heap: usize, flags: u32, size: usize): usize\n`,
+    `extern function av_w_HeapFree(heap: usize, flags: u32, at: usize): u32\n`,
+    `extern function av_w_InitializeCriticalSection(at: usize): u32\n`,
+    `extern function av_w_EnterCriticalSection(at: usize): u32\n`,
+    `extern function av_w_LeaveCriticalSection(at: usize): u32\n`,
+    `extern function av_w_CreateEventW(security: usize, manual: u32, state: u32, name: usize): u32\n`,
+    `extern function av_w_SetEvent(handle: u32): u32\n`,
+    `extern function av_w_WaitForSingleObject(handle: u32, ms: u32): u32\n`,
+    `extern function av_w_CloseHandle(handle: u32): u32\n`,
+    `extern function av_w_CreateThread(security: usize, stack: usize, entry: usize, arg: usize, flags: u32, id: usize): u32\n`,
+    `extern function av_w_GetTickCount(): u32\n`,
+    `extern function av_w_Sleep(ms: u32): u32\n`,
+    `extern function av_w_GetSystemInfo(at: usize): u32\n`,
+    `extern function av_tk_call(code: u32, args: u32, words: u32): integer\n`,
+    `extern function av_tk_clone(task: usize): u32\n`,
+    `extern function av_tk_call_into(code: usize, args: usize, words: usize, out: usize): integer\n`,
+    `extern function av_os_map(n: usize): usize\n`,
+    `\n`,
+    `const W = 8\n`,
+    `function os_load(at: integer): integer => integer(av_ld(usize(at)))\n`,
+    `function os_store(at: integer, v: integer) { av_st(usize(at), usize(v)) }\n`,
+    `function tk_string_at(p: integer, n: integer): string => av_mkstr(usize(p), usize(n))\n`,
+    `/// (a store of 0 that lets go of a lock: what was written before it is seen first)\n`,
+    `function tk_release(at: integer) { asm("stlr xzr, [x0]", a: at) }\n`,
+    `function time_sleep(ms: integer) {\n`,
+    `    if (ms <= 0) { return }\n`,
+    `    const t = sh_alloc(4 * W)\n`,
+    `    os_store(t, ms / 1000)\n`,
+    `    os_store(t + W, ms % 1000 * 1000000)\n`,
+    `    av_sys(162, usize(t), usize(t + 2 * W), 0, 0, 0, 0)\n`,
+    `    sh_free(t)\n`,
+    `}\n`,
+].join("")
+
+// (old, new, how many times old must be found) for tasks.av.
+const REPLACE: (string, string, integer)[] = [
+    (`asm("movl $av_tk_state, %eax")`, `asm("adrp x0, av_tk_state; add x0, x0, :lo12:av_tk_state")`, 1),
+    (`asm("movl av_tk_me, %eax")`, `asm("adrp x0, av_tk_me; ldr x0, [x0, :lo12:av_tk_me]")`, 2),
+    (`asm("movl %eax, av_tk_me", a: 0)`, `asm("adrp x9, av_tk_me; str x0, [x9, :lo12:av_tk_me]", a: 0)`, 1),
+    (`asm("movl $av_tk_fok, %eax")`, `asm("adrp x0, av_tk_fok; add x0, x0, :lo12:av_tk_fok")`, 1),
+    (`asm("call av_line_flush")`, `asm("bl av_line_flush")`, 1),
+    (`asm("pushl $1; pushl %ecx; pushl %eax; call av_write_fd; addl $12, %esp", a:`, `asm("mov x1, x2; bl av_write_err", a:`, 1),
+    (`av_str_size(s)`, `av_str_len(s)`, 1),
+    (`asm("movl $1, %eax; xchgl %eax, (%ecx)", c:`, `asm("mov x1, #1; 1: ldaxr x0, [x2]; stlxr w3, x1, [x2]; cbnz w3, 1b", c:`, 2),
+    (`asm("movl $2, %eax; xchgl %eax, (%ecx)", c:`, `asm("mov x1, #2; 1: ldaxr x0, [x2]; stlxr w3, x1, [x2]; cbnz w3, 1b", c:`, 1),
+    (`asm("xorl %eax, %eax; xchgl %eax, (%ecx)", c:`, `asm("mov x1, #0; 1: ldaxr x0, [x2]; stlxr w3, x1, [x2]; cbnz w3, 1b", c:`, 1),
+    (`asm("movl $av_tk_cs, %eax")`, `asm("mov x0, #0")`, 3),
+    (`asm("call av_tk_cancel_raise")`, `asm("bl av_tk_cancel_raise")`, 1),
+    (`asm("pushl %eax; call av_alloc; addl $4, %esp", a: n)`, `asm("mov x1, #0; bl av_alloc", a: n)`, 1),
+    (`asm("pushl %eax; call av_alloc_bytes; addl $4, %esp", a: n)`, `asm("mov x1, #4; bl av_alloc", a: n)`, 1),
+    (`asm("movl $av_tk_fns, %eax")`, `asm("adrp x0, av_tk_fns; add x0, x0, :lo12:av_tk_fns")`, 1),
+    (`asm("decl av_gc_off")`, `asm("adrp x9, av_gc_off; add x9, x9, :lo12:av_gc_off; ldr x1, [x9]; sub x1, x1, #1; str x1, [x9]")`, 3),
+    (`asm("incl av_gc_off")`, `asm("adrp x9, av_gc_off; add x9, x9, :lo12:av_gc_off; ldr x1, [x9]; add x1, x1, #1; str x1, [x9]")`, 2),
+    (`asm("lock incl (%eax)", a:`, `asm("1: ldaxr x1, [x0]; add x1, x1, #1; stlxr w2, x1, [x0]; cbnz w2, 1b", a:`, 2),
+    (`asm("pushl %eax; call av_handle_new; addl $4, %esp", a:`, `asm("bl av_handle_new", a:`, 3),
+    (`asm("pushl %edx; pushl %ecx; pushl %eax; call av_arr_new; addl $12, %esp", a:`, `asm("mov x1, x2; mov x9, #4; cmp x3, #0; csel x2, x9, xzr, eq; bl rt_arr_new", a:`, 2),
+    // An array is [length, room, elements] in words of 8 bytes here: the elements at +16
+    (`os_load(at + 8)`, `os_load(at + 16)`, 1),
+    (`os_load(a + 8)`, `os_load(a + 16)`, 1),
+    (`os_load(os_load(p) + 8)`, `os_load(os_load(p) + 16)`, 1),
+    (`os_load(out + 8)`, `os_load(out + 16)`, 1),
+    (`asm("movl av_ctx_heap, %eax")`, `asm("adrp x0, av_ctx_heap; ldr x0, [x0, :lo12:av_ctx_heap]")`, 1),
+    (`asm("movl %eax, av_ctx_heap", a: h)`, `asm("adrp x9, av_ctx_heap; str x0, [x9, :lo12:av_ctx_heap]", a: h)`, 1),
+    (`asm("call av_tk_heap_bytes")`, `asm("bl av_tk_heap_bytes")`, 2),
+    (`asm("movl $1, av_heap_kind")`, `asm("adrp x9, av_heap_kind; mov x1, #1; str x1, [x9, :lo12:av_heap_kind]")`, 2),
+    (`asm("call av_heap_free")`, `asm("bl av_heap_free")`, 1),
+    (`asm("movl $av_tk_any, %eax")`, `asm("adrp x0, av_tk_any; add x0, x0, :lo12:av_tk_any")`, 1),
+    (`asm("movl av_thrown_panic, %eax")`, `asm("mov x0, #0")`, 1),
+    (`asm("movl av_thrown_pos, %eax")`, `asm("adrp x0, av_thrown_at; ldr x0, [x0, :lo12:av_thrown_at]")`, 1),
+    (`asm("movl av_thrown, %eax")`, `asm("adrp x0, av_thrown; ldr x0, [x0, :lo12:av_thrown]")`, 2),
+    (`asm("movl $0, av_handler")`, `asm("adrp x9, av_handler; str xzr, [x9, :lo12:av_handler]")`, 1),
+    (`asm("movl %eax, av_thrown; movl %ecx, av_thrown_pos; movl %edx, av_thrown_panic; jmp av_rethrow", a:`, `asm("adrp x9, av_thrown; str x0, [x9, :lo12:av_thrown]; adrp x9, av_thrown_at; str x2, [x9, :lo12:av_thrown_at]; b av_rethrow", a:`, 2),
+    (`asm("pushl $101; call av_exit")`, `asm("bl av_line_flush; mov x0, #101; mov x8, #94; svc #0")`, 1),
+    (`asm("call av_dead_take")`, `asm("bl av_dead_take")`, 1),
+    (`asm("pushl %eax; call av_shared_drop; addl $4, %esp", a:`, `asm("bl av_shared_drop", a:`, 1),
+    (`asm("call av_tk_stack_bytes")`, `asm("mov x0, #0")`, 1),
+    (`asm("movl $av_tk_thread, %eax")`, `asm("mov x0, #0")`, 1),
+    (`asm("movl %eax, av_tk_me", a: t)`, `asm("adrp x9, av_tk_me; str x0, [x9, :lo12:av_tk_me]", a: t)`, 3),
+    (`mem.stringAt(`, `tk_string_at(`, 1),
+    (`os_store(s + 7 * W, 0)`, `tk_release(s + 7 * W)`, 3),
+    // Descriptor 11, arm64 only: a block of plain bytes, a `value define` value: (11, bytes)
+    (`    if (k == 6) {\n`, `    if (k == 11) {\n        const p = alloc_data(os_load(desc + W))\n        mem.copy(p, at, os_load(desc + W))\n        return p\n    }\n    if (k == 6) {\n`, 1),
+]
+
+function isIdent(c: string): boolean {
+    return (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || (c >= "0" && c <= "9") || c == "_"
+}
+
+// `text` with the word `from` (not part of a longer name) replaced by `to`. The character before one is
+// looked for only after the previous one: `split` gives the same pieces.
+function replaceWord(text: string, from: string, to: string): string {
+    const pieces = text.split(from)
+    const out: string[] = [pieces[0]]
+    for (let k = 1; k < pieces.length; k += 1) {
+        const before = pieces[k - 1]
+        const beforeOk = before.length == 0 || !isIdent(before.slice(before.length - 1))
+        const after = pieces[k]
+        let afterOk = true
+        if (after.length > 0) {
+            afterOk = !isIdent(after.slice(0, 1))
+        } else if (k + 1 < pieces.length) {
+            afterOk = !isIdent(from.slice(0, 1))
+        }
+        out.push(if (beforeOk && afterOk) { to } else { from })
+        out.push(after)
+    }
+    return out.join("")
+}
+
+// runtime/x86/tasks.av made into arm64 code (appended to the runtime written in Aevium).
+export function source(): string || Error {
+    let fromDir: string || null = null
+    const dir = process.env("AEVIUM_X86_RT_DIR")
+    if (dir != null) {
+        const p = pathbuf.join(dir!, "tasks.av")
+        if (fs.isFile(p)) {
+            try { fromDir = fs.readFile(p) } catch (e) { fromDir = null }
+        }
+    }
+    const original = if (fromDir != null) { fromDir! } else { TASKS_AV() }
+    const at = original.indexOf("// arm64 takes the rest of this file from here (compiler/arm64/tasks.av).")
+    if (at < 0) {
+        return new Error("tasks.av: its start was not found")
+    }
+    let text = original.slice(at)
+    // Windows: its critical section, the default thread stack and the thread's entry are real
+    const windows = os.current() == Os.Windows
+    for (const (old, nw0, count) of REPLACE) {
+        const found = countOf(text, old)
+        if (found != count) {
+            return new Error(`tasks.av: \`${old}\` was found ${found} times, not ${count}`)
+        }
+        let nw = nw0
+        if (windows && old == "asm(\"movl $av_tk_cs, %eax\")") {
+            nw = "asm(\"adrp x0, av_tk_cs; add x0, x0, :lo12:av_tk_cs\")"
+        } else if (windows && old == "asm(\"call av_tk_stack_bytes\")") {
+            nw = "asm(\"movz x0, #0x40, lsl #16\")"
+        } else if (windows && old == "asm(\"movl $av_tk_thread, %eax\")") {
+            nw = "asm(\"adrp x0, av_tk_thread; add x0, x0, :lo12:av_tk_thread\")"
+        }
+        text = text.replaceAll(old, nw)
+    }
+    const preamble = if (windows) { PREAMBLE.replaceAll("    av_sys(162, usize(t), usize(t + 2 * W), 0, 0, 0, 0)\n", "    av_w_Sleep(u32(ms))\n") } else { PREAMBLE }
+    // The copy of an `any`: x86's, the layout is the same here, anys.av
+    const text2 = replaceWord(`${preamble}\n${text}`, "pack", "tk_pack")
+    return replaceWord(text2, "W", "TW")
+}
+
+// `@name@` in the assembly below: an offset in the context block or a heap state, or a size.
+function fill(text: string, lay: Layout): string || Error {
+    const out: string[] = []
+    let rest = text
+    let a = rest.indexOf("@")
+    while (a >= 0) {
+        out.push(rest.slice(0, a))
+        const b = rest.slice(a + 1).indexOf("@")
+        if (b < 0) {
+            return new Error("an unclosed @")
+        }
+        const name = rest.slice(a + 1, a + 1 + b)
+        let v = 0
+        if (name == "ctx_size") {
+            v = lay.ctxSize
+        } else if (name == "heap_size") {
+            v = heapSize()
+        } else if (name == "max") {
+            v = smp.MAX
+        } else {
+            const s = lay.syms.get(name)
+            if (s == null) {
+                return new Error(`unknown @${name}@`)
+            }
+            v = s!.1
+        }
+        out.push(`${v}`)
+        rest = rest.slice(a + b + 2)
+        a = rest.indexOf("@")
+    }
+    out.push(rest)
+    return out.join("")
+}
+
+// `_start` of a program with tasks: the main thread's context block, the main task, the program, then waiting
+// for the tasks that still run.
+export const START: string = [
+    `.globl _start\n`,
+    `.type _start, %function\n`,
+    `_start:\n`,
+    `    adrp x0, av_ctx_main\n`,
+    `    add x0, x0, :lo12:av_ctx_main\n`,
+    `    msr tpidr_el0, x0\n`,
+    `    add x1, x0, #@av_ctx_own_heap@\n`,
+    `    str x1, [x0]\n`,
+    `    mov x9, sp\n`,
+    `    adrp x10, av_argv0\n`,
+    `    add x10, x10, :lo12:av_argv0\n`,
+    `    str x9, [x10]\n`,
+    `    adrp x10, av_tk_sp0\n`,
+    `    add x10, x10, :lo12:av_tk_sp0\n`,
+    `    str x9, [x10]\n`,
+    `    adrp x10, av_is_main\n`,
+    `    add x10, x10, :lo12:av_is_main\n`,
+    `    mov x1, #1\n`,
+    `    str x1, [x10]\n`,
+    `    mov x29, sp\n`,
+    `    bl rt_tasks_start\n`,
+    `    bl av_top\n`,
+    `    bl rt_tasks_finish\n`,
+    `    bl av_line_flush\n`,
+    `    mov x0, #0\n`,
+    `    mov x8, #94\n`,
+    `    svc #0\n`,
+].join("")
+
+// The routines of a program with tasks (paragraphs; `@name@`: see `fill`).
+export const ASM: string = [
+    `\n`,
+    `/* av_handle_new(x0 = a shared record, already counted): a handle, a block of the active heap [record,\n`,
+    `   the next handle of this heap, record again] */\n`,
+    `.type av_handle_new, %function\n`,
+    `av_handle_new:\n`,
+    `    stp x29, x30, [sp, #-32]!\n`,
+    `    str x0, [sp, #16]\n`,
+    `    mov x0, #24\n`,
+    `    mov x1, #4\n`,
+    `    bl av_alloc\n`,
+    `    ldr x1, [sp, #16]\n`,
+    `    str x1, [x0]\n`,
+    `    str x1, [x0, #16]\n`,
+    `    adrp x9, av_heap_handles\n`,
+    `    add x9, x9, :lo12:av_heap_handles\n`,
+    `    ldr x2, [x9]\n`,
+    `    str x2, [x0, #8]\n`,
+    `    str x0, [x9]\n`,
+    `    ldp x29, x30, [sp], #32\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_handles_sweep: (after a collection) the handles that were freed leave the list of the heap, and\n`,
+    `   their records are counted off */\n`,
+    `av_handles_sweep:\n`,
+    `    stp x29, x30, [sp, #-32]!\n`,
+    `    stp x19, x20, [sp, #16]\n`,
+    `    adrp x19, av_heap_handles\n`,
+    `    add x19, x19, :lo12:av_heap_handles\n`,
+    `1:  ldr x20, [x19]\n`,
+    `    cbz x20, 9f\n`,
+    `    ldr x0, [x20, #-8]\n`,
+    `    movz x1, #0xB10C\n`,
+    `    movk x1, #0x5AFE, lsl #16\n`,
+    `    eor x1, x1, x20\n`,
+    `    cmp x0, x1\n`,
+    `    b.ne 2f\n`,
+    `    ldr x0, [x20, #-16]\n`,
+    `    tbz x0, #0, 2f\n`,
+    `    add x19, x20, #8\n`,
+    `    b 1b\n`,
+    `2:  ldr x0, [x20, #8]\n`,
+    `    str x0, [x19]\n`,
+    `    ldr x0, [x20, #16]\n`,
+    `    bl av_shared_drop\n`,
+    `    b 1b\n`,
+    `9:  ldp x19, x20, [sp, #16]\n`,
+    `    ldp x29, x30, [sp], #32\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_shared_drop(x0 = a shared record): one handle less; a record no handle points to goes on this\n`,
+    `   thread's list av_dead (tasks.av frees them: tasks_reap) */\n`,
+    `.type av_shared_drop, %function\n`,
+    `av_shared_drop:\n`,
+    `1:  ldaxr x1, [x0]\n`,
+    `    sub x1, x1, #1\n`,
+    `    stlxr w2, x1, [x0]\n`,
+    `    cbnz w2, 1b\n`,
+    `    cbnz x1, 2f\n`,
+    `    adrp x9, av_dead\n`,
+    `    add x9, x9, :lo12:av_dead\n`,
+    `    ldr x1, [x9]\n`,
+    `    str x1, [x0, #16]\n`,
+    `    str x0, [x9]\n`,
+    `2:  ret\n`,
+    `\n`,
+    `.type av_dead_take, %function\n`,
+    `av_dead_take:\n`,
+    `    adrp x9, av_dead\n`,
+    `    add x9, x9, :lo12:av_dead\n`,
+    `    ldr x0, [x9]\n`,
+    `    cbz x0, 1f\n`,
+    `    ldr x1, [x0, #16]\n`,
+    `    str x1, [x9]\n`,
+    `1:  ret\n`,
+    `\n`,
+    `/* av_heap_free: the end of the active heap (a thread's or a message's): its handles are counted off,\n`,
+    `   its memory goes back to the system */\n`,
+    `.type av_heap_free, %function\n`,
+    `av_heap_free:\n`,
+    `    stp x29, x30, [sp, #-32]!\n`,
+    `    stp x19, x20, [sp, #16]\n`,
+    `    adrp x19, av_heap_handles\n`,
+    `    add x19, x19, :lo12:av_heap_handles\n`,
+    `    ldr x20, [x19]\n`,
+    `    str xzr, [x19]\n`,
+    `1:  cbz x20, 2f\n`,
+    `    ldr x0, [x20, #16]\n`,
+    `    ldr x20, [x20, #8]\n`,
+    `    bl av_shared_drop\n`,
+    `    b 1b\n`,
+    `2:  adrp x19, av_heap_base\n`,
+    `    add x19, x19, :lo12:av_heap_base\n`,
+    `    ldr x0, [x19]\n`,
+    `    cbz x0, 3f\n`,
+    `    movz x1, #0x400, lsl #16\n`,
+    `    mov x8, #215\n`,
+    `    svc #0\n`,
+    `3:  str xzr, [x19]\n`,
+    `    adrp x9, rg_heap_lo\n`,
+    `    add x9, x9, :lo12:rg_heap_lo\n`,
+    `    str xzr, [x9]\n`,
+    `    adrp x9, rg_heap_top\n`,
+    `    add x9, x9, :lo12:rg_heap_top\n`,
+    `    str xzr, [x9]\n`,
+    `    adrp x9, rg_heap_end\n`,
+    `    add x9, x9, :lo12:rg_heap_end\n`,
+    `    str xzr, [x9]\n`,
+    `    adrp x9, rg_free_bits\n`,
+    `    add x9, x9, :lo12:rg_free_bits\n`,
+    `    str xzr, [x9]\n`,
+    `    adrp x9, rg_bins\n`,
+    `    add x9, x9, :lo12:rg_bins\n`,
+    `    str xzr, [x9]\n`,
+    `    adrp x9, rg_bump\n`,
+    `    add x9, x9, :lo12:rg_bump\n`,
+    `    str xzr, [x9]\n`,
+    `    ldp x19, x20, [sp, #16]\n`,
+    `    ldp x29, x30, [sp], #32\n`,
+    `    ret\n`,
+    `\n`,
+    `.type av_tk_heap_bytes, %function\n`,
+    `av_tk_heap_bytes:\n`,
+    `    mov x0, #@heap_size@\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_line_flush: writes the line this thread has gathered (keeps every register but x9) */\n`,
+    `.type av_line_flush, %function\n`,
+    `av_line_flush:\n`,
+    `    stp x0, x1, [sp, #-32]!\n`,
+    `    stp x2, x8, [sp, #16]\n`,
+    `    adrp x9, av_line_len\n`,
+    `    add x9, x9, :lo12:av_line_len\n`,
+    `    ldr x2, [x9]\n`,
+    `    cbz x2, 1f\n`,
+    `    str xzr, [x9]\n`,
+    `    adrp x1, av_line\n`,
+    `    add x1, x1, :lo12:av_line\n`,
+    `    mov x0, #1\n`,
+    `    mov x8, #64\n`,
+    `    svc #0\n`,
+    `1:  ldp x2, x8, [sp, #16]\n`,
+    `    ldp x0, x1, [sp], #32\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_sys_write(x0 = file, x1 = address, x2 = bytes): what is written to the output is gathered up to\n`,
+    `   the end of its line, so that the lines of two tasks do not mix. Keeps every register but x0 and x9\n`,
+    `   (x8 too for the error output). */\n`,
+    `.type av_sys_write, %function\n`,
+    `av_sys_write:\n`,
+    `    cmp x0, #1\n`,
+    `    b.eq 1f\n`,
+    `    stp x29, x30, [sp, #-16]!\n`,
+    `    bl av_line_flush\n`,
+    `    ldp x29, x30, [sp], #16\n`,
+    `    mov x8, #64\n`,
+    `    svc #0\n`,
+    `    ret\n`,
+    `1:  stp x1, x2, [sp, #-48]!\n`,
+    `    stp x3, x4, [sp, #16]\n`,
+    `    stp x10, x30, [sp, #32]\n`,
+    `    adrp x9, av_line_len\n`,
+    `    add x9, x9, :lo12:av_line_len\n`,
+    `    ldr x3, [x9]\n`,
+    `    add x4, x3, x2\n`,
+    `    cmp x4, #@av_line_room@\n`,
+    `    b.hi 5f\n`,
+    `    str x4, [x9]\n`,
+    `    adrp x10, av_line\n`,
+    `    add x10, x10, :lo12:av_line\n`,
+    `    add x10, x10, x3\n`,
+    `    mov x3, x2\n`,
+    `2:  cbz x3, 3f\n`,
+    `    ldrb w4, [x1], #1\n`,
+    `    strb w4, [x10], #1\n`,
+    `    sub x3, x3, #1\n`,
+    `    b 2b\n`,
+    `3:  cbz x2, 4f\n`,
+    `    sub x10, x10, #1\n`,
+    `    ldrb w4, [x10]\n`,
+    `    cmp w4, #10\n`,
+    `    b.ne 4f\n`,
+    `    bl av_line_flush\n`,
+    `4:  ldr x0, [sp, #8]\n`,
+    `    ldp x10, x30, [sp, #32]\n`,
+    `    ldp x3, x4, [sp, #16]\n`,
+    `    ldp x1, x2, [sp], #48\n`,
+    `    ret\n`,
+    `5:  bl av_line_flush\n`,
+    `    ldp x1, x2, [sp]\n`,
+    `    mov x0, #1\n`,
+    `    mov x8, #64\n`,
+    `    svc #0\n`,
+    `    ldp x10, x30, [sp, #32]\n`,
+    `    ldp x3, x4, [sp, #16]\n`,
+    `    ldp x1, x2, [sp], #48\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_os_map(n): n bytes of zeroed memory from the system (0: none) */\n`,
+    `.type av_os_map, %function\n`,
+    `av_os_map:\n`,
+    `    mov x1, x0\n`,
+    `    mov x0, #0\n`,
+    `    mov x2, #3\n`,
+    `    mov x3, #0x22\n`,
+    `    mov x4, #-1\n`,
+    `    mov x5, #0\n`,
+    `    mov x8, #222\n`,
+    `    svc #0\n`,
+    `    cmn x0, #4095\n`,
+    `    b.lo 1f\n`,
+    `    mov x0, #0\n`,
+    `1:  ret\n`,
+    `\n`,
+    `.type av_is_wide, %function\n`,
+    `av_is_wide:\n`,
+    `    mov x0, #1\n`,
+    `    ret\n`,
+    `\n`,
+    `.type av_tk_call, %function\n`,
+    `av_tk_call:\n`,
+    `    brk #0\n`,
+    `\n`,
+    `/* av_tk_call_into(code, args, words, out): calls the code of a task's lambda with the words at \`args\`\n`,
+    `   as its arguments and 0 as the lambda's record; its result (x0, x1) goes to \`out\` */\n`,
+    `.type av_tk_call_into, %function\n`,
+    `av_tk_call_into:\n`,
+    `    stp x29, x30, [sp, #-48]!\n`,
+    `    mov x29, sp\n`,
+    `    stp x19, x20, [sp, #16]\n`,
+    `    str x21, [sp, #32]\n`,
+    `    mov x19, x0\n`,
+    `    mov x20, x1\n`,
+    `    mov x21, x3\n`,
+    `    and x9, x2, #0xFFFF\n`,
+    `    ubfx x10, x2, #16, #8\n`,
+    `    sub x12, x9, x10\n`,
+    `    lsl x13, x12, #3\n`,
+    `    add x13, x13, #15\n`,
+    `    and x13, x13, #-16\n`,
+    `    sub sp, sp, x13\n`,
+    `    add x14, x20, x10, lsl #3\n`,
+    `    mov x15, sp\n`,
+    `1:  cbz x12, 2f\n`,
+    `    ldr x9, [x14], #8\n`,
+    `    str x9, [x15], #8\n`,
+    `    sub x12, x12, #1\n`,
+    `    b 1b\n`,
+    `2:  ldp x0, x1, [x20]\n`,
+    `    ldp x2, x3, [x20, #16]\n`,
+    `    ldp x4, x5, [x20, #32]\n`,
+    `    ldp x6, x7, [x20, #48]\n`,
+    `    mov x11, #0\n`,
+    `    blr x19\n`,
+    `    stp x0, x1, [x21]\n`,
+    `    mov sp, x29\n`,
+    `    ldr x21, [sp, #32]\n`,
+    `    ldp x19, x20, [sp, #16]\n`,
+    `    ldp x29, x30, [sp], #48\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_tk_clone(task): a thread for the task (0: the system has none to give). */\n`,
+    `.type av_tk_clone, %function\n`,
+    `av_tk_clone:\n`,
+    `    stp x29, x30, [sp, #-32]!\n`,
+    `    stp x19, x20, [sp, #16]\n`,
+    `    mov x19, x0\n`,
+    `    mov x0, #0\n`,
+    `    movz x1, #0x40, lsl #16\n`,
+    `    mov x2, #3\n`,
+    `    movz x3, #0x2, lsl #16\n`,
+    `    movk x3, #0x4022\n`,
+    `    mov x4, #-1\n`,
+    `    mov x5, #0\n`,
+    `    mov x8, #222\n`,
+    `    svc #0\n`,
+    `    cmn x0, #4095\n`,
+    `    b.hs 8f\n`,
+    `    mov x20, x0\n`,
+    `    movz x1, #1, lsl #16\n`,
+    `    add x0, x20, x1\n`,
+    `    mov x2, #0\n`,
+    `    mov x8, #226\n`,
+    `    svc #0\n`,
+    `    movz x1, #0x40, lsl #16\n`,
+    `    add x2, x20, x1\n`,
+    `    movz x3, #@ctx_size@\n`,
+    `    sub x2, x2, x3\n`,
+    `    add x3, x2, #@av_ctx_own_heap@\n`,
+    `    str x3, [x2, #@av_ctx_heap@]\n`,
+    `    str x20, [x2, #@av_tk_stack_lo@]\n`,
+    `    str x2, [x2, #@av_argv0@]\n`,
+    `    str x19, [x2, #@av_tk_arg@]\n`,
+    `    mov x1, x2\n`,
+    `    mov x3, x2\n`,
+    `    movz x0, #0xD, lsl #16\n`,
+    `    movk x0, #0x0F00\n`,
+    `    mov x2, #0\n`,
+    `    mov x4, #0\n`,
+    `    mov x8, #220\n`,
+    `    svc #0\n`,
+    `    cbz x0, av_tk_child\n`,
+    `    tbz x0, #63, 7f\n`,
+    `    mov x0, x20\n`,
+    `    movz x1, #0x40, lsl #16\n`,
+    `    mov x8, #215\n`,
+    `    svc #0\n`,
+    `8:  mov x0, #0\n`,
+    `    b 9f\n`,
+    `7:  mov x0, #1\n`,
+    `9:  ldp x19, x20, [sp, #16]\n`,
+    `    ldp x29, x30, [sp], #32\n`,
+    `    ret\n`,
+    `/* the new thread: runs the task, gives back its heap and then its stack, and ends */\n`,
+    `av_tk_child:\n`,
+    `    mov x29, #0\n`,
+    `    mov x30, #0\n`,
+    `    sub sp, sp, #32\n`,
+    `    adrp x0, av_tk_stack_lo\n`,
+    `    ldr x0, [x0, :lo12:av_tk_stack_lo]\n`,
+    `    str x0, [sp]\n`,
+    `    str xzr, [sp, #8]\n`,
+    `    movz x0, #1, lsl #16\n`,
+    `    str x0, [sp, #16]\n`,
+    `    mov x0, sp\n`,
+    `    mov x1, #0\n`,
+    `    mov x8, #132\n`,
+    `    svc #0\n`,
+    `    add sp, sp, #32\n`,
+    `    adrp x0, av_tk_arg\n`,
+    `    ldr x0, [x0, :lo12:av_tk_arg]\n`,
+    `    bl rt_tasks_thread\n`,
+    `    bl av_line_flush\n`,
+    `    bl av_heap_free\n`,
+    `    bl rt_tasks_reap\n`,
+    `    adrp x0, av_tk_stack_lo\n`,
+    `    ldr x0, [x0, :lo12:av_tk_stack_lo]\n`,
+    `    movz x1, #0x40, lsl #16\n`,
+    `    mov x8, #215\n`,
+    `    svc #0\n`,
+    `    mov x0, #0\n`,
+    `    mov x8, #93\n`,
+    `    svc #0\n`,
+].join("")
+
+// A dynamic program (A-T7): task threads by the C library's `pthread_create`, the context block in memory of
+// its own (mmap), its address in the thread-local word TPIDR_EL0 + 16.
+const ASM_PTHREAD: string = [
+    `\n`,
+    `/* av_tk_clone(task): a thread for the task (0: none). pthread_attr_t is 64 bytes at sp + 32, the\n`,
+    `   thread's id at sp + 96. */\n`,
+    `.type av_tk_clone, %function\n`,
+    `av_tk_clone:\n`,
+    `    stp x29, x30, [sp, #-112]!\n`,
+    `    mov x29, sp\n`,
+    `    stp x19, x20, [sp, #16]\n`,
+    `    mov x19, x0\n`,
+    `    mov x0, #0\n`,
+    `    movz x1, #@ctx_size@\n`,
+    `    mov x2, #3\n`,
+    `    mov x3, #0x22\n`,
+    `    mov x4, #-1\n`,
+    `    mov x5, #0\n`,
+    `    mov x8, #222\n`,
+    `    svc #0\n`,
+    `    cmn x0, #4095\n`,
+    `    b.hs 8f\n`,
+    `    mov x20, x0\n`,
+    `    add x3, x20, #@av_ctx_own_heap@\n`,
+    `    str x3, [x20, #@av_ctx_heap@]\n`,
+    `    str x20, [x20, #@av_tk_stack_lo@]\n`,
+    `    str x19, [x20, #@av_tk_arg@]\n`,
+    `    add x0, sp, #32\n`,
+    `    adrp x9, __imp_pthread_attr_init\n`,
+    `    ldr x9, [x9, :lo12:__imp_pthread_attr_init]\n`,
+    `    blr x9\n`,
+    `    add x0, sp, #32\n`,
+    `    movz x1, #1, lsl #16\n`,
+    `    adrp x9, __imp_pthread_attr_setguardsize\n`,
+    `    ldr x9, [x9, :lo12:__imp_pthread_attr_setguardsize]\n`,
+    `    blr x9\n`,
+    `    add x0, sp, #96\n`,
+    `    add x1, sp, #32\n`,
+    `    adrp x2, av_tk_pentry\n`,
+    `    add x2, x2, :lo12:av_tk_pentry\n`,
+    `    mov x3, x20\n`,
+    `    adrp x9, __imp_pthread_create\n`,
+    `    ldr x9, [x9, :lo12:__imp_pthread_create]\n`,
+    `    blr x9\n`,
+    `    mov w19, w0\n`,
+    `    add x0, sp, #32\n`,
+    `    adrp x9, __imp_pthread_attr_destroy\n`,
+    `    ldr x9, [x9, :lo12:__imp_pthread_attr_destroy]\n`,
+    `    blr x9\n`,
+    `    cbnz w19, 7f\n`,
+    `    ldr x0, [sp, #96]\n`,
+    `    adrp x9, __imp_pthread_detach\n`,
+    `    ldr x9, [x9, :lo12:__imp_pthread_detach]\n`,
+    `    blr x9\n`,
+    `    mov x0, #1\n`,
+    `    b 9f\n`,
+    `7:  mov x0, x20\n`,
+    `    movz x1, #@ctx_size@\n`,
+    `    mov x8, #215\n`,
+    `    svc #0\n`,
+    `8:  mov x0, #0\n`,
+    `9:  ldp x19, x20, [sp, #16]\n`,
+    `    ldp x29, x30, [sp], #112\n`,
+    `    ret\n`,
+    `/* the new thread, started by the C library with x0 = its context block: runs the task, gives back its\n`,
+    `   heap and the block, and returns */\n`,
+    `av_tk_pentry:\n`,
+    `    stp x29, x30, [sp, #-16]!\n`,
+    `    mov x29, sp\n`,
+    `    mrs x1, tpidr_el0\n`,
+    `    str x0, [x1, #16]\n`,
+    `    movz x9, #1, lsl #16\n`,
+    `    sub x9, x29, x9\n`,
+    `    mov sp, x9\n`,
+    `    sub sp, sp, #32\n`,
+    `    str x9, [sp]\n`,
+    `    str xzr, [sp, #8]\n`,
+    `    movz x10, #1, lsl #16\n`,
+    `    str x10, [sp, #16]\n`,
+    `    mov x10, x0\n`,
+    `    mov x0, sp\n`,
+    `    mov x1, #0\n`,
+    `    mov x8, #132\n`,
+    `    svc #0\n`,
+    `    mov x0, x10\n`,
+    `    add sp, sp, #32\n`,
+    `    str x9, [x0, #@av_argv0@]\n`,
+    `    ldr x0, [x0, #@av_tk_arg@]\n`,
+    `    bl rt_tasks_thread\n`,
+    `    bl av_line_flush\n`,
+    `    bl av_heap_free\n`,
+    `    bl rt_tasks_reap\n`,
+    `    mrs x1, tpidr_el0\n`,
+    `    ldr x0, [x1, #16]\n`,
+    `    str xzr, [x1, #16]\n`,
+    `    movz x1, #@ctx_size@\n`,
+    `    mov x8, #215\n`,
+    `    svc #0\n`,
+    `    sub sp, sp, #32\n`,
+    `    mov x9, #2\n`,
+    `    stp xzr, x9, [sp]\n`,
+    `    str xzr, [sp, #16]\n`,
+    `    mov x0, sp\n`,
+    `    mov x1, #0\n`,
+    `    mov x8, #132\n`,
+    `    svc #0\n`,
+    `    mov x0, #0\n`,
+    `    mov sp, x29\n`,
+    `    ldp x29, x30, [sp], #16\n`,
+    `    ret\n`,
+    `/* av_tk_fenter(x0 = the callback's frame): a callback from C on a thread the C library made, which has\n`,
+    `   no context block: a block of memory of its own, with a heap of its own; x0 = the block. The\n`,
+    `   collector scans the callback's frames (up to x29). */\n`,
+    `.type av_tk_fenter, %function\n`,
+    `av_tk_fenter:\n`,
+    `    stp x29, x30, [sp, #-32]!\n`,
+    `    mov x29, sp\n`,
+    `    str x19, [sp, #16]\n`,
+    `    mov x19, x0\n`,
+    `    mov x0, #0\n`,
+    `    movz x1, #@ctx_size@\n`,
+    `    movk x1, #1, lsl #16\n`,
+    `    add x1, x1, #64\n`,
+    `    mov x2, #3\n`,
+    `    mov x3, #0x22\n`,
+    `    mov x4, #-1\n`,
+    `    mov x5, #0\n`,
+    `    mov x8, #222\n`,
+    `    svc #0\n`,
+    `    cmn x0, #4095\n`,
+    `    b.hs av_oom\n`,
+    `    add x3, x0, #@av_ctx_own_heap@\n`,
+    `    str x3, [x0, #@av_ctx_heap@]\n`,
+    `    str x0, [x0, #@av_tk_stack_lo@]\n`,
+    `    str x19, [x0, #@av_argv0@]\n`,
+    `    mrs x1, tpidr_el0\n`,
+    `    str x0, [x1, #16]\n`,
+    `    mov x19, x0\n`,
+    `    movz x9, #@ctx_size@\n`,
+    `    add x9, x19, x9\n`,
+    `    add x9, x9, #15\n`,
+    `    and x9, x9, #-16\n`,
+    `    sub sp, sp, #32\n`,
+    `    str x9, [sp]\n`,
+    `    str xzr, [sp, #8]\n`,
+    `    movz x10, #1, lsl #16\n`,
+    `    str x10, [sp, #16]\n`,
+    `    mov x0, sp\n`,
+    `    add x1, x9, x10\n`,
+    `    mov x8, #132\n`,
+    `    svc #0\n`,
+    `    add sp, sp, #32\n`,
+    `    mov x0, x19\n`,
+    `    ldr x19, [sp, #16]\n`,
+    `    ldp x29, x30, [sp], #32\n`,
+    `    ret\n`,
+    `/* av_tk_fleave(x1 = the block from av_tk_fenter): the end of such a callback: the line flushed, the\n`,
+    `   heap and the dead tasks' records given back, the word 0 again, the block unmapped. Keeps x0 and d0\n`,
+    `   (the result) */\n`,
+    `.type av_tk_fleave, %function\n`,
+    `av_tk_fleave:\n`,
+    `    stp x29, x30, [sp, #-48]!\n`,
+    `    mov x29, sp\n`,
+    `    stp x19, x0, [sp, #16]\n`,
+    `    str d0, [sp, #32]\n`,
+    `    mov x19, x1\n`,
+    `    bl av_line_flush\n`,
+    `    adrp x9, av_tk_me\n`,
+    `    ldr x9, [x9, :lo12:av_tk_me]\n`,
+    `    cbz x9, 1f\n`,
+    `    bl rt_tasks_foreign_done\n`,
+    `1:  bl av_heap_free\n`,
+    `    bl rt_tasks_reap\n`,
+    `    mrs x1, tpidr_el0\n`,
+    `    str xzr, [x1, #16]\n`,
+    `    movz x9, #@ctx_size@\n`,
+    `    add x9, x19, x9\n`,
+    `    add x9, x9, #15\n`,
+    `    and x9, x9, #-16\n`,
+    `    movz x10, #1, lsl #16\n`,
+    `    add x0, x9, x10\n`,
+    `    mov x1, #0\n`,
+    `    mov x8, #132\n`,
+    `    svc #0\n`,
+    `    mov x0, x19\n`,
+    `    movz x1, #@ctx_size@\n`,
+    `    movk x1, #1, lsl #16\n`,
+    `    add x1, x1, #64\n`,
+    `    mov x8, #215\n`,
+    `    svc #0\n`,
+    `    ldr d0, [sp, #32]\n`,
+    `    ldp x19, x0, [sp, #16]\n`,
+    `    ldp x29, x30, [sp], #48\n`,
+    `    ret\n`,
+].join("")
+
+// A callback that uses top-level variables, called by C on a thread it made, runs as the main task.
+const ASM_ML: string = [
+    `\n`,
+    `/* av_ml_take(x9 = 0: the main thread, else the TPIDR_EL0 of a thread C made): waits until no thread\n`,
+    `   runs as the main task, then marks this one as it. Keeps every register. */\n`,
+    `.type av_ml_take, %function\n`,
+    `av_ml_take:\n`,
+    `    stp x0, x1, [sp, #-64]!\n`,
+    `    stp x2, x3, [sp, #16]\n`,
+    `    stp x4, x5, [sp, #32]\n`,
+    `    stp x8, x10, [sp, #48]\n`,
+    `    mov x10, x9\n`,
+    `    cbnz x10, 1f\n`,
+    `    adrp x0, av_ml_wait\n`,
+    `    ldr x1, [x0, :lo12:av_ml_wait]\n`,
+    `    cbz x1, 1f\n`,
+    `    add x0, x0, :lo12:av_ml_wait\n`,
+    `2:  ldaxr x1, [x0]\n`,
+    `    add x1, x1, #1\n`,
+    `    stlxr w2, x1, [x0]\n`,
+    `    cbnz w2, 2b\n`,
+    `    dmb ish\n`,
+    `    adrp x0, av_ml_gen\n`,
+    `    add x0, x0, :lo12:av_ml_gen\n`,
+    `    ldr w2, [x0]\n`,
+    `    sub sp, sp, #16\n`,
+    `    movz x3, #0x4240\n`,
+    `    movk x3, #0xf, lsl #16\n`,
+    `    str xzr, [sp]\n`,
+    `    str x3, [sp, #8]\n`,
+    `    mov x3, sp\n`,
+    `    mov x1, #128\n`,
+    `    mov x4, #0\n`,
+    `    mov x5, #0\n`,
+    `    mov x8, #98\n`,
+    `    svc #0\n`,
+    `    add sp, sp, #16\n`,
+    `    adrp x0, av_ml_wait\n`,
+    `    add x0, x0, :lo12:av_ml_wait\n`,
+    `3:  ldaxr x1, [x0]\n`,
+    `    sub x1, x1, #1\n`,
+    `    stlxr w2, x1, [x0]\n`,
+    `    cbnz w2, 3b\n`,
+    `1:  adrp x0, av_ml_lock\n`,
+    `    add x0, x0, :lo12:av_ml_lock\n`,
+    `4:  ldaxr x1, [x0]\n`,
+    `    cmp x1, #1\n`,
+    `    b.ne 5f\n`,
+    `    stlxr w2, x10, [x0]\n`,
+    `    cbnz w2, 4b\n`,
+    `    b 8f\n`,
+    `5:  adrp x0, av_ml_wait\n`,
+    `    add x0, x0, :lo12:av_ml_wait\n`,
+    `6:  ldaxr x1, [x0]\n`,
+    `    add x1, x1, #1\n`,
+    `    stlxr w2, x1, [x0]\n`,
+    `    cbnz w2, 6b\n`,
+    `    dmb ish\n`,
+    `    adrp x0, av_ml_gen\n`,
+    `    add x0, x0, :lo12:av_ml_gen\n`,
+    `    ldr w2, [x0]\n`,
+    `    adrp x3, av_ml_lock\n`,
+    `    ldr x3, [x3, :lo12:av_ml_lock]\n`,
+    `    cmp x3, #1\n`,
+    `    b.eq 7f\n`,
+    `    mov x1, #128\n`,
+    `    mov x3, #0\n`,
+    `    mov x4, #0\n`,
+    `    mov x5, #0\n`,
+    `    mov x8, #98\n`,
+    `    svc #0\n`,
+    `7:  adrp x0, av_ml_wait\n`,
+    `    add x0, x0, :lo12:av_ml_wait\n`,
+    `9:  ldaxr x1, [x0]\n`,
+    `    sub x1, x1, #1\n`,
+    `    stlxr w2, x1, [x0]\n`,
+    `    cbnz w2, 9b\n`,
+    `    b 1b\n`,
+    `8:  ldp x8, x10, [sp, #48]\n`,
+    `    ldp x4, x5, [sp, #32]\n`,
+    `    ldp x2, x3, [sp, #16]\n`,
+    `    ldp x0, x1, [sp], #64\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_ml_give: no thread runs as the main task now; the ones that wait for it are woken. Keeps every register */\n`,
+    `.type av_ml_give, %function\n`,
+    `av_ml_give:\n`,
+    `    stp x0, x1, [sp, #-48]!\n`,
+    `    stp x2, x3, [sp, #16]\n`,
+    `    stp x4, x8, [sp, #32]\n`,
+    `    adrp x0, av_ml_lock\n`,
+    `    add x0, x0, :lo12:av_ml_lock\n`,
+    `    mov x1, #1\n`,
+    `    stlr x1, [x0]\n`,
+    `    adrp x0, av_ml_gen\n`,
+    `    add x0, x0, :lo12:av_ml_gen\n`,
+    `1:  ldaxr w1, [x0]\n`,
+    `    add x1, x1, #1\n`,
+    `    stlxr w2, w1, [x0]\n`,
+    `    cbnz w2, 1b\n`,
+    `    dmb ish\n`,
+    `    adrp x1, av_ml_wait\n`,
+    `    ldr x1, [x1, :lo12:av_ml_wait]\n`,
+    `    cbz x1, 2f\n`,
+    `    mov x1, #129\n`,
+    `    movz x2, #0xffff\n`,
+    `    movk x2, #0x7fff, lsl #16\n`,
+    `    mov x8, #98\n`,
+    `    svc #0\n`,
+    `2:  ldp x4, x8, [sp, #32]\n`,
+    `    ldp x2, x3, [sp, #16]\n`,
+    `    ldp x0, x1, [sp], #48\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_ml_in(x0 = what av_tk_fenter gave: a fresh block on a thread C made, 0 on a thread of this\n`,
+    `   program): a callback that uses top-level variables runs as the main task. */\n`,
+    `.type av_ml_in, %function\n`,
+    `av_ml_in:\n`,
+    `    cbz x0, av_ml_own\n`,
+    `    adrp x9, av_tk_ml\n`,
+    `    ldr x9, [x9, :lo12:av_tk_ml]\n`,
+    `    cbz x9, av_ml_own\n`,
+    `    mov x10, x0\n`,
+    `    mrs x9, tpidr_el0\n`,
+    `    stp x29, x30, [sp, #-16]!\n`,
+    `    bl av_ml_take\n`,
+    `    ldp x29, x30, [sp], #16\n`,
+    `    adrp x11, av_ctx_main\n`,
+    `    add x11, x11, :lo12:av_ctx_main\n`,
+    `    ldr x0, [x11, #@av_argv0@]\n`,
+    `    ldr x1, [x10, #@av_argv0@]\n`,
+    `    str x1, [x11, #@av_argv0@]\n`,
+    `    str x0, [x10, #@av_argv0@]\n`,
+    `    adrp x9, av_ml_hi\n`,
+    `    str x0, [x9, :lo12:av_ml_hi]\n`,
+    `    ldr x0, [x11, #@av_handler@]\n`,
+    `    ldr x1, [x10, #@av_handler@]\n`,
+    `    str x1, [x11, #@av_handler@]\n`,
+    `    str x0, [x10, #@av_handler@]\n`,
+    `    mrs x9, tpidr_el0\n`,
+    `    str x11, [x9, #16]\n`,
+    `    mov x0, x10\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_ml_own: any callback on a thread of this program: on the main block while no thread runs as the\n`,
+    `   main task, it waits to be it again. x0 = 1 when it did, else 0; keeps x19-x28 */\n`,
+    `.type av_ml_own, %function\n`,
+    `av_ml_own:\n`,
+    `    mov x0, #0\n`,
+    `    adrp x9, av_tk_ml\n`,
+    `    ldr x9, [x9, :lo12:av_tk_ml]\n`,
+    `    cbz x9, 1f\n`,
+    `    mrs x9, tpidr_el0\n`,
+    `    ldr x9, [x9, #16]\n`,
+    `    adrp x10, av_ctx_main\n`,
+    `    add x10, x10, :lo12:av_ctx_main\n`,
+    `    cmp x9, x10\n`,
+    `    b.ne 1f\n`,
+    `    adrp x9, av_ml_lock\n`,
+    `    ldr x9, [x9, :lo12:av_ml_lock]\n`,
+    `    cbz x9, 1f\n`,
+    `    mrs x10, tpidr_el0\n`,
+    `    cmp x9, x10\n`,
+    `    b.eq 1f\n`,
+    `    mov x9, #0\n`,
+    `    stp x29, x30, [sp, #-16]!\n`,
+    `    bl av_ml_take\n`,
+    `    ldp x29, x30, [sp], #16\n`,
+    `    mov x0, #1\n`,
+    `1:  ret\n`,
+    `\n`,
+    `/* av_ml_out(x9 = what av_ml_in / av_ml_own gave): undoes it. Keeps every register but x9-x11. */\n`,
+    `.type av_ml_out, %function\n`,
+    `av_ml_out:\n`,
+    `    cbz x9, 1f\n`,
+    `    cmp x9, #1\n`,
+    `    b.eq av_ml_give\n`,
+    `    stp x0, x1, [sp, #-32]!\n`,
+    `    stp x29, x30, [sp, #16]\n`,
+    `    adrp x11, av_ctx_main\n`,
+    `    add x11, x11, :lo12:av_ctx_main\n`,
+    `    ldr x0, [x11, #@av_argv0@]\n`,
+    `    ldr x1, [x9, #@av_argv0@]\n`,
+    `    str x1, [x11, #@av_argv0@]\n`,
+    `    str x0, [x9, #@av_argv0@]\n`,
+    `    ldr x0, [x11, #@av_handler@]\n`,
+    `    ldr x1, [x9, #@av_handler@]\n`,
+    `    str x1, [x11, #@av_handler@]\n`,
+    `    str x0, [x9, #@av_handler@]\n`,
+    `    adrp x10, av_ml_hi\n`,
+    `    str xzr, [x10, :lo12:av_ml_hi]\n`,
+    `    mrs x10, tpidr_el0\n`,
+    `    str x9, [x10, #16]\n`,
+    `    bl av_ml_give\n`,
+    `    ldp x29, x30, [sp, #16]\n`,
+    `    ldp x0, x1, [sp], #32\n`,
+    `1:  ret\n`,
+    `\n`,
+    `/* av_ml_top: on the thread that runs as the main task while the main thread waits in C, the main\n`,
+    `   thread's stack top (the collector marks av_ml_bottom .. av_ml_top there); else 0 */\n`,
+    `.type av_ml_top, %function\n`,
+    `av_ml_top:\n`,
+    `    adrp x0, av_is_main\n`,
+    `    ldr x0, [x0, :lo12:av_is_main]\n`,
+    `    cbz x0, 1f\n`,
+    `    adrp x0, av_ml_hi\n`,
+    `    ldr x0, [x0, :lo12:av_ml_hi]\n`,
+    `1:  ret\n`,
+    `\n`,
+    `.type av_ml_bottom, %function\n`,
+    `av_ml_bottom:\n`,
+    `    adrp x0, av_ml_lo\n`,
+    `    ldr x0, [x0, :lo12:av_ml_lo]\n`,
+    `    ret\n`,
+].join("")
+
+// macOS: `ASM_ML`'s routines for a macOS program, the same states and steps.
+const ASM_ML_MAC: string = [
+    `\n`,
+    `/* av_ml_take(x9 = 0: the main thread, else the pthread_t of a thread C made): waits until no thread\n`,
+    `   runs as the main task (av_ml_lock 1), then marks this one as it. Keeps every register. */\n`,
+    `.type av_ml_take, %function\n`,
+    `av_ml_take:\n`,
+    `    stp x29, x30, [sp, #-240]!\n`,
+    `    mov x29, sp\n`,
+    `    stp x0, x1, [sp, #16]\n`,
+    `    stp x2, x3, [sp, #32]\n`,
+    `    stp x4, x5, [sp, #48]\n`,
+    `    stp x6, x7, [sp, #64]\n`,
+    `    stp x8, x9, [sp, #80]\n`,
+    `    stp x10, x11, [sp, #96]\n`,
+    `    stp x12, x13, [sp, #112]\n`,
+    `    stp x14, x15, [sp, #128]\n`,
+    `    stp x16, x17, [sp, #144]\n`,
+    `    str d0, [sp, #160]\n`,
+    `    str d1, [sp, #168]\n`,
+    `    str d2, [sp, #176]\n`,
+    `    str d3, [sp, #184]\n`,
+    `    str d4, [sp, #192]\n`,
+    `    str d5, [sp, #200]\n`,
+    `    str d6, [sp, #208]\n`,
+    `    str d7, [sp, #216]\n`,
+    `    cbnz x9, 1f\n`,
+    `    adrp x0, av_ml_wait\n`,
+    `    ldr x1, [x0, :lo12:av_ml_wait]\n`,
+    `    cbz x1, 1f\n`,
+    `    add x0, x0, :lo12:av_ml_wait\n`,
+    `2:  ldaxr x1, [x0]\n`,
+    `    add x1, x1, #1\n`,
+    `    stlxr w2, x1, [x0]\n`,
+    `    cbnz w2, 2b\n`,
+    `    dmb ish\n`,
+    `    adrp x1, av_ml_gen\n`,
+    `    add x1, x1, :lo12:av_ml_gen\n`,
+    `    ldr w2, [x1]\n`,
+    `    mov x0, #1\n`,
+    `    mov x3, #1000\n`,
+    `    @call __ulock_wait@\n`,
+    `    adrp x0, av_ml_wait\n`,
+    `    add x0, x0, :lo12:av_ml_wait\n`,
+    `3:  ldaxr x1, [x0]\n`,
+    `    sub x1, x1, #1\n`,
+    `    stlxr w2, x1, [x0]\n`,
+    `    cbnz w2, 3b\n`,
+    `1:  ldr x10, [x29, #88]\n`,
+    `    adrp x0, av_ml_lock\n`,
+    `    add x0, x0, :lo12:av_ml_lock\n`,
+    `4:  ldaxr x1, [x0]\n`,
+    `    cmp x1, #1\n`,
+    `    b.ne 5f\n`,
+    `    stlxr w2, x10, [x0]\n`,
+    `    cbnz w2, 4b\n`,
+    `    b 8f\n`,
+    `5:  adrp x0, av_ml_wait\n`,
+    `    add x0, x0, :lo12:av_ml_wait\n`,
+    `6:  ldaxr x1, [x0]\n`,
+    `    add x1, x1, #1\n`,
+    `    stlxr w2, x1, [x0]\n`,
+    `    cbnz w2, 6b\n`,
+    `    dmb ish\n`,
+    `    adrp x1, av_ml_gen\n`,
+    `    add x1, x1, :lo12:av_ml_gen\n`,
+    `    ldr w2, [x1]\n`,
+    `    adrp x3, av_ml_lock\n`,
+    `    ldr x3, [x3, :lo12:av_ml_lock]\n`,
+    `    cmp x3, #1\n`,
+    `    b.eq 7f\n`,
+    `    mov x0, #1\n`,
+    `    mov x3, #0\n`,
+    `    @call __ulock_wait@\n`,
+    `7:  adrp x0, av_ml_wait\n`,
+    `    add x0, x0, :lo12:av_ml_wait\n`,
+    `9:  ldaxr x1, [x0]\n`,
+    `    sub x1, x1, #1\n`,
+    `    stlxr w2, x1, [x0]\n`,
+    `    cbnz w2, 9b\n`,
+    `    b 1b\n`,
+    `8:  ldr d0, [sp, #160]\n`,
+    `    ldr d1, [sp, #168]\n`,
+    `    ldr d2, [sp, #176]\n`,
+    `    ldr d3, [sp, #184]\n`,
+    `    ldr d4, [sp, #192]\n`,
+    `    ldr d5, [sp, #200]\n`,
+    `    ldr d6, [sp, #208]\n`,
+    `    ldr d7, [sp, #216]\n`,
+    `    ldp x16, x17, [sp, #144]\n`,
+    `    ldp x14, x15, [sp, #128]\n`,
+    `    ldp x12, x13, [sp, #112]\n`,
+    `    ldp x10, x11, [sp, #96]\n`,
+    `    ldp x8, x9, [sp, #80]\n`,
+    `    ldp x6, x7, [sp, #64]\n`,
+    `    ldp x4, x5, [sp, #48]\n`,
+    `    ldp x2, x3, [sp, #32]\n`,
+    `    ldp x0, x1, [sp, #16]\n`,
+    `    ldp x29, x30, [sp], #240\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_ml_give: no thread runs as the main task now; the ones that wait for it are woken (__ulock_wake,\n`,
+    `   all). Keeps every register. */\n`,
+    `.type av_ml_give, %function\n`,
+    `av_ml_give:\n`,
+    `    stp x29, x30, [sp, #-240]!\n`,
+    `    mov x29, sp\n`,
+    `    stp x0, x1, [sp, #16]\n`,
+    `    stp x2, x3, [sp, #32]\n`,
+    `    stp x4, x5, [sp, #48]\n`,
+    `    stp x6, x7, [sp, #64]\n`,
+    `    stp x8, x9, [sp, #80]\n`,
+    `    stp x10, x11, [sp, #96]\n`,
+    `    stp x12, x13, [sp, #112]\n`,
+    `    stp x14, x15, [sp, #128]\n`,
+    `    stp x16, x17, [sp, #144]\n`,
+    `    str d0, [sp, #160]\n`,
+    `    str d1, [sp, #168]\n`,
+    `    str d2, [sp, #176]\n`,
+    `    str d3, [sp, #184]\n`,
+    `    str d4, [sp, #192]\n`,
+    `    str d5, [sp, #200]\n`,
+    `    str d6, [sp, #208]\n`,
+    `    str d7, [sp, #216]\n`,
+    `    adrp x0, av_ml_lock\n`,
+    `    add x0, x0, :lo12:av_ml_lock\n`,
+    `    mov x1, #1\n`,
+    `    stlr x1, [x0]\n`,
+    `    adrp x0, av_ml_gen\n`,
+    `    add x0, x0, :lo12:av_ml_gen\n`,
+    `1:  ldaxr w1, [x0]\n`,
+    `    add x1, x1, #1\n`,
+    `    stlxr w2, w1, [x0]\n`,
+    `    cbnz w2, 1b\n`,
+    `    dmb ish\n`,
+    `    adrp x1, av_ml_wait\n`,
+    `    ldr x1, [x1, :lo12:av_ml_wait]\n`,
+    `    cbz x1, 2f\n`,
+    `    adrp x1, av_ml_gen\n`,
+    `    add x1, x1, :lo12:av_ml_gen\n`,
+    `    mov x0, #0x101\n`,
+    `    mov x2, #0\n`,
+    `    @call __ulock_wake@\n`,
+    `2:  ldr d0, [sp, #160]\n`,
+    `    ldr d1, [sp, #168]\n`,
+    `    ldr d2, [sp, #176]\n`,
+    `    ldr d3, [sp, #184]\n`,
+    `    ldr d4, [sp, #192]\n`,
+    `    ldr d5, [sp, #200]\n`,
+    `    ldr d6, [sp, #208]\n`,
+    `    ldr d7, [sp, #216]\n`,
+    `    ldp x16, x17, [sp, #144]\n`,
+    `    ldp x14, x15, [sp, #128]\n`,
+    `    ldp x12, x13, [sp, #112]\n`,
+    `    ldp x10, x11, [sp, #96]\n`,
+    `    ldp x8, x9, [sp, #80]\n`,
+    `    ldp x6, x7, [sp, #64]\n`,
+    `    ldp x4, x5, [sp, #48]\n`,
+    `    ldp x2, x3, [sp, #32]\n`,
+    `    ldp x0, x1, [sp, #16]\n`,
+    `    ldp x29, x30, [sp], #240\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_ml_in(x0 = what av_tk_fenter gave: a fresh block on a thread C made, 0 on a thread of this\n`,
+    `   program): as ASM_ML's; the thread's id is its pthread_t, the slot is our key's TSD slot. Keeps\n`,
+    `   x19-x28. */\n`,
+    `.type av_ml_in, %function\n`,
+    `av_ml_in:\n`,
+    `    cbz x0, av_ml_own\n`,
+    `    adrp x9, av_tk_ml\n`,
+    `    ldr x9, [x9, :lo12:av_tk_ml]\n`,
+    `    cbz x9, av_ml_own\n`,
+    `    mov x10, x0\n`,
+    `    mrs x9, tpidrro_el0\n`,
+    `    and x9, x9, #-8\n`,
+    `    ldr x9, [x9]\n`,
+    `    stp x29, x30, [sp, #-16]!\n`,
+    `    bl av_ml_take\n`,
+    `    ldp x29, x30, [sp], #16\n`,
+    `    adrp x11, av_ctx_main\n`,
+    `    add x11, x11, :lo12:av_ctx_main\n`,
+    `    ldr x0, [x11, #@av_argv0@]\n`,
+    `    ldr x1, [x10, #@av_argv0@]\n`,
+    `    str x1, [x11, #@av_argv0@]\n`,
+    `    str x0, [x10, #@av_argv0@]\n`,
+    `    adrp x9, av_ml_hi\n`,
+    `    str x0, [x9, :lo12:av_ml_hi]\n`,
+    `    ldr x0, [x11, #@av_handler@]\n`,
+    `    ldr x1, [x10, #@av_handler@]\n`,
+    `    str x1, [x11, #@av_handler@]\n`,
+    `    str x0, [x10, #@av_handler@]\n`,
+    `    mrs x9, tpidrro_el0\n`,
+    `    and x9, x9, #-8\n`,
+    `    adrp x12, av_tsd_off\n`,
+    `    ldr x12, [x12, :lo12:av_tsd_off]\n`,
+    `    str x11, [x9, x12]\n`,
+    `    mov x0, x10\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_ml_own: any callback on a thread of this program: on the main block while no thread runs as the\n`,
+    `   main task, it waits to be it again. x0 = 1 when it did, else 0; keeps x19-x28 */\n`,
+    `.type av_ml_own, %function\n`,
+    `av_ml_own:\n`,
+    `    mov x0, #0\n`,
+    `    adrp x9, av_tk_ml\n`,
+    `    ldr x9, [x9, :lo12:av_tk_ml]\n`,
+    `    cbz x9, 1f\n`,
+    `    mrs x9, tpidrro_el0\n`,
+    `    and x9, x9, #-8\n`,
+    `    adrp x10, av_tsd_off\n`,
+    `    ldr x10, [x10, :lo12:av_tsd_off]\n`,
+    `    ldr x9, [x9, x10]\n`,
+    `    adrp x10, av_ctx_main\n`,
+    `    add x10, x10, :lo12:av_ctx_main\n`,
+    `    cmp x9, x10\n`,
+    `    b.ne 1f\n`,
+    `    adrp x9, av_ml_lock\n`,
+    `    ldr x9, [x9, :lo12:av_ml_lock]\n`,
+    `    cbz x9, 1f\n`,
+    `    mrs x10, tpidrro_el0\n`,
+    `    and x10, x10, #-8\n`,
+    `    ldr x10, [x10]\n`,
+    `    cmp x9, x10\n`,
+    `    b.eq 1f\n`,
+    `    mov x9, #0\n`,
+    `    stp x29, x30, [sp, #-16]!\n`,
+    `    bl av_ml_take\n`,
+    `    ldp x29, x30, [sp], #16\n`,
+    `    mov x0, #1\n`,
+    `1:  ret\n`,
+    `\n`,
+    `/* av_ml_out(x9 = what av_ml_in / av_ml_own gave): undoes it, as ASM_ML's (the slot is the TSD slot).\n`,
+    `   Keeps every register but x9-x11. */\n`,
+    `.type av_ml_out, %function\n`,
+    `av_ml_out:\n`,
+    `    cbz x9, 1f\n`,
+    `    cmp x9, #1\n`,
+    `    b.eq av_ml_give\n`,
+    `    stp x0, x1, [sp, #-32]!\n`,
+    `    stp x29, x30, [sp, #16]\n`,
+    `    adrp x11, av_ctx_main\n`,
+    `    add x11, x11, :lo12:av_ctx_main\n`,
+    `    ldr x0, [x11, #@av_argv0@]\n`,
+    `    ldr x1, [x9, #@av_argv0@]\n`,
+    `    str x1, [x11, #@av_argv0@]\n`,
+    `    str x0, [x9, #@av_argv0@]\n`,
+    `    ldr x0, [x11, #@av_handler@]\n`,
+    `    ldr x1, [x9, #@av_handler@]\n`,
+    `    str x1, [x11, #@av_handler@]\n`,
+    `    str x0, [x9, #@av_handler@]\n`,
+    `    adrp x10, av_ml_hi\n`,
+    `    str xzr, [x10, :lo12:av_ml_hi]\n`,
+    `    mrs x10, tpidrro_el0\n`,
+    `    and x10, x10, #-8\n`,
+    `    adrp x11, av_tsd_off\n`,
+    `    ldr x11, [x11, :lo12:av_tsd_off]\n`,
+    `    str x9, [x10, x11]\n`,
+    `    bl av_ml_give\n`,
+    `    ldp x29, x30, [sp, #16]\n`,
+    `    ldp x0, x1, [sp], #32\n`,
+    `1:  ret\n`,
+    `\n`,
+    `/* av_ml_top: on the thread that runs as the main task while the main thread waits in C, the main\n`,
+    `   thread's stack top (the collector marks av_ml_bottom .. av_ml_top there); else 0 */\n`,
+    `.type av_ml_top, %function\n`,
+    `av_ml_top:\n`,
+    `    adrp x0, av_is_main\n`,
+    `    ldr x0, [x0, :lo12:av_is_main]\n`,
+    `    cbz x0, 1f\n`,
+    `    adrp x0, av_ml_hi\n`,
+    `    ldr x0, [x0, :lo12:av_ml_hi]\n`,
+    `1:  ret\n`,
+    `\n`,
+    `.type av_ml_bottom, %function\n`,
+    `av_ml_bottom:\n`,
+    `    adrp x0, av_ml_lo\n`,
+    `    ldr x0, [x0, :lo12:av_ml_lo]\n`,
+    `    ret\n`,
+].join("")
+
+// macOS: task threads by `pthread_create` (a 4 MiB stack), the context block in memory of its own
+// (`av_os_map`), its address in a pthread TSD slot.
+const ASM_MAC: string = [
+    `\n`,
+    `/* av_tk_clone(task): a thread for the task (0: none) */\n`,
+    `.type av_tk_clone, %function\n`,
+    `av_tk_clone:\n`,
+    `    stp x29, x30, [sp, #-112]!\n`,
+    `    mov x29, sp\n`,
+    `    stp x19, x20, [sp, #16]\n`,
+    `    mov x19, x0\n`,
+    `    movz x0, #@ctx_size@\n`,
+    `    bl av_os_map\n`,
+    `    cbz x0, 8f\n`,
+    `    mov x20, x0\n`,
+    `    add x3, x20, #@av_ctx_own_heap@\n`,
+    `    str x3, [x20, #@av_ctx_heap@]\n`,
+    `    str x20, [x20, #@av_tk_stack_lo@]\n`,
+    `    str x19, [x20, #@av_tk_arg@]\n`,
+    `    add x0, sp, #32\n`,
+    `    @call pthread_attr_init@\n`,
+    `    add x0, sp, #32\n`,
+    `    movz x1, #0x40, lsl #16\n`,
+    `    @call pthread_attr_setstacksize@\n`,
+    `    add x0, sp, #32\n`,
+    `    mov x1, #2\n`,
+    `    @call pthread_attr_setdetachstate@\n`,
+    `    add x0, sp, #32\n`,
+    `    movz x1, #1, lsl #16\n`,
+    `    @call pthread_attr_setguardsize@\n`,
+    `    add x0, sp, #96\n`,
+    `    add x1, sp, #32\n`,
+    `    adrp x2, av_tk_pentry\n`,
+    `    add x2, x2, :lo12:av_tk_pentry\n`,
+    `    mov x3, x20\n`,
+    `    @call pthread_create@\n`,
+    `    mov w19, w0\n`,
+    `    add x0, sp, #32\n`,
+    `    @call pthread_attr_destroy@\n`,
+    `    cbnz w19, 7f\n`,
+    `    mov x0, #1\n`,
+    `    b 9f\n`,
+    `7:  mov x0, x20\n`,
+    `    movz x1, #@ctx_size@\n`,
+    `    bl av_os_unmap\n`,
+    `8:  mov x0, #0\n`,
+    `9:  ldp x19, x20, [sp, #16]\n`,
+    `    ldp x29, x30, [sp], #112\n`,
+    `    ret\n`,
+    `/* the new thread, x0 = its context block: puts the block in its TSD slot, runs the task, gives back\n`,
+    `   its heap, clears the slot and returns the block */\n`,
+    `av_tk_pentry:\n`,
+    `    stp x29, x30, [sp, #-32]!\n`,
+    `    mov x29, sp\n`,
+    `    str x19, [sp, #16]\n`,
+    `    mov x19, x0\n`,
+    `    adrp x0, av_tsd_key\n`,
+    `    ldr x0, [x0, :lo12:av_tsd_key]\n`,
+    `    mov x1, x19\n`,
+    `    @call pthread_setspecific@\n`,
+    `    movz x9, #2, lsl #16\n`,
+    `    sub x9, x29, x9\n`,
+    `    mov sp, x9\n`,
+    `    sub sp, sp, #32\n`,
+    `    str x9, [sp]\n`,
+    `    movz x10, #2, lsl #16\n`,
+    `    str x10, [sp, #8]\n`,
+    `    str xzr, [sp, #16]\n`,
+    `    mov x0, sp\n`,
+    `    mov x1, #0\n`,
+    `    @call sigaltstack@\n`,
+    `    add sp, sp, #32\n`,
+    `    movz x9, #2, lsl #16\n`,
+    `    sub x9, x29, x9\n`,
+    `    str x9, [x19, #@av_argv0@]\n`,
+    `    ldr x0, [x19, #@av_tk_arg@]\n`,
+    `    bl rt_tasks_thread\n`,
+    `    bl av_line_flush\n`,
+    `    bl av_heap_free\n`,
+    `    bl rt_tasks_reap\n`,
+    `    sub sp, sp, #32\n`,
+    `    stp xzr, xzr, [sp]\n`,
+    `    mov x9, #4\n`,
+    `    str x9, [sp, #16]\n`,
+    `    mov x0, sp\n`,
+    `    mov x1, #0\n`,
+    `    @call sigaltstack@\n`,
+    `    add sp, sp, #32\n`,
+    `    adrp x0, av_tsd_key\n`,
+    `    ldr x0, [x0, :lo12:av_tsd_key]\n`,
+    `    mov x1, #0\n`,
+    `    @call pthread_setspecific@\n`,
+    `    mov x0, x19\n`,
+    `    movz x1, #@ctx_size@\n`,
+    `    bl av_os_unmap\n`,
+    `    mov x0, #0\n`,
+    `    mov sp, x29\n`,
+    `    ldr x19, [sp, #16]\n`,
+    `    ldp x29, x30, [sp], #32\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_tk_fenter(x0 = the callback's frame): a callback from C on a thread the C library made, whose\n`,
+    `   slot of our key is 0: a block of its own with a heap of its own, put in the slot */\n`,
+    `.type av_tk_fenter, %function\n`,
+    `av_tk_fenter:\n`,
+    `    stp x29, x30, [sp, #-32]!\n`,
+    `    mov x29, sp\n`,
+    `    stp x19, x20, [sp, #16]\n`,
+    `    mov x19, x0\n`,
+    `    movz x0, #@ctx_size@\n`,
+    `    movk x0, #2, lsl #16\n`,
+    `    add x0, x0, #64\n`,
+    `    bl av_os_map\n`,
+    `    cbnz x0, 1f\n`,
+    `    b av_oom\n`,
+    `1:  mov x20, x0\n`,
+    `    add x3, x20, #@av_ctx_own_heap@\n`,
+    `    str x3, [x20, #@av_ctx_heap@]\n`,
+    `    str x20, [x20, #@av_tk_stack_lo@]\n`,
+    `    str x19, [x20, #@av_argv0@]\n`,
+    `    adrp x0, av_tsd_key\n`,
+    `    ldr x0, [x0, :lo12:av_tsd_key]\n`,
+    `    mov x1, x20\n`,
+    `    @call pthread_setspecific@\n`,
+    `    movz x9, #@ctx_size@\n`,
+    `    add x9, x20, x9\n`,
+    `    add x9, x9, #15\n`,
+    `    and x9, x9, #-16\n`,
+    `    sub sp, sp, #32\n`,
+    `    str x9, [sp]\n`,
+    `    movz x10, #2, lsl #16\n`,
+    `    str x10, [sp, #8]\n`,
+    `    str xzr, [sp, #16]\n`,
+    `    mov x0, sp\n`,
+    `    add x1, x9, x10\n`,
+    `    @call sigaltstack@\n`,
+    `    add sp, sp, #32\n`,
+    `    mov x0, x20\n`,
+    `    ldp x19, x20, [sp, #16]\n`,
+    `    ldp x29, x30, [sp], #32\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_tk_fleave(x1 = the block from av_tk_fenter): the line flushed, the heap and the dead tasks'\n`,
+    `   records given back, the slot 0 again, the block unmapped. Keeps x0 and d0 (the result) */\n`,
+    `.type av_tk_fleave, %function\n`,
+    `av_tk_fleave:\n`,
+    `    stp x29, x30, [sp, #-48]!\n`,
+    `    mov x29, sp\n`,
+    `    stp x19, x0, [sp, #16]\n`,
+    `    str d0, [sp, #32]\n`,
+    `    mov x19, x1\n`,
+    `    bl av_line_flush\n`,
+    `    adrp x9, av_tk_me\n`,
+    `    ldr x9, [x9, :lo12:av_tk_me]\n`,
+    `    cbz x9, 1f\n`,
+    `    bl rt_tasks_foreign_done\n`,
+    `1:  bl av_heap_free\n`,
+    `    bl rt_tasks_reap\n`,
+    `    adrp x0, av_tsd_key\n`,
+    `    ldr x0, [x0, :lo12:av_tsd_key]\n`,
+    `    mov x1, #0\n`,
+    `    @call pthread_setspecific@\n`,
+    `    movz x9, #@ctx_size@\n`,
+    `    add x9, x19, x9\n`,
+    `    add x9, x9, #15\n`,
+    `    and x9, x9, #-16\n`,
+    `    movz x10, #2, lsl #16\n`,
+    `    add x0, x9, x10\n`,
+    `    mov x1, #0\n`,
+    `    @call sigaltstack@\n`,
+    `    mov x0, x19\n`,
+    `    movz x1, #@ctx_size@\n`,
+    `    movk x1, #2, lsl #16\n`,
+    `    add x1, x1, #64\n`,
+    `    bl av_os_unmap\n`,
+    `    ldr d0, [sp, #32]\n`,
+    `    ldp x19, x0, [sp, #16]\n`,
+    `    ldp x29, x30, [sp], #48\n`,
+    `    ret\n`,
+].join("")
+
+// Windows: the thread's entry: the zeroed context block on the thread's own stack, its address in the TEB's
+// ArbitraryUserPointer (`[x18, #0x28]`).
+const ASM_WIN: string = [
+    `\n`,
+    `.type av_tk_thread, %function\n`,
+    `av_tk_thread:\n`,
+    `    stp x29, x30, [sp, #-32]!\n`,
+    `    mov x29, sp\n`,
+    `    stp x19, x20, [sp, #16]\n`,
+    `    mov x19, x0\n`,
+    `    movz x1, #@ctx_size@\n`,
+    `    mov x2, sp\n`,
+    `    sub x2, x2, x1\n`,
+    `    mov sp, x2\n`,
+    `    mov x20, x2\n`,
+    `    add x3, x20, x1\n`,
+    `1:  stp xzr, xzr, [x2], #16\n`,
+    `    cmp x2, x3\n`,
+    `    b.lo 1b\n`,
+    `    add x3, x20, #@av_ctx_own_heap@\n`,
+    `    str x3, [x20, #@av_ctx_heap@]\n`,
+    `    ldr x4, [x18, #0x10]\n`,
+    `    str x4, [x20, #@av_tk_stack_lo@]\n`,
+    `    str x29, [x20, #@av_argv0@]\n`,
+    `    str x19, [x20, #@av_tk_arg@]\n`,
+    `    str x20, [x18, #0x28]\n`,
+    `    mov x0, x19\n`,
+    `    bl rt_tasks_thread\n`,
+    `    bl av_line_flush\n`,
+    `    bl av_heap_free\n`,
+    `    bl rt_tasks_reap\n`,
+    `    str xzr, [x18, #0x28]\n`,
+    `    mov x0, #0\n`,
+    `    mov sp, x29\n`,
+    `    ldp x19, x20, [sp, #16]\n`,
+    `    ldp x29, x30, [sp], #32\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_tk_fenter(x0 = the callback's frame): a callback from C on a thread the C library made, whose TEB\n`,
+    `   slot is 0, gets a block of its own (av_os_map) with a heap of its own, put in the slot */\n`,
+    `.type av_tk_fenter, %function\n`,
+    `av_tk_fenter:\n`,
+    `    stp x29, x30, [sp, #-32]!\n`,
+    `    mov x29, sp\n`,
+    `    stp x19, x20, [sp, #16]\n`,
+    `    mov x19, x0\n`,
+    `    movz x0, #@ctx_size@\n`,
+    `    bl av_os_map\n`,
+    `    cbnz x0, 1f\n`,
+    `    b av_oom\n`,
+    `1:  mov x20, x0\n`,
+    `    add x3, x20, #@av_ctx_own_heap@\n`,
+    `    str x3, [x20, #@av_ctx_heap@]\n`,
+    `    ldr x4, [x18, #0x10]\n`,
+    `    str x4, [x20, #@av_tk_stack_lo@]\n`,
+    `    str x19, [x20, #@av_argv0@]\n`,
+    `    str x20, [x18, #0x28]\n`,
+    `    mov x0, x20\n`,
+    `    ldp x19, x20, [sp, #16]\n`,
+    `    ldp x29, x30, [sp], #32\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_tk_fleave(x1 = the block from av_tk_fenter): the line flushed, the heap and the dead tasks'\n`,
+    `   records given back, the slot 0 again, the block given back. Keeps x0 and d0 (the result) */\n`,
+    `.type av_tk_fleave, %function\n`,
+    `av_tk_fleave:\n`,
+    `    stp x29, x30, [sp, #-48]!\n`,
+    `    mov x29, sp\n`,
+    `    stp x19, x0, [sp, #16]\n`,
+    `    str d0, [sp, #32]\n`,
+    `    mov x19, x1\n`,
+    `    bl av_line_flush\n`,
+    `    adrp x9, av_tk_me\n`,
+    `    ldr x9, [x9, :lo12:av_tk_me]\n`,
+    `    cbz x9, 1f\n`,
+    `    bl rt_tasks_foreign_done\n`,
+    `1:  bl av_heap_free\n`,
+    `    bl rt_tasks_reap\n`,
+    `    str xzr, [x18, #0x28]\n`,
+    `    mov x0, x19\n`,
+    `    movz x1, #@ctx_size@\n`,
+    `    bl av_os_unmap\n`,
+    `    ldr d0, [sp, #32]\n`,
+    `    ldp x19, x0, [sp, #16]\n`,
+    `    ldp x29, x30, [sp], #48\n`,
+    `    ret\n`,
+].join("")
+
+// What the tasks' Linux assembly (`ASM`) asks of the kernel, for macOS and Windows: the system's own
+// routines.
+function adaptAsm(text: string): string || Error {
+    const t = text
+        .replaceAll("    movz x1, #0x400, lsl #16\n    mov x8, #215\n    svc #0\n", "    movz x1, #0x400, lsl #16\n    bl av_os_unmap\n")
+        .replaceAll("    mov x0, #1\n    mov x8, #64\n    svc #0\n1:  ldp x2, x8, [sp, #16]", "    mov x0, #1\n    stp x29, x30, [sp, #-16]!\n    bl av_os_write\n    ldp x29, x30, [sp], #16\n1:  ldp x2, x8, [sp, #16]")
+        .replaceAll("    ldp x29, x30, [sp], #16\n    mov x8, #64\n    svc #0\n    ret\n1:  stp x1, x2", "    ldp x29, x30, [sp], #16\n    b av_os_write\n1:  stp x1, x2")
+        .replaceAll("    mov x0, #1\n    mov x8, #64\n    svc #0\n    ldp x10, x30, [sp, #32]", "    mov x0, #1\n    bl av_os_write\n    ldp x10, x30, [sp, #32]")
+    return t
+}
+
+// The Windows routines tasks.av names (in branches a Linux program never takes).
+export const WINDOWS_STUBS: string[] = [
+    "av_w_GetProcessHeap",
+    "av_w_HeapAlloc",
+    "av_w_HeapFree",
+    "av_w_InitializeCriticalSection",
+    "av_w_EnterCriticalSection",
+    "av_w_LeaveCriticalSection",
+    "av_w_CreateEventW",
+    "av_w_SetEvent",
+    "av_w_WaitForSingleObject",
+    "av_w_CloseHandle",
+    "av_w_CreateThread",
+    "av_w_GetTickCount",
+    "av_w_Sleep",
+    "av_w_GetSystemInfo",
+]
+
+// The paragraphs a program with tasks has, and the changes to the others: the collector skips a message's
+// heap and looks at `av_thrown`, then at the handles.
+export function runtime(paras: (string, string)[], info: Info): boolean || Error {
+    let patched = 0
+    const linux = os.current() == Os.Linux
+    for (let k = 0; k < paras.length; k += 1) {
+        const (name, p0) = paras[k]
+        let p = p0
+        if (linux) {
+            p = p
+                .replaceAll("    mov x8, #64\n    svc #0\n    ret", "    b av_sys_write")
+                .replaceAll("    mov x8, #64\n    svc #0\n    add sp, sp, #32\n    ret", "    stp x29, x30, [sp, #-16]!\n    bl av_sys_write\n    ldp x29, x30, [sp], #16\n    add sp, sp, #32\n    ret")
+                .replaceAll("    mov x8, #64\n    svc #0\n", "    bl av_sys_write\n")
+        } else if (name != "av_os_write") {
+            // os.av `adapt` made the writes calls of `av_os_write`: through the line of output instead
+            p = p.replaceAll("    b av_os_write", "    b av_sys_write").replaceAll("    bl av_os_write", "    bl av_sys_write")
+        }
+        paras[k] = (name, p)
+        if (p.includes("mov x8, #64")) {
+            return new Error(`\`${name}\` writes in a way the line of output does not know`)
+        }
+        let old = ""
+        let nw = ""
+        if (name == "av_collect") {
+            old = "    mov x0, sp\n    bl rt_collect\n    ldp x0, x1, [sp]\n"
+            nw = "    adrp x9, av_gc_off\n    ldr x9, [x9, :lo12:av_gc_off]\n    cbnz x9, 8f\n    adrp x9, av_thrown\n    ldr x9, [x9, :lo12:av_thrown]\n    str x9, [sp, #248]\n    mov x0, sp\n    bl rt_collect\n    bl av_handles_sweep\n8:  ldp x0, x1, [sp]\n"
+        } else if (name == "av_heap_start" && linux) {
+            old = "    mov x3, #0x22\n"
+            nw = "    mov x3, #0x4022\n"
+        } else if (name == "av_proc_sp") {
+            // The first stack, for `process.env`: the main thread's, one for all
+            old = "    adrp x0, av_argv0\n    ldr x0, [x0, :lo12:av_argv0]\n"
+            nw = "    adrp x0, av_tk_sp0\n    ldr x0, [x0, :lo12:av_tk_sp0]\n"
+        } else {
+            continue
+        }
+        if (!p.includes(old)) {
+            return new Error(`\`${name}\` is not as tasks.av expects it`)
+        }
+        paras[k] = (name, replaceFirst(p, old, nw))
+        patched += 1
+    }
+    if (patched != (if (linux) { 3 } else { 2 })) {
+        return new Error("av_collect, av_heap_start or av_proc_sp is missing")
+    }
+    if (linux) {
+        for (const q of rtlib.paragraphs(ASM)) { paras.push(q) }
+    } else {
+        // (the system's own routines instead of system calls; threads: pthreads (macOS) / CreateThread (Windows))
+        const adapted = adaptAsm(ASM)?
+        for (const (n, q) of rtlib.paragraphs(adapted)) {
+            if (n != "av_os_map" && n != "av_tk_clone") { paras.push((n, q)) }
+        }
+        // (Windows: tasks.av starts threads with CreateThread; `av_tk_clone` only stands in its dead Linux branch)
+        const threads = if (os.current() == Os.Macos) { expandCalls(ASM_MAC) } else { `${ASM_WIN}\n.type av_tk_clone, %function\nav_tk_clone:\n    mov x0, #0\n    ret\n` }
+        // The entry and end of a callback on a thread made by C: only in a program that hands C one
+        for (const (n, q) of rtlib.paragraphs(threads)) {
+            if (foreign() || (n != "av_tk_fenter" && n != "av_tk_fleave")) { paras.push((n, q)) }
+        }
+        // macOS: callbacks that run as the main task, ASM_ML_MAC
+        if (os.current() == Os.Macos && ffi.mainHooks()) {
+            for (const q of rtlib.paragraphs(expandCalls(ASM_ML_MAC))) { paras.push(q) }
+        }
+    }
+    if (dynamic()) {
+        const threads = rtlib.paragraphs(ASM_PTHREAD)
+        const names: Set<string> = new Set()
+        for (const (t, _) of threads) { names.add(t) }
+        const kept: (string, string)[] = []
+        for (const q of paras) {
+            if (!names.has(q.0)) { kept.push(q) }
+        }
+        while (paras.length > 0) { paras.pop() }
+        for (const q of kept) { paras.push(q) }
+        for (const q of threads) { paras.push(q) }
+        // Callbacks that run as the main task, ASM_ML
+        if (ffi.mainHooks()) {
+            for (const q of rtlib.paragraphs(ASM_ML)) { paras.push(q) }
+        }
+    }
+    for (const name of WINDOWS_STUBS) {
+        if (paras.some((q) => q.0 == name)) {
+            continue
+        }
+        let real: (string, integer) || null = null
+        if (os.current() == Os.Windows) {
+            for (const (n, argc, _) of WINAPI) {
+                if (`av_w_${n}` == name) {
+                    real = (n, argc)
+                    break
+                }
+            }
+        }
+        if (real != null) {
+            paras.push((name, osys.winThunk(real!.0, real!.1, info)))
+        } else {
+            paras.push((name, `.type ${name}, %function\n${name}:\n    mov x0, #0\n    ret`))
+        }
+    }
+    return true
+}
+
+// `@call name@` in the assembly above: a call of the system's function `name` through its import slot.
+function expandCalls(text: string): string {
+    const out: string[] = []
+    for (const l of rustLines(text)) {
+        const r = strings.stripPrefix(l.trim(), "@call ")
+        const name = if (r != null) { strings.stripSuffix(r!, "@") } else { null }
+        if (name != null) {
+            out.push(osCall(name!))
+        } else {
+            out.push(l)
+            out.push("\n")
+        }
+    }
+    return out.join("")
+}
+
+export enum Class {
+    Ctx
+    Heap
+}
+
+class Layout {
+    declare {
+        syms: Map<string, (Class, integer)>
+        ctxSize: integer
+    }
+}
+
+function isPerThread(name: string): boolean {
+    return name.startsWith("rg_") || PER_THREAD.includes(name)
+}
+
+// The words of a line that could be labels.
+function words(line: string): string[] {
+    const out: string[] = []
+    let w: string[] = []
+    for (const c of line) {
+        if (isIdent(c) || c == "." || c == "$") {
+            w.push(c)
+        } else if (w.length > 0) {
+            out.push(w.join(""))
+            w = []
+        }
+    }
+    if (w.length > 0) {
+        out.push(w.join(""))
+    }
+    return out
+}
+
+// `add rd, rn, #off` for any offset below 16 MiB.
+function addOff(rd: string, rn: string, off: integer, out: string[]) {
+    if (off < 4096) {
+        out.push(`    add ${rd}, ${rn}, #${off}`)
+    } else {
+        out.push(`    add ${rd}, ${rn}, #${off >> 12}, lsl #12`)
+        if ((off & 0xFFF) != 0) {
+            out.push(`    add ${rd}, ${rd}, #${off & 0xFFF}`)
+        }
+    }
+}
+
+// The program's final text with every per-thread variable reached through TPIDR_EL0.
+export function finish(text: string): string || Error {
+    const out0 = finishWith(text, Pass { sysreg: "tpidr_el0", perVar: isPerThread, head: CTX_HEAD, tasks: true, bss: tasksBss })?
+    if (os.current() == Os.Linux) {
+        return out0
+    }
+    // macOS, Windows: a task that panics ends the program through `av_os_exit`; no system call is left
+    const out = out0.replaceAll("    mov x8, #94\n    svc #0", "    b av_os_exit")
+    if (out.includes("svc #")) {
+        return new Error("a Linux system call is left in the program")
+    }
+    return out
+}
+
+function tasksBss(ctxSize: integer): string {
+    let more = ""
+    switch (os.current()) {
+        // The thread key of the block's TSD slot, and its offset in the TSD array
+        case Os.Macos:
+            more = if (ffi.mainHooks()) { "\nav_tsd_key:\n    .space 8\nav_tsd_off:\n    .space 8\n.p2align 3\nav_ml_lock:\n    .space 8\nav_ml_lo:\n    .space 8\nav_ml_hi:\n    .space 8\nav_ml_gen:\n    .space 8\nav_ml_wait:\n    .space 8" } else { "\nav_tsd_key:\n    .space 8\nav_tsd_off:\n    .space 8" }
+            break
+        // The critical section tasks.av's lock uses: 40 bytes
+        case Os.Windows:
+            more = "\n.p2align 3\nav_tk_cs:\n    .space 64"
+            break
+        // The main task's lock, ASM_ML: words of the program, not of a thread
+        case Os.Linux:
+            more = if (ffi.mainHooks()) { "\n.p2align 3\nav_ml_lock:\n    .space 8\nav_ml_lo:\n    .space 8\nav_ml_hi:\n    .space 8\nav_ml_gen:\n    .space 8\nav_ml_wait:\n    .space 8" } else { "" }
+            break
+    }
+    return `\n.p2align 4\nav_ctx_main:\n    .space ${ctxSize}\n.p2align 4\nav_tk_state:\n    .space 512\nav_tk_sp0:\n    .space 8${more}`
+}
+
+// What `finishWith` does: the system register that holds the block's address, which .bss variables move into
+// the block, the block's first variables, whether it is a task's, and what comes into the .bss (given the
+// block's size).
+export class Pass {
+    declare {
+        sysreg: string
+        perVar: (string) => boolean
+        head: (string, integer)[]
+        tasks: boolean
+        bss: (integer) => string
+    }
+}
+
+// The pass of `finish` (also for the cores of an SMP kernel, smp.av: TPIDR_EL1).
+export function finishWith(text: string, p: Pass): string || Error {
+    // 1. the per-thread variables defined in the .bss (their sizes), taken out of it
+    const lines = rustLines(text)
+    const found: (string, integer)[] = []
+    const keep: boolean[] = []
+    for (const _ of lines) { keep.push(true) }
+    let inBss = false
+    for (let k = 0; k < lines.length; k += 1) {
+        const l = lines[k]
+        if (l.startsWith(".bss")) {
+            inBss = true
+            continue
+        }
+        if (l.startsWith(".section") || l.startsWith(".text")) {
+            inBss = false
+        }
+        if (!(inBss && !l.includes(" ") && l.endsWith(":"))) {
+            continue
+        }
+        const name = l.slice(0, l.length - 1)
+        if (!p.perVar(name)) {
+            continue
+        }
+        let size: integer || null = null
+        if (k + 1 < lines.length) {
+            const n = strings.stripPrefix(lines[k + 1].trim(), ".space ")
+            if (n != null) {
+                size = parseU32(n!.trim())
+            }
+        }
+        keep[k] = false
+        let sz = size ?? 0
+        if (sz > 0) {
+            keep[k + 1] = false
+        } else {
+            // A label followed by another label: they share the place; take the next one's size
+            sz = 8
+        }
+        if (!found.some((f) => f.0 == name)) {
+            found.push((name, sz))
+        }
+    }
+    // 2. the layout
+    const syms: Map<string, (Class, integer)> = new Map()
+    let at = 0
+    for (const (n, s) of p.head) {
+        syms.set(n, (Class.Ctx, at))
+        at += s
+    }
+    if (p.tasks) {
+        syms.set("av_ctx_own_heap", (Class.Ctx, at))
+        at += heapSize()
+        let h = 0
+        for (const (n, s) of heapVars()) {
+            syms.set(n, (Class.Heap, h))
+            h += s
+        }
+        syms.set("av_line", (Class.Ctx, at))
+        at += LINE
+        syms.set("av_line_room", (Class.Ctx, LINE))
+    }
+    for (const (n, s) of found) {
+        if (syms.has(n)) {
+            continue
+        }
+        at = (at + 15) & -16
+        syms.set(n, (Class.Ctx, at))
+        at += s
+    }
+    const ctxSize = (at + 15) & -16
+    if (ctxSize >= 0x10000) {
+        return new Error(`the context block would be ${ctxSize} bytes`)
+    }
+    const lay = Layout { syms: syms, ctxSize: ctxSize }
+    // 3. the rewrite
+    const out: string[] = []
+    const base: Map<string, string> = new Map()
+    inBss = false
+    let inComment = false
+    for (let k = 0; k < lines.length; k += 1) {
+        if (!keep[k]) {
+            continue
+        }
+        const l = lines[k]
+        if (l.startsWith(".bss")) {
+            inBss = true
+            out.push(l + p.bss(lay.ctxSize))
+            continue
+        }
+        if (l.startsWith(".section") || l.startsWith(".text")) {
+            inBss = false
+        }
+        // Comments, also over several lines
+        const wasComment = inComment
+        const ts = l.trimStart()
+        if (inComment || ts.startsWith("/*")) {
+            inComment = !l.includes("*/")
+        }
+        if (wasComment || ts.startsWith("/*") || ts.startsWith("//")) {
+            out.push(l)
+            continue
+        }
+        if (inBss || !l.includes("av_") && !l.includes("rg_") && !l.includes("@")) {
+            out.push(l)
+            continue
+        }
+        const l2 = if (l.includes("@") && !ts.startsWith(".ascii")) { fill(l, lay)? } else { l }
+        let t = l2.trim()
+        const tls: string[] = []
+        for (const w of words(t)) {
+            if (lay.syms.has(w) && w != "av_line_room") { tls.push(w) }
+        }
+        if (tls.length == 0) {
+            out.push(l2)
+            continue
+        }
+        // `2: adrp ...`: the label on a line of its own
+        const cut = strings.splitOnce(t, ":")
+        if (cut != null) {
+            const (label, rest) = cut!
+            if (label.length > 0 && !label.includes(" ") && !label.includes(",") && !label.includes("[") && rest.trim().length > 0) {
+                out.push(`${label}:`)
+                t = rest.trim()
+            }
+        }
+        const sym0 = tls[0]
+        const (cls, off0) = lay.syms.get(sym0)!
+        const adrp = strings.stripPrefix(t, "adrp ")
+        if (adrp != null) {
+            const rs = strings.splitOnce(adrp!, ",")
+            if (rs == null) {
+                return new Error(`cannot read \`${t}\``)
+            }
+            const (reg0, s) = rs!
+            if (s.trim() != sym0) {
+                return new Error(`cannot rewrite \`${t}\``)
+            }
+            const sysOs = if (p.tasks) { os.current() } else { Os.Linux }
+            const reg = reg0.trim()
+            switch (sysOs) {
+                case Os.Linux:
+                    out.push(`    mrs ${reg}, ${p.sysreg}`)
+                    if (p.tasks && dynamic()) {
+                        out.push(`    ldr ${reg}, [${reg}, #16]`)
+                    }
+                    break
+                // Windows: the TEB's ArbitraryUserPointer
+                case Os.Windows:
+                    out.push(`    ldr ${reg}, [x18, #0x28]`)
+                    break
+                // (macOS: our pthread key's TSD slot, `[TPIDRRO_EL0 + 8 * key]`; x16/x17 is the scratch for the key's offset)
+                case Os.Macos:
+                    const tmp = if (reg == "x16") { "x17" } else { "x16" }
+                    out.push(`    mrs ${reg}, tpidrro_el0`)
+                    // (the low bits of the register are not part of the address: Apple's own `_os_tsd_get_base` clears them)
+                    out.push(`    and ${reg}, ${reg}, #-8`)
+                    out.push(`    adrp ${tmp}, av_tsd_off`)
+                    out.push(`    ldr ${tmp}, [${tmp}, :lo12:av_tsd_off]`)
+                    out.push(`    ldr ${reg}, [${reg}, ${tmp}]`)
+                    break
+            }
+            if (cls == Class.Heap) {
+                out.push(`    ldr ${reg}, [${reg}]`)
+            }
+            base.set(reg, sym0)
+            continue
+        }
+        const lo = `:lo12:${sym0}`
+        if (!t.includes(lo)) {
+            if (t.endsWith(":") || t.startsWith("/*") || t.startsWith("//")) {
+                out.push(l2)
+                continue
+            }
+            return new Error(`a per-thread variable used in a way this pass does not know: \`${t}\``)
+        }
+        // `:lo12:name` or `:lo12:name+k`
+        const after = t.slice(t.indexOf(lo) + lo.length)
+        let extra = 0
+        const plus = strings.stripPrefix(after, "+")
+        if (plus != null) {
+            let r = plus!
+            while (r.endsWith("]")) { r = r.slice(0, r.length - 1) }
+            extra = parseU32(r.trim()) ?? 0
+        }
+        const off = off0 + extra
+        const mo = strings.splitOnce(t, " ")
+        if (mo == null) {
+            return new Error(`cannot read \`${t}\``)
+        }
+        const (mn, ops) = mo!
+        if (mn == "add") {
+            const parts: string[] = []
+            for (const q of ops.split(",")) { parts.push(q.trim()) }
+            if (parts.length != 3 || base.get(parts[1]) != sym0) {
+                return new Error(`cannot rewrite \`${t}\``)
+            }
+            addOff(parts[0], parts[1], off, out)
+            continue
+        }
+        // A load or store: `op rt, [rn, :lo12:name]`
+        const rm = strings.splitOnce(ops, ",")
+        if (rm == null) {
+            return new Error(`cannot read \`${t}\``)
+        }
+        const (rt0, mem) = rm!
+        let m = mem.trim()
+        while (m.startsWith("[")) { m = m.slice(1) }
+        const rn = m.split(",")[0].trim()
+        if (base.get(rn) != sym0) {
+            return new Error(`cannot rewrite \`${t}\` (no adrp of \`${sym0}\` into ${rn} before it)`)
+        }
+        const rt = rt0.trim()
+        let size = 8
+        if (mn == "ldrb" || mn == "strb" || mn == "ldrsb") {
+            size = 1
+        } else if (mn == "ldrh" || mn == "strh" || mn == "ldrsh") {
+            size = 2
+        } else if (rt.startsWith("w") || mn == "ldrsw") {
+            size = 4
+        }
+        if (off % size == 0 && div(off, size) < 4096) {
+            out.push(`    ${mn} ${rt}, [${rn}, #${off}]`)
+        } else {
+            if (rt == "x16" || rn == "x16") {
+                return new Error(`cannot rewrite \`${t}\` (x16)`)
+            }
+            addOff("x16", rn, off, out)
+            out.push(`    ${mn} ${rt}, [x16]`)
+        }
+    }
+    return out.join("\n") + "\n"
+}
+
+// A value for an argument of a call of the runtime.
+enum A {
+    Slot(s: integer)
+    Imm(v: integer)
+    Label(l: string)
+    // The address of a frame slot.
+    At(s: integer)
+}
+
+// What every program with tasks has: errors, the records of the error classes.
+export function taskSetup(g: Gen) {
+    heap.usesErrors(g)
+    heap.classRecord(g, "Error")
+    if (hasCancelledClass(g.info)) {
+        heap.classRecord(g, CANCELLED)
+    }
+}
+
+// Calls `label` (a function of tasks.av, `rt_<name>`) with these arguments (x0.., then the stack).
+function tkCall(g: Gen, name: string, args: A[]) {
+    const over = if (args.length > 8) { args.length - 8 } else { 0 }
+    const stack = div(over + 1, 2) * 16
+    if (stack > 0) {
+        g.emit(`sub sp, sp, #${stack}`)
+    }
+    for (let k = args.length - 1; k >= 0; k -= 1) {
+        const reg = if (k < 8) { `x${k}` } else { "x9" }
+        switch (args[k]) {
+            case A.Slot(s):
+                g.frameOp("ldr", reg, s)
+                break
+            case A.Imm(v):
+                g.loadImm(reg, v)
+                break
+            case A.Label(l):
+                g.addressOf(reg, l)
+                break
+            case A.At(s):
+                g.loadImm("x16", s)
+                g.emit(`add ${reg}, x29, x16`)
+                break
+        }
+        if (k >= 8) {
+            g.emit(`str x9, [sp, #${(k - 8) * 8}]`)
+        }
+    }
+    g.emit(`bl rt_${name}`)
+    if (stack > 0) {
+        g.emit(`add sp, sp, #${stack}`)
+    }
+}
+
+// `av_tk_cancel_raise`: throws the `Cancelled` error of `task.cancel()` in the task that runs, and keeps it
+// in the task's record (word 32), so that a task that ends with it is not reported.
+function cancelRaiseRoutine(g: Gen): string {
+    const msg = CANCELLED_MESSAGE
+    const text = g.string(msg)
+    const cls = if (hasCancelledClass(g.info)) { CANCELLED } else { "Error" }
+    const record = heap.classRecord(g, cls)
+    return [
+        `av_tk_cancel_raise:\n`,
+        `    mov x0, #32\n`,
+        `    mov x1, #0\n`,
+        `    bl av_alloc\n`,
+        `    adrp x1, ${record}\n`,
+        `    add x1, x1, :lo12:${record}\n`,
+        `    str x1, [x0]\n`,
+        `    adrp x1, ${text}\n`,
+        `    add x1, x1, :lo12:${text}\n`,
+        `    str x1, [x0, #8]\n`,
+        `    mov x1, #${toBytes(msg).length}\n`,
+        `    str x1, [x0, #16]\n`,
+        `    str x0, [sp, #-16]!\n`,
+        `    mov x0, #24\n`,
+        `    mov x1, #0\n`,
+        `    bl av_alloc\n`,
+        `    ldr x1, [sp], #16\n`,
+        `    adrp x9, av_ty_object\n`,
+        `    add x9, x9, :lo12:av_ty_object\n`,
+        `    stp x9, x1, [x0]\n`,
+        `    str xzr, [x0, #16]\n`,
+        `    adrp x9, av_tk_me\n`,
+        `    ldr x9, [x9, :lo12:av_tk_me]\n`,
+        `    str x0, [x9, #256]\n`,
+        `    mov x2, #0\n`,
+        `    b av_throw`,
+    ].join("")
+}
+
+function taskDataKnown(g: Gen, label: string): boolean {
+    const head = `\n${label}:`
+    return g.rodata.some((l) => l.includes(head))
+}
+
+// Puts `label: .quad words...` into the program's constant data (replacing what stood in for it while its
+// parts were worked out).
+function taskData(g: Gen, label: string, ws: string[]) {
+    const head = `\n${label}:`
+    const line = `.p2align 3\n${label}:\n    .quad ${ws.join(", ")}`
+    for (let i = 0; i < g.rodata.length; i += 1) {
+        if (g.rodata[i].includes(head)) {
+            g.rodata[i] = line
+            return
+        }
+    }
+    g.rodata.push(line)
+}
+
+function taskFixed(g: Gen, label: string, ws: string[]): string || null {
+    if (!taskDataKnown(g, label)) {
+        taskData(g, label, ws)
+    }
+    return label
+}
+
+// The descriptor of type `t` for copies between tasks (see the top of runtime/x86/tasks.av; 11: a block of
+// plain bytes); null for a type that cannot be sent.
+export function taskDesc(g: Gen, t0: Ty): string || null {
+    const t = norm(enums.subst(t0, g.h.subst))
+    if (t is Ty.Void || t is Ty.Never || t is Ty.Null || t is Ty.Bool || t is Ty.Int || t is Ty.Float || t is Ty.Num) {
+        return taskFixed(g, "av_tkd_w1", ["0"])
+    }
+    if (t is Ty.Str) {
+        return taskFixed(g, "av_tkd_str", ["2"])
+    }
+    if (t is Ty.Nullable(inner) && inner is Ty.Str) {
+        return taskFixed(g, "av_tkd_str", ["2"])
+    }
+    if (t is Ty.Nullable(inner) && heap.boxed(inner)) {
+        return taskFixed(g, "av_tkd_box", ["6"])
+    }
+    if (t is Ty.Nullable(inner)) {
+        return taskDesc(g, inner)
+    }
+    if (t is Ty.App(n, _) && (n == CHANNEL_TYPE || n == TASK_TYPE)) {
+        return taskFixed(g, "av_tkd_handle", ["8"])
+    }
+    if (t is Ty.Fn) {
+        return taskFixed(g, "av_tkd_fn", ["10"])
+    }
+    if (t is Ty.Dyn) {
+        return "av_tk_any"
+    }
+    // An interface value is the object itself, not an `any`: an object of any class, anys.av
+    if (t is Ty.Interface) {
+        return "av_tk_iface"
+    }
+    if (t is Ty.Array(et)) {
+        const label = `av_tkd_${sym(t.show())}`
+        if (taskDataKnown(g, label)) {
+            return label
+        }
+        taskData(g, label, ["3"])
+        const ed = taskDesc(g, et)
+        if (ed == null) { return null }
+        taskData(g, label, ["3", ed!, `${heap.elemSize(norm(et))}`])
+        return label
+    }
+    if (t is Ty.App(n, xs) && (n == "Map" || n == "Set")) {
+        const label = `av_tkd_${sym(t.show())}`
+        if (taskDataKnown(g, label)) {
+            return label
+        }
+        taskData(g, label, ["7"])
+        if (xs.length == 0) { return null }
+        const kd = taskDesc(g, xs[0])
+        if (kd == null) { return null }
+        let vd: string || null = null
+        if (xs.length > 1) {
+            vd = taskDesc(g, xs[1])
+        } else {
+            vd = taskFixed(g, "av_tkd_w1", ["0"])
+        }
+        if (vd == null) { return null }
+        taskData(g, label, ["7", kd!, vd!])
+        return label
+    }
+    if (t is Ty.Struct(s) && g.info.rawTypes.has(s)) {
+        const lay = layout(g.info, s)
+        if (lay == null) { return null }
+        const label = `av_tkd_${sym(s)}`
+        return taskFixed(g, label, ["11", `${lay!.size}`])
+    }
+    if (t is Ty.Struct(s) && heap.isClass(g, s)) {
+        const label = `av_tkd_${sym(s)}`
+        if (taskDataKnown(g, label)) {
+            return label
+        }
+        taskData(g, label, ["4"])
+        const ws = taskClassWords(g, s)
+        if (ws == null) { return null }
+        taskData(g, label, ws!)
+        g.h.taskClassDescs.push((label, s))
+        return label
+    }
+    let en: string || null = null
+    if (t is Ty.Enum(e)) {
+        en = e
+    } else if (t is Ty.Struct(s)) {
+        en = s
+    }
+    if (en != null && enums.isEnum(g, en!)) {
+        const label = `av_tkd_${sym(en!)}`
+        if (taskDataKnown(g, label)) {
+            return label
+        }
+        taskData(g, label, ["5"])
+        const count = generics.variantsOf(g, en!).length
+        const ws: string[] = ["5", `${count}`]
+        for (let tag = 0; tag < count; tag += 1) {
+            const (_, vfields, size) = enums.variantFields(g, en!, tag, dflt())
+            const fields: (integer, Ty)[] = []
+            for (const (_, ft, fat, _) of vfields) { fields.push((fat, ft)) }
+            const info = taskBlockInfo(g, `av_tkv_${sym(en!)}_${tag}`, fields, size)
+            if (info == null) { return null }
+            ws.push(info!)
+        }
+        taskData(g, label, ws)
+        return label
+    }
+    return null
+}
+
+// The words of the descriptor of class (or instance) `s`: kind 4, then the class info of `s` and of each
+// class or instance below it that the object may be.
+function taskClassWords(g: Gen, s: string): string[] || null {
+    const classes: string[] = [s]
+    for (const d of heap.descendants(g, s)) { classes.push(d) }
+    const ws: string[] = ["4", `${classes.length}`]
+    for (const c of classes) {
+        const info = taskClassInfo(g, c)
+        if (info == null) { return null }
+        ws.push(info!)
+    }
+    return ws
+}
+
+// The fields that need copying, as words for a block info: (count, (offset, descriptor)...).
+function taskDeepFields(g: Gen, fields: (integer, Ty)[]): string[] || null {
+    const deep: (integer, string)[] = []
+    for (const (fat, ft) of fields) {
+        const d = taskDesc(g, ft)
+        if (d == null) { return null }
+        if (d! != "av_tkd_w1") {
+            deep.push((fat, d!))
+        }
+    }
+    const ws: string[] = [`${deep.length}`]
+    for (const (fat, d) of deep) {
+        ws.push(`${fat}`)
+        ws.push(d)
+    }
+    return ws
+}
+
+// A block info: the block's size and its fields that need copying.
+function taskBlockInfo(g: Gen, label: string, fields: (integer, Ty)[], size: integer): string || null {
+    if (taskDataKnown(g, label)) {
+        return label
+    }
+    taskData(g, label, ["0"])
+    const ws: string[] = [`${size}`]
+    const deep = taskDeepFields(g, fields)
+    if (deep == null) { return null }
+    for (const w of deep!) { ws.push(w) }
+    taskData(g, label, ws)
+    return label
+}
+
+// The info of a class: the address of its record, then the block info of its objects.
+function taskClassInfo(g: Gen, cls: string): string || null {
+    const label = `av_tkc_${sym(cls)}`
+    if (taskDataKnown(g, label)) {
+        return label
+    }
+    taskData(g, label, ["0"])
+    const record = heap.classRecord(g, cls)
+    const (cfields, size) = heap.classFields(g, cls, dflt())
+    const fields: (integer, Ty)[] = []
+    for (const (_, ft, fat, _) of cfields) { fields.push((fat, ft)) }
+    const ws: string[] = [record, `${size}`]
+    const deep = taskDeepFields(g, fields)
+    if (deep == null) { return null }
+    for (const w of deep!) { ws.push(w) }
+    taskData(g, label, ws)
+    return label
+}
+
+// At the end: the descriptor of an `any`, the table of function values (`fnSendInfo`), the routine that
+// raises `Cancelled`.
+export function taskFinish(g: Gen): string {
+    if (dynamic()) {
+        ffi.need("c", "pthread_create")
+        ffi.need("c", "pthread_detach")
+        for (const f of ["pthread_attr_init", "pthread_attr_setguardsize", "pthread_attr_destroy"]) {
+            ffi.need("c", f)
+        }
+    }
+    const routine = cancelRaiseRoutine(g)
+    // The class descriptors again, with every instance known now; writing them may meet more
+    let seenA = -1
+    let seenB = -1
+    while (seenA != generics.instances().length || seenB != g.h.taskClassDescs.length) {
+        seenA = generics.instances().length
+        seenB = g.h.taskClassDescs.length
+        const descs: (string, string)[] = []
+        for (const d of g.h.taskClassDescs) { descs.push(d) }
+        for (const (label, s) of descs) {
+            const before = g.diags.length
+            const ws = taskClassWords(g, s)
+            if (ws != null) {
+                taskData(g, label, ws!)
+            }
+            while (g.diags.length > before) { g.diags.pop() }
+        }
+    }
+    const classes: string[] = []
+    for (const c of g.h.records) { classes.push(c) }
+    const ws: string[] = []
+    for (const c of classes) {
+        if (!heap.isClass(g, c)) {
+            continue
+        }
+        const before = g.diags.length
+        const info = taskClassInfo(g, c)
+        if (info != null) {
+            ws.push(info!)
+        }
+        while (g.diags.length > before) { g.diags.pop() }
+    }
+    const objects: string[] = ["4", `${ws.length}`]
+    for (const w of ws) { objects.push(w) }
+    taskData(g, "av_tk_iface", objects)
+    const all: string[] = ["9", `${ws.length}`]
+    for (const w of ws) { all.push(w) }
+    taskData(g, "av_tk_any", all)
+    const sends = g.h.fnSends
+    g.h.fnSends = []
+    const fns: string[] = [`${sends.length}`]
+    for (const (code, info) of sends) {
+        fns.push(code)
+        fns.push(info)
+    }
+    taskData(g, "av_tk_fns", fns)
+    // A program whose callbacks C may call on threads of its own: waiting is not reported as a deadlock,
+    // `stuck` in runtime/x86/tasks.av
+    const fok = (dynamic() || foreign()) && ffi.callbacksMade()
+    taskData(g, "av_tk_fok", [if (fok) { "1" } else { "0" }])
+    // A callback that uses top-level variables runs as the main task on a thread C made, `av_ml_in`
+    if (ffi.mainHooks()) {
+        taskData(g, "av_tk_ml", [if (ffi.mainLock()) { "1" } else { "0" }])
+    }
+    return routine
+}
+
+// Notes what sending the function value whose code is at `code` needs, or why it cannot be sent (`why0`).
+export function fnSendInfo(g: Gen, code: string, why0: string || null, caps: (string, Ty)[]) {
+    const label = `av_tkf_${g.h.fnSends.length}`
+    let ws: string[] = ["0", "0", `${caps.length}`]
+    let why = why0
+    if (why == null) {
+        for (const (n, t) of caps) {
+            const d = taskDesc(g, t)
+            if (d != null) {
+                ws.push(d!)
+            } else {
+                why = `it uses \`${n}\` of the code around it, which cannot be copied here`
+                break
+            }
+        }
+    }
+    if (why != null) {
+        const msg = `this function cannot be sent to another task: ${why!}`
+        const l = g.string(msg)
+        ws = [l, `${toBytes(msg).length}`, "0"]
+    }
+    taskData(g, label, ws)
+    g.h.fnSends.push((code, label))
+}
+
+// A top-level function `code` whose constant record is `rec`: sent as that record, so the other task gets the
+// same value (`got == f` true, as on x86 and the C route).
+export function fnSendSame(g: Gen, code: string, rec: string) {
+    const label = `av_tkf_${g.h.fnSends.length}`
+    taskData(g, label, ["0", "1", rec])
+    g.h.fnSends.push((code, label))
+}
+
+function taskRefuse(g: Gen, span: Span, t: Ty) {
+    g.unsupported(span, `sending a value of type \`${demangle(t.show())}\` to another task`)
+}
+
+// An `integer` expression into a new frame slot (a negative wait: no wait at all when `clamp`).
+function taskInt(g: Gen, e: Expr, clamp: boolean): integer {
+    g.expr(e)
+    g.convert(g.ty(e), Ty.Int)
+    if (clamp) {
+        g.emit("cmp x0, #0")
+        g.emit("csel x0, xzr, x0, lt")
+    }
+    return heap.keep(g, 1)
+}
+
+// `__spawn`, `Channel`, `parallel`, `sleep`, `cancelled`, `__select`, `__main_task`. False: not one of them.
+export function taskBuiltin(g: Gen, e: Expr, b: string, args: Arg[]): boolean {
+    if (b == MAIN_TASK) {
+        if (on()) {
+            g.emit("adrp x0, av_is_main")
+            g.emit("ldr x0, [x0, :lo12:av_is_main]")
+        } else {
+            g.emit("mov x0, #1")
+        }
+        return true
+    }
+    if (!on()) {
+        return false
+    }
+    const saved = g.frame
+    if (b == "sleep") {
+        if (args.length == 0) { return true }
+        const ms = taskInt(g, args[0].value, false)
+        tkCall(g, "tasks_sleep", [A.Slot(ms)])
+    } else if (b == "Channel") {
+        if (args.length > 0) {
+            const cap = taskInt(g, args[0].value, false)
+            tkCall(g, "tasks_channel", [A.Slot(cap), A.Imm(1)])
+        } else {
+            tkCall(g, "tasks_channel", [A.Imm(0), A.Imm(0)])
+        }
+    } else if (b == SPAWN) {
+        taskSpawn(g, e, args)
+    } else if (b == "parallel") {
+        taskParallel(g, e, args)
+    } else if (b == "cancelled") {
+        tkCall(g, "tasks_cancelled", [])
+    } else if (b == SELECT) {
+        // `__select(ms, which, channels...)`: the handles in the frame, one word each
+        if (args.length < 2) {
+            return true
+        }
+        const n = args.length - 2
+        const hs = g.alloc(if (n > 1) { n } else { 1 })
+        const ms = taskInt(g, args[0].value, false)
+        const which = taskInt(g, args[1].value, false)
+        for (let i = 2; i < args.length; i += 1) {
+            g.expr(args[i].value)
+            g.frameOp("str", "x0", hs + 8 * (i - 2))
+        }
+        tkCall(g, "tasks_select", [A.At(hs), A.Imm(n), A.Slot(ms), A.Slot(which)])
+    } else {
+        g.frame = saved
+        return false
+    }
+    g.frame = saved
+    return true
+}
+
+// What `taskCallBlock` gives: the code slot, the block slot, the block's info, its words as av_tk_call_into
+// wants them, the parameter and result types.
+class CallBlock {
+    declare {
+        code: integer
+        block: integer
+        info: string
+        words: integer
+        ps: Ty[]
+        ret: Ty
+    }
+}
+
+// The lambda `f`: its code's address into a slot; a new block for its arguments, with `given` put there.
+function taskCallBlock(g: Gen, e: Expr, f: Expr, given: Arg[], skip: integer): CallBlock || null {
+    const ft = g.ty(f)
+    let ps0: Ty[] = []
+    let ret0: Ty = Ty.Void
+    let isFn = false
+    if (ft is Ty.Fn(p, r)) {
+        ps0 = p
+        ret0 = r
+        isFn = true
+    }
+    if (!isFn) {
+        g.unsupported(e.span, "this task")
+        return null
+    }
+    const ps: Ty[] = []
+    for (const p of ps0) { ps.push(norm(p)) }
+    g.expr(f)
+    g.emit("ldr x0, [x0]")
+    const code = heap.keep(g, 1)
+    const fields: (integer, Ty, integer)[] = []
+    let at = 0
+    const ws: integer[] = []
+    for (const p of ps) {
+        const w0 = g.words(p, e.span)
+        const w = if (w0 > 1) { w0 } else { 1 }
+        fields.push((at, p, w))
+        ws.push(w)
+        at += 8 * w
+    }
+    const (locs, _) = aapcs(ws)
+    let regs = 0
+    for (let i = 0; i < locs.length && i < ws.length; i += 1) {
+        if (locs[i] is Loc.Reg) { regs += ws[i] }
+    }
+    const size = if (at > 64) { at } else { 64 }
+    heap.heapBlock(g, size, false)
+    const block = heap.keep(g, 1)
+    for (let i = 0; i < given.length && skip + i < fields.length; i += 1) {
+        const a = given[i]
+        const (off, pt, w) = fields[skip + i]
+        g.expr(a.value)
+        g.convert(g.ty(a.value), pt)
+        g.frameOp("ldr", "x9", block)
+        g.emit(`str x0, [x9, #${off}]`)
+        if (w == 2) {
+            g.emit(`str x1, [x9, #${off + 8}]`)
+        }
+        gcinc.wb(g, pt, "x0", if (w == 2) { "x1" } else { null })
+    }
+    const label = `av_tkb_${g.rodata.length}`
+    const simple: (integer, Ty)[] = []
+    for (const (o, t, _) of fields) { simple.push((o, t)) }
+    const info = taskBlockInfo(g, label, simple, size)
+    if (info == null) {
+        let bad: Ty = Ty.Err
+        for (const p of ps) {
+            if (taskDesc(g, p) == null) {
+                bad = p
+                break
+            }
+        }
+        taskRefuse(g, e.span, bad)
+        return null
+    }
+    return CallBlock { code: code, block: block, info: info!, words: div(at, 8) | (regs << 16), ps: ps, ret: norm(ret0) }
+}
+
+// `spawn { ... }`, which the checker wrote as `__spawn((a, b) => { ... }, a, b)`.
+function taskSpawn(g: Gen, e: Expr, args: Arg[]) {
+    if (args.length == 0) { return }
+    const f = args[0]
+    const cb = taskCallBlock(g, e, f.value, args.slice(1), 0)
+    if (cb == null) { return }
+    const rd = taskDesc(g, cb!.ret)
+    if (rd != null) {
+        tkCall(g, "tasks_spawn", [A.Slot(cb!.code), A.Slot(cb!.block), A.Imm(cb!.words), A.Label(cb!.info), A.Label(rd!)])
+    } else {
+        taskRefuse(g, e.span, cb!.ret)
+    }
+}
+
+// `parallel(xs, f)`, which the checker wrote as `parallel(xs, (x, a, b) => ..., a, b)`.
+function taskParallel(g: Gen, e: Expr, args: Arg[]) {
+    if (args.length < 2) {
+        return
+    }
+    const xsTy = norm(g.ty(args[0].value))
+    g.expr(args[0].value)
+    const items = heap.keep(g, 1)
+    let it0: Ty || null = null
+    if (xsTy is Ty.Array(et)) {
+        it0 = et
+    }
+    if (it0 == null) {
+        g.unsupported(e.span, "`parallel` over this value")
+        return
+    }
+    const it = norm(it0!)
+    const cb = taskCallBlock(g, e, args[1].value, args.slice(2), 1)
+    if (cb == null) { return }
+    const ret = cb!.ret
+    const id = if (cb!.ps.length > 0) { taskDesc(g, cb!.ps[0]) } else { null }
+    const rd = taskDesc(g, ret)
+    if (id != null && rd != null) {
+        // Bytes of an element of the items, + 512 when signed; of the results: 0 for none
+        const signedItem = isNumKind(it, NumKind.I8) || isNumKind(it, NumKind.I16) || isNumKind(it, NumKind.I32)
+        const itemCode = heap.elemSize(it) + (if (signedItem) { 512 } else { 0 })
+        const rbytes = if (ret is Ty.Void || ret is Ty.Never) { 0 } else { heap.elemSize(ret) }
+        tkCall(g, "tasks_parallel", [A.Slot(items), A.Slot(cb!.code), A.Slot(cb!.block), A.Label(cb!.info), A.Imm(cb!.words), A.Label(id!), A.Imm(itemCode), A.Label(rd!), A.Imm(rbytes)])
+    } else {
+        taskRefuse(g, e.span, ret)
+    }
+}
+
+// The result as `inner || null`.
+function taskNullable(g: Gen, inner: Ty, w: integer, out: integer) {
+    const none = g.label()
+    const done = g.label()
+    const to = Ty.Nullable(inner)
+    g.emit("cmp x0, #1")
+    g.emit(`b.ne ${none}`)
+    g.load(Place.Frame(out), if (w > 1) { w } else { 1 })
+    g.convert(inner, to)
+    g.emit(`b ${done}`)
+    g.placeLabel(none)
+    g.emit("mov x0, #0")
+    g.emit("mov x1, #0")
+    g.placeLabel(done)
+}
+
+// The methods of `Task` and `Channel`.
+export function taskMethod(g: Gen, e: Expr, m: string, recv: Expr, args: Arg[]) {
+    const rt = g.ty(recv)
+    let inner: Ty = Ty.Void
+    if (rt is Ty.App(_, xs)) {
+        inner = norm(if (xs.length > 0) { xs[0] } else { Ty.Void })
+    }
+    const desc0 = taskDesc(g, inner)
+    if (desc0 == null) {
+        taskRefuse(g, e.span, inner)
+        return
+    }
+    const desc = desc0!
+    const w = g.words(inner, e.span)
+    const saved = g.frame
+    if (m == "wait" || m == "waitWithin") {
+        // `wait()`, `wait_within(ms)`: `tasks_wait_ms(handle, desc, ms, out)`, 0 when the time ran out
+        const out = g.alloc(2)
+        g.expr(recv)
+        const h = heap.keep(g, 1)
+        const ms = if (m == "waitWithin" && args.length > 0) { A.Slot(taskInt(g, args[0].value, true)) } else { A.Imm(-1) }
+        tkCall(g, "tasks_wait_ms", [A.Slot(h), A.Label(desc), ms, A.At(out)])
+        if (m == "wait") {
+            if (w > 0) {
+                g.load(Place.Frame(out), w)
+            }
+        } else if (!(inner is Ty.Void || inner is Ty.Never)) {
+            taskNullable(g, inner, w, out)
+        }
+    } else if (m == "cancel") {
+        g.expr(recv)
+        const h = heap.keep(g, 1)
+        tkCall(g, "tasks_cancel", [A.Slot(h)])
+    } else if (m == SELECTED) {
+        // A case of `select`: the value `tasks_select` took
+        const out = g.alloc(2)
+        tkCall(g, "tasks_selected", [A.Label(desc), A.At(out)])
+        if (w > 0) {
+            g.load(Place.Frame(out), w)
+        }
+    } else if (m == "close") {
+        g.expr(recv)
+        const h = heap.keep(g, 1)
+        tkCall(g, "tasks_close", [A.Slot(h)])
+    } else if (m == "send") {
+        if (args.length == 0) { return }
+        const v = args[0]
+        g.expr(recv)
+        const h = heap.keep(g, 1)
+        g.expr(v.value)
+        g.convert(g.ty(v.value), inner)
+        // A value of two words is sent by its place
+        const val = if (w == 2) { A.At(heap.keep(g, 2)) } else { A.Slot(heap.keep(g, 1)) }
+        tkCall(g, "tasks_send", [A.Slot(h), A.Label(desc), val])
+    } else {
+        // receive(), try_receive(), receiveWithin(ms)
+        const out = g.alloc(2)
+        g.expr(recv)
+        const h = heap.keep(g, 1)
+        // The backends' `try_receive` waits while the channel is open: the loop over a channel
+        const ms = if (m == "receiveWithin" && args.length > 0) { A.Slot(taskInt(g, args[0].value, true)) } else { A.Imm(-1) }
+        tkCall(g, "tasks_take", [A.Slot(h), A.Label(desc), ms, A.Imm(if (m == "receive") { 1 } else { 0 }), A.At(out)])
+        if (m == "receive") {
+            g.load(Place.Frame(out), if (w > 1) { w } else { 1 })
+        } else {
+            taskNullable(g, inner, w, out)
+        }
+    }
+    g.frame = saved
+}
+
+function dflt(): Span => Span { file: 0, lo: 0, hi: 0 }
+
+function replaceFirst(s: string, a: string, b: string): string {
+    const i = s.indexOf(a)
+    if (i < 0) { return s }
+    return s.slice(0, i) + b + s.slice(i + a.length)
+}
+
+function countOf(s: string, sub: string): integer {
+    return s.split(sub).length - 1
+}
+
+function rustLines(text: string): string[] {
+    const parts = text.split("\n")
+    if (parts.length > 0 && parts[parts.length - 1] == "") { parts.pop() }
+    const out: string[] = []
+    for (const p of parts) {
+        out.push(if (p.endsWith("\r")) { p.slice(0, p.length - 1) } else { p })
+    }
+    return out
+}
+
+function parseU32(s: string): integer || null {
+    let d = if (s.startsWith("+")) { s.slice(1) } else { s }
+    if (d.length == 0) { return null }
+    while (d.length > 1 && d.startsWith("0")) { d = d.slice(1) }
+    if (d.length > 10) { return null }
+    let v = 0
+    for (const c of d) {
+        if (c < "0" || c > "9") { return null }
+        v = v * 10 + (c.codePointAt(0)! - 48)
+    }
+    return if (v > 4294967295) { null } else { v }
+}

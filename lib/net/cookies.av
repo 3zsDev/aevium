@@ -1,0 +1,1709 @@
+//! A cookie jar for a web client, after RFC 6265 and its successor draft RFC 6265bis: it reads `Set-Cookie`
+//! headers, decides which cookies may be kept, keeps them within limits, answers with the `Cookie` header of a
+//! request, and writes the jar to a file and reads it back.
+import * as date from internal.date
+import * as psl from internal.publicSuffixData
+import * as fs from internal.fs
+import * as text from internal.text
+import * as time from internal.time
+import * as bidi from internal.bidi
+import * as un from internal.unicodeNorm
+import * as idna from internal.idna
+
+const MAX_NAME_VALUE_BYTES = 4096
+const MAX_ATTRIBUTE_BYTES = 1024
+const DAY_MS = 86400000
+const EARLIEST = -1
+
+// A `const` of the library, built once at start: every task may read it, so `http` works in a task; a lazily
+// filled top-level `let` was refused there, E0483.
+const suffixRules: Map<string, integer> = loadSuffixes()
+
+function loadSuffixes(): Map<string, integer> {
+    const rules: Map<string, integer> = new Map()
+    // value: bit 1 = plain rule, 2 = wildcard (`*.x` stored as `x`), 4 = exception, 8 = only in the private part
+    for (const part of 0..2) {
+        const chunks = if (part == 0) { psl.ICANN } else { psl.PRIVATE }
+        for (const chunk of chunks) {
+            for (const word of chunk.split(" ")) {
+                if (word == "") {
+                    continue
+                }
+                let key = word
+                let bit = 1
+                if (word.startsWith("*.")) {
+                    key = word.slice(2)
+                    bit = 2
+                } else if (word.startsWith("!")) {
+                    key = word.slice(1)
+                    bit = 4
+                }
+                const before = rules.get(key) ?? 0
+                rules.set(key, before | bit | (if (part == 1 && before == 0) { 8 } else { 0 }))
+            }
+        }
+    }
+    return rules
+}
+
+/** The version of the public suffix list in `publicSuffixData.av`. */
+export function suffixListVersion(): string => psl.VERSION
+
+/**
+ * The public suffix of a host name: the longest rule of the list that the host ends with, by the algorithm of
+ * publicsuffix.org. The name may be in any case; an internationalised name is compared in its `xn--` form
+ * (`hostToAscii`), which is also the form of the answer.
+ */
+export function publicSuffix(name: string, privateRules: boolean = true): string {
+    if (name == "") {
+        return ""
+    }
+    const host = asciiHost(name)
+    const labels = host.split(".")
+    const n = labels.length
+    // Exception rules first (the rule `!a.b.c` makes `b.c` the suffix of `a.b.c`)
+    for (let i = 0; i < n; i += 1) {
+        const rule = suffixRules.get(labels.slice(i, n).join(".")) ?? 0
+        if ((rule & 4) != 0 && (privateRules || (rule & 8) == 0)) {
+            return labels.slice(i + 1, n).join(".")
+        }
+    }
+    // The longest of the plain and wildcard rules
+    for (let i = 0; i < n; i += 1) {
+        const suffix = labels.slice(i, n).join(".")
+        const rule = suffixRules.get(suffix) ?? 0
+        if ((rule & 1) != 0 && (privateRules || (rule & 8) == 0)) {
+            return suffix
+        }
+        // A wildcard `*.x` makes `y.x` a suffix (the table holds `x`)
+        if (i + 1 < n) {
+            const base = suffixRules.get(labels.slice(i + 1, n).join(".")) ?? 0
+            if ((base & 2) != 0 && (privateRules || (base & 8) == 0)) {
+                return suffix
+            }
+        }
+    }
+    return labels[n - 1]
+}
+
+/** Whether the host is itself a public suffix (`com`, `co.uk`: no cookie may be set for it). */
+export function isPublicSuffix(host: string, privateRules: boolean = true): boolean => host != "" && publicSuffix(host, privateRules) == host
+
+/**
+ * The registrable domain: the public suffix and one label more (`www.example.co.uk` gives `example.co.uk`),
+ * or `null` when the host is a public suffix, an address, or empty.
+ */
+export function registrableDomain(name: string, privateRules: boolean = true): string || null {
+    const host = asciiHost(name)
+    if (host == "" || isIpAddress(host)) {
+        return null
+    }
+    const suffix = publicSuffix(host, privateRules)
+    if (suffix == host) {
+        return null
+    }
+    const labels = host.split(".")
+    const k = suffix.split(".").length
+    return labels.slice(labels.length - k - 1, labels.length).join(".")
+}
+
+// Internationalised host names: Punycode (RFC 3492) and the `xn--` form (IDNA)
+
+const PUNY_BASE = 36
+const PUNY_TMIN = 1
+const PUNY_TMAX = 26
+const PUNY_SKEW = 38
+const PUNY_DAMP = 700
+const PUNY_BIAS = 72
+const PUNY_N = 128
+// A Punycode label longer than a DNS label cannot be one; this also bounds the arithmetic.
+const PUNY_MAX_INPUT = 256
+
+function punyAdapt(delta0: integer, points: integer, first: boolean): integer {
+    let delta = if (first) { delta0 / PUNY_DAMP } else { delta0 / 2 }
+    delta += delta / points
+    let k = 0
+    while (delta > ((PUNY_BASE - PUNY_TMIN) * PUNY_TMAX) / 2) {
+        delta = delta / (PUNY_BASE - PUNY_TMIN)
+        k += PUNY_BASE
+    }
+    return k + (PUNY_BASE - PUNY_TMIN + 1) * delta / (delta + PUNY_SKEW)
+}
+
+function punyThreshold(k: integer, bias: integer): integer {
+    if (k <= bias) {
+        return PUNY_TMIN
+    }
+    if (k >= bias + PUNY_TMAX) {
+        return PUNY_TMAX
+    }
+    return k - bias
+}
+
+// A digit 0..35 as a-z, 0-9.
+function punyDigit(d: integer): string => text.fromCode(if (d < 26) { 97 + d } else { 22 + d })
+
+/**
+ * The Punycode form of a label (RFC 3492 6.3: the basic code points as they are, `-`, then the others as
+ * deltas), without the `xn--` prefix: `bücher` gives `bcher-kva`. `null` for a label longer than 256 code
+ * points.
+ */
+export function punycodeEncode(label: string): string || null {
+    const cps: integer[] = []
+    for (const ch of label) {
+        cps.push(ch.codePointAt(0))
+    }
+    if (cps.length > PUNY_MAX_INPUT) {
+        return null
+    }
+    let out = ""
+    for (const c of cps) {
+        if (c < 128) {
+            out += text.fromCode(c)
+        }
+    }
+    const b = out.length
+    let h = b
+    if (b > 0) {
+        out += "-"
+    }
+    let n = PUNY_N
+    let delta = 0
+    let bias = PUNY_BIAS
+    while (h < cps.length) {
+        let m = 0x110000
+        for (const c of cps) {
+            if (c >= n && c < m) {
+                m = c
+            }
+        }
+        delta += (m - n) * (h + 1)
+        n = m
+        for (const c of cps) {
+            if (c < n) {
+                delta += 1
+            }
+            if (c == n) {
+                let q = delta
+                let k = PUNY_BASE
+                while (true) {
+                    const t = punyThreshold(k, bias)
+                    if (q < t) {
+                        break
+                    }
+                    out += punyDigit(t + (q - t) % (PUNY_BASE - t))
+                    q = (q - t) / (PUNY_BASE - t)
+                    k += PUNY_BASE
+                }
+                out += punyDigit(q)
+                bias = punyAdapt(delta, h + 1, h == b)
+                delta = 0
+                h += 1
+            }
+        }
+        delta += 1
+        n += 1
+    }
+    return out
+}
+
+/**
+ * The label a Punycode form stands for (RFC 3492 6.2), without the `xn--` prefix: `bcher-kva` gives `bücher`.
+ * `null` when it is not valid Punycode (a character outside the alphabet, a code point out of range or a
+ * surrogate, a form cut short, or too long).
+ */
+export function punycodeDecode(s: string): string || null {
+    if (s.length > PUNY_MAX_INPUT) {
+        return null
+    }
+    const input: integer[] = []
+    for (const ch of s) {
+        input.push(ch.codePointAt(0))
+    }
+    let b = -1
+    for (let j = 0; j < input.length; j += 1) {
+        if (input[j] == 45) {
+            b = j
+        }
+    }
+    let out: integer[] = []
+    for (let j = 0; j < (if (b > 0) { b } else { 0 }); j += 1) {
+        if (input[j] >= 128) {
+            return null
+        }
+        out.push(input[j])
+    }
+    let pos = if (b >= 0) { b + 1 } else { 0 }
+    let n = PUNY_N
+    let i = 0
+    let bias = PUNY_BIAS
+    while (pos < input.length) {
+        const oldi = i
+        let w = 1
+        let k = PUNY_BASE
+        while (true) {
+            if (pos >= input.length) {
+                return null
+            }
+            const c = input[pos]
+            pos += 1
+            const digit = if (c >= 97 && c <= 122) { c - 97 } else if (c >= 65 && c <= 90) { c - 65 } else if (c >= 48 && c <= 57) { c - 22 } else { -1 }
+            if (digit < 0) {
+                return null
+            }
+            i += digit * w
+            if (i > 0x7fffffff) {
+                return null
+            }
+            const t = punyThreshold(k, bias)
+            if (digit < t) {
+                break
+            }
+            w = w * (PUNY_BASE - t)
+            k += PUNY_BASE
+        }
+        bias = punyAdapt(i - oldi, out.length + 1, oldi == 0)
+        n += i / (out.length + 1)
+        i = i % (out.length + 1)
+        if (n < 128 || n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff)) {
+            return null
+        }
+        out = out.slice(0, i).concat([n]).concat(out.slice(i, out.length))
+        i += 1
+    }
+    let label = ""
+    for (const c of out) {
+        label += text.fromCode(c)
+    }
+    return label
+}
+
+// The forbidden domain code points of the URL standard: controls, space, # % /: < > ?
+function forbiddenInDomain(c: integer): boolean => c <= 32 || c == 35 || c == 37 || c == 47 || c == 58 || c == 60 || c == 62 || c == 63 || c == 64 || c == 91 || c == 92 || c == 93 || c == 94 || c == 124 || c == 127
+
+// UTS 46: the mapping table, normalisation (NFC), the validity criteria with CheckHyphens, CheckBidi (RFC
+// 5893) and CheckJoiners (RFC 5892 ContextJ), nontransitional only.
+
+/**
+ * The flags of UTS 46 processing, with its names. The defaults are the URL standard's, what browsers do with
+ * the host of an address: CheckBidi and CheckJoiners on; CheckHyphens, UseSTD3ASCIIRules and VerifyDnsLength
+ * off (so `_`, a `-` at either end of a label, `a..b` and long names are kept).
+ */
+export class IdnaOptions {
+    declare {
+        /** No `-` at the start or end of a label, nor in its 3rd and 4th place (UTS 46 V2). */
+        checkHyphens: boolean = false
+        /** The rules of RFC 5893 section 2 for every label of a name with right-to-left text (B1-B6). */
+        checkBidi: boolean = true
+        /** ZERO WIDTH (NON-)JOINER only where RFC 5892 appendix A allows them (C1). */
+        checkJoiners: boolean = true
+        /** In ASCII only `a`-`z`, `0`-`9` and `-` (U1). */
+        useStd3AsciiRules: boolean = false
+        /** No empty label, labels of at most 63 bytes, names of 1 to 253 (A4_1, A4_2, X4_2). */
+        verifyDnsLength: boolean = false
+    }
+}
+
+function cpsOf(s: string): integer[] {
+    const out: integer[] = []
+    for (const ch of s) {
+        out.push(ch.codePointAt(0))
+    }
+    return out
+}
+
+function textOf(cps: integer[]): string {
+    let s = ""
+    for (const c of cps) {
+        s += text.fromCode(c)
+    }
+    return s
+}
+
+function hasWide(s: string): boolean {
+    for (const ch of s) {
+        if (ch.codePointAt(0) >= 128) {
+            return true
+        }
+    }
+    return false
+}
+
+// The NFC form of `s` (internal.unicodeNorm), worked out only when a code point could combine with the one
+// before it: the code points the mapping leaves are each in NFC already.
+function idnaNfc(s: string): string {
+    for (const ch of s) {
+        if (idna.mayCombine(ch.codePointAt(0))) {
+            return un.normalizeText(s, "NFC")
+        }
+    }
+    return s
+}
+
+// Bidi_Class (internal.bidi numbers): R 1, AL 2, EN 3, ES 4, ET 5, AN 6, CS 7, NSM 8, BN 9, ON 13, L 0.
+function bidiOk(cps: integer[], errors: string[]) {
+    if (cps.length == 0) {
+        return
+    }
+    const classes = cps.map((c: integer) => bidi.bidiClass(c))
+    const first = classes[0]
+    // B1: the first character is L, R or AL
+    if (first != 0 && first != 1 && first != 2) {
+        errors.push("B1")
+    }
+    // The last character that is not NSM
+    let end = classes.length - 1
+    while (end > 0 && classes[end] == 8) {
+        end -= 1
+    }
+    const last = classes[end]
+    if (first == 1 || first == 2) {
+        // B2: only R, AL, AN, EN, ES, CS, ET, ON, BN, NSM; B3: ends in R, AL, EN or AN; B4: not EN and AN both
+        let en = false
+        let an = false
+        for (const k of classes) {
+            if (!(k == 1 || k == 2 || k == 6 || k == 3 || k == 4 || k == 7 || k == 5 || k == 13 || k == 9 || k == 8)) {
+                errors.push("B2")
+                break
+            }
+        }
+        if (!(last == 1 || last == 2 || last == 3 || last == 6)) {
+            errors.push("B3")
+        }
+        for (const k of classes) {
+            en = en || k == 3
+            an = an || k == 6
+        }
+        if (en && an) {
+            errors.push("B4")
+        }
+    } else {
+        // B5: only L, EN, ES, CS, ET, ON, BN, NSM; B6: ends in L or EN
+        for (const k of classes) {
+            if (!(k == 0 || k == 3 || k == 4 || k == 7 || k == 5 || k == 13 || k == 9 || k == 8)) {
+                errors.push("B5")
+                break
+            }
+        }
+        if (!(last == 0 || last == 3)) {
+            errors.push("B6")
+        }
+    }
+}
+
+// RFC 5892 appendix A.1 and A.2 (Joining_Type, internal.bidi numbers: U 0, R 1, D 2, L 3, C 4, T 5).
+function joinersOk(cps: integer[], errors: string[]) {
+    for (let i = 0; i < cps.length; i += 1) {
+        const c = cps[i]
+        if (c != 0x200c && c != 0x200d) {
+            continue
+        }
+        if (i > 0 && idna.isVirama(cps[i - 1])) {
+            continue
+        }
+        if (c == 0x200d) {
+            errors.push("C2")
+            continue
+        }
+        let j = i - 1
+        while (j >= 0 && bidi.joiningType(cps[j]) == 5) {
+            j -= 1
+        }
+        let k = i + 1
+        while (k < cps.length && bidi.joiningType(cps[k]) == 5) {
+            k += 1
+        }
+        const before = if (j >= 0) { bidi.joiningType(cps[j]) } else { 0 }
+        const after = if (k < cps.length) { bidi.joiningType(cps[k]) } else { 0 }
+        if (!((before == 3 || before == 2) && (after == 1 || after == 2))) {
+            errors.push("C1")
+        }
+    }
+}
+
+// UTS 46 section 4.1, the validity criteria of one label (V1 only for a label from `xn--`).
+function labelOk(label: string, fromPunycode: boolean, o: IdnaOptions, errors: string[]) {
+    const cps = cpsOf(label)
+    if (fromPunycode) {
+        if (idnaNfc(label) != label) {
+            errors.push("V1")
+        }
+    }
+    if (o.checkHyphens) {
+        if (cps.length >= 4 && cps[2] == 45 && cps[3] == 45) {
+            errors.push("V2")
+        }
+        if (label.startsWith("-") || label.endsWith("-")) {
+            errors.push("V3")
+        }
+    } else if (label.startsWith("xn--")) {
+        errors.push("V4")
+    }
+    if (label.includes(".")) {
+        errors.push("V5")
+    }
+    if (cps.length > 0 && idna.isMark(cps[0])) {
+        errors.push("V6")
+    }
+    for (const c of cps) {
+        if (idna.idnaStatus(c) != "v") {
+            errors.push("V7")
+            break
+        }
+        if (o.useStd3AsciiRules && c < 128 && !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45)) {
+            errors.push("U1")
+            break
+        }
+    }
+    if (o.checkJoiners) {
+        joinersOk(cps, errors)
+    }
+}
+
+// UTS 46 section 4 (Processing): the labels in Unicode and the error codes (UTS 46's and IdnaTestV2's names).
+function idnaProcess(domain: string, o: IdnaOptions, errors: string[]): string[] {
+    // 1. map (disallowed code points stay: the validity check names them)
+    let mapped = ""
+    for (const ch of domain) {
+        const c = ch.codePointAt(0)
+        const status = idna.idnaStatus(c)
+        if (status == "i") {
+            continue
+        }
+        if (status.startsWith("m")) {
+            for (const h of status.slice(1).split(",")) {
+                mapped += text.fromCode(un.hexValue(h))
+            }
+        } else {
+            mapped += ch
+        }
+    }
+    // 2. normalise
+    const nfc = idnaNfc(mapped)
+    // 3. break into labels; 4. convert and validate
+    const labels = nfc.split(".")
+    for (let i = 0; i < labels.length; i += 1) {
+        const label = labels[i]
+        if (label.startsWith("xn--")) {
+            if (hasWide(label)) {
+                errors.push("P4")
+                continue
+            }
+            const decoded = punycodeDecode(label.slice(4))
+            if (decoded == null) {
+                errors.push("P4")
+                continue
+            }
+            if (decoded == "" || !hasWide(decoded)) {
+                errors.push("P4")
+                continue
+            }
+            labels[i] = decoded
+            labelOk(decoded, true, o, errors)
+        } else {
+            labelOk(label, false, o, errors)
+        }
+    }
+    if (o.checkBidi) {
+        // A Bidi domain name: a label with R, AL or AN
+        let rtl = false
+        for (const label of labels) {
+            for (const ch of label) {
+                const k = bidi.bidiClass(ch.codePointAt(0))
+                if (k == 1 || k == 2 || k == 6) {
+                    rtl = true
+                }
+            }
+        }
+        if (rtl) {
+            for (const label of labels) {
+                bidiOk(cpsOf(label), errors)
+            }
+        }
+    }
+    return labels
+}
+
+function idnaError(domain: string, errors: string[]): Error {
+    const seen: string[] = []
+    for (const e of errors) {
+        if (!seen.includes(e)) {
+            seen.push(e)
+        }
+    }
+    return new Error(`idna: \`${domain}\` is not a valid domain name (UTS 46: ${seen.join(", ")})`)
+}
+
+/**
+ * UTS 46 ToUnicode: the name mapped (case folded, full-width forms made plain, what IDNA ignores left out),
+ * normalised to NFC, its `xn--` labels decoded, and checked (`IdnaOptions`; the defaults are the URL
+ * standard's).
+ */
+export function idnaToUnicode(domain: string, options: IdnaOptions || null = null): string || Error {
+    const o = options ?? IdnaOptions {}
+    const errors: string[] = []
+    const labels = idnaProcess(domain, o, errors)
+    if (o.verifyDnsLength) {
+        // An empty label, but for the root at the end
+        for (let i = 0; i < labels.length; i += 1) {
+            if (labels[i] == "" && (i < labels.length - 1 || labels.length == 1)) {
+                errors.push("X4_2")
+            }
+        }
+    }
+    if (errors.length > 0) {
+        return idnaError(domain, errors)
+    }
+    return labels.join(".")
+}
+
+/**
+ * UTS 46 ToASCII: `idnaToUnicode`, then each label with other than ASCII as `xn--` + its Punycode, and with
+ * `verifyDnsLength` the lengths of DNS: `idnaToAscii("Bücher.Example")` gives `xn--bcher-kva.example`.
+ */
+export function idnaToAscii(domain: string, options: IdnaOptions || null = null): string || Error {
+    const o = options ?? IdnaOptions {}
+    const errors: string[] = []
+    const labels = idnaProcess(domain, o, errors)
+    const out: string[] = []
+    for (const label of labels) {
+        if (hasWide(label)) {
+            const coded = punycodeEncode(label)
+            if (coded == null) {
+                errors.push("A3")
+                out.push(label)
+            } else {
+                out.push(`xn--${coded}`)
+            }
+        } else {
+            out.push(label)
+        }
+    }
+    if (o.verifyDnsLength) {
+        let total = out.join(".").length
+        if (out.length > 1 && out[out.length - 1] == "") {
+            total -= 1
+        }
+        if (total < 1 || total > 253) {
+            errors.push("A4_1")
+        }
+        for (const label of out) {
+            if (label.length < 1 || label.length > 63) {
+                errors.push("A4_2")
+            }
+        }
+    }
+    if (errors.length > 0) {
+        return idnaError(domain, errors)
+    }
+    return out.join(".")
+}
+
+/**
+ * A host name in the form DNS and cookies compare: IDNA ToASCII as the URL standard does it for a browser's
+ * addresses, then none of the code points the URL standard forbids in a domain. `Bücher.Example` gives
+ * `xn--bcher-kva.example`, `ｂüｃｈｅｒ．de` `xn--bcher-kva.de`.
+ */
+export function hostToAscii(host: string): string || null {
+    const lower = host.toLowerCase()
+    if (!hasWide(host) && !lower.includes("xn--")) {
+        return lower
+    }
+    if (isIpAddress(lower)) {
+        return lower
+    }
+    switch (idnaToAscii(host)) {
+        case s: string:
+            if (s == "") {
+                return null
+            }
+            for (const ch of s) {
+                if (forbiddenInDomain(ch.codePointAt(0))) {
+                    return null
+                }
+            }
+            return s
+        case e: Error:
+            return null
+    }
+    return null
+}
+
+/**
+ * A host name with its `xn--` labels shown as the text they stand for (IDNA ToUnicode):
+ * `xn--bcher-kva.example` gives `bücher.example`. A label that does not decode stays as it is.
+ */
+export function hostToUnicode(host: string): string {
+    const parts: string[] = []
+    for (const label of host.split(".")) {
+        if (label.toLowerCase().startsWith("xn--")) {
+            parts.push(punycodeDecode(label.slice(4)) ?? label)
+        } else {
+            parts.push(label)
+        }
+    }
+    return parts.join(".")
+}
+
+// The host as the jar compares it: `hostToAscii`, or the text in lower case when it cannot be converted,
+// which then matches nothing that was converted.
+function asciiHost(host: string): string => hostToAscii(host) ?? host.toLowerCase()
+
+function isDigitCode(c: integer): boolean => c >= 48 && c <= 57
+
+function byteLength(s: string): integer => text.toBytes(s).length
+
+function isWsp(c: integer): boolean => c == 32 || c == 9
+
+/** Removes spaces and TABs (only those) from both ends. */
+function trimWsp(s: string): string {
+    const cs: integer[] = []
+    for (const ch of s) {
+        cs.push(ch.codePointAt(0))
+    }
+    let a = 0
+    let b = cs.length
+    while (a < b && isWsp(cs[a])) {
+        a += 1
+    }
+    while (b > a && isWsp(cs[b - 1])) {
+        b -= 1
+    }
+    if (a == 0 && b == cs.length) {
+        return s
+    }
+    return s.chars().slice(a, b).join("")
+}
+
+/** Whether the text is a host address: four dotted decimal numbers, or anything with a colon (IPv6). */
+export function isIpAddress(host: string): boolean {
+    if (host.includes(":")) {
+        return true
+    }
+    const parts = host.split(".")
+    if (parts.length != 4) {
+        return false
+    }
+    for (const p of parts) {
+        if (p.length == 0 || p.length > 3) {
+            return false
+        }
+        for (const ch of p) {
+            if (!isDigitCode(ch.codePointAt(0))) {
+                return false
+            }
+        }
+        if (integer(p) > 255) {
+            return false
+        }
+    }
+    return true
+}
+
+// Dates, domains and paths (RFC 6265 section 5.1)
+
+function isDateDelimiter(c: integer): boolean => c == 9 || (c >= 32 && c <= 47) || (c >= 59 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126)
+
+const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+
+// Digits at `at`: [value, count] with at most `most` digits taken (count 0: none).
+function digitsAt(t: integer[], at: integer, most: integer): integer[] {
+    let v = 0
+    let k = 0
+    while (at + k < t.length && k < most && isDigitCode(t[at + k])) {
+        v = v * 10 + t[at + k] - 48
+        k += 1
+    }
+    return [v, k]
+}
+
+// "hh:mm:ss" at the start of the token (1 or 2 digits each), followed by the end or a non-digit: [h, m, s],
+// or [] when it does not fit.
+function timeToken(t: integer[]): integer[] {
+    let at = 0
+    const out: integer[] = []
+    for (let part = 0; part < 3; part += 1) {
+        const d = digitsAt(t, at, 2)
+        if (d[1] == 0) {
+            return []
+        }
+        out.push(d[0])
+        at += d[1]
+        if (part < 2) {
+            if (at >= t.length || t[at] != 58) {
+                return []
+            }
+            at += 1
+        }
+    }
+    if (at < t.length && isDigitCode(t[at])) {
+        return []
+    }
+    return out
+}
+
+// A number of `least` to `most` digits at the start, followed by the end or a non-digit: the value, or -1.
+function numberToken(t: integer[], least: integer, most: integer): integer {
+    const d = digitsAt(t, 0, most)
+    if (d[1] < least) {
+        return -1
+    }
+    if (d[1] < t.length && isDigitCode(t[d[1]])) {
+        return -1
+    }
+    return d[0]
+}
+
+/**
+ * Reads a date by the algorithm of RFC 6265 section 5.1.1 (any of the dates real servers write:
+ * `Wed, 09 Jun 2021 10:18:14 GMT`, `Wednesday, 09-Jun-21 10:18:14 GMT`, `Jun 9 10:18:14 2021`).
+ */
+export function parseCookieDate(s: string): integer || null {
+    // tokens: runs of characters that are not delimiters
+    const tokens: integer[][] = []
+    let cur: integer[] = []
+    for (const ch of s) {
+        const c = ch.codePointAt(0)
+        if (isDateDelimiter(c)) {
+            if (cur.length > 0) {
+                tokens.push(cur)
+                cur = []
+            }
+        } else {
+            cur.push(c)
+        }
+    }
+    if (cur.length > 0) {
+        tokens.push(cur)
+    }
+    let foundTime = false
+    let foundDay = false
+    let foundMonth = false
+    let foundYear = false
+    let hour = 0
+    let minute = 0
+    let second = 0
+    let day = 0
+    let month = 0
+    let year = 0
+    for (const t of tokens) {
+        if (!foundTime) {
+            const hms = timeToken(t)
+            if (hms.length == 3) {
+                foundTime = true
+                hour = hms[0]
+                minute = hms[1]
+                second = hms[2]
+                continue
+            }
+        }
+        if (!foundDay) {
+            const d = numberToken(t, 1, 2)
+            if (d >= 0) {
+                foundDay = true
+                day = d
+                continue
+            }
+        }
+        if (!foundMonth && t.length >= 3) {
+            let name = ""
+            for (let k = 0; k < 3; k += 1) {
+                const c = if (t[k] >= 65 && t[k] <= 90) { t[k] + 32 } else { t[k] }
+                name += text.fromCode(c)
+            }
+            const m = MONTHS.indexOf(name)
+            if (m >= 0) {
+                foundMonth = true
+                month = m + 1
+                continue
+            }
+        }
+        if (!foundYear) {
+            const y = numberToken(t, 2, 4)
+            if (y >= 0) {
+                foundYear = true
+                year = y
+                continue
+            }
+        }
+    }
+    if (!(foundTime && foundDay && foundMonth && foundYear)) {
+        return null
+    }
+    if (year >= 70 && year <= 99) {
+        year += 1900
+    } else if (year >= 0 && year <= 69) {
+        year += 2000
+    }
+    if (day < 1 || day > 31 || year < 1601 || hour > 23 || minute > 59 || second > 59) {
+        return null
+    }
+    if (day > date.daysInMonth(year, month)) {
+        return null
+    }
+    return date.date(year, month, day, hour, minute, second).ms()
+}
+
+/**
+ * Writes milliseconds since 1970 as an HTTP date (`Wed, 09 Jun 2021 10:18:14 GMT`), as a server sends in
+ * `Expires`.
+ */
+export function formatHttpDate(ms: integer): string {
+    const d = date.fromMs(ms)
+    const days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    return `${days[d.weekday() - 1]}, ${`${d.day}`.padStart(2, "0")} ${months[d.month - 1]} ${`${d.year}`.padStart(4, "0")} ${`${d.hour}`.padStart(2, "0")}:${`${d.minute}`.padStart(2, "0")}:${`${d.second}`.padStart(2, "0")} GMT`
+}
+
+/**
+ * RFC 6265 section 5.1.3: `host` is `domain`, or ends with `.` + `domain`, and is not an address (an address
+ * matches only itself). Both are lower case.
+ */
+export function domainMatch(host: string, domain: string): boolean {
+    if (host == domain) {
+        return true
+    }
+    if (isIpAddress(host)) {
+        return false
+    }
+    return host.length > domain.length && host.endsWith(domain) && host.slice(host.length - domain.length - 1, host.length - domain.length) == "."
+}
+
+/**
+ * RFC 6265 section 5.1.4: the request path equals the cookie's path, or starts with it and the cookie's path
+ * ends with `/` or the next character of the request path is `/`.
+ */
+export function pathMatch(requestPath: string, cookiePath: string): boolean {
+    if (requestPath == cookiePath) {
+        return true
+    }
+    if (requestPath.startsWith(cookiePath)) {
+        if (cookiePath.endsWith("/")) {
+            return true
+        }
+        if (requestPath.slice(cookiePath.length, cookiePath.length + 1) == "/") {
+            return true
+        }
+    }
+    return false
+}
+
+/**
+ * The default `Path` of a cookie that names none: the request path up to (not including) its last `/`, or `/`
+ * when that is empty or the path is not absolute.
+ */
+export function defaultPath(requestPath: string): string {
+    if (requestPath == "" || !requestPath.startsWith("/")) {
+        return "/"
+    }
+    const last = requestPath.lastIndexOf("/")
+    if (last == 0) {
+        return "/"
+    }
+    return requestPath.slice(0, last)
+}
+
+/**
+ * A `Set-Cookie` line taken apart (RFC 6265 section 5.2) before the jar decides anything: the attributes as
+ * written, with `hasExpires` / `hasMaxAge` saying whether the number is meant. `sameSite` is `""` (none
+ * written or an unknown word), `"strict"`, `"lax"` or `"none"`.
+ */
+export class SetCookie {
+    declare {
+        name: string
+        value: string
+        hasExpires: boolean
+        expires: integer
+        hasMaxAge: boolean
+        maxAge: integer
+        domain: string
+        path: string
+        secure: boolean
+        httpOnly: boolean
+        sameSite: string
+        partitioned: boolean
+    }
+
+    constructor(name: string, value: string) {
+        this.name = name
+        this.value = value
+        this.hasExpires = false
+        this.expires = 0
+        this.hasMaxAge = false
+        this.maxAge = 0
+        this.domain = ""
+        this.path = ""
+        this.secure = false
+        this.httpOnly = false
+        this.sameSite = ""
+        this.partitioned = false
+    }
+}
+
+function hasControl(s: string): boolean {
+    for (const ch of s) {
+        const c = ch.codePointAt(0)
+        if ((c < 32 && c != 9) || c == 127) {
+            return true
+        }
+    }
+    return false
+}
+
+/**
+ * Reads one `Set-Cookie` header value (RFC 6265bis section 5.7 up to the storage rules). Gives `null` when
+ * the line must be ignored: a control character in it, no name and no value, name and value together longer
+ * than 4096 bytes, or a nameless cookie whose value looks like a `__Secure-` / `__Host-` name.
+ */
+export function parseSetCookie(line: string): SetCookie || null {
+    if (hasControl(line)) {
+        return null
+    }
+    let pair = line
+    let rest = ""
+    const semi = line.indexOf(";")
+    if (semi >= 0) {
+        pair = line.slice(0, semi)
+        rest = line.slice(semi + 1)
+    }
+    let name = ""
+    let value = ""
+    const eq = pair.indexOf("=")
+    if (eq < 0) {
+        value = trimWsp(pair)
+    } else {
+        name = trimWsp(pair.slice(0, eq))
+        value = trimWsp(pair.slice(eq + 1))
+    }
+    if (name == "" && value == "") {
+        return null
+    }
+    if (byteLength(name) + byteLength(value) > MAX_NAME_VALUE_BYTES) {
+        return null
+    }
+    if (name == "") {
+        const low = value.toLowerCase()
+        if (low.startsWith("__secure-") || low.startsWith("__host-")) {
+            return null
+        }
+    }
+    const out = new SetCookie(name, value)
+    if (rest != "") {
+        for (const attr of rest.split(";")) {
+            let an = attr
+            let av = ""
+            const e = attr.indexOf("=")
+            if (e >= 0) {
+                an = attr.slice(0, e)
+                av = attr.slice(e + 1)
+            }
+            an = trimWsp(an).toLowerCase()
+            av = trimWsp(av)
+            if (byteLength(av) > MAX_ATTRIBUTE_BYTES) {
+                continue
+            }
+            if (an == "expires") {
+                const t = parseCookieDate(av)
+                if (t != null) {
+                    out.hasExpires = true
+                    out.expires = t
+                }
+            } else if (an == "max-age") {
+                if (av == "") {
+                    continue
+                }
+                const neg = av.startsWith("-")
+                const digits = if (neg) { av.slice(1) } else { av }
+                let ok = digits != ""
+                for (const ch of digits) {
+                    if (!isDigitCode(ch.codePointAt(0))) {
+                        ok = false
+                    }
+                }
+                if (!ok) {
+                    continue
+                }
+                let n = if (digits.length > 12) { 1000000000000 } else { integer(digits) }
+                if (neg) {
+                    n = 0 - n
+                }
+                out.hasMaxAge = true
+                out.maxAge = n
+            } else if (an == "domain") {
+                if (av == "") {
+                    continue
+                }
+                out.domain = (if (av.startsWith(".")) { av.slice(1) } else { av }).toLowerCase()
+            } else if (an == "path") {
+                out.path = if (av.startsWith("/")) { av } else { "" }
+            } else if (an == "secure") {
+                out.secure = true
+            } else if (an == "httponly") {
+                out.httpOnly = true
+            } else if (an == "samesite") {
+                const w = av.toLowerCase()
+                out.sameSite = if (w == "strict" || w == "lax" || w == "none") { w } else { "" }
+            } else if (an == "partitioned") {
+                out.partitioned = true
+            }
+        }
+    }
+    return out
+}
+
+/**
+ * The parts of an absolute address a cookie decision needs. `host` is lower case (an IPv6 address without its
+ * brackets, no trailing dot), `path` has no query or fragment (`/` when empty).
+ */
+export class UrlParts {
+    declare {
+        scheme: string
+        host: string
+        port: integer
+        path: string
+        query: string
+    }
+
+    constructor(scheme: string, host: string, port: integer, path: string, query: string) {
+        this.scheme = scheme
+        this.host = host
+        this.port = port
+        this.path = path
+        this.query = query
+    }
+}
+
+/** The number of a port in an address, or -1 for one that is none (not digits, above 65535). */
+function portNumber(p: string): integer {
+    let n = 0
+    for (const ch of p) {
+        const k = ch.codePointAt(0)
+        if (!isDigitCode(k)) { return -1 }
+        n = n * 10 + k - 48
+        if (n > 65535) { return -1 }
+    }
+    return n
+}
+
+/** Splits an absolute address. Gives `null` for text with no `scheme://host`. */
+export function urlParts(url: string): UrlParts || null {
+    const sep = url.indexOf("://")
+    if (sep <= 0) {
+        return null
+    }
+    const scheme = url.slice(0, sep).toLowerCase()
+    let rest = url.slice(sep + 3)
+    const hash = rest.indexOf("#")
+    if (hash >= 0) {
+        rest = rest.slice(0, hash)
+    }
+    let end = rest.length
+    for (const stop of ["/", "?"]) {
+        const k = rest.indexOf(stop)
+        if (k >= 0 && k < end) {
+            end = k
+        }
+    }
+    let authority = rest.slice(0, end)
+    let tail = rest.slice(end)
+    const at = authority.lastIndexOf("@")
+    if (at >= 0) {
+        authority = authority.slice(at + 1)
+    }
+    let host = authority
+    let port = if (scheme == "https") { 443 } else { 80 }
+    if (authority.startsWith("[")) {
+        const close = authority.indexOf("]")
+        if (close < 0) {
+            return null
+        }
+        host = authority.slice(1, close)
+        const after = authority.slice(close + 1)
+        if (after.startsWith(":") && after.length > 1) {
+            port = portNumber(after.slice(1))
+        }
+    } else {
+        const colon = authority.lastIndexOf(":")
+        if (colon >= 0) {
+            host = authority.slice(0, colon)
+            const p = authority.slice(colon + 1)
+            if (p != "") {
+                port = portNumber(p)
+            }
+        }
+    }
+    if (host == "" || port < 0) {
+        return null
+    }
+    const asciiForm = hostToAscii(host)
+    if (asciiForm == null) {
+        return null
+    }
+    host = asciiForm
+    if (host.endsWith(".") && host.length > 1) {
+        host = host.slice(0, host.length - 1)
+    }
+    let query = ""
+    const q = tail.indexOf("?")
+    if (q >= 0) {
+        query = tail.slice(q + 1)
+        tail = tail.slice(0, q)
+    }
+    return new UrlParts(scheme, host, port, if (tail == "") { "/" } else { tail }, query)
+}
+
+/**
+ * What the jar needs to know about a request (or about the response that sets a cookie): the host, the path,
+ * whether the connection is secure, and the "site for cookies" facts.
+ */
+export class CookieContext {
+    declare {
+        host: string
+        path: string
+        secure: boolean
+        httpApi: boolean
+        sameSite: boolean
+        topLevel: boolean
+        method: string
+        topSite: string
+    }
+
+    constructor(host: string, path: string, secure: boolean) {
+        this.host = host
+        this.path = path
+        this.secure = secure
+        this.httpApi = true
+        this.sameSite = true
+        this.topLevel = false
+        this.method = "GET"
+        this.topSite = ""
+    }
+}
+
+/** The context of an `http://` / `https://` address (`https` is secure), or `null` when it is not one. */
+export function contextForUrl(url: string): CookieContext || null {
+    const u = urlParts(url)
+    if (u == null) {
+        return null
+    }
+    if (u.scheme != "http" && u.scheme != "https") {
+        return null
+    }
+    return new CookieContext(u.host, u.path, u.scheme == "https")
+}
+
+/**
+ * A stored cookie. `domain` has no leading dot; `hostOnly` cookies go to exactly that host. `expires` is
+ * milliseconds since 1970 and only means something when `persistent`.
+ */
+export class Cookie {
+    declare {
+        name: string
+        value: string
+        domain: string
+        hostOnly: boolean
+        path: string
+        secure: boolean
+        httpOnly: boolean
+        sameSite: string
+        partitioned: boolean
+        partitionKey: string
+        persistent: boolean
+        expires: integer
+        creation: integer
+        lastAccess: integer
+        seq: integer
+    }
+
+    constructor(name: string, value: string, domain: string, path: string) {
+        this.name = name
+        this.value = value
+        this.domain = domain
+        this.hostOnly = true
+        this.path = path
+        this.secure = false
+        this.httpOnly = false
+        this.sameSite = ""
+        this.partitioned = false
+        this.partitionKey = ""
+        this.persistent = false
+        this.expires = 0
+        this.creation = 0
+        this.lastAccess = 0
+        this.seq = 0
+    }
+
+    /** Whether the cookie has expired at `now`. */
+    function expiredAt(now: integer): boolean => this.persistent && this.expires <= now
+}
+
+function nameForPrefix(name: string, value: string): string => (if (name == "") { value } else { name }).toLowerCase()
+
+function esc(s: string): string => s.replaceAll("%", "%25").replaceAll("\t", "%09").replaceAll("\n", "%0A").replaceAll("\r", "%0D")
+
+function unesc(s: string): string => s.replaceAll("%09", "\t").replaceAll("%0A", "\n").replaceAll("%0D", "\r").replaceAll("%25", "%")
+
+function isWhole(s: string): boolean {
+    if (s == "" || s.length > 16) {
+        return false
+    }
+    let first = true
+    for (const ch of s) {
+        const c = ch.codePointAt(0)
+        if (!(isDigitCode(c) || (first && c == 45 && s.length > 1))) {
+            return false
+        }
+        first = false
+    }
+    return true
+}
+
+const JAR_HEADER = "# aevium cookie jar 1"
+
+// The cookie to evict from `pool`: never `fresh`; an insecure one before a Secure one, then the least
+// recently used, then the oldest.
+function pickVictim(pool: Cookie[], fresh: Cookie): Cookie || null {
+    let best: Cookie || null = null
+    for (const c of pool) {
+        if (c === fresh) {
+            continue
+        }
+        if (best == null) {
+            best = c
+            continue
+        }
+        const b: Cookie = best
+        if (c.secure != b.secure) {
+            if (!c.secure) {
+                best = c
+            }
+        } else if (c.lastAccess != b.lastAccess) {
+            if (c.lastAccess < b.lastAccess) {
+                best = c
+            }
+        } else if (c.seq < b.seq) {
+            best = c
+        }
+    }
+    return best
+}
+
+/**
+ * The cookies of one client. `maxTotal` (3000) and `maxPerSite` (180, counted per registrable domain of the
+ * cookie's domain) are the limits: past them the least recently used cookies go (an insecure one before a
+ * Secure one). `maxLifetimeMs` (400 days) caps `Expires` and `Max-Age`.
+ */
+export class CookieJar {
+    declare {
+        cookies: Cookie[]
+        maxTotal: integer
+        maxPerSite: integer
+        maxLifetimeMs: integer
+        noneNeedsSecure: boolean
+        privateRules: boolean
+        laxAllowingUnsafeMs: integer
+        counter: integer
+    }
+
+    constructor() {
+        this.cookies = []
+        this.maxTotal = 3000
+        this.maxPerSite = 180
+        this.maxLifetimeMs = 400 * DAY_MS
+        this.noneNeedsSecure = true
+        this.privateRules = true
+        this.laxAllowingUnsafeMs = 120000
+        this.counter = 0
+    }
+
+    /** The number of cookies kept (expired ones that were not yet noticed count). */
+    get size(): integer => this.cookies.length
+
+    /** Removes every cookie. */
+    function clear() {
+        this.cookies = []
+    }
+
+    /** Removes the cookies that have expired at `now`; gives how many. */
+    function removeExpired(now: integer = -1): integer {
+        const t = if (now < 0) { time.now() } else { now }
+        const keep: Cookie[] = []
+        for (const c of this.cookies) {
+            if (!c.expiredAt(t)) {
+                keep.push(c)
+            }
+        }
+        const gone = this.cookies.length - keep.length
+        this.cookies = keep
+        return gone
+    }
+
+    // The index of the cookie with the same identity (name, domain, path, partition), or -1.
+    function find(name: string, domain: string, path: string, partitionKey: string): integer {
+        for (let i = 0; i < this.cookies.length; i += 1) {
+            const c = this.cookies[i]
+            if (c.name == name && c.domain == domain && c.path == path && c.partitionKey == partitionKey) {
+                return i
+            }
+        }
+        return -1
+    }
+
+    /**
+     * Reads one `Set-Cookie` header value received for `context` and keeps the cookie when the rules allow it
+     * (RFC 6265bis section 5.7). Gives true when the jar changed (a cookie was stored, or removed because the
+     * line sets it in the past), false when the line was ignored.
+     */
+    function store(line: string, context: CookieContext, now: integer = -1): boolean {
+        const t = if (now < 0) { time.now() } else { now }
+        const sc = parseSetCookie(line)
+        if (sc == null) {
+            return false
+        }
+        const host = asciiHost(context.host)
+        // The expiry: Max-Age wins over Expires
+        let persistent = false
+        let expires = 0
+        if (sc.hasMaxAge) {
+            persistent = true
+            expires = if (sc.maxAge <= 0) { EARLIEST } else if (sc.maxAge > this.maxLifetimeMs / 1000) { t + this.maxLifetimeMs } else { t + sc.maxAge * 1000 }
+        } else if (sc.hasExpires) {
+            persistent = true
+            expires = if (sc.expires > t + this.maxLifetimeMs) { t + this.maxLifetimeMs } else { sc.expires }
+        }
+        let domain = host
+        let hostOnly = true
+        let domainAttr = sc.domain
+        // RFC 6265bis 5.7: a Domain attribute with other than ASCII is ignored with the cookie
+        for (const ch of domainAttr) {
+            if (ch.codePointAt(0) >= 128) {
+                return false
+            }
+        }
+        if (domainAttr != "") {
+            if (!isIpAddress(domainAttr) && isPublicSuffix(domainAttr, this.privateRules)) {
+                if (domainAttr != host) {
+                    return false
+                }
+                domainAttr = ""
+            }
+        }
+        if (domainAttr != "") {
+            if (!domainMatch(host, domainAttr)) {
+                return false
+            }
+            domain = domainAttr
+            hostOnly = false
+        }
+        const path = if (sc.path != "") { sc.path } else { defaultPath(context.path) }
+        if (sc.secure && !context.secure) {
+            return false
+        }
+        if (sc.httpOnly && !context.httpApi) {
+            return false
+        }
+        // SameSite: a request from another site may only set a cookie that says `None`
+        const none = sc.sameSite == "none"
+        if (none && this.noneNeedsSecure && !sc.secure) {
+            return false
+        }
+        if (!none && !context.sameSite) {
+            return false
+        }
+        const prefixed = nameForPrefix(sc.name, sc.value)
+        if (prefixed.startsWith("__secure-") && !(sc.secure && context.secure)) {
+            return false
+        }
+        if (prefixed.startsWith("__host-")) {
+            if (!(sc.secure && context.secure) || !hostOnly || sc.domain != "" || sc.path != "/") {
+                return false
+            }
+        }
+        // A partitioned cookie must be Secure and belongs to the top-level site
+        let partitionKey = ""
+        if (sc.partitioned) {
+            if (!sc.secure) {
+                return false
+            }
+            partitionKey = if (context.topSite != "") { context.topSite } else { registrableDomain(host, this.privateRules) ?? host }
+        }
+        const i = this.find(sc.name, domain, path, partitionKey)
+        // An insecure origin cannot replace a Secure cookie ("leave Secure cookies alone")
+        if (!context.secure) {
+            for (const old of this.cookies) {
+                if (old.secure && old.name == sc.name && old.partitionKey == partitionKey && !old.expiredAt(t) && (domainMatch(domain, old.domain) || domainMatch(old.domain, domain)) && pathMatch(path, old.path)) {
+                    return false
+                }
+            }
+        }
+        // A script cannot replace an HttpOnly cookie
+        if (i >= 0 && this.cookies[i].httpOnly && !context.httpApi) {
+            return false
+        }
+        // Set in the past: the old one goes, nothing is kept
+        if (persistent && expires <= t) {
+            if (i >= 0) {
+                this.cookies.remove(i)
+                return true
+            }
+            return false
+        }
+        const c = new Cookie(sc.name, sc.value, domain, path)
+        c.hostOnly = hostOnly
+        c.secure = sc.secure
+        c.httpOnly = sc.httpOnly
+        c.sameSite = sc.sameSite
+        c.partitioned = sc.partitioned
+        c.partitionKey = partitionKey
+        c.persistent = persistent
+        c.expires = expires
+        c.creation = t
+        c.lastAccess = t
+        this.counter += 1
+        c.seq = this.counter
+        if (i >= 0) {
+            // The creation time of the cookie that is replaced stays (and so does its place in the order)
+            c.creation = this.cookies[i].creation
+            c.seq = this.cookies[i].seq
+            this.cookies[i] = c
+        } else {
+            this.cookies.push(c)
+        }
+        this.evict(c, t)
+        return true
+    }
+
+    // Keeps the jar within its limits after `fresh` was added (never removes `fresh`).
+    function evict(fresh: Cookie, now: integer) {
+        if (this.cookies.length <= this.maxTotal && this.cookies.length <= this.maxPerSite) {
+            return
+        }
+        this.removeExpired(now)
+        const site = registrableDomain(fresh.domain, this.privateRules) ?? fresh.domain
+        let mine: Cookie[] = []
+        for (const c of this.cookies) {
+            if ((registrableDomain(c.domain, this.privateRules) ?? c.domain) == site) {
+                mine.push(c)
+            }
+        }
+        // Too many for one site: the least recently used of the site (insecure first)
+        while (mine.length > this.maxPerSite) {
+            const v = pickVictim(mine, fresh)
+            if (v == null) {
+                break
+            }
+            this.dropCookie(v)
+            const left: Cookie[] = []
+            for (const x of mine) {
+                if (x !== v) {
+                    left.push(x)
+                }
+            }
+            mine = left
+        }
+        while (this.cookies.length > this.maxTotal) {
+            const v = pickVictim(this.cookies, fresh)
+            if (v == null) {
+                break
+            }
+            this.dropCookie(v)
+        }
+    }
+
+    function dropCookie(victim: Cookie) {
+        const keep: Cookie[] = []
+        for (const c of this.cookies) {
+            if (c !== victim) {
+                keep.push(c)
+            }
+        }
+        this.cookies = keep
+    }
+
+    /**
+     * Keeps the cookies of an answer's `Set-Cookie` header lines (one string per header line); gives how many
+     * changed the jar.
+     */
+    function storeResponse(setCookieLines: string[], context: CookieContext, now: integer = -1): integer {
+        let n = 0
+        for (const line of setCookieLines) {
+            if (this.store(line, context, now)) {
+                n += 1
+            }
+        }
+        return n
+    }
+
+    /**
+     * The cookies a request to `context` sends (RFC 6265bis section 5.8.3), in the order of the `Cookie`
+     * header: longer paths first, then the earlier created. Their last-access time is set to `now`. Expired
+     * cookies are removed first.
+     */
+    function matching(context: CookieContext, now: integer = -1): Cookie[] {
+        const t = if (now < 0) { time.now() } else { now }
+        this.removeExpired(t)
+        const host = asciiHost(context.host)
+        const safeMethod = context.method == "GET" || context.method == "HEAD" || context.method == "OPTIONS" || context.method == "TRACE"
+        let key = ""
+        const out: Cookie[] = []
+        for (const c of this.cookies) {
+            if (c.hostOnly) {
+                if (c.domain != host) {
+                    continue
+                }
+            } else if (!domainMatch(host, c.domain)) {
+                continue
+            }
+            if (!pathMatch(context.path, c.path)) {
+                continue
+            }
+            if (c.secure && !context.secure) {
+                continue
+            }
+            if (c.httpOnly && !context.httpApi) {
+                continue
+            }
+            if (!context.sameSite) {
+                // a cross-site request: Strict never, Lax (and unwritten) on a top-level safe navigation, None always
+                if (c.sameSite == "strict") {
+                    continue
+                }
+                // And an unwritten one, Lax by default, also on a top-level unsafe one, such as a POST
+                const youngDefault = c.sameSite == "" && this.laxAllowingUnsafeMs > 0 && t - c.creation <= this.laxAllowingUnsafeMs
+                if (c.sameSite != "none" && !(context.topLevel && (safeMethod || youngDefault))) {
+                    continue
+                }
+            }
+            if (c.partitioned) {
+                if (key == "") {
+                    key = if (context.topSite != "") { context.topSite } else { registrableDomain(host, this.privateRules) ?? host }
+                }
+                if (c.partitionKey != key) {
+                    continue
+                }
+            }
+            out.push(c)
+        }
+        out.sort((a: Cookie, b: Cookie): integer => {
+            if (a.path.length != b.path.length) {
+                return b.path.length - a.path.length
+            }
+            if (a.creation != b.creation) {
+                return a.creation - b.creation
+            }
+            return a.seq - b.seq
+        })
+        for (const c of out) {
+            c.lastAccess = t
+        }
+        return out
+    }
+
+    /**
+     * The value of the `Cookie` header for a request (`a=1; b=2`; a cookie with no name is its value alone),
+     * or "" when none is sent.
+     */
+    function cookieHeader(context: CookieContext, now: integer = -1): string {
+        const parts: string[] = []
+        for (const c of this.matching(context, now)) {
+            parts.push(if (c.name == "") { c.value } else { `${c.name}=${c.value}` })
+        }
+        return parts.join("; ")
+    }
+
+    /**
+     * Writes the jar as text, one cookie per line (tab separated, `%` escapes in names and values). Session
+     * cookies (no expiry) are left out unless `session` is true; expired ones always.
+     */
+    function save(session: boolean = false, now: integer = -1): string {
+        const t = if (now < 0) { time.now() } else { now }
+        const lines: string[] = [JAR_HEADER]
+        for (const c of this.cookies) {
+            if (c.expiredAt(t) || (!c.persistent && !session)) {
+                continue
+            }
+            const f: string[] = [c.domain, if (c.hostOnly) { "1" } else { "0" }, c.path, if (c.secure) { "1" } else { "0" },
+                if (c.httpOnly) { "1" } else { "0" }, if (c.sameSite == "") { "-" } else { c.sameSite },
+                if (c.partitioned) { "1" } else { "0" }, if (c.partitionKey == "") { "-" } else { c.partitionKey },
+                if (c.persistent) { `${c.expires}` } else { "-" }, `${c.creation}`, `${c.lastAccess}`, esc(c.name), esc(c.value)]
+            lines.push(f.join("\t"))
+        }
+        return lines.join("\n") + "\n"
+    }
+
+    /**
+     * Reads text written by `save` and adds its cookies (replacing the ones with the same name, domain, path
+     * and partition). A line that does not fit, and an expired cookie, is skipped. Gives how many were added.
+     */
+    function load(content: string, now: integer = -1): integer {
+        const t = if (now < 0) { time.now() } else { now }
+        let n = 0
+        let first = true
+        for (const raw of content.lines()) {
+            const ln = raw.replaceAll("\r", "")
+            if (first) {
+                first = false
+                if (ln != JAR_HEADER) {
+                    return 0
+                }
+                continue
+            }
+            if (ln == "" || ln.startsWith("#")) {
+                continue
+            }
+            const f = ln.split("\t")
+            if (f.length != 13) {
+                continue
+            }
+            if (f[0] == "" || !f[2].startsWith("/") || !isWhole(f[9]) || !isWhole(f[10]) || (f[8] != "-" && !isWhole(f[8]))) {
+                continue
+            }
+            if (f[1] != "0" && f[1] != "1") {
+                continue
+            }
+            const sameSite = if (f[5] == "-") { "" } else { f[5] }
+            if (sameSite != "" && sameSite != "strict" && sameSite != "lax" && sameSite != "none") {
+                continue
+            }
+            const c = new Cookie(unesc(f[11]), unesc(f[12]), f[0], f[2])
+            c.hostOnly = f[1] == "1"
+            c.secure = f[3] == "1"
+            c.httpOnly = f[4] == "1"
+            c.sameSite = sameSite
+            c.partitioned = f[6] == "1"
+            c.partitionKey = if (f[7] == "-") { "" } else { f[7] }
+            c.persistent = f[8] != "-"
+            c.expires = if (c.persistent) { integer(f[8]) } else { 0 }
+            c.creation = integer(f[9])
+            c.lastAccess = integer(f[10])
+            if (c.expiredAt(t)) {
+                continue
+            }
+            this.counter += 1
+            c.seq = this.counter
+            const i = this.find(c.name, c.domain, c.path, c.partitionKey)
+            if (i >= 0) {
+                this.cookies[i] = c
+            } else {
+                this.cookies.push(c)
+            }
+            n += 1
+        }
+        return n
+    }
+
+    /** Writes the jar to a file (to a temporary file first, then renamed over it). */
+    function saveFile(path: string, session: boolean = false, now: integer = -1) {
+        const tmp = `${path}.tmp`
+        fs.writeFile(tmp, this.save(session, now))
+        fs.rename(tmp, path)
+    }
+
+    /** Reads a file written by `saveFile`; a missing file adds nothing. Gives how many cookies were added. */
+    function loadFile(path: string, now: integer = -1): integer {
+        if (!fs.exists(path)) {
+            return 0
+        }
+        return this.load(fs.readFile(path), now)
+    }
+}

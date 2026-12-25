@@ -1,0 +1,2264 @@
+// `av debug`: the debugger's front ends (`docs/reference/debugging.md`). The debugger itself (breakpoints,
+// stepping, frames, values) is `compiler/interp_debug.av`, inside the interpreter.
+
+import { Program, Item, UseKind } from "./ast.av"
+import { Info } from "./check.av"
+import { Sources } from "./source.av"
+import { Front, Session, Stop, Resume, Options, BpInfo, BpLine, BpName, Attention, run } from "./interp_debug.av"
+import { Json, jsonObject, jsonText, jsonParse } from "./json.av"
+import { DebugFail, VarInfo } from "./interp_debug.av"
+import { Frontend, FrontFail, frontend, report, Opts, privateDir, PrivateDirError, writeAtomic } from "./main_shared.av"
+import { Diagnostic, Level } from "./diag.av"
+import { nativeUse } from "./check_reach.av"
+import { normalArch } from "./cgen.av"
+import { programThread, noThreadExit, run as runProgram } from "./interp.av"
+import { setProgramArgs } from "./stdlib.av"
+import { hex16 } from "./build_cache.av"
+import { Warnings } from "./tools.av"
+import * as tools from "./tools.av"
+import * as fix from "./fix.av"
+import * as modules from "./modules.av"
+import * as pathbuf from "./pathbuf.av"
+import * as native from "./debug_native.av"
+import * as process from internal.process
+import * as net from internal.net
+import * as time from internal.time
+import * as fs from internal.fs
+import { toBytes, fromBytes } from internal.text
+
+const DEBUG_HELP: string = "Commands (short forms in brackets):\n  run [r]                      start the program\n  continue [c]                 go on to the next breakpoint\n  step [s]                     go to the next line, into a function it calls\n  next [n]                     go to the next line of this function (over calls)\n  finish [fin]                 go on until this function has returned\n  until [u] [file:]line        go on to that line (or a breakpoint before it)\n  break [b] [file:]line [if condition]\n                               stop there (at the next line with code); `if`: only when\n                               the condition (an Aevium expression) is true\n  break [b] name [if condition]\n                               stop when the function `name` (or `Type.method`) starts\n  break [b]                    list the breakpoints\n  delete [d] [number]          remove a breakpoint (all of them without a number)\n  catch uncaught|all|none      stop at errors nothing catches (the default), at every\n                               error, or at none\n  where [bt]                   the call stack (* marks the selected frame)\n  frame [f] number             select a frame of the call stack; up / down move one frame\n  locals                       the variables of the selected frame\n  globals                      the top-level variables of its file\n  print [p] expression         work out an expression in the selected frame\n  inspect [x] expression       the same, and the parts of the value (fields, elements, ...)\n  set name = expression        give a variable (or a field, an element) a new value\n  tasks                        the tasks (`spawn`) and where each one is; task number\n                               selects one\n  list [l] [[file:]line]       the source around the current line (or that line)\n  help [h]                     this list\n  quit [q]                     stop the program and leave"
+
+// Ends `av debug` at once: a compiled program that still runs is ended and waited for first, so nothing of it
+// outlives `av`.
+function leave(code: integer): never {
+    native.endProgram()
+    process.exit(code)
+}
+
+// The program of the compiled program's session.
+let NATIVE_LIVE: native.Proc || null = null
+let NATIVE_LIVE_ANY: boolean = false
+
+export function setLive(p: native.Proc) {
+    NATIVE_LIVE = p
+    NATIVE_LIVE_ANY = true
+}
+
+export function takeLive(): native.Proc || null {
+    const p = NATIVE_LIVE
+    NATIVE_LIVE = null
+    NATIVE_LIVE_ANY = false
+    return p
+}
+
+export function liveAny(): boolean => NATIVE_LIVE_ANY
+
+export class DebugExit extends Error {
+    declare {
+        code: integer
+    }
+    constructor(code: integer) {
+        super("exit")
+        this.code = code
+    }
+}
+
+function clampExit(code: integer): integer {
+    if (code < 0) { return 0 }
+    if (code > 255) { return 255 }
+    return code
+}
+
+function parseU16(s: string): integer || null {
+    const n = parseUsize(s)
+    if (n == null || n > 65535) { return null }
+    return n
+}
+
+const USAGE: string = [
+    "usage: av debug [file.av] [-t x86 [--arch x86_64]] [--commands <file>] [-- program arguments]\n",
+    "                        (`-t x86`: the program the x86 target compiles)\n",
+    "       av debug --dap   (the Debug Adapter Protocol on stdin/stdout, for editors)\n",
+    "       av debug --qemu host:port --elf kernel.elf [--commands <file>] [-- command ...]\n",
+    "                        (a kernel running in QEMU with `-gdb tcp:host:port`: break, continue,\n",
+    "                        step, regs, x, where, sym, kill, quit)\n",
+    "\n",
+].join("")
+
+// `av debug ...` (`args`: what follows `debug` on the command line).
+export function cmd(args: string[]): integer {
+    let file: string || null = null
+    let commands: string || null = null
+    let strict = false
+    let color = process.isTerminal(1) && process.env("NO_COLOR") == null
+    const rest: string[] = []
+    let dap = false
+    let childPort: integer || null = null
+    let qemu: string || null = null
+    let elf: string || null = null
+    let x86 = false
+    let wide: boolean || null = null
+    // `-t arm64`: a program of the arm64 backend, debugged on an arm64 Linux computer
+    let a64 = false
+    let i = 0
+    while (i < args.length) {
+        const a = args[i]
+        i += 1
+        switch (a) {
+            case "--":
+                while (i < args.length) {
+                    rest.push(args[i])
+                    i += 1
+                }
+                break
+            case "--qemu":
+                if (i < args.length) {
+                    qemu = args[i]
+                    i += 1
+                } else {
+                    return fail("`--qemu` needs where QEMU's gdb stub listens, e.g. `--qemu 127.0.0.1:1234`")
+                }
+                break
+            case "--elf":
+                if (i < args.length) {
+                    elf = args[i]
+                    i += 1
+                } else {
+                    return fail("`--elf` needs the kernel's ELF file (its symbols name the places)")
+                }
+                break
+            case "--dap":
+                dap = true
+                break
+            case "--dap-child":
+                if (i < args.length) {
+                    childPort = parseU16(args[i])
+                    i += 1
+                } else {
+                    childPort = null
+                }
+                break
+            case "--commands": case "-x":
+                if (i < args.length) {
+                    commands = args[i]
+                    i += 1
+                } else {
+                    return fail("`--commands` needs a file of debugger commands")
+                }
+                break
+            case "--strict":
+                strict = true
+                break
+            case "--color":
+                color = true
+                break
+            case "--no-color":
+                color = false
+                break
+            case "-h": case "--help":
+                println(`${USAGE}${DEBUG_HELP}`)
+                return 0
+            case "-t": case "--target":
+                const t = if (i < args.length) { args[i] } else { "" }
+                if (i < args.length) { i += 1 }
+                switch (t) {
+                    case "interp": case "interpret": case "vm":
+                        x86 = false
+                        a64 = false
+                        break
+                    case "x86":
+                        x86 = true
+                        a64 = false
+                        break
+                    case "arm64":
+                        x86 = true
+                        a64 = true
+                        break
+                    default:
+                        return fail(`\`av debug\` debugs programs run by the interpreter and programs of the x86 and arm64 targets (\`-t x86\`, \`-t arm64\`); it cannot debug the \`${t}\` target (run the program with \`av run -t ${t}\` instead, or debug it without \`-t\`)`)
+                }
+                break
+            case "--arch":
+                let arch: string || null = null
+                if (i < args.length) {
+                    arch = normalArch(args[i])
+                    i += 1
+                }
+                if (arch == "x86_64") {
+                    wide = true
+                } else if (arch == "x86") {
+                    wide = false
+                } else {
+                    return fail(`\`av debug --arch\` takes x86 or x86_64 (with \`-t x86\`), not \`${if (arch != null) { arch! } else { "" }}\``)
+                }
+                break
+            default:
+                if (file == null && !a.startsWith("-")) {
+                    file = a
+                } else {
+                    return fail(`unknown option \`${a}\` for \`av debug\` (see \`av debug --help\`)`)
+                }
+                break
+        }
+    }
+    if (dap) {
+        return adapter()
+    }
+    if (qemu != null || elf != null) {
+        const kelf = if (elf != null) { elf } else { file }
+        if (qemu == null || kelf == null) {
+            return fail("`av debug --qemu host:port --elf kernel.elf` needs both: where QEMU's gdb stub listens and the kernel's ELF file")
+        }
+        return kernel(kelf!, qemu!, rest, commands, color)
+    }
+    let program = ""
+    if (file != null) {
+        program = file!
+    } else {
+        const d = tools.defaultEntry()
+        if (d == null) {
+            return fail("`av debug` needs a source file, e.g. `av debug main.av` (or run it inside a project made with `av new`)")
+        }
+        program = pathbuf.displayName(d!)
+    }
+    if (wide != null && (!x86 || a64)) {
+        return fail("`--arch` goes with `-t x86`: `av debug app.av -t x86 --arch x86_64` (without `--arch`: 32-bit code)")
+    }
+    // macOS: no debugger for compiled programs yet, refused before anything is built
+    if (x86 && process.platform() == "macos") {
+        return fail("`av debug -t x86` and `-t arm64` (compiled programs) do not work on macOS yet; debug the program with the interpreter (without `-t`)")
+    }
+    // `-t x86` is 32-bit code as everywhere, `--arch x86_64` the 64-bit one
+    const isWide = wide != null && wide!
+    if (childPort != null) {
+        // `"target": "arm64"` in the editor's launch: the arm64 program, on an arm64 Linux computer
+        let model: native.Model || null = null
+        if (x86) {
+            model = if (a64) { native.Model { wide: true, a64: true } } else { native.Model { wide: isWide, a64: false } }
+        }
+        return dapChild(childPort!, program, strict, rest, model)
+    }
+    if (x86) {
+        const model = if (a64) { native.Model { wide: true, a64: true } } else { native.Model { wide: isWide, a64: false } }
+        let built: native.Built || null = null
+        switch (native.build(program, strict, color, model)) {
+            case e: native.BuildExit:
+                return e.code
+            case b: native.Built:
+                built = b
+                break
+        }
+        const front = Terminal { input: noInput(), echo: commands != null || !process.isTerminal(0), file: program }
+        if (commands != null) {
+            const lines = readCommands(commands!)
+            if (lines == null) {
+                return fail(`cannot read the commands in \`${commands!}\`: ${commandsError}`)
+            }
+            front.input = lines!
+        } else {
+            front.stdin = true
+        }
+        const code = native.run(built!, rest, front, null)
+        // A crash on Windows ends with a status such as 0xC0000005: a failure all the same
+        return if (code >= 0 && code <= 255) { code } else { 1 }
+    }
+    let feOpt: Frontend || null = null
+    switch (compile(program, strict, color)) {
+        case e: DebugExit:
+            return e.code
+        case f: Frontend:
+            feOpt = f
+            break
+    }
+    const front = feOpt!
+    setProgramArgs(rest)
+    // The program's own `"use stack"` line sizes its main task here too
+    const stack = front.stack
+    const cmds = commands
+    const echo = commands != null || !process.isTerminal(0)
+    const prog = program
+    const result = programThread(stack, () => {
+        const t = Terminal { input: noInput(), echo: echo, file: prog }
+        if (cmds != null) {
+            const lines = readCommands(cmds!)
+            if (lines == null) {
+                process.printErr(`error: cannot read the commands in \`${cmds!}\`: ${commandsError}`)
+                return 2
+            }
+            t.input = lines!
+        } else {
+            t.stdin = true
+        }
+        const opts = Options { strict: strict, color: color }
+        return run(front.prog, front.info, front.sources, opts, t)
+    })
+    switch (result) {
+        case c: integer:
+            return clampExit(c)
+        case why: string:
+            return noThreadExit(stack, why)
+    }
+}
+
+function noInput(): string[] {
+    const none: string[] = []
+    return none
+}
+
+let commandsError = ""
+
+// The lines of the commands file: null when it cannot be read.
+function readCommands(path: string): string[] || null {
+    let text = ""
+    try {
+        text = fs.readFile(path)
+    } catch (e) {
+        commandsError = ioError(e.message, path)
+        return null
+    }
+    return textLines(text)
+}
+
+function ioError(message: string, path: string): string {
+    const lead = `cannot read \`${path}\`: `
+    const m: string = message
+    const rest = if (m.startsWith(lead)) { m.slice(lead.length, m.length) } else { m }
+    if (rest.startsWith("no such file")) {
+        return if (process.platform() == "windows") { "The system cannot find the file specified. (os error 2)" } else { "No such file or directory (os error 2)" }
+    }
+    return rest
+}
+
+export function fail(msg: string): integer {
+    process.printErr(`error: ${msg}`)
+    return 2
+}
+
+function kernelDebuggerNames(): string[] => ["kdb.av", "gdbremote.av", "symbols.av"]
+
+function kernelDebuggerText(name: string): string {
+    switch (name) {
+        case "kdb.av": return fromBytes(embedBytes("../tools/kdb/kdb.av"))
+        case "gdbremote.av": return fromBytes(embedBytes("../tools/kdb/gdbremote.av"))
+        case "symbols.av": return fromBytes(embedBytes("../tools/kdb/symbols.av"))
+        default: return panic(`no kernel debugger file ${name}`)
+    }
+}
+
+// `av debug --qemu host:port --elf kernel.elf [-- command ...]`: runs kdb (unpacked into
+// `~/.aevium/tools/kdb-<hash>/`, as `av asm` and `av link` are) with the interpreter.
+function kernel(elf: string, at: string, commands0: string[], file: string || null, color: boolean): integer {
+    const commands = commands0
+    if (file != null) {
+        let text = ""
+        try {
+            text = fs.readFile(file!)
+        } catch (e) {
+            return fail(`cannot read the commands in \`${file!}\`: ${ioError(e.message, file!)}`)
+        }
+        for (const l of textLines(text)) {
+            const t = l.trim()
+            if (t != "" && !t.startsWith("#")) { commands.push(t) }
+        }
+    }
+    let h: u64 = 0xcbf29ce484222325
+    for (const name of kernelDebuggerNames()) {
+        for (const b of toBytes(name)) {
+            h = (h ^ u64(b)) * 0x100000001b3
+        }
+        for (const b of toBytes(kernelDebuggerText(name))) {
+            h = (h ^ u64(b)) * 0x100000001b3
+        }
+    }
+    // No home folder: a folder of this process's own, never a shared one
+    const home = pathbuf.homeDir()
+    let dir = ""
+    if (home != null) {
+        dir = pathbuf.join(pathbuf.join(pathbuf.join(home!, ".aevium"), "tools"), `kdb-${hex16(h)}`)
+    } else {
+        switch (privateDir()) {
+            case e: PrivateDirError:
+                return fail(e.message)
+            case d: string:
+                dir = pathbuf.join(d, `kdb-${hex16(h)}`)
+                break
+        }
+    }
+    try {
+        fs.mkdir(dir)
+    } catch (e) {
+        return fail(`cannot create \`${dir}\`: ${e.message}`)
+    }
+    for (const name of kernelDebuggerNames()) {
+        const p = pathbuf.join(dir, name)
+        const want = kernelDebuggerText(name)
+        let same = false
+        try {
+            same = fs.readFile(p) == want
+        } catch (e) {
+            same = false
+        }
+        if (!same) {
+            const w = writeAtomic(p, toBytes(want))
+            if (w != null) {
+                return fail(`cannot write \`${p}\`: ${w!}`)
+            }
+        }
+    }
+    let kfeOpt: Frontend || null = null
+    switch (compile(pathbuf.join(dir, "kdb.av"), false, color)) {
+        case e: DebugExit:
+            return e.code
+        case f: Frontend:
+            kfeOpt = f
+            break
+    }
+    const kfe = kfeOpt!
+    const args: string[] = [elf, at]
+    for (const c of commands) { args.push(c) }
+    setProgramArgs(args)
+    switch (programThread(null, () => runProgram(kfe.prog, kfe.info, kfe.sources, color))) {
+        case c: integer:
+            return clampExit(c)
+        case why: string:
+            return panic(`failed to start interpreter thread: ${why}`)
+    }
+}
+
+// The first use of something only native code can do (raw memory, external functions): main.av's
+// `nativeOnly`.
+function nativeOnlyUse(fe: Frontend): Diagnostic || null {
+    const u = nativeUse(fe.prog, fe.info, fe.sources)
+    if (u != null) {
+        const (span, what) = u!
+        return Diagnostic.error("E0913", `${what} needs the native target`)
+            .primary(span, "only native code can do this")
+            .help("run it with `av run <file>.av -t native`, or build with `av build <file>.av -t native`")
+    }
+    return null
+}
+
+// Loads and checks the program as `av run` does (errors and warnings are shown on stderr).
+export function compile(file: string, strict: boolean, color: boolean): Frontend || DebugExit {
+    const o = Opts {}
+    o.cmd = "debug"
+    o.color = color
+    o.strict = strict
+    if (!fs.exists(file)) {
+        return new DebugExit(fail(`file \`${file}\` does not exist`))
+    }
+    if (pathbuf.extension(file) != "av") {
+        return new DebugExit(fail(`\`av debug\` debugs Aevium programs (\`.av\` files), not \`${file}\``))
+    }
+    const lc = fix.languageCheck(file)
+    if (lc.err != null) {
+        report([lc.err!], Sources {}, o, file)
+        return new DebugExit(1)
+    }
+    const language = lc.ok
+    let feOpt: Frontend || null = null
+    switch (frontend(file, strict)) {
+        case f: Frontend:
+            feOpt = f
+            break
+        case e: FrontFail:
+            const diags: Diagnostic[] = []
+            for (const d of e.diags) { diags.push(d) }
+            if (language != null) { diags.push(language!) }
+            report(diags, e.sources, o, file)
+            return new DebugExit(1)
+    }
+    const fe = feOpt!
+    if (language != null) {
+        const ws: Diagnostic[] = [language!]
+        for (const w of fe.warnings) { ws.push(w) }
+        fe.warnings = ws
+    }
+    const project = tools.findManifest(pathbuf.parent(modules.canonical(file)) ?? "")
+    const warnings = if (project != null) { project!.warnings } else { Warnings.Show }
+    if (fe.warnings.length > 0 && warnings != Warnings.Hide) {
+        report(fe.warnings, fe.sources, o, file)
+    }
+    const na = nativeOnlyUse(fe)
+    if (na != null) {
+        report([na!], fe.sources, o, file)
+        return new DebugExit(1)
+    }
+    for (const it of fe.prog.items) {
+        if (it is Item.Use(u)) {
+            if (u.kind == UseKind.Js) {
+                return new DebugExit(fail("this program imports JavaScript modules, which only the JavaScript engine can load; the debugger works with the interpreter only"))
+            }
+        }
+    }
+    return fe
+}
+
+// What one command asks for.
+enum Next {
+    Stay
+    Go(r: Resume)
+}
+
+function parseUsize(s: string): integer || null {
+    if (s == "") { return null }
+    let t = s
+    if (t.startsWith("+")) { t = t.slice(1, t.length) }
+    if (t == "") { return null }
+    let v = 0
+    for (const c of t.chars()) {
+        if (c < "0" || c > "9") { return null }
+        v = v * 10 + (c.codePointAt(0) - 48)
+        if (v > 1000000000000000) { return null }
+    }
+    return v
+}
+
+function rsplitColon(s: string): (string, string) || null {
+    const cs = s.chars()
+    for (let i = cs.length - 1; i >= 0; i -= 1) {
+        if (cs[i] == ":") {
+            const r: (string, string) = (cs.slice(0, i).join(""), cs.slice(i + 1, cs.length).join(""))
+            return r
+        }
+    }
+    return null
+}
+
+function padRight(s: string, w: integer): string {
+    let out = s
+    while (out.chars().length < w) { out += " " }
+    return out
+}
+
+function padLeft(s: string, w: integer): string {
+    let out = s
+    while (out.chars().length < w) { out = " " + out }
+    return out
+}
+
+function textLines(text: string): string[] {
+    const out: string[] = []
+    if (text == "") { return out }
+    const parts = text.split("\n")
+    for (let i = 0; i < parts.length; i++) {
+        let p = parts[i]
+        if (i == parts.length - 1 && p == "") { break }
+        if (p.endsWith("\r")) { p = p.slice(0, p.length - 1) }
+        out.push(p)
+    }
+    return out
+}
+
+function println(s: string) {
+    process.write(`${s}\n`)
+}
+
+class Terminal implements Front {
+    declare {
+        // The commands, one per line, and the next one's place.
+        input: string[]
+        at: integer = 0
+        // The commands come from standard input, read line by line as they are needed.
+        stdin: boolean = false
+        // Commands do not come from a person typing: show each one after the prompt.
+        echo: boolean
+        // The selected task and frame.
+        task: integer = 0
+        frame: integer = 0
+        file: string
+        started: boolean = false
+    }
+
+    // The next command (`null` at the end of the input).
+    function read(): string || null {
+        while (true) {
+            process.write("(av) ")
+            let raw: string || null = null
+            if (self.stdin) {
+                raw = process.readLine()
+            } else if (self.at < self.input.length) {
+                raw = self.input[self.at]
+                self.at += 1
+            }
+            if (raw == null) {
+                println("")
+                return null
+            }
+            const line = raw!.trim()
+            if (self.echo) {
+                println(line)
+            }
+            if (line == "" || line.startsWith("#")) {
+                continue
+            }
+            return line
+        }
+    }
+
+    // Reads commands until one says how the program goes on.
+    function prompt(s: Session): Resume {
+        while (true) {
+            const line = self.read()
+            if (line == null) {
+                println("(end of the commands: the program is stopped)")
+                leave(0)
+            }
+            const n = self.command(s, line!)
+            if (n is Next.Go(r)) {
+                return r
+            }
+        }
+    }
+
+    function currentFile(s: Session): integer {
+        if (self.started) {
+            const fs = s.frames(self.task)
+            if (self.frame < fs.length) {
+                return fs[self.frame].file
+            }
+        }
+        const f = s.findFile(self.file)
+        return if (f != null) { f } else { 0 }
+    }
+
+    function currentLine(s: Session): (integer, integer) || null {
+        if (!self.started) {
+            return null
+        }
+        const fs = s.frames(self.task)
+        if (self.frame < fs.length) {
+            const r: (integer, integer) = (fs[self.frame].file, fs[self.frame].line)
+            return r
+        }
+        return null
+    }
+
+    // `12`, `app.av:12`: a file and a line.
+    function place(s: Session, spec: string): (integer, integer) || DebugFail {
+        const n = parseUsize(spec)
+        if (n != null) {
+            const r: (integer, integer) = (self.currentFile(s), n)
+            return r
+        }
+        const fl = rsplitColon(spec)
+        if (fl != null) {
+            const (f, l) = fl
+            const ln = parseUsize(l)
+            if (ln != null) {
+                const id = s.findFile(f)
+                if (id != null) {
+                    const r: (integer, integer) = (id, ln)
+                    return r
+                }
+                return new DebugFail(`no file \`${f}\` in this program`)
+            }
+        }
+        return new DebugFail(`\`${spec}\` is not a line (\`12\`, \`app.av:12\`)`)
+    }
+
+    function showFrame(s: Session, prefix: string) {
+        const frames = s.frames(self.task)
+        if (self.frame >= frames.length) { return }
+        const f = frames[self.frame]
+        const task = if (self.task != 0) { `[task ${self.task}] ` } else { "" }
+        println(`${prefix}${task}${f.name} at ${fileName(s, f.file)}:${f.line}:${f.col}`)
+        println(`${padLeft(`${f.line}`, 4)} | ${sourceLine(s, f.file, f.line)}`)
+    }
+
+    // `running` of `command`.
+    function running(): boolean {
+        if (!self.started) {
+            println("The program has not started yet: `run` starts it.")
+        }
+        return self.started
+    }
+
+    function command(s: Session, line: string): Next {
+        let word = line
+        let arg = ""
+        const cs = line.chars()
+        for (let i = 0; i < cs.length; i++) {
+            if (cs[i] == " " || cs[i] == "\t" || cs[i] == "\n" || cs[i] == "\r") {
+                word = cs.slice(0, i).join("")
+                arg = cs.slice(i + 1, cs.length).join("").trim()
+                break
+            }
+        }
+        switch (word) {
+            case "help": case "h": case "?":
+                println(DEBUG_HELP)
+                return Next.Stay
+            case "quit": case "q": case "exit":
+                s.flushOutput()
+                leave(0)
+            case "run": case "r":
+                if (self.started) {
+                    println("The program is already running (`continue` goes on).")
+                    return Next.Stay
+                }
+                return Next.Go(Resume.Continue)
+            case "continue": case "c": case "cont":
+                return Next.Go(Resume.Continue)
+            case "step": case "s":
+                return Next.Go(Resume.Step)
+            case "next": case "n":
+                return Next.Go(if (self.started) { Resume.Next } else { Resume.Step })
+            case "finish": case "fin": case "out":
+                if (self.running()) { return Next.Go(Resume.Finish) }
+                return Next.Stay
+            case "until": case "u":
+                const p = self.place(s, arg)
+                switch (p) {
+                    case e: DebugFail:
+                        println(e.message)
+                        break
+                    case fl: (integer, integer):
+                        const (f, l) = fl
+                        const r = s.runTo(f, l)
+                        switch (r) {
+                            case e: DebugFail:
+                                println(`Cannot go to line ${l}: ${e.message}`)
+                                break
+                            case _: integer:
+                                return Next.Go(Resume.Continue)
+                        }
+                        break
+                }
+                return Next.Stay
+            case "break": case "b": case "breakpoint":
+                return self.breakCommand(s, arg)
+            case "delete": case "d":
+                if (arg == "") {
+                    s.deleteAllBreakpoints()
+                    println("Deleted every breakpoint.")
+                } else {
+                    const n = parseUsize(arg)
+                    if (n != null && n <= 4294967295 && s.deleteBreakpoint(n)) {
+                        println(`Deleted breakpoint ${n}.`)
+                    } else {
+                        println(`No breakpoint ${arg}.`)
+                    }
+                }
+                return Next.Stay
+            case "catch":
+                switch (arg) {
+                    case "uncaught": case "":
+                        s.setErrorStops(true, false)
+                        println("Stopping at errors that nothing catches.")
+                        break
+                    case "all":
+                        s.setErrorStops(true, true)
+                        println("Stopping at every error, also the ones a `catch` takes.")
+                        break
+                    case "none":
+                        s.setErrorStops(false, false)
+                        println("Not stopping at errors.")
+                        break
+                    default:
+                        println("`catch` takes `uncaught`, `all` or `none`.")
+                        break
+                }
+                return Next.Stay
+            case "where": case "bt": case "backtrace":
+                if (self.running()) {
+                    const fs = s.frames(self.task)
+                    for (let i = 0; i < fs.length; i++) {
+                        const f = fs[i]
+                        const mark = if (i == self.frame) { "*" } else { " " }
+                        println(`${mark} #${padRight(`${i}`, 2)} ${padRight(f.name, 16)} at ${fileName(s, f.file)}:${f.line}:${f.col}`)
+                    }
+                }
+                return Next.Stay
+            case "frame": case "f": case "up": case "down":
+                if (self.running()) {
+                    const n = s.frames(self.task).length
+                    let want: integer || null = null
+                    if (word == "up") {
+                        want = self.frame + 1
+                    } else if (word == "down") {
+                        want = if (self.frame > 0) { self.frame - 1 } else { null }
+                    } else {
+                        want = parseUsize(arg)
+                    }
+                    if (want != null && want < n) {
+                        self.frame = want
+                        self.showFrame(s, `#${want}  `)
+                    } else {
+                        println(`No such frame (the call stack has ${n}).`)
+                    }
+                }
+                return Next.Stay
+            case "locals": case "vars": case "globals":
+                if (self.running()) {
+                    const scopes = s.scopes(self.task, self.frame)
+                    let any = false
+                    for (const sc of scopes) {
+                        if ((word == "globals") != (sc.name == "Globals")) {
+                            continue
+                        }
+                        const vars = s.variables(sc.handle)
+                        if (vars.length == 0) {
+                            continue
+                        }
+                        any = true
+                        println(`${sc.name}:`)
+                        for (const v of vars) {
+                            println(`  ${v.name}: ${v.ty} = ${v.value}`)
+                        }
+                    }
+                    if (!any) {
+                        println("(no variables)")
+                    }
+                }
+                return Next.Stay
+            case "print": case "p": case "inspect": case "x":
+                if (self.running()) {
+                    if (arg == "") {
+                        println(`\`${word}\` needs an expression, e.g. \`${word} total\``)
+                        return Next.Stay
+                    }
+                    const r = s.evaluate(self.task, self.frame, arg, false)
+                    switch (r) {
+                        case e: DebugFail:
+                            println(`error: ${e.message}`)
+                            break
+                        case v: VarInfo:
+                            if (word.startsWith("p")) {
+                                println(`${arg} = ${v.value}`)
+                            } else {
+                                println(`${arg}: ${v.ty} = ${v.value}`)
+                                if (v.handle != 0) {
+                                    for (const c of s.variables(v.handle)) {
+                                        println(`  ${c.name}: ${c.ty} = ${c.value}`)
+                                    }
+                                }
+                            }
+                            break
+                    }
+                }
+                return Next.Stay
+            case "set":
+                if (self.running()) {
+                    self.setCommand(s, arg)
+                }
+                return Next.Stay
+            case "tasks":
+                if (self.running()) {
+                    for (const t of s.tasks()) {
+                        const mark = if (t.id == self.task) { "*" } else { " " }
+                        const fs = s.frames(t.id)
+                        const at = if (fs.length > 0) { ` at ${fileName(s, fs[0].file)}:${fs[0].line}:${fs[0].col}` } else { "" }
+                        println(`${mark} ${padRight(`${t.id}`, 3)} ${padRight(t.name, 8)} ${padRight(t.state, 12)}${at}`)
+                    }
+                }
+                return Next.Stay
+            case "task":
+                if (self.running()) {
+                    const n = parseUsize(arg)
+                    if (n != null && s.tasks().some((t) => t.id == n)) {
+                        self.task = n
+                        self.frame = 0
+                        if (s.frames(n).length == 0) {
+                            println(`Task ${n} has not started.`)
+                        } else {
+                            self.showFrame(s, "")
+                        }
+                    } else {
+                        println(`No task ${arg} (\`tasks\` lists them).`)
+                    }
+                }
+                return Next.Stay
+            case "list": case "l":
+                self.listCommand(s, arg)
+                return Next.Stay
+            default:
+                println(`Unknown command \`${word}\` (\`help\` lists the commands).`)
+                return Next.Stay
+        }
+    }
+
+    // `command`'s `break` case.
+    function breakCommand(s: Session, arg: string): Next {
+        if (arg == "") {
+            const bps = s.breakpoints()
+            if (bps.length == 0) {
+                println("No breakpoints.")
+            }
+            for (const b of bps) {
+                println(breakpointText(s, b))
+            }
+            const (uncaught, all) = s.errorStops()
+            println(`Errors: stop at ${if (all) { "every error" } else if (uncaught) { "errors nothing catches" } else { "none" }}.`)
+            return Next.Stay
+        }
+        let spec = arg
+        let cond: string || null = null
+        const at = arg.indexOf(" if ")
+        if (at >= 0) {
+            spec = arg.slice(0, at).trim()
+            cond = arg.slice(at + 4, arg.length).trim()
+        }
+        let looksLikeLine = parseUsize(spec) != null
+        const fl = rsplitColon(spec)
+        if (fl != null && parseUsize(fl.1) != null) {
+            looksLikeLine = true
+        }
+        let b: BpInfo || null = null
+        if (looksLikeLine) {
+            const p = self.place(s, spec)
+            switch (p) {
+                case e: DebugFail:
+                    println(e.message)
+                    return Next.Stay
+                case x: (integer, integer):
+                    b = s.addBreakpoint(x.0, x.1, cond)
+                    break
+            }
+        } else {
+            b = s.addFunctionBreakpoint(spec, cond)
+        }
+        const bp = b!
+        println(breakpointText(s, bp))
+        if (!bp.verified) {
+            s.deleteBreakpoint(bp.id)
+        }
+        return Next.Stay
+    }
+
+    // `command`'s `set` case.
+    function setCommand(s: Session, arg: string) {
+        const eq = arg.indexOf("=")
+        const lhs0 = if (eq >= 0) { arg.slice(0, eq) } else { "" }
+        const rhs = if (eq >= 0) { arg.slice(eq + 1, arg.length) } else { "" }
+        if (eq < 0 || lhs0.trim() == "" || rhs.trim() == "") {
+            println("`set` is written `set name = expression`")
+            return
+        }
+        const t = lhs0.trim()
+        const compound = t.endsWith("+") || t.endsWith("-") || t.endsWith("*") || t.endsWith("/") || t.endsWith("%")
+        let lhs = t
+        while (lhs.endsWith("+") || lhs.endsWith("-") || lhs.endsWith("*") || lhs.endsWith("/") || lhs.endsWith("%")) {
+            lhs = lhs.slice(0, lhs.length - 1)
+        }
+        lhs = lhs.trim()
+        let r: VarInfo || DebugFail = new DebugFail("")
+        if (compound) {
+            const done = s.execute(self.task, self.frame, arg)
+            switch (done) {
+                case e: DebugFail:
+                    r = e
+                    break
+                case _: boolean:
+                    r = s.evaluate(self.task, self.frame, lhs, false)
+                    break
+            }
+        } else {
+            r = s.assign(self.task, self.frame, lhs, rhs)
+        }
+        switch (r) {
+            case e: DebugFail:
+                println(`error: ${e.message}`)
+                break
+            case v: VarInfo:
+                println(`${lhs} = ${v.value}`)
+                break
+        }
+    }
+
+    // `command`'s `list` case.
+    function listCommand(s: Session, arg: string) {
+        let file = 0
+        let center = 0
+        if (arg == "") {
+            const cl = self.currentLine(s)
+            if (cl != null) {
+                file = cl.0
+                center = cl.1
+            } else {
+                file = self.currentFile(s)
+                center = 6
+            }
+        } else {
+            const p = self.place(s, arg)
+            switch (p) {
+                case e: DebugFail:
+                    println(e.message)
+                    return
+                case x: (integer, integer):
+                    file = x.0
+                    center = x.1
+                    break
+            }
+        }
+        const here = self.currentLine(s)
+        const lines = textLines(s.sourceText(file))
+        let from = if (center > 5) { center - 5 } else { 0 }
+        if (from < 1) { from = 1 }
+        const to = if (center + 5 < lines.length) { center + 5 } else { lines.length }
+        for (let n = from; n <= to; n++) {
+            const mark = if (here != null && here.0 == file && here.1 == n) { "->" } else { "  " }
+            println(`${mark}${padLeft(`${n}`, 4)} | ${lines[n - 1]}`)
+        }
+    }
+
+    function start(s: Session): Resume {
+        println(`Debugging ${self.file}: \`run\` starts it, \`help\` lists the commands.`)
+        const r = self.prompt(s)
+        self.started = true
+        return r
+    }
+
+    function stopped(s: Session, stop: Stop): Resume {
+        self.started = true
+        self.task = stop.task
+        self.frame = 0
+        let head = ""
+        switch (stop.reason) {
+            case "breakpoint": case "function breakpoint":
+                const ids: string[] = []
+                for (const b of stop.bps) { ids.push(`${b}`) }
+                head = `Breakpoint ${ids.join(", ")}, `
+                break
+            case "exception":
+                const what = if (stop.thrown) { "error" } else { "panic" }
+                const caught = if (stop.uncaught) { "" } else { " (a `catch` will take it)" }
+                const m = stop.message
+                println(`Stopped at ${what}${caught}: ${if (m != null) { m } else { "" }}`)
+                break
+            case "pause":
+                head = "Paused: "
+                break
+            case "entry":
+                head = "Stopped at the start: "
+                break
+            default:
+                break
+        }
+        const m = stop.message
+        if (m != null && stop.reason != "exception") {
+            println(m)
+        }
+        self.showFrame(s, head)
+        return self.prompt(s)
+    }
+
+    function poll(s: Session) {
+    }
+
+    function finished(code: integer) {
+        println(`The program ended with exit code ${code}.`)
+    }
+}
+
+function fileName(s: Session, id: integer): string {
+    for (const f of s.files()) {
+        if (f.id == id) { return f.name }
+    }
+    return ""
+}
+
+function sourceLine(s: Session, file: integer, line: integer): string {
+    const lines = textLines(s.sourceText(file))
+    if (line >= 1 && line <= lines.length) { return lines[line - 1] }
+    return ""
+}
+
+function breakpointText(s: Session, b: BpInfo): string {
+    const c = b.cond
+    const cond = if (c != null) { ` if ${c}` } else { "" }
+    const name = b.functionName
+    if (!b.verified) {
+        const m = b.message
+        return `Breakpoint ${b.id} is not set: ${if (m != null) { m } else { "" }}`
+    }
+    if (name != null) {
+        return `Breakpoint ${b.id} at the start of ${name}${cond}`
+    }
+    const f = b.file
+    return `Breakpoint ${b.id} at ${fileName(s, if (f != null) { f } else { 0 })}:${b.line}${cond}`
+}
+
+// `cmd`'s route for a program the interpreter runs, with `--commands <file>` (echo on, no color): the
+// program's checked parts come from the caller.
+export function runTerminal(prog: Program, info: Info, sources: Sources, file: string, commands: string, strict: boolean): integer {
+    let text = ""
+    try {
+        text = fs.readFile(commands)
+    } catch (e) {
+        const m: string = e.message
+        process.printErr(`error: cannot read the commands in \`${commands}\`: ${m}`)
+        return 2
+    }
+    const front = Terminal { input: textLines(text), echo: true, file: file }
+    const opts = Options { strict: strict, color: false }
+    const code = run(prog, info, sources, opts, front)
+    return if (code < 0) { 0 } else if (code > 255) { 255 } else { code }
+}
+
+function at(j: Json, key: string): Json {
+    switch (j) {
+        case Json.Object(o):
+            const v = o.get(key)
+            if (v != null) { return v! }
+            return Json.Null
+        default:
+            return Json.Null
+    }
+}
+
+function asStr(j: Json): string || null {
+    switch (j) {
+        case Json.Str(s): return s
+        default: return null
+    }
+}
+
+function asUint(j: Json): integer || null {
+    switch (j) {
+        case Json.Int(i): return if (i >= 0) { i } else { null }
+        default: return null
+    }
+}
+
+function asInt(j: Json): integer || null {
+    switch (j) {
+        case Json.Int(i): return i
+        default: return null
+    }
+}
+
+function asBool(j: Json): boolean || null {
+    switch (j) {
+        case Json.Bool(b): return b
+        default: return null
+    }
+}
+
+function asArray(j: Json): Json[] || null {
+    switch (j) {
+        case Json.Array(xs): return xs
+        default: return null
+    }
+}
+
+function isStr(j: Json, s: string): boolean {
+    const t = asStr(j)
+    return t != null && t! == s
+}
+
+function jstr(s: string): Json => Json.Str(s)
+function jint(n: integer): Json => Json.Int(n)
+function jbool(b: boolean): Json => Json.Bool(b)
+function jobj(pairs: (string, Json)[]): Json => Json.Object(jsonObject(pairs))
+function jarr(xs: Json[]): Json => Json.Array(xs)
+
+function noJson(): Json[] {
+    const none: Json[] = []
+    return none
+}
+
+// A reader of messages (`Content-Length: n`, a blank line, `n` bytes of JSON) from a socket.
+class MsgReader {
+    declare {
+        sock: integer
+        buf: u8[] = []
+        // The length the headers gave, when they are read and the body is not.
+        len: integer || null = null
+        closed: boolean = false
+        headerDone: boolean = false
+    }
+
+    // The next message already in the buffer; `null` when more bytes are needed.
+    function parse(): Json || null {
+        while (true) {
+            const l0 = self.len
+            if (l0 != null && self.headerDone) {
+                if (self.buf.length < l0!) {
+                    return null
+                }
+                const body = self.buf.slice(0, l0!)
+                self.buf = self.buf.slice(l0!, self.buf.length)
+                self.len = null
+                self.headerDone = false
+                const j = jsonParse(fromBytes(body))
+                if (j == null) {
+                    self.closed = true
+                    return null
+                }
+                return j
+            }
+            let nl = -1
+            for (let i = 0; i < self.buf.length; i++) {
+                if (self.buf[i] == u8(10)) {
+                    nl = i
+                    break
+                }
+            }
+            if (nl < 0) {
+                return null
+            }
+            const line = fromBytes(self.buf.slice(0, nl)).trimEnd()
+            self.buf = self.buf.slice(nl + 1, self.buf.length)
+            if (line == "") {
+                if (self.len != null) {
+                    self.headerDone = true
+                }
+                continue
+            }
+            const colon = line.indexOf(":")
+            if (colon >= 0) {
+                const k = line.slice(0, colon).trim().toLowerCase()
+                if (k == "content-length") {
+                    self.len = parseUsize(line.slice(colon + 1, line.length).trim())
+                }
+            }
+        }
+    }
+
+    // The next message: waits for it (`block`), or gives `null` when none is here yet; `closed` is set when
+    // there will be none.
+    function next(block: boolean): Json || null {
+        while (true) {
+            const j = self.parse()
+            if (j != null) { return j }
+            if (self.closed) { return null }
+            let data: u8[] = []
+            if (self.sock < 0) {
+                // A read of standard input with a time limit; a blocking one waits in steps
+                const got = process.readBytes(65536, if (block) { 1000 } else { 0 })
+                if (got == null) {
+                    if (block) { continue }
+                    return null
+                }
+                data = got!
+            } else {
+                try {
+                    if (block) {
+                        data = net.readBytes(self.sock, 65536)
+                    } else {
+                        const got = net.readWithin(self.sock, 65536, 0)
+                        if (got == null) { return null }
+                        data = got!
+                    }
+                } catch (e) {
+                    data = []
+                }
+            }
+            if (data.length == 0) {
+                self.closed = true
+                return null
+            }
+            for (const b of data) { self.buf.push(b) }
+        }
+    }
+}
+
+// Writes messages with increasing `seq` numbers (to a socket, or `-1`: standard output).
+class Wire {
+    declare {
+        sock: integer
+        seq: integer = 1
+    }
+
+    function put(frame: string) {
+        if (self.sock < 0) {
+            process.write(frame)
+            process.flush()
+        } else {
+            try {
+                net.write(self.sock, frame)
+            } catch (e) {
+                // The other end is gone
+            }
+        }
+    }
+
+    function send(msg: Json) {
+        switch (msg) {
+            case Json.Object(o):
+                o.set("seq", Json.Int(self.seq))
+                break
+            default:
+                break
+        }
+        self.seq += 1
+        self.relay(msg)
+    }
+
+    // Passes a message on as it is (a request of the editor keeps its `seq`).
+    function relay(msg: Json) {
+        const body = jsonText(msg)
+        self.put(`Content-Length: ${toBytes(body).length}\r\n\r\n${body}`)
+    }
+
+    function event(name: string, body: Json) {
+        self.send(jobj([("type", jstr("event")), ("event", jstr(name)), ("body", body)]))
+    }
+
+    function respond(req: Json, body: Json) {
+        self.send(jobj([("type", jstr("response")), ("request_seq", at(req, "seq")), ("success", jbool(true)), ("command", at(req, "command")), ("body", body)]))
+    }
+
+    function refuse(req: Json, message: string) {
+        self.send(jobj([
+            ("type", jstr("response")), ("request_seq", at(req, "seq")), ("success", jbool(false)), ("command", at(req, "command")), ("message", jstr(message)),
+            ("body", jobj([("error", jobj([("id", jint(1)), ("format", jstr(message)), ("showUser", jbool(false))]))])),
+        ]))
+    }
+}
+
+function capabilities(): Json {
+    return jobj([
+        ("supportsConfigurationDoneRequest", jbool(true)),
+        ("supportsFunctionBreakpoints", jbool(true)),
+        ("supportsConditionalBreakpoints", jbool(true)),
+        ("supportsEvaluateForHovers", jbool(true)),
+        ("supportsSetVariable", jbool(true)),
+        ("supportsTerminateRequest", jbool(true)),
+        ("supportTerminateDebuggee", jbool(true)),
+        ("supportsExceptionInfoRequest", jbool(true)),
+        ("supportsLoadedSourcesRequest", jbool(false)),
+        ("exceptionBreakpointFilters", jarr([
+            jobj([("filter", jstr("uncaught")), ("label", jstr("Uncaught Errors")), ("description", jstr("Stop where a panic or a thrown error starts that no `catch` will take")), ("default", jbool(true))]),
+            jobj([("filter", jstr("all")), ("label", jstr("All Errors")), ("description", jstr("Stop where any panic or thrown error starts, also when a `catch` takes it")), ("default", jbool(false))]),
+        ])),
+    ])
+}
+
+// Here one loop looks at each in turn with a time limit, and waits on the socket (`net.waitAny`) when nothing
+// came.
+
+// How many bytes at the start of `b` can go out as text now: all, except the bytes of a last character that
+// have not all come.
+function wholeChars(b: u8[]): integer {
+    let i = 0
+    while (i < b.length) {
+        const c = integer(b[i])
+        let n = 0
+        if (c < 0x80) {
+            n = 1
+        } else if (c >= 0xC2 && c < 0xE0) {
+            n = 2
+        } else if (c >= 0xE0 && c < 0xF0) {
+            n = 3
+        } else if (c >= 0xF0 && c < 0xF5) {
+            n = 4
+        } else {
+            return b.length
+        }
+        const stop = if (i + n > b.length) { b.length } else { i + n }
+        for (let j = i + 1; j < stop; j++) {
+            if ((integer(b[j]) & 0xC0) != 0x80) { return b.length }
+        }
+        if (i + n > b.length) { return i }
+        i += n
+    }
+    return b.length
+}
+
+// The program's process as the adapter sees it.
+class Kid {
+    declare {
+        // Its handle until it is waited for (-1: none, or waited for)
+        h: integer = -1
+        // The exit code `wait` gave
+        code: integer || null = null
+        // Its input is a pipe (not started in a terminal)
+        input: boolean = false
+        // Bytes of a character not whole yet, and the end, of its output (1) and errors (2)
+        pending1: u8[] = []
+        pending2: u8[] = []
+        ended1: boolean = false
+        ended2: boolean = false
+    }
+}
+
+// The adapter's state.
+class Adapter {
+    declare {
+        out: Wire
+        kid: Kid
+        // A program process was started for the last `launch`
+        hasKid: boolean = false
+        conn: Wire || null = null
+        // The program process's messages, until its socket closes
+        reader: MsgReader || null = null
+        sock: integer = -1
+        running: boolean = false
+        ended: boolean = false
+        exitSeen: boolean = false
+        drained: boolean = false
+    }
+
+    // Passes on what one stream gave (`[]`: its end), as `output` events of whole characters.
+    function forward(k: integer, data: u8[]) {
+        const category = if (k == 1) { "stdout" } else { "stderr" }
+        const pending = if (k == 1) { self.kid.pending1 } else { self.kid.pending2 }
+        if (data.length == 0) {
+            if (k == 1) { self.kid.ended1 = true } else { self.kid.ended2 = true }
+            if (pending.length > 0) {
+                self.out.event("output", jobj([("category", jstr(category)), ("output", jstr(fromBytes(pending)))]))
+            }
+            const none: u8[] = []
+            if (k == 1) { self.kid.pending1 = none } else { self.kid.pending2 = none }
+            return
+        }
+        for (const b of data) { pending.push(b) }
+        const valid = wholeChars(pending)
+        if (valid > 0) {
+            self.out.event("output", jobj([("category", jstr(category)), ("output", jstr(fromBytes(pending.slice(0, valid))))]))
+            const rest = pending.slice(valid, pending.length)
+            if (k == 1) { self.kid.pending1 = rest } else { self.kid.pending2 = rest }
+        }
+    }
+
+    // Reads what the program's output streams have now (no waiting): whether anything came.
+    function pump(): boolean {
+        if (self.kid.h < 0) { return false }
+        let any = false
+        for (const k of [1, 2]) {
+            while (!(if (k == 1) { self.kid.ended1 } else { self.kid.ended2 })) {
+                const got = process.readBytesFrom(self.kid.h, 8192, k, 0)
+                if (got == null) { break }
+                any = true
+                self.forward(k, got!)
+            }
+        }
+        return any
+    }
+
+    // Its output is read to its end first (`wait` drops what is not read).
+    function waitKid(ms: integer): integer || null {
+        if (self.kid.code != null) { return self.kid.code }
+        if (self.kid.h < 0) { return null }
+        const until = time.clock() + number(ms)
+        while (!(self.kid.ended1 && self.kid.ended2) && time.clock() < until) {
+            if (!self.pump()) { time.sleep(2) }
+        }
+        let left = integer(until - time.clock())
+        if (left < 0) { left = 0 }
+        const c = process.wait(self.kid.h, left)
+        if (c == null) { return null }
+        self.kid.h = -1
+        self.kid.code = if (c! == -1 && process.platform() != "windows") { 1 } else { c! }
+        return self.kid.code
+    }
+
+    function kidGone(): boolean {
+        if (self.kid.code != null) { return true }
+        return self.kid.ended1 && self.kid.ended2 && self.waitKid(0) != null
+    }
+
+    // The program's last output goes out before the end is announced.
+    function drain() {
+        if (self.hasKid) {
+            self.waitKid(3000)
+        }
+    }
+
+    // A message of the program's process, to the editor.
+    function fromProgram(m: Json) {
+        if (isStr(at(m, "type"), "event")) {
+            const ev = asStr(at(m, "event"))
+            const name = if (ev != null) { ev! } else { "" }
+            if (name == "stopped") {
+                self.running = false
+            } else if (name == "exited" || name == "terminated") {
+                if (name == "exited") { self.exitSeen = true }
+                if (!self.drained) {
+                    self.drain()
+                    self.drained = true
+                }
+                if (name == "terminated") { self.ended = true }
+            }
+        }
+        self.out.send(m)
+    }
+
+    // The program's process closed its socket: it ended without saying so (`process.exit`, a crash).
+    function programGone() {
+        self.reader = null
+        self.sock = -1
+        if (!self.ended) {
+            const code = if (self.hasKid) { self.waitKid(3000) } else { null }
+            if (!self.drained) {
+                self.drain()
+                self.drained = true
+            }
+            if (!self.exitSeen && code != null) {
+                self.out.event("exited", jobj([("exitCode", jint(code!))]))
+            }
+            self.ended = true
+            self.out.event("terminated", jobj([]))
+        }
+    }
+
+    // What the program's process sent and wrote since the last look.
+    function poll() {
+        self.pump()
+        const r = self.reader
+        if (r != null) {
+            while (true) {
+                const m = r!.next(false)
+                if (m == null) { break }
+                self.fromProgram(m!)
+            }
+            if (r!.closed) { self.programGone() }
+        }
+    }
+
+    // Nothing came: waits a little, on the socket when there is one.
+    function idle() {
+        if (self.sock >= 0) {
+            try {
+                net.waitAny([self.sock], 10)
+            } catch (e) {
+                time.sleep(10)
+            }
+        } else {
+            time.sleep(10)
+        }
+    }
+
+    // `launch`: starts the program's process (or asks the editor to, in a terminal) and waits for it to
+    // connect, then passes the request on.
+    function launch(msg: Json) {
+        const a = at(msg, "arguments")
+        const p = asStr(at(a, "program"))
+        let program: string || null = if (p != null && p! != "") { p } else { null }
+        const c0 = asStr(at(a, "cwd"))
+        const cwd: string || null = if (c0 != null && c0! != "") { c0 } else { null }
+        if (program == null) {
+            const d = tools.defaultEntry()
+            if (d != null) { program = d }
+        }
+        if (program == null) {
+            self.out.refuse(msg, "no program to debug: set \"program\" in the launch configuration")
+            return
+        }
+        let listener = -1
+        try {
+            listener = net.listen("127.0.0.1", 0)
+        } catch (e) {
+            self.out.refuse(msg, `cannot start the debugger: ${e.message}`)
+            return
+        }
+        const port = net.localPort(listener)
+        const exe = process.exePath()
+        const args: string[] = ["debug", "--dap-child", `${port}`, program!]
+        if (asBool(at(a, "strict")) == true) { args.push("--strict") }
+        // A program of the x86 target: `"target": "x86"`, 32-bit unless `"arch": "x86_64"`
+        const t = asStr(at(a, "target"))
+        if (t != null && t! != "" && t! != "interp") {
+            args.push("-t")
+            args.push(t!)
+            const arch = asStr(at(a, "arch"))
+            if (arch != null && arch! != "") {
+                args.push("--arch")
+                args.push(arch!)
+            }
+        }
+        args.push("--")
+        const xs = asArray(at(a, "args"))
+        if (xs != null) {
+            for (const x of xs!) {
+                const s = asStr(x)
+                if (s != null) { args.push(s!) }
+            }
+        }
+        const console = asStr(at(a, "console"))
+        const inTerminal = console != null && (console! == "integratedTerminal" || console! == "externalTerminal")
+        self.exitSeen = false
+        self.drained = false
+        if (inTerminal) {
+            const all: Json[] = [jstr(exe)]
+            for (const x of args) { all.push(jstr(x)) }
+            const kind = if (console! == "externalTerminal") { "external" } else { "integrated" }
+            const dir = if (cwd != null) { cwd! } else { process.cwd() }
+            const fname = pathbuf.fileName(program!)
+            self.out.send(jobj([("type", jstr("request")), ("command", jstr("runInTerminal")), ("arguments", jobj([
+                ("kind", jstr(kind)), ("title", jstr(`Aevium: ${if (fname != null) { fname! } else { "" }}`)), ("cwd", jstr(dir)), ("args", jarr(all)),
+            ]))]))
+        } else {
+            const env: string[] = []
+            switch (at(a, "env")) {
+                case Json.Object(o):
+                    for (const (k, v) of o) {
+                        const s = asStr(v)
+                        if (s != null) { env.push(`${k}=${s!}`) }
+                    }
+                    break
+                default:
+                    break
+            }
+            try {
+                const h = process.spawn(exe, args, "pipe", "pipe", "pipe", if (cwd != null) { cwd! } else { "" }, env)
+                self.kid = Kid { h: h, input: true }
+                self.hasKid = true
+            } catch (e) {
+                const m: string = e.message
+                const at0 = m.indexOf("`: ")
+                self.out.refuse(msg, `cannot start \`${exe}\`: ${if (at0 >= 0) { m.slice(at0 + 3, m.length) } else { m }}`)
+                net.close(listener)
+                return
+            }
+        }
+        // The program's process connects back.
+        const started = time.clock()
+        const limit = if (inTerminal) { 60000.0 } else { 30000.0 }
+        let sock = -1
+        while (true) {
+            const s = net.acceptWithin(listener, 10)
+            if (s != null) {
+                sock = s!
+                break
+            }
+            self.pump()
+            if ((self.hasKid && self.kidGone()) || time.clock() - started > limit) { break }
+        }
+        net.close(listener)
+        if (sock < 0) {
+            self.out.refuse(msg, "the program's process did not start")
+            self.out.event("terminated", jobj([]))
+            return
+        }
+        const toChild = Wire { sock: sock }
+        toChild.relay(msg)
+        self.conn = toChild
+        self.reader = MsgReader { sock: sock }
+        self.sock = sock
+    }
+
+    // A message of the editor: true when the adapter ends (`disconnect`).
+    function handle(msg: Json): boolean {
+        const command = asStr(at(msg, "command"))
+        const name = if (command != null) { command! } else { "" }
+        if (isStr(at(msg, "type"), "response")) {
+            return false // (the answer to `runInTerminal`)
+        }
+        if (name == "initialize") {
+            self.out.respond(msg, capabilities())
+            return false
+        }
+        if (name == "launch" && self.conn == null) {
+            self.launch(msg)
+            return false
+        }
+        if (name == "disconnect" || name == "terminate") {
+            if (self.hasKid) {
+                if (self.kid.h >= 0) { process.kill(self.kid.h) }
+            } else if (self.conn != null) {
+                // In a terminal: the program's process ends itself
+                self.conn!.relay(jobj([("type", jstr("request")), ("seq", jint(0)), ("command", jstr("terminate")), ("arguments", jobj([]))]))
+            }
+            self.out.respond(msg, jobj([]))
+            if (!self.ended) {
+                self.ended = true
+                self.out.event("terminated", jobj([]))
+            }
+            if (name == "disconnect") {
+                time.sleep(50)
+                return true
+            }
+            return false
+        }
+        // While the program runs, a line typed in the debug console is input for it.
+        if (name == "evaluate" && self.running && isStr(at(at(msg, "arguments"), "context"), "repl")) {
+            if (self.kid.input) {
+                const e = asStr(at(at(msg, "arguments"), "expression"))
+                let ok = self.kid.h >= 0
+                if (ok) {
+                    try {
+                        process.writeTo(self.kid.h, `${if (e != null) { e! } else { "" }}\n`)
+                    } catch (err) {
+                        ok = false
+                    }
+                }
+                if (ok) {
+                    self.out.respond(msg, jobj([("result", jstr("(sent to the program as input)")), ("variablesReference", jint(0))]))
+                } else {
+                    self.out.refuse(msg, "the program does not read its input any more")
+                }
+            } else {
+                self.out.refuse(msg, "the program is running: type its input in its terminal")
+            }
+            return false
+        }
+        const w = self.conn
+        if (w != null) {
+            if (name == "continue" || name == "next" || name == "stepIn" || name == "stepOut" || name == "configurationDone") {
+                self.running = true
+            }
+            w!.relay(msg)
+        } else {
+            self.out.refuse(msg, "the program has not been launched")
+        }
+        return false
+    }
+}
+
+// `av debug --dap`: answers `initialize`, starts the program's process at `launch`, then passes messages
+// between the editor and that process.
+function adapter(): integer {
+    const ad = Adapter { out: Wire { sock: -1 }, kid: Kid {} }
+    const input = MsgReader { sock: -1 }
+    while (true) {
+        ad.poll()
+        // Nothing else to look at: wait for the editor
+        const msg = input.next(ad.sock < 0 && ad.kid.h < 0)
+        if (msg == null) {
+            if (input.closed) {
+                if (ad.kid.h >= 0) { process.kill(ad.kid.h) }
+                return 0
+            }
+            ad.idle()
+            continue
+        }
+        if (ad.handle(msg!)) {
+            return 0
+        }
+    }
+}
+
+// `av debug --dap-child <port> file`: connects to the adapter and runs the program for it.
+function dapChild(port: integer, file: string, strict: boolean, rest: string[], model: native.Model || null): integer {
+    let sock = 0
+    try {
+        sock = net.connect("127.0.0.1", port)
+    } catch (e) {
+        return fail(`cannot reach the debug adapter on port ${port}: ${e.message}`)
+    }
+    const wire = Wire { sock: sock }
+    const reader = MsgReader { sock: sock }
+    const attention = Attention {}
+    const front = DapFront { wire: wire, reader: reader }
+    attention.probe = () => net.waitAny([sock], 0).length > 0
+    // Wait for `launch`.
+    let launch: Json = Json.Null
+    while (true) {
+        const m = reader.next(true)
+        if (m == null) { return 0 }
+        const command = asStr(at(m!, "command"))
+        if (command != null && command! == "launch") {
+            launch = m!
+            break
+        } else if (command != null && (command! == "disconnect" || command! == "terminate")) {
+            wire.respond(m!, jobj([]))
+            return 0
+        } else if (command != null && command! == "pause") {
+            front.pause = true
+            attention.on = true
+            wire.respond(m!, jobj([]))
+        } else if (command != null && command! == "threads") {
+            wire.respond(m!, jobj([("threads", front.threads)]))
+        } else {
+            wire.refuse(m!, "the program has not been launched")
+        }
+    }
+    const a = at(launch, "arguments")
+    const stopOnEntry = asBool(at(a, "stopOnEntry")) == true
+    const noDebug = asBool(at(a, "noDebug")) == true
+    front.stopOnEntry = stopOnEntry
+    front.noDebug = noDebug
+    if (model != null) {
+        let built: native.Built || null = null
+        switch (native.build(file, strict, false, model!)) {
+            case e: native.BuildExit:
+                process.flush()
+                wire.refuse(launch, `\`${file}\` could not be built for debugging (see the Debug Console)`)
+                wire.event("terminated", jobj([]))
+                time.sleep(50)
+                return e.code
+            case b: native.Built:
+                built = b
+                break
+        }
+        // Built, but not to be run on this computer: an arm64 program elsewhere than arm64 Linux
+        const why = native.hostRefusal(model!)
+        if (why != null) {
+            wire.refuse(launch, why!)
+            wire.event("terminated", jobj([]))
+            time.sleep(50)
+            return 2
+        }
+        wire.respond(launch, jobj([]))
+        wire.event("initialized", jobj([]))
+        const code = native.run(built!, rest, front, attention)
+        process.flush()
+        return if (code >= 0 && code <= 255) { code } else { 1 }
+    }
+    let feOpt: Frontend || null = null
+    switch (compile(file, strict, false)) {
+        case e: DebugExit:
+            process.flush()
+            wire.refuse(launch, `\`${file}\` has errors (see the Debug Console)`)
+            wire.event("terminated", jobj([]))
+            time.sleep(50)
+            return e.code
+        case f: Frontend:
+            feOpt = f
+            break
+    }
+    const fe = feOpt!
+    setProgramArgs(rest)
+    wire.respond(launch, jobj([]))
+    wire.event("initialized", jobj([]))
+    // The program's own `"use stack"` line sizes its main task here too
+    const stack = fe.stack
+    const result = programThread(stack, () => {
+        const opts = Options { strict: strict, color: false, attention: attention }
+        return run(fe.prog, fe.info, fe.sources, opts, front)
+    })
+    switch (result) {
+        case c: integer:
+            process.flush()
+            return clampExit(c)
+        case why: string:
+            return noThreadExit(stack, why)
+    }
+}
+
+// What an `evaluate` came to.
+class EvalOut {
+    declare {
+        v: VarInfo || null = null
+        err: string || null = null
+    }
+}
+
+class DapFront implements Front {
+    declare {
+        wire: Wire
+        reader: MsgReader
+        pause: boolean = false
+        // The list `threads` answers with (kept up to date at every stop).
+        threads: Json = jarr([jobj([("id", jint(1)), ("name", jstr("main"))])])
+        stopOnEntry: boolean = false
+        noDebug: boolean = false
+        lastStop: Stop || null = null
+    }
+
+    // The next request for the program (it answers `pause` and `threads` itself). `null` when there is none
+    // (yet), or the adapter is gone.
+    function recv(block: boolean): Json || null {
+        while (true) {
+            const m = self.reader.next(block)
+            if (m == null) { return null }
+            const command = asStr(at(m!, "command"))
+            if (command != null && command! == "pause") {
+                self.pause = true
+                self.wire.respond(m!, jobj([]))
+                continue
+            }
+            if (command != null && command! == "threads") {
+                self.wire.respond(m!, jobj([("threads", self.threads)]))
+                continue
+            }
+            return m
+        }
+    }
+
+    function source(s: Session, file: integer): Json {
+        for (const f of s.files()) {
+            if (f.id == file) {
+                if (f.library) {
+                    return jobj([("name", jstr(f.name)), ("sourceReference", jint(file + 1)), ("presentationHint", jstr("deemphasize"))])
+                }
+                const n = pathbuf.fileName(f.path)
+                return jobj([("name", jstr(if (n != null) { n! } else { f.name })), ("path", jstr(f.path))])
+            }
+        }
+        return jobj([])
+    }
+
+    function bpJson(s: Session, b: BpInfo): Json {
+        const pairs: (string, Json)[] = [("id", jint(b.id)), ("verified", jbool(b.verified))]
+        if (b.verified) {
+            pairs.push(("line", jint(b.line)))
+            const f = b.file
+            if (f != null) {
+                pairs.push(("source", self.source(s, f!)))
+            }
+        }
+        const m = b.message
+        if (m != null) {
+            pairs.push(("message", jstr(m!)))
+        }
+        return jobj(pairs)
+    }
+
+    function updateThreads(s: Session) {
+        const list: Json[] = []
+        for (const t of s.tasks()) {
+            list.push(jobj([("id", jint(t.id + 1)), ("name", jstr(t.name))]))
+        }
+        self.threads = jarr(list)
+    }
+
+    // Handles one request; `Resume` when it says how the program goes on (`stopped`: the program is stopped;
+    // otherwise it runs, or has not started).
+    function handle(s: Session, m: Json, stopped: boolean): Resume || null {
+        const a = at(m, "arguments")
+        const w = self.wire
+        const stoppedTask = if (self.lastStop != null) { self.lastStop!.task } else { 0 }
+        const command = asStr(at(m, "command"))
+        const cmdName = if (command != null) { command! } else { "" }
+        switch (cmdName) {
+            case "setBreakpoints":
+                const src = at(a, "source")
+                let file: integer || null = null
+                const refId = asUint(at(src, "sourceReference"))
+                const path = asStr(at(src, "path"))
+                if (refId != null && refId! > 0) {
+                    file = refId! - 1
+                } else if (path != null) {
+                    file = s.findFile(path!)
+                }
+                const wanted: BpLine[] = []
+                const bs = asArray(at(a, "breakpoints"))
+                if (bs != null) {
+                    for (const b of bs!) {
+                        const ln = asUint(at(b, "line"))
+                        wanted.push(BpLine { line: if (ln != null) { ln! } else { 1 }, cond: asStr(at(b, "condition")) })
+                    }
+                }
+                const list: Json[] = []
+                if (file != null) {
+                    for (const b of s.setBreakpoints(file!, wanted)) { list.push(self.bpJson(s, b)) }
+                } else {
+                    for (const _ of wanted) {
+                        list.push(jobj([("verified", jbool(false)), ("message", jstr("this file is not part of the program"))]))
+                    }
+                }
+                w.respond(m, jobj([("breakpoints", jarr(list))]))
+                return null
+            case "setFunctionBreakpoints":
+                const names: BpName[] = []
+                const fbs = asArray(at(a, "breakpoints"))
+                if (fbs != null) {
+                    for (const b of fbs!) {
+                        const n = asStr(at(b, "name"))
+                        names.push(BpName { name: if (n != null) { n! } else { "" }, cond: asStr(at(b, "condition")) })
+                    }
+                }
+                const flist: Json[] = []
+                for (const b of s.setFunctionBreakpoints(names)) { flist.push(self.bpJson(s, b)) }
+                w.respond(m, jobj([("breakpoints", jarr(flist))]))
+                return null
+            case "setExceptionBreakpoints":
+                let all = false
+                let uncaught = false
+                const filters = asArray(at(a, "filters"))
+                if (filters != null) {
+                    for (const f of filters!) {
+                        if (isStr(f, "all")) { all = true }
+                        if (isStr(f, "uncaught")) { uncaught = true }
+                    }
+                }
+                s.setErrorStops(all || uncaught, all)
+                w.respond(m, jobj([]))
+                return null
+            case "configurationDone":
+                w.respond(m, jobj([]))
+                if (!stopped) {
+                    return if (self.stopOnEntry) { Resume.Step } else { Resume.Continue }
+                }
+                return null
+            case "threads":
+                self.updateThreads(s)
+                w.respond(m, jobj([("threads", self.threads)]))
+                return null
+            case "stackTrace":
+                if (!stopped) {
+                    w.refuse(m, "the program is running")
+                    return null
+                }
+                const tid = asUint(at(a, "threadId"))
+                const task = if (tid != null) { tid! - 1 } else { stoppedTask }
+                const frames = s.frames(task)
+                const sf = asUint(at(a, "startFrame"))
+                const start = if (sf != null) { sf! } else { 0 }
+                const lv = asUint(at(a, "levels"))
+                const levels = if (lv != null && lv! > 0) { lv! } else { 9223372036854775807 }
+                const slist: Json[] = []
+                for (let i = start; i < frames.length && i - start < levels; i++) {
+                    const f = frames[i]
+                    slist.push(jobj([("id", jint(frameId(task, i))), ("name", jstr(f.name)), ("source", self.source(s, f.file)), ("line", jint(f.line)), ("column", jint(f.col))]))
+                }
+                w.respond(m, jobj([("stackFrames", jarr(slist)), ("totalFrames", jint(frames.length))]))
+                return null
+            case "scopes":
+                if (!stopped) {
+                    w.refuse(m, "the program is running")
+                    return null
+                }
+                const fid = asInt(at(a, "frameId"))
+                const (stask, sframe) = frameOf(if (fid != null) { fid! } else { 1 })
+                const clist: Json[] = []
+                for (const sc of s.scopes(stask, sframe)) {
+                    const hint = if (sc.name == "Locals") { "locals" } else if (sc.name == "Parameters") { "arguments" } else { "" }
+                    clist.push(jobj([("name", jstr(sc.name)), ("variablesReference", jint(sc.handle)), ("namedVariables", jint(sc.count)), ("expensive", jbool(false)), ("presentationHint", jstr(hint))]))
+                }
+                w.respond(m, jobj([("scopes", jarr(clist))]))
+                return null
+            case "variables":
+                if (!stopped) {
+                    w.refuse(m, "the program is running")
+                    return null
+                }
+                const vr = asUint(at(a, "variablesReference"))
+                const vlist: Json[] = []
+                for (const v of s.variables(if (vr != null) { vr! } else { 0 })) {
+                    const pairs: (string, Json)[] = [("name", jstr(v.name)), ("value", jstr(v.value)), ("type", jstr(v.ty)), ("variablesReference", jint(v.handle))]
+                    const e = v.evalName
+                    if (e != null) {
+                        pairs.push(("evaluateName", jstr(e!)))
+                    }
+                    vlist.push(jobj(pairs))
+                }
+                w.respond(m, jobj([("variables", jarr(vlist))]))
+                return null
+            case "evaluate":
+                if (!stopped) {
+                    w.refuse(m, "the program is running")
+                    return null
+                }
+                const et = asStr(at(a, "expression"))
+                const text = (if (et != null) { et! } else { "" }).trim()
+                let etask = stoppedTask
+                let eframe = 0
+                const efid = asInt(at(a, "frameId"))
+                if (efid != null) {
+                    const (t2, f2) = frameOf(efid!)
+                    etask = t2
+                    eframe = f2
+                }
+                const hover = isStr(at(a, "context"), "hover")
+                const repl = isStr(at(a, "context"), "repl")
+                const r = self.evaluate(s, etask, eframe, text, hover, repl)
+                const rv = r.v
+                const re = r.err
+                if (re != null) {
+                    w.refuse(m, re!)
+                } else if (rv != null) {
+                    w.respond(m, jobj([("result", jstr(rv!.value)), ("type", jstr(rv!.ty)), ("variablesReference", jint(rv!.handle))]))
+                } else {
+                    w.respond(m, jobj([("result", jstr("")), ("variablesReference", jint(0))]))
+                }
+                return null
+            case "setVariable":
+                if (!stopped) {
+                    w.refuse(m, "the program is running")
+                    return null
+                }
+                const svr = asUint(at(a, "variablesReference"))
+                const sname = asStr(at(a, "name"))
+                const sval = asStr(at(a, "value"))
+                const sr = s.setVariable(if (svr != null) { svr! } else { 0 }, if (sname != null) { sname! } else { "" }, if (sval != null) { sval! } else { "" })
+                switch (sr) {
+                    case e: DebugFail:
+                        w.refuse(m, e.message)
+                        break
+                    case v: VarInfo:
+                        w.respond(m, jobj([("value", jstr(v.value)), ("type", jstr(v.ty)), ("variablesReference", jint(v.handle))]))
+                        break
+                }
+                return null
+            case "source":
+                let r2 = asUint(at(a, "sourceReference"))
+                if (r2 == null) {
+                    r2 = asUint(at(at(a, "source"), "sourceReference"))
+                }
+                const rr = if (r2 != null) { r2! } else { 0 }
+                if (rr == 0) {
+                    w.refuse(m, "no such source")
+                } else {
+                    w.respond(m, jobj([("content", jstr(s.sourceText(rr - 1))), ("mimeType", jstr("text/x-aevium"))]))
+                }
+                return null
+            case "exceptionInfo":
+                if (!stopped) {
+                    w.refuse(m, "the program is running")
+                    return null
+                }
+                const st = self.lastStop
+                if (st != null && st!.reason == "exception") {
+                    const x = st!
+                    const desc = x.message
+                    w.respond(m, jobj([
+                        ("exceptionId", jstr(if (x.thrown) { "error" } else { "panic" })),
+                        ("description", jstr(if (desc != null) { desc! } else { "" })),
+                        ("breakMode", jstr(if (x.uncaught) { "unhandled" } else { "always" })),
+                    ]))
+                } else {
+                    w.refuse(m, "the program did not stop at an error")
+                }
+                return null
+            case "continue": case "next": case "stepIn": case "stepOut":
+                const body = if (cmdName == "continue") { jobj([("allThreadsContinued", jbool(true))]) } else { jobj([]) }
+                w.respond(m, body)
+                if (stopped) {
+                    if (cmdName == "continue") { return Resume.Continue }
+                    if (cmdName == "next") { return Resume.Next }
+                    if (cmdName == "stepIn") { return Resume.Step }
+                    return Resume.Finish
+                }
+                return null
+            case "pause":
+                s.pause()
+                w.respond(m, jobj([]))
+                return null
+            case "disconnect": case "terminate":
+                w.respond(m, jobj([]))
+                s.flushOutput()
+                process.flush()
+                leave(0)
+            default:
+                w.refuse(m, `\`${cmdName}\` is not supported`)
+                return null
+        }
+    }
+
+    // `evaluate`: the expression; in the debug console an assignment typed there is run.
+    function evaluate(s: Session, task: integer, frame: integer, text: string, hover: boolean, repl: boolean): EvalOut {
+        const out = EvalOut {}
+        const first = s.evaluate(task, frame, text, hover)
+        switch (first) {
+            case v: VarInfo:
+                out.v = v
+                return out
+            case e: DebugFail:
+                if (!(repl && lookslikeAssignment(text))) {
+                    out.err = e.message
+                    return out
+                }
+                break
+        }
+        const eq = text.indexOf("=")
+        if (eq >= 0) {
+            const l = text.slice(0, eq)
+            const r = text.slice(eq + 1, text.length)
+            const lt = l.trim()
+            const last = if (lt.length > 0) { lt.slice(lt.length - 1, lt.length) } else { "" }
+            if (!(last == "+" || last == "-" || last == "*" || last == "/" || last == "%" || last == "!" || last == "<" || last == ">")) {
+                const done = s.assign(task, frame, l, r)
+                switch (done) {
+                    case e: DebugFail:
+                        out.err = e.message
+                        break
+                    case v: VarInfo:
+                        out.v = v
+                        break
+                }
+                return out
+            }
+        }
+        const ran = s.execute(task, frame, text)
+        switch (ran) {
+            case e: DebugFail:
+                out.err = e.message
+                break
+            case _: boolean:
+                break
+        }
+        return out
+    }
+
+    function reason(stop: Stop): string => stop.reason
+
+    function start(s: Session): Resume {
+        while (true) {
+            const m = self.recv(true)
+            if (m == null) { leave(0) }
+            const r = self.handle(s, m!, false)
+            if (r != null) {
+                if (self.noDebug) {
+                    s.deleteAllBreakpoints()
+                    s.setErrorStops(false, false)
+                    return Resume.Continue
+                }
+                return r!
+            }
+        }
+    }
+
+    function stopped(s: Session, stop: Stop): Resume {
+        self.updateThreads(s)
+        self.lastStop = stop
+        const pairs: (string, Json)[] = [("reason", jstr(self.reason(stop))), ("threadId", jint(stop.task + 1)), ("allThreadsStopped", jbool(true))]
+        if (stop.bps.length > 0) {
+            const ids: Json[] = []
+            for (const b of stop.bps) { ids.push(jint(b)) }
+            pairs.push(("hitBreakpointIds", jarr(ids)))
+        }
+        const msg = stop.message
+        if (msg != null) {
+            pairs.push(("text", jstr(msg!)))
+            if (stop.reason == "exception") {
+                pairs.push(("description", jstr(`Paused on ${if (stop.thrown) { "an error" } else { "a panic" }}: ${msg!}`)))
+            } else {
+                pairs.push(("description", jstr(msg!)))
+                self.wire.event("output", jobj([("category", jstr("console")), ("output", jstr(`${msg!}\n`))]))
+            }
+        }
+        self.wire.event("stopped", jobj(pairs))
+        while (true) {
+            const m = self.recv(true)
+            if (m == null) { leave(0) }
+            const r = self.handle(s, m!, true)
+            if (r != null) {
+                self.lastStop = null
+                return r!
+            }
+        }
+    }
+
+    function poll(s: Session) {
+        // What came while the program ran; `pause` and `threads` were answered on the way
+        const queued: Json[] = []
+        while (true) {
+            const m = self.recv(false)
+            if (m == null) { break }
+            queued.push(m!)
+        }
+        if (self.reader.closed) {
+            leave(0)
+        }
+        if (self.pause) {
+            self.pause = false
+            s.pause()
+        }
+        for (const m of queued) {
+            self.handle(s, m, false)
+        }
+    }
+
+    function finished(code: integer) {
+        process.flush()
+        self.wire.event("exited", jobj([("exitCode", jint(code))]))
+        self.wire.event("terminated", jobj([]))
+    }
+}
+
+// Frame ids: the task and the frame's position (innermost = 0).
+function frameId(task: integer, frame: integer): integer => task * 1000000 + frame + 1
+
+function frameOf(id0: integer): (integer, integer) {
+    const id = if (id0 - 1 > 0) { id0 - 1 } else { 0 }
+    const r: (integer, integer) = (div(id, 1000000), id % 1000000)
+    return r
+}
+
+// An assignment (`x = 5`, `p.x += 1`), not a comparison.
+function lookslikeAssignment(text: string): boolean {
+    const b = toBytes(text)
+    for (let i = 0; i < b.length; i++) {
+        if (b[i] != u8(61)) { continue }
+        if (i + 1 < b.length && (b[i + 1] == u8(61) || b[i + 1] == u8(62))) { continue }
+        if (i == 0) { return true }
+        const p = b[i - 1]
+        if (!(p == u8(61) || p == u8(33) || p == u8(60) || p == u8(62))) { return true }
+    }
+    return false
+}

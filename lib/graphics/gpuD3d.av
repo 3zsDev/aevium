@@ -1,0 +1,3158 @@
+//! Direct3D 12 behind `internal.webgpu`, for native programs on Windows: `gpuD3d.requestAdapter()` gives a
+//! `webgpu.Adapter` of the best GPU DXGI finds, or of WARP, the processor-drawn adapter every Windows 10 and
+//! 11 has, so it runs on any Windows machine.
+"use manual memory"
+
+import * as mem from internal.mem
+import * as process from internal.process
+import * as webgpu from internal.webgpu
+import { GpuError } from internal.gpu
+import { AdapterInfo, Backend, Presenter, BindGroupEntry, Command, ComputePipelineDescriptor, RenderPipelineDescriptor, SamplerDescriptor, ShaderModuleDescriptor, TextureDescriptor } from internal.webgpu
+
+extern "kernel32" function LoadLibraryA(name: string): usize
+extern "kernel32" function GetProcAddress(module: usize, name: string): usize
+extern "user32" function GetClientRect(window: usize, rect: usize): i32
+
+// Type kinds.
+const K_VOID = 1
+const K_BOOL = 2
+const K_INT = 3
+const K_FLOAT = 4
+const K_VEC = 5
+const K_MAT = 6
+const K_ARRAY = 7
+const K_RTARRAY = 8
+const K_STRUCT = 9
+const K_PTR = 10
+const K_FN = 11
+const K_IMAGE = 12
+const K_SAMPLER = 13
+const K_SAMPLED = 14
+
+// Storage classes.
+const SC_INPUT = 1
+const SC_UNIFORM = 2
+const SC_OUTPUT = 3
+const SC_PRIVATE = 6
+const SC_STORAGE_BUFFER = 12
+
+// decorations.
+const D_BUFFER_BLOCK = 3
+const D_ARRAY_STRIDE = 6
+const D_MATRIX_STRIDE = 7
+const D_BUILTIN = 11
+const D_LOCATION = 30
+const D_BINDING = 33
+const D_SET = 34
+const D_OFFSET = 35
+
+/**
+ * What a binding of a shader stage is, for the root signature: a uniform buffer read as a raw buffer (`t`), a
+ * storage buffer (`u`), a texture (`t`) or a sampler (`s`).
+ */
+export const BIND_BUFFER = 1
+export const BIND_STORAGE = 2
+export const BIND_TEXTURE = 3
+export const BIND_SAMPLER = 4
+
+/** One binding of a shader stage. */
+export class HlslBinding {
+    declare {
+        group: integer
+        binding: integer
+        kind: integer
+    }
+}
+
+/**
+ * A varying between a vertex stage and a fragment stage: its location, its HLSL type and whether it is not
+ * interpolated.
+ */
+export class HlslVarying {
+    declare {
+        location: integer
+        type: string
+        flat: boolean
+    }
+}
+
+/**
+ * A stage in HLSL: the source, its stage (`"vertex"`, `"fragment"`, `"compute"`), the bindings it uses, the
+ * vertex stage's outputs (what a fragment stage must take, in that order) and the locations of its inputs.
+ */
+export class HlslStage {
+    declare {
+        source: string
+        stage: string
+        bindings: HlslBinding[] = []
+        outputs: HlslVarying[] = []
+        inputs: integer[] = []
+    }
+}
+
+class SpvInst {
+    declare {
+        op: integer
+        w: integer[]
+    }
+}
+
+class SpvType {
+    declare {
+        kind: integer
+        /** vector: component; matrix: column; array: element; pointer: pointee; image: sampled type. */
+        a: integer = 0
+        /** vector: size; matrix: columns; array: length; int: signed (1) or not. */
+        n: integer = 0
+        sc: integer = 0
+        members: integer[] = []
+    }
+}
+
+class SpvBlock {
+    declare {
+        label: integer
+        insts: SpvInst[] = []
+        merge: SpvInst || null = null
+        term: SpvInst || null = null
+    }
+}
+
+class SpvFunction {
+    declare {
+        id: integer
+        ret: integer
+        params: integer[] = []
+        paramTypes: integer[] = []
+        locals: SpvInst[] = []
+        blocks: Map<integer, SpvBlock> = new Map()
+        labels: integer[] = []
+        first: integer = 0
+        calls: integer[] = []
+    }
+}
+
+/**
+ * A pointer while translating: an lvalue of HLSL (a variable or a part of one), or a place in a raw buffer
+ * (its name, the byte offset as HLSL, the type there and the matrix stride).
+ */
+class SpvPtr {
+    declare {
+        lvalue: string = ""
+        buffer: string = ""
+        offset: string = ""
+        t: integer
+        stride: integer = 16
+    }
+}
+
+class SpvLoop {
+    declare {
+        header: integer
+        merge: integer
+        cont: integer
+    }
+}
+
+function spvError(what: string): GpuError => new GpuError(`the SPIR-V cannot be turned into HLSL: ${what}`)
+
+function hex8(v: integer): string {
+    const digits = "0123456789abcdef"
+    let s = ""
+    for (let i = 7; i >= 0; i--) {
+        const d = (v >> (i * 4)) & 15
+        s = s + digits.slice(d, d + 1)
+    }
+    return s
+}
+
+/** Whether an instruction gives a value with a result type (`w[0]`) and an id (`w[1]`). */
+function hasValue(op: integer): boolean => !(op == 62 || op == 65 || op == 66 || op == 86)
+
+/** The translation of one SPIR-V module. */
+class HlslWriter {
+    declare {
+        types: Map<integer, SpvType> = new Map()
+        consts: Map<integer, string> = new Map()
+        constValues: Map<integer, integer> = new Map()
+        decos: Map<string, integer> = new Map()
+        globals: SpvInst[] = []
+        functions: Map<integer, SpvFunction> = new Map()
+        functionIds: integer[] = []
+        order: integer[] = []
+        glsl: integer = -1
+        model: integer = -1
+        entry: integer = 0
+        iface: integer[] = []
+        workgroup: integer[] = [1, 1, 1]
+        out: string[] = []
+        bindings: HlslBinding[] = []
+        vals: Map<integer, string> = new Map()
+        valTypes: Map<integer, integer> = new Map()
+        ptrs: Map<integer, SpvPtr> = new Map()
+        sampled: Map<integer, string[]> = new Map()
+        // The function being written
+        body: string[] = []
+        indent: string = "    "
+        loops: SpvLoop[] = []
+        writing: SpvFunction || null = null
+        counter: integer = 0
+    }
+
+    function deco(id: integer, d: integer): integer || null => this.decos.get(`${id}:${d}`)
+
+    function memberDeco(id: integer, m: integer, d: integer): integer || null => this.decos.get(`${id}:${m}:${d}`)
+
+    function ty(id: integer): SpvType {
+        const t = this.types.get(id)
+        if (t == null) { throw spvError(`type ${id} is not declared`) }
+        return t
+    }
+
+    function read(spirv: u8[]) {
+        if (spirv.length < 20 || spirv.length % 4 != 0) { throw spvError("not whole words") }
+        const n = spirv.length / 4
+        const words: integer[] = []
+        for (const i of 0..n) {
+            words.push(integer(spirv[i * 4]) | (integer(spirv[i * 4 + 1]) << 8) | (integer(spirv[i * 4 + 2]) << 16) | (integer(spirv[i * 4 + 3]) << 24))
+        }
+        if (words[0] != 0x07230203) { throw spvError("the magic number is wrong") }
+        let i = 5
+        let current: SpvFunction || null = null
+        let block: SpvBlock || null = null
+        while (i < n) {
+            const head = words[i]
+            const count = head >> 16
+            const op = head & 0xFFFF
+            if (count == 0 || i + count > n) { throw spvError(`a broken instruction at word ${i}`) }
+            const w: integer[] = []
+            for (let k = 1; k < count; k++) { w.push(words[i + k]) }
+            const inst = SpvInst { op: op, w: w }
+            i += count
+            if (op == 11) {
+                this.glsl = w[0]
+            } else if (op == 15) {
+                this.model = w[0]
+                this.entry = w[1]
+                // The name, then the interface ids
+                let k = 2
+                let ended = false
+                while (k < w.length && !ended) {
+                    const x = w[k]
+                    ended = (x & 0xFF) == 0 || ((x >> 8) & 0xFF) == 0 || ((x >> 16) & 0xFF) == 0 || ((x >> 24) & 0xFF) == 0
+                    k += 1
+                }
+                for (let j = k; j < w.length; j++) { this.iface.push(w[j]) }
+            } else if (op == 16) {
+                if (w[1] == 17 && w.length >= 5) { this.workgroup = [w[2], w[3], w[4]] }
+            } else if (op == 71) {
+                this.decos.set(`${w[0]}:${w[1]}`, if (w.length > 2) { w[2] } else { 1 })
+            } else if (op == 72) {
+                this.decos.set(`${w[0]}:${w[1]}:${w[2]}`, if (w.length > 3) { w[3] } else { 1 })
+            } else if (op == 19) {
+                this.types.set(w[0], SpvType { kind: K_VOID })
+            } else if (op == 20) {
+                this.types.set(w[0], SpvType { kind: K_BOOL })
+            } else if (op == 21) {
+                if (w[1] != 32) { throw spvError("an integer that is not 32 bits") }
+                this.types.set(w[0], SpvType { kind: K_INT, n: w[2] })
+            } else if (op == 22) {
+                if (w[1] != 32) { throw spvError("a float that is not 32 bits") }
+                this.types.set(w[0], SpvType { kind: K_FLOAT })
+            } else if (op == 23) {
+                this.types.set(w[0], SpvType { kind: K_VEC, a: w[1], n: w[2] })
+            } else if (op == 24) {
+                this.types.set(w[0], SpvType { kind: K_MAT, a: w[1], n: w[2] })
+            } else if (op == 25) {
+                // OpTypeImage: only sampled 2D float images
+                if (w[2] != 1 || w[6] != 1) { throw spvError("an image that is not a sampled 2D texture") }
+                this.types.set(w[0], SpvType { kind: K_IMAGE, a: w[1] })
+            } else if (op == 26) {
+                this.types.set(w[0], SpvType { kind: K_SAMPLER })
+            } else if (op == 27) {
+                this.types.set(w[0], SpvType { kind: K_SAMPLED, a: w[1] })
+            } else if (op == 28) {
+                const len = this.constValues.get(w[2])
+                if (len == null) { throw spvError("an array whose length is not a constant") }
+                this.types.set(w[0], SpvType { kind: K_ARRAY, a: w[1], n: len })
+            } else if (op == 29) {
+                this.types.set(w[0], SpvType { kind: K_RTARRAY, a: w[1] })
+            } else if (op == 30) {
+                const ms: integer[] = []
+                for (let k = 1; k < w.length; k++) { ms.push(w[k]) }
+                this.types.set(w[0], SpvType { kind: K_STRUCT, members: ms })
+                this.order.push(w[0])
+            } else if (op == 32) {
+                this.types.set(w[0], SpvType { kind: K_PTR, sc: w[1], a: w[2] })
+            } else if (op == 33) {
+                this.types.set(w[0], SpvType { kind: K_FN, a: w[1] })
+            } else if (op == 41 || op == 42) {
+                this.consts.set(w[1], if (op == 41) { "true" } else { "false" })
+                this.constValues.set(w[1], if (op == 41) { 1 } else { 0 })
+                this.valTypes.set(w[1], w[0])
+            } else if (op == 43) {
+                const t = this.ty(w[0])
+                const v = w[2] & 0xFFFFFFFF
+                this.constValues.set(w[1], v)
+                this.valTypes.set(w[1], w[0])
+                if (t.kind == K_FLOAT) {
+                    this.consts.set(w[1], `asfloat(0x${hex8(v)}u)`)
+                } else if (t.kind == K_INT && t.n == 1) {
+                    if (v < 0x80000000) { this.consts.set(w[1], `${v}`) } else { this.consts.set(w[1], `asint(0x${hex8(v)}u)`) }
+                } else {
+                    this.consts.set(w[1], `${v}u`)
+                }
+            } else if (op == 59 && current == null) {
+                this.globals.push(inst)
+            } else if (op == 54) {
+                current = SpvFunction { id: w[1], ret: w[0] }
+            } else if (op == 55) {
+                const f = current
+                if (f == null) { throw spvError("a parameter outside a function") }
+                f.paramTypes.push(w[0])
+                f.params.push(w[1])
+            } else if (op == 248) {
+                const f = current
+                if (f == null) { throw spvError("a label outside a function") }
+                const b = SpvBlock { label: w[0] }
+                if (f.first == 0) { f.first = w[0] }
+                f.blocks.set(w[0], b)
+                f.labels.push(w[0])
+                block = b
+            } else if (op == 56) {
+                const f = current
+                if (f != null) {
+                    this.functions.set(f.id, f)
+                    this.functionIds.push(f.id)
+                }
+                current = null
+                block = null
+            } else if (op == 0 || op == 1 || op == 2 || op == 3 || op == 4 || op == 5 || op == 6 || op == 7 || op == 8 || op == 14 || op == 17) {
+                // Names, sources, lines, capabilities, the memory model: nothing to write
+            } else {
+                const f = current
+                const b = block
+                if (f == null || b == null) { throw spvError(`instruction ${op} outside a function's blocks`) }
+                if (op == 59) {
+                    f.locals.push(inst)
+                } else if (op == 246 || op == 247) {
+                    b.merge = inst
+                } else if (op == 249 || op == 250 || op == 252 || op == 253 || op == 254 || op == 255) {
+                    b.term = inst
+                    block = null
+                } else {
+                    if (op == 57) { f.calls.push(w[2]) }
+                    b.insts.push(inst)
+                }
+            }
+        }
+        if (this.model < 0) { throw spvError("there is no entry point") }
+    }
+
+    function tname(id: integer): string {
+        const t = this.ty(id)
+        switch (t.kind) {
+            case K_VOID: return "void"
+            case K_BOOL: return "bool"
+            case K_INT: return if (t.n == 1) { "int" } else { "uint" }
+            case K_FLOAT: return "float"
+            case K_VEC: return `${this.tname(t.a)}${t.n}`
+            case K_MAT:
+                // A matrix of n columns of R numbers is n rows of R in HLSL: row i is column i
+                return `float${t.n}x${this.ty(t.a).n}`
+            case K_STRUCT: return `S${id}`
+            case K_IMAGE: return "Texture2D<float4>"
+            case K_SAMPLER: return "SamplerState"
+        }
+        throw spvError(`a value of type kind ${t.kind} where HLSL needs a plain type`)
+    }
+
+    /** A declaration of `name` with the type (arrays: `float4 name[3]`). */
+    function decl(id: integer, name: string): string {
+        const t = this.ty(id)
+        if (t.kind == K_ARRAY) { return this.decl(t.a, `${name}[${t.n}]`) }
+        return `${this.tname(id)} ${name}`
+    }
+
+    /** The scalar type of a scalar or vector type. */
+    function scalarOf(id: integer): SpvType {
+        const t = this.ty(id)
+        if (t.kind == K_VEC) { return this.ty(t.a) }
+        return t
+    }
+
+    function structs() {
+        for (const id of this.order) {
+            const t = this.ty(id)
+            // A buffer's block is read at its offsets: no struct of its own
+            let block = false
+            for (const g of this.globals) {
+                if (this.ty(g.w[0]).a == id && (g.w[2] == SC_UNIFORM || g.w[2] == SC_STORAGE_BUFFER)) { block = true }
+            }
+            if (block) { continue }
+            const lines: string[] = []
+            for (let i = 0; i < t.members.length; i++) {
+                lines.push(`    ${this.decl(t.members[i], `m${i}`)};`)
+            }
+            if (lines.isEmpty()) { lines.push("    uint m_empty;") }
+            this.out.push(`struct S${id} {\n${lines.join("\n")}\n};`)
+        }
+    }
+
+    function resources() {
+        for (const g of this.globals) {
+            const pt = this.ty(g.w[0])
+            const id = g.w[1]
+            const sc = g.w[2]
+            const inner = this.ty(pt.a)
+            if (sc == SC_INPUT || sc == SC_OUTPUT || sc == SC_PRIVATE) {
+                this.out.push(`static ${this.decl(pt.a, `g${id}`)};`)
+                this.ptrs.set(id, SpvPtr { lvalue: `g${id}`, t: pt.a })
+                continue
+            }
+            const set = this.deco(id, D_SET) ?? 0
+            const binding = this.deco(id, D_BINDING) ?? 0
+            const reg = `${binding}, space${set}`
+            if (inner.kind == K_IMAGE) {
+                this.out.push(`Texture2D<float4> g${id} : register(t${reg});`)
+                this.bindings.push(HlslBinding { group: set, binding: binding, kind: BIND_TEXTURE })
+                this.ptrs.set(id, SpvPtr { lvalue: `g${id}`, t: pt.a })
+            } else if (inner.kind == K_SAMPLER) {
+                this.out.push(`SamplerState g${id} : register(s${reg});`)
+                this.bindings.push(HlslBinding { group: set, binding: binding, kind: BIND_SAMPLER })
+                this.ptrs.set(id, SpvPtr { lvalue: `g${id}`, t: pt.a })
+            } else if (inner.kind == K_STRUCT && (sc == SC_UNIFORM || sc == SC_STORAGE_BUFFER)) {
+                const storage = sc == SC_STORAGE_BUFFER || this.deco(pt.a, D_BUFFER_BLOCK) != null
+                if (storage) {
+                    this.out.push(`RWByteAddressBuffer g${id} : register(u${reg});`)
+                } else {
+                    this.out.push(`ByteAddressBuffer g${id} : register(t${reg});`)
+                }
+                this.bindings.push(HlslBinding { group: set, binding: binding, kind: if (storage) { BIND_STORAGE } else { BIND_BUFFER } })
+                this.ptrs.set(id, SpvPtr { buffer: `g${id}`, offset: "", t: pt.a })
+            } else {
+                throw spvError(`a global of storage class ${sc}`)
+            }
+        }
+    }
+
+    function v(id: integer): string {
+        const c = this.consts.get(id)
+        if (c != null) { return c }
+        const x = this.vals.get(id)
+        if (x != null) { return x }
+        throw spvError(`id ${id} is used before it is known`)
+    }
+
+    function typeOf(id: integer): integer {
+        const t = this.valTypes.get(id)
+        if (t != null) { return t }
+        throw spvError(`the type of id ${id} is not known`)
+    }
+
+    function emit(s: string) { this.body.push(`${this.indent}${s}`) }
+
+    function fresh(): string {
+        this.counter += 1
+        return `t${this.counter}`
+    }
+
+    function ptr(id: integer): SpvPtr {
+        const p = this.ptrs.get(id)
+        if (p != null) { return p }
+        throw spvError(`id ${id} is not a pointer`)
+    }
+
+    function deeper(): string {
+        const was = this.indent
+        this.indent = was + "    "
+        return was
+    }
+
+    /** Loads a value of type `t` from a raw buffer at the byte `off` into `target`. */
+    function loadInto(target: string, buffer: string, t: integer, off: string, stride: integer) {
+        const k = this.ty(t)
+        if (k.kind == K_FLOAT) {
+            this.emit(`${target} = asfloat(${buffer}.Load(${off}));`)
+        } else if (k.kind == K_INT) {
+            this.emit(`${target} = ${if (k.n == 1) { "asint" } else { "" }}(${buffer}.Load(${off}));`)
+        } else if (k.kind == K_BOOL) {
+            this.emit(`${target} = ${buffer}.Load(${off}) != 0u;`)
+        } else if (k.kind == K_VEC) {
+            const s = this.ty(k.a)
+            if (s.kind == K_BOOL) {
+                this.emit(`${target} = ${buffer}.Load${k.n}(${off}) != 0u;`)
+            } else {
+                const conv = if (s.kind == K_FLOAT) { "asfloat" } else if (s.n == 1) { "asint" } else { "" }
+                this.emit(`${target} = ${conv}(${buffer}.Load${k.n}(${off}));`)
+            }
+        } else if (k.kind == K_MAT) {
+            const rows = this.ty(k.a).n
+            const cols: string[] = []
+            for (const c of 0..k.n) { cols.push(`asfloat(${buffer}.Load${rows}((${off}) + ${c * stride}u))`) }
+            this.emit(`${target} = float${k.n}x${rows}(${cols.join(", ")});`)
+        } else if (k.kind == K_STRUCT) {
+            for (let i = 0; i < k.members.length; i++) {
+                const mo = this.memberDeco(t, i, D_OFFSET) ?? 0
+                const ms = this.memberDeco(t, i, D_MATRIX_STRIDE) ?? 16
+                this.loadInto(`${target}.m${i}`, buffer, k.members[i], `(${off}) + ${mo}u`, ms)
+            }
+        } else if (k.kind == K_ARRAY) {
+            const step = this.deco(t, D_ARRAY_STRIDE) ?? 16
+            const i = this.fresh()
+            this.emit(`for (uint ${i} = 0u; ${i} < ${k.n}u; ${i}++) {`)
+            const was = this.deeper()
+            this.loadInto(`${target}[${i}]`, buffer, k.a, `(${off}) + ${i} * ${step}u`, stride)
+            this.indent = was
+            this.emit("}")
+        } else {
+            throw spvError(`a load of type kind ${k.kind} from a buffer`)
+        }
+    }
+
+    /** Stores `value` (of type `t`) into a raw buffer at the byte `off`. */
+    function storeFrom(buffer: string, t: integer, off: string, value: string, stride: integer) {
+        const k = this.ty(t)
+        if (k.kind == K_FLOAT || k.kind == K_INT) {
+            this.emit(`${buffer}.Store(${off}, asuint(${value}));`)
+        } else if (k.kind == K_BOOL) {
+            this.emit(`${buffer}.Store(${off}, (${value}) ? 1u : 0u);`)
+        } else if (k.kind == K_VEC) {
+            if (this.ty(k.a).kind == K_BOOL) {
+                this.emit(`${buffer}.Store${k.n}(${off}, (uint${k.n})(${value}));`)
+            } else {
+                this.emit(`${buffer}.Store${k.n}(${off}, asuint(${value}));`)
+            }
+        } else if (k.kind == K_MAT) {
+            const rows = this.ty(k.a).n
+            for (const c of 0..k.n) { this.emit(`${buffer}.Store${rows}((${off}) + ${c * stride}u, asuint((${value})[${c}]));`) }
+        } else if (k.kind == K_STRUCT) {
+            for (let i = 0; i < k.members.length; i++) {
+                const mo = this.memberDeco(t, i, D_OFFSET) ?? 0
+                const ms = this.memberDeco(t, i, D_MATRIX_STRIDE) ?? 16
+                this.storeFrom(buffer, k.members[i], `(${off}) + ${mo}u`, `(${value}).m${i}`, ms)
+            }
+        } else if (k.kind == K_ARRAY) {
+            const step = this.deco(t, D_ARRAY_STRIDE) ?? 16
+            const i = this.fresh()
+            this.emit(`for (uint ${i} = 0u; ${i} < ${k.n}u; ${i}++) {`)
+            const was = this.deeper()
+            this.storeFrom(buffer, k.a, `(${off}) + ${i} * ${step}u`, `(${value})[${i}]`, stride)
+            this.indent = was
+            this.emit("}")
+        } else {
+            throw spvError(`a store of type kind ${k.kind} into a buffer`)
+        }
+    }
+
+    /** The part of a composite named by literal indices (`OpCompositeExtract`). */
+    function partOf(base: string, t: integer, indices: integer[]): string {
+        let s = `(${base})`
+        let cur = t
+        for (const i of indices) {
+            const k = this.ty(cur)
+            if (k.kind == K_VEC) {
+                s = s + "." + "xyzw".slice(i, i + 1)
+                cur = k.a
+            } else if (k.kind == K_STRUCT) {
+                s = s + `.m${i}`
+                cur = k.members[i]
+            } else if (k.kind == K_ARRAY || k.kind == K_MAT) {
+                s = s + `[${i}]`
+                cur = k.a
+            } else {
+                throw spvError("an extract from something that is not a composite")
+            }
+        }
+        return s
+    }
+
+    function binop(o: string, w: integer[]): string => `(${this.v(w[2])} ${o} ${this.v(w[3])})`
+
+    /** The HLSL of a `GLSL.internal.450` instruction. */
+    function extInst(t: integer, no: integer, args: string[]): string {
+        const a = args.join(", ")
+        const x = if (args.isEmpty()) { "0" } else { `(${args[0]})` }
+        switch (no) {
+            case 3: return `trunc(${a})`
+            case 4: case 5: return `abs(${a})`
+            case 6: case 7: return `((${this.tname(t)})sign(${a}))`
+            case 8: return `floor(${a})`
+            case 9: return `ceil(${a})`
+            case 10: return `frac(${a})`
+            case 11: return `radians(${a})`
+            case 12: return `degrees(${a})`
+            case 13: return `sin(${a})`
+            case 14: return `cos(${a})`
+            case 15: return `tan(${a})`
+            case 16: return `asin(${a})`
+            case 17: return `acos(${a})`
+            case 18: return `atan(${a})`
+            case 19: return `sinh(${a})`
+            case 20: return `cosh(${a})`
+            case 21: return `tanh(${a})`
+            case 22: return `log(${x} + sqrt(${x} * ${x} + 1.0))`
+            case 23: return `log(${x} + sqrt(${x} * ${x} - 1.0))`
+            case 24: return `(0.5 * log((1.0 + ${x}) / (1.0 - ${x})))`
+            case 25: return `atan2(${a})`
+            case 26: return `pow(${a})`
+            case 27: return `exp(${a})`
+            case 28: return `log(${a})`
+            case 29: return `exp2(${a})`
+            case 30: return `log2(${a})`
+            case 31: return `sqrt(${a})`
+            case 32: return `rsqrt(${a})`
+            case 33: return `determinant(${a})`
+            case 37: case 38: case 39: return `min(${a})`
+            case 40: case 41: case 42: return `max(${a})`
+            case 43: case 44: case 45: return `clamp(${a})`
+            case 46: return `lerp(${a})`
+            case 48: return `step(${a})`
+            case 49: return `smoothstep(${a})`
+            case 66: return `length(${a})`
+            case 67: return `distance(${a})`
+            case 68: return `cross(${a})`
+            case 69: return `normalize(${a})`
+            case 71: return `reflect(${a})`
+        }
+        throw spvError(`GLSL.std.450 instruction ${no}`)
+    }
+
+    /** Writes one instruction that is not a terminator. */
+    function inst(i: SpvInst) {
+        const w = i.w
+        const op = i.op
+        if (op == 62) {
+            const p = this.ptr(w[0])
+            if (p.buffer != "") {
+                this.storeFrom(p.buffer, p.t, p.offset, this.v(w[1]), p.stride)
+            } else {
+                this.emit(`${p.lvalue} = ${this.v(w[1])};`)
+            }
+            return
+        }
+        if (op == 65 || op == 66) {
+            this.accessChain(w)
+            return
+        }
+        if (op == 86) {
+            this.sampled.set(w[1], [this.v(w[2]), this.v(w[3])])
+            return
+        }
+        if (op == 61) {
+            const rt = this.ty(w[0])
+            const p = this.ptr(w[2])
+            if (rt.kind == K_IMAGE || rt.kind == K_SAMPLER) {
+                this.vals.set(w[1], p.lvalue)
+                return
+            }
+            this.vals.set(w[1], `_${w[1]}`)
+            this.valTypes.set(w[1], w[0])
+            if (p.buffer != "") {
+                this.loadInto(`_${w[1]}`, p.buffer, p.t, p.offset, p.stride)
+            } else {
+                this.emit(`_${w[1]} = ${p.lvalue};`)
+            }
+            return
+        }
+        if (op == 57) {
+            const args: string[] = []
+            for (let k = 3; k < w.length; k++) {
+                const p = this.ptrs.get(w[k])
+                args.push(if (p != null) { p.lvalue } else { this.v(w[k]) })
+            }
+            const call = `f${w[2]}(${args.join(", ")})`
+            if (this.ty(w[0]).kind == K_VOID) {
+                this.emit(`${call};`)
+                return
+            }
+            this.result(w, call)
+            return
+        }
+        if (op == 68) {
+            // OpArrayLength: the bytes of the view, less the offset of the array, by its stride
+            const p = this.ptr(w[2])
+            const bt = this.ty(p.t)
+            const at = bt.members[w[3]]
+            const off = this.memberDeco(p.t, w[3], D_OFFSET) ?? 0
+            const step = this.deco(at, D_ARRAY_STRIDE) ?? 4
+            const n = this.fresh()
+            this.emit(`uint ${n};`)
+            this.emit(`${p.buffer}.GetDimensions(${n});`)
+            this.result(w, `((${n} - ${off}u) / ${step}u)`)
+            return
+        }
+        if (op == 80) {
+            this.construct(w)
+            return
+        }
+        this.result(w, this.expr(i))
+    }
+
+    /** `_id = expression;` for a value instruction (the temporary is declared at the top). */
+    function result(w: integer[], e: string) {
+        const name = `_${w[1]}`
+        this.vals.set(w[1], name)
+        this.valTypes.set(w[1], w[0])
+        this.emit(`${name} = ${e};`)
+    }
+
+    function construct(w: integer[]) {
+        const t = this.ty(w[0])
+        const name = `_${w[1]}`
+        this.vals.set(w[1], name)
+        this.valTypes.set(w[1], w[0])
+        const parts: string[] = []
+        for (let k = 2; k < w.length; k++) { parts.push(this.v(w[k])) }
+        if (t.kind == K_STRUCT) {
+            for (let k = 0; k < parts.length; k++) { this.emit(`${name}.m${k} = ${parts[k]};`) }
+            return
+        }
+        if (t.kind == K_ARRAY) {
+            for (let k = 0; k < parts.length; k++) { this.emit(`${name}[${k}] = ${parts[k]};`) }
+            return
+        }
+        this.emit(`${name} = ${this.tname(w[0])}(${parts.join(", ")});`)
+    }
+
+    function accessChain(w: integer[]) {
+        const base = this.ptr(w[2])
+        let t = base.t
+        let stride = base.stride
+        if (base.buffer != "") {
+            let constant = 0
+            const parts: string[] = []
+            if (base.offset != "") { parts.push(base.offset) }
+            for (let k = 3; k < w.length; k++) {
+                const kt = this.ty(t)
+                const idx = w[k]
+                const known = this.constValues.get(idx)
+                if (kt.kind == K_STRUCT) {
+                    if (known == null) { throw spvError("a struct member chosen by a computed index") }
+                    constant += this.memberDeco(t, known, D_OFFSET) ?? 0
+                    stride = this.memberDeco(t, known, D_MATRIX_STRIDE) ?? 16
+                    t = kt.members[known]
+                } else {
+                    const step = if (kt.kind == K_ARRAY || kt.kind == K_RTARRAY) { this.deco(t, D_ARRAY_STRIDE) ?? 4 } else if (kt.kind == K_MAT) { stride } else if (kt.kind == K_VEC) { 4 } else { 0 }
+                    if (step == 0) { throw spvError("an access chain into a scalar") }
+                    if (known != null) { constant += known * step } else { parts.push(`uint(${this.v(idx)}) * ${step}u`) }
+                    t = kt.a
+                }
+            }
+            parts.push(`${constant}u`)
+            this.ptrs.set(w[1], SpvPtr { buffer: base.buffer, offset: `(${parts.join(" + ")})`, t: t, stride: stride })
+            return
+        }
+        let s = base.lvalue
+        for (let k = 3; k < w.length; k++) {
+            const kt = this.ty(t)
+            const idx = w[k]
+            if (kt.kind == K_STRUCT) {
+                const known = this.constValues.get(idx)
+                if (known == null) { throw spvError("a struct member chosen by a computed index") }
+                s = s + `.m${known}`
+                t = kt.members[known]
+            } else {
+                s = s + `[${this.v(idx)}]`
+                t = kt.a
+            }
+        }
+        this.ptrs.set(w[1], SpvPtr { lvalue: s, t: t })
+    }
+
+    /** The HLSL expression of a value instruction. */
+    function expr(i: SpvInst): string {
+        const w = i.w
+        const op = i.op
+        const rt = w[0]
+        switch (op) {
+            case 77: return `(${this.v(w[2])})[${this.v(w[3])}]`
+            case 79:
+                const a = w[2]
+                const b = w[3]
+                const n1 = this.ty(this.typeOf(a)).n
+                const comps: integer[] = []
+                for (let k = 4; k < w.length; k++) { comps.push(w[k]) }
+                let fromA = true
+                for (const c of comps) {
+                    if (c >= n1) { fromA = false }
+                }
+                if (fromA) {
+                    let sw = ""
+                    for (const c of comps) { sw = sw + "xyzw".slice(c, c + 1) }
+                    return `(${this.v(a)}).${sw}`
+                }
+                const parts: string[] = []
+                for (const c of comps) {
+                    if (c < n1) { parts.push(`(${this.v(a)}).${"xyzw".slice(c, c + 1)}`) } else { parts.push(`(${this.v(b)}).${"xyzw".slice(c - n1, c - n1 + 1)}`) }
+                }
+                return `${this.tname(rt)}(${parts.join(", ")})`
+            case 81:
+                const idx: integer[] = []
+                for (let k = 3; k < w.length; k++) { idx.push(w[k]) }
+                return this.partOf(this.v(w[2]), this.typeOf(w[2]), idx)
+            case 84: return `transpose(${this.v(w[2])})`
+            case 87:
+                const si = this.sampled.get(w[2])
+                if (si == null) { throw spvError("a sample of an image that is not joined to a sampler") }
+                return `${si[0]}.Sample(${si[1]}, ${this.v(w[3])})`
+            case 88:
+                const sj = this.sampled.get(w[2])
+                if (sj == null) { throw spvError("a sample of an image that is not joined to a sampler") }
+                if (w.length < 6 || w[4] != 2) { throw spvError("an explicit-level sample without a level") }
+                return `${sj[0]}.SampleLevel(${sj[1]}, ${this.v(w[3])}, ${this.v(w[5])})`
+            case 109: case 110: case 111: case 112: return `((${this.tname(rt)})(${this.v(w[2])}))`
+            case 124:
+                const s = this.scalarOf(rt)
+                const f = if (s.kind == K_FLOAT) { "asfloat" } else if (s.n == 1) { "asint" } else { "asuint" }
+                return `${f}(${this.v(w[2])})`
+            case 126: case 127: return `(-(${this.v(w[2])}))`
+            case 128: case 129: return this.binop("+", w)
+            case 130: case 131: return this.binop("-", w)
+            case 132: case 133: return this.binop("*", w)
+            case 134: case 135: case 136: return this.binop("/", w)
+            case 137: case 138: return this.binop("%", w)
+            case 139: case 140: return `fmod(${this.v(w[2])}, ${this.v(w[3])})`
+            case 142: case 143: return this.binop("*", w)
+            // (a matrix's rows are its columns here: v * M is mul(M, v), M * v is mul(v, M), A * B is mul(B, A))
+            case 144: return `mul(${this.v(w[3])}, ${this.v(w[2])})`
+            case 145: return `mul(${this.v(w[3])}, ${this.v(w[2])})`
+            case 146: return `mul(${this.v(w[3])}, ${this.v(w[2])})`
+            case 148: return `dot(${this.v(w[2])}, ${this.v(w[3])})`
+            case 154: return `any(${this.v(w[2])})`
+            case 155: return `all(${this.v(w[2])})`
+            case 164: return this.binop("==", w)
+            case 165: return this.binop("!=", w)
+            case 166: return this.binop("||", w)
+            case 167: return this.binop("&&", w)
+            case 168: return `(!(${this.v(w[2])}))`
+            case 169: return `((${this.v(w[2])}) ? (${this.v(w[3])}) : (${this.v(w[4])}))`
+            case 170: return this.binop("==", w)
+            case 171: return this.binop("!=", w)
+            case 172: case 173: return this.binop(">", w)
+            case 174: case 175: return this.binop(">=", w)
+            case 176: case 177: return this.binop("<", w)
+            case 178: case 179: return this.binop("<=", w)
+            case 180: case 181: return this.binop("==", w)
+            case 182: case 183: return this.binop("!=", w)
+            case 184: case 185: return this.binop("<", w)
+            case 186: case 187: return this.binop(">", w)
+            case 188: case 189: return this.binop("<=", w)
+            case 190: case 191: return this.binop(">=", w)
+            case 194:
+                // A logical shift of a signed value: on its bits as unsigned
+                if (this.scalarOf(rt).n == 1) { return `asint(asuint(${this.v(w[2])}) >> asuint(${this.v(w[3])}))` }
+                return this.binop(">>", w)
+            case 195:
+                if (this.scalarOf(rt).n == 0) { return `asuint(asint(${this.v(w[2])}) >> asint(${this.v(w[3])}))` }
+                return this.binop(">>", w)
+            case 196: return this.binop("<<", w)
+            case 197: return this.binop("|", w)
+            case 198: return this.binop("^", w)
+            case 199: return this.binop("&", w)
+            case 200: return `(~(${this.v(w[2])}))`
+            case 12:
+                if (w[2] != this.glsl) { throw spvError("an extended instruction set other than GLSL.std.450") }
+                const args: string[] = []
+                for (let k = 4; k < w.length; k++) { args.push(this.v(w[k])) }
+                return this.extInst(rt, w[3], args)
+        }
+        throw spvError(`instruction ${op}`)
+    }
+
+    function loopOf(): SpvLoop || null {
+        if (this.loops.isEmpty()) { return null }
+        return this.loops[this.loops.length - 1]
+    }
+
+    /** Whether a branch to `to` leaves the straight path (a loop's merge, continue or header, or `until`). */
+    function isExit(to: integer, until: integer): boolean {
+        if (to == until) { return true }
+        const l = this.loopOf()
+        return l != null && (to == l.merge || to == l.cont || to == l.header)
+    }
+
+    /** Writes the jump to `to` that leaves the straight path (`isExit`); to `until`, nothing. */
+    function exitTo(to: integer, until: integer) {
+        if (to == until) { return }
+        const l = this.loopOf()
+        if (l == null) { return }
+        if (to == l.merge) {
+            this.emit("break;")
+        } else if (to == l.cont) {
+            // The continue block's statements, then back to the header
+            this.blocks(l.cont, l.header)
+            this.emit("continue;")
+        } else if (to == l.header) {
+            this.emit("continue;")
+        }
+    }
+
+    function block(label: integer): SpvBlock {
+        const f = this.writing
+        if (f == null) { throw spvError("no function") }
+        const b = f.blocks.get(label)
+        if (b == null) { throw spvError(`block ${label} is missing`) }
+        return b
+    }
+
+    /**
+     * Writes the blocks from `start` on until a branch reaches `until` (a selection's merge) or the path ends
+     * (return, break, continue, kill).
+     */
+    function blocks(start: integer, until: integer) {
+        let label = start
+        while (label != until) {
+            const b = this.block(label)
+            const m = b.merge
+            if (m != null && m.op == 246) {
+                // A loop: the header and what follows, inside `while (true)`
+                const l = SpvLoop { header: label, merge: m.w[0], cont: m.w[1] }
+                this.emit("[loop] while (true) {")
+                const was = this.deeper()
+                this.loops.push(l)
+                const next = this.straight(b, -1)
+                if (next >= 0) { this.blocks(next, -1) }
+                this.loops.pop()
+                this.indent = was
+                this.emit("}")
+                label = l.merge
+                continue
+            }
+            const next = this.straight(b, until)
+            if (next < 0) { return }
+            label = next
+        }
+    }
+
+    /**
+     * Writes a block's statements and its terminator; gives the block to go on with (-1 when the path ended
+     * here).
+     */
+    function straight(b: SpvBlock, until: integer): integer {
+        for (const i of b.insts) { this.inst(i) }
+        const t = b.term
+        if (t == null) { throw spvError(`block ${b.label} does not end`) }
+        const w = t.w
+        switch (t.op) {
+            case 249:
+                if (this.isExit(w[0], until)) {
+                    this.exitTo(w[0], until)
+                    return -1
+                }
+                return w[0]
+            case 250:
+                const c = this.v(w[0])
+                const m = b.merge
+                if (m != null && m.op == 247) {
+                    const merge = m.w[0]
+                    this.emit(`if (${c}) {`)
+                    this.side(w[1], merge)
+                    if (w[2] != merge) {
+                        this.emit("} else {")
+                        this.side(w[2], merge)
+                    }
+                    this.emit("}")
+                    if (merge == until) { return -1 }
+                    if (this.isExit(merge, until)) {
+                        this.exitTo(merge, until)
+                        return -1
+                    }
+                    return merge
+                }
+                // No merge: a loop's condition, or a branch that leaves the loop
+                if (this.isExit(w[2], until) && !this.isExit(w[1], until)) {
+                    this.emit(`if (!(${c})) {`)
+                    this.side(w[2], until)
+                    this.emit("}")
+                    return w[1]
+                }
+                if (this.isExit(w[1], until) && !this.isExit(w[2], until)) {
+                    this.emit(`if (${c}) {`)
+                    this.side(w[1], until)
+                    this.emit("}")
+                    return w[2]
+                }
+                this.emit(`if (${c}) {`)
+                this.side(w[1], until)
+                this.emit("} else {")
+                this.side(w[2], until)
+                this.emit("}")
+                return -1
+            case 252:
+                this.emit("discard;")
+                return -1
+            case 253:
+                this.emit("return;")
+                return -1
+            case 254:
+                this.emit(`return ${this.v(w[0])};`)
+                return -1
+            case 255:
+                const f = this.writing
+                if (f != null && this.ty(f.ret).kind != K_VOID) { this.emit(`return (${this.tname(f.ret)})0;`) }
+                return -1
+        }
+        throw spvError(`terminator ${t.op}`)
+    }
+
+    /** One side of an `if`: up to `merge`. */
+    function side(to: integer, merge: integer) {
+        const was = this.deeper()
+        if (to != merge) {
+            if (this.isExit(to, merge)) { this.exitTo(to, merge) } else { this.blocks(to, merge) }
+        }
+        this.indent = was
+    }
+
+    /** The functions in an order where each comes after the ones it calls. */
+    function callOrder(): integer[] {
+        const out: integer[] = []
+        const seen: Set<integer> = new Set()
+        for (const root of this.functionIds) { this.visitCalls(root, seen, out) }
+        return out
+    }
+
+    function visitCalls(id: integer, seen: Set<integer>, out: integer[]) {
+        if (seen.has(id)) { return }
+        seen.add(id)
+        const f = this.functions.get(id)
+        if (f == null) { throw spvError(`function ${id} is missing`) }
+        for (const c of f.calls) { this.visitCalls(c, seen, out) }
+        out.push(id)
+    }
+
+    function writeFunction(f: SpvFunction) {
+        this.writing = f
+        this.body = []
+        this.indent = "    "
+        this.loops = []
+        const params: string[] = []
+        for (let k = 0; k < f.params.length; k++) {
+            const id = f.params[k]
+            const pt = this.ty(f.paramTypes[k])
+            if (pt.kind == K_PTR) {
+                const inner = this.ty(pt.a)
+                if (inner.kind != K_IMAGE && inner.kind != K_SAMPLER) { throw spvError("a function that takes a pointer") }
+                params.push(`${this.tname(pt.a)} p${id}`)
+                this.ptrs.set(id, SpvPtr { lvalue: `p${id}`, t: pt.a })
+            } else {
+                params.push(this.decl(f.paramTypes[k], `p${id}`))
+                this.vals.set(id, `p${id}`)
+                this.valTypes.set(id, f.paramTypes[k])
+            }
+        }
+        const head: string[] = []
+        for (const l of f.locals) {
+            const pt = this.ty(l.w[0])
+            head.push(`    ${this.decl(pt.a, `v${l.w[1]}`)};`)
+            this.ptrs.set(l.w[1], SpvPtr { lvalue: `v${l.w[1]}`, t: pt.a })
+        }
+        // Every value of the function is a temporary declared first: values cross blocks
+        for (const label of f.labels) {
+            const b = this.block(label)
+            for (const i of b.insts) {
+                if (!hasValue(i.op) || i.w.length < 2) { continue }
+                const k = this.ty(i.w[0]).kind
+                if (k == K_VOID || k == K_IMAGE || k == K_SAMPLER || k == K_SAMPLED || k == K_PTR) { continue }
+                head.push(`    ${this.decl(i.w[0], `_${i.w[1]}`)};`)
+            }
+        }
+        if (this.ty(f.ret).kind == K_ARRAY) { throw spvError("a function that gives back an array") }
+        this.blocks(f.first, -1)
+        const top = if (head.isEmpty()) { "" } else { head.join("\n") + "\n" }
+        this.out.push(`${this.tname(f.ret)} f${f.id}(${params.join(", ")}) {\n${top}${this.body.join("\n")}\n}`)
+        this.writing = null
+    }
+
+    function globalVar(id: integer): SpvInst || null {
+        for (const g of this.globals) {
+            if (g.w[1] == id) { return g }
+        }
+        return null
+    }
+
+    function entryPoint(st: HlslStage, link: HlslVarying[] || null) {
+        const ins: (integer, integer, integer)[] = []
+        const outs: (integer, integer, integer)[] = []
+        let fragCoord = 0
+        let position = 0
+        let gid = 0
+        for (const id of this.iface) {
+            const g = this.globalVar(id)
+            if (g == null) { continue }
+            const pt = this.ty(g.w[0])
+            const builtin = this.deco(id, D_BUILTIN)
+            const loc = this.deco(id, D_LOCATION) ?? 0
+            if (g.w[2] == SC_INPUT) {
+                if (builtin == null) {
+                    ins.push((loc, id, pt.a))
+                } else if (builtin == 15) {
+                    fragCoord = id
+                } else if (builtin == 28) {
+                    gid = id
+                } else {
+                    throw spvError(`the built-in input ${builtin}`)
+                }
+            } else if (g.w[2] == SC_OUTPUT) {
+                if (builtin == null) {
+                    outs.push((loc, id, pt.a))
+                } else if (builtin == 0) {
+                    position = id
+                } else {
+                    throw spvError(`the built-in output ${builtin}`)
+                }
+            }
+        }
+        ins.sort((a, b) => a.0 - b.0)
+        outs.sort((a, b) => a.0 - b.0)
+        const call = `    f${this.entry}();`
+        const lines: string[] = []
+        if (this.model == 5) {
+            st.stage = "compute"
+            lines.push(`[numthreads(${this.workgroup[0]}, ${this.workgroup[1]}, ${this.workgroup[2]})]`)
+            lines.push("void main(uint3 avId : SV_DispatchThreadID) {")
+            if (gid != 0) { lines.push(`    g${gid} = avId;`) }
+            lines.push(call)
+            lines.push("}")
+        } else if (this.model == 0) {
+            st.stage = "vertex"
+            const inFields: string[] = []
+            const take: string[] = []
+            for (const (loc, id, t) of ins) {
+                inFields.push(`    ${this.tname(t)} a${loc} : TEXCOORD${loc};`)
+                take.push(`    g${id} = i.a${loc};`)
+                st.inputs.push(loc)
+            }
+            const outFields = ["    float4 pos : SV_Position;"]
+            const give: string[] = []
+            give.push(if (position != 0) { `    o.pos = g${position};` } else { "    o.pos = float4(0.0, 0.0, 0.0, 1.0);" })
+            for (const (loc, id, t) of outs) {
+                const flat = this.scalarOf(t).kind == K_INT
+                outFields.push(`    ${if (flat) { "nointerpolation " } else { "" }}${this.tname(t)} o${loc} : TEXCOORD${loc};`)
+                give.push(`    o.o${loc} = g${id};`)
+                st.outputs.push(HlslVarying { location: loc, type: this.tname(t), flat: flat })
+            }
+            if (!inFields.isEmpty()) { lines.push(`struct AvIn {\n${inFields.join("\n")}\n};`) }
+            lines.push(`struct AvOut {\n${outFields.join("\n")}\n};`)
+            lines.push(`AvOut main(${if (inFields.isEmpty()) { "" } else { "AvIn i" }}) {`)
+            for (const l of take) { lines.push(l) }
+            lines.push(call)
+            lines.push("    AvOut o;")
+            for (const l of give) { lines.push(l) }
+            lines.push("    return o;")
+            lines.push("}")
+        } else {
+            st.stage = "fragment"
+            // The inputs in the vertex stage's order, those it gives that are not used too
+            const order: HlslVarying[] = []
+            if (link != null) {
+                for (const l of link) { order.push(l) }
+            }
+            for (const (loc, id, t) of ins) {
+                let known = false
+                for (const l of order) {
+                    if (l.location == loc) { known = true }
+                }
+                if (!known) { order.push(HlslVarying { location: loc, type: this.tname(t), flat: this.scalarOf(t).kind == K_INT }) }
+            }
+            const inFields = ["    float4 pos : SV_Position;"]
+            const take: string[] = []
+            if (fragCoord != 0) { take.push(`    g${fragCoord} = float4(i.pos.xyz, 1.0 / i.pos.w);`) }
+            for (const l of order) {
+                inFields.push(`    ${if (l.flat) { "nointerpolation " } else { "" }}${l.type} a${l.location} : TEXCOORD${l.location};`)
+            }
+            for (const (loc, id, t) of ins) { take.push(`    g${id} = i.a${loc};`) }
+            const outFields: string[] = []
+            const give: string[] = []
+            for (const (loc, id, t) of outs) {
+                outFields.push(`    ${this.tname(t)} c${loc} : SV_Target${loc};`)
+                give.push(`    o.c${loc} = g${id};`)
+            }
+            lines.push(`struct AvIn {\n${inFields.join("\n")}\n};`)
+            if (!outFields.isEmpty()) { lines.push(`struct AvOut {\n${outFields.join("\n")}\n};`) }
+            lines.push(`${if (outFields.isEmpty()) { "void" } else { "AvOut" }} main(AvIn i) {`)
+            for (const l of take) { lines.push(l) }
+            lines.push(call)
+            if (!outFields.isEmpty()) {
+                lines.push("    AvOut o;")
+                for (const l of give) { lines.push(l) }
+                lines.push("    return o;")
+            }
+            lines.push("}")
+        }
+        this.out.push(lines.join("\n"))
+    }
+
+    function write(link: HlslVarying[] || null): HlslStage {
+        this.structs()
+        this.resources()
+        for (const id of this.callOrder()) {
+            const f = this.functions.get(id)
+            if (f != null) { this.writeFunction(f) }
+        }
+        const st = HlslStage { source: "", stage: "" }
+        this.entryPoint(st, link)
+        st.source = this.out.join("\n\n") + "\n"
+        st.bindings = this.bindings
+        return st
+    }
+}
+
+/**
+ * The HLSL of a SPIR-V module the compiler made (`shaderBinary(f, "spirv")`), with the bindings it uses.
+ * `link`: for a fragment stage, the outputs of the vertex stage it is drawn with (its inputs are declared in
+ * that order, so that the two stages' signatures match). A `GpuError` for SPIR-V it does not know.
+ */
+export function hlslOf(spirv: u8[], link: HlslVarying[] || null = null): HlslStage {
+    const w = HlslWriter {}
+    w.read(spirv)
+    return w.write(link)
+}
+
+/** Pointers are 8 bytes: Direct3D 12 here is for 64-bit programs. */
+const PTR = 8
+
+/** The function at a COM method's slot (the object's first word is its vtable). */
+function slot(obj: usize, n: integer): usize => mem.readUsize(integer(mem.readUsize(integer(obj))) + n * PTR)
+
+function release(obj: usize) {
+    if (obj != usize(0)) { fnptr<(usize) => u32>(slot(obj, 2))(obj) }
+}
+
+const guids: Map<string, integer> = new Map()
+
+function hexValue(s: string): integer {
+    const d = "0123456789abcdef"
+    let v = 0
+    for (const c of s.toLowerCase().chars()) { v = v * 16 + d.indexOf(c) }
+    return v
+}
+
+/** A GUID in memory (kept for the run): `"xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"`. */
+function guid(s: string): usize {
+    const kept = guids.get(s)
+    if (kept != null) { return usize(kept) }
+    const g = mem.alloc(16)
+    const p = s.split("-")
+    mem.writeU32(g, u32(hexValue(p[0])))
+    mem.writeU16(g + 4, u16(hexValue(p[1])))
+    mem.writeU16(g + 6, u16(hexValue(p[2])))
+    const rest = p[3] + p[4]
+    for (const i of 0..8) { mem.writeU8(g + 8 + i, u8(hexValue(rest.slice(i * 2, i * 2 + 2)))) }
+    guids.set(s, g)
+    return usize(g)
+}
+
+const IID_FACTORY4 = "1bc6ea02-ef36-464f-bf0c-21ca39e5168a"
+const IID_FACTORY5 = "7632e1f5-ee65-4dca-87fd-84cd75f8838d"
+const IID_FACTORY6 = "c1b6694f-ff09-44a9-b03c-77900a0a1d17"
+const IID_ADAPTER1 = "29038f61-3839-4626-91fd-086879011a05"
+const IID_DEVICE = "189819f1-1db6-4b57-be54-1821339b85f7"
+const IID_QUEUE = "0ec870a6-5d7e-4c22-8cfc-5baae07616ed"
+const IID_ALLOCATOR = "6102dee4-af59-4b09-b999-b44d73f09b24"
+const IID_LIST = "5b160d0f-ac1b-4185-8ba8-b3ae42a5a455"
+const IID_FENCE = "0a753dcf-c4d8-4b91-adf6-be5a60d95a76"
+const IID_RESOURCE = "696442be-a72e-4059-bc79-5b5c98040fad"
+const IID_HEAP = "8efb471d-616c-4f49-90f7-127bb763fa51"
+const IID_ROOT = "c54a6b66-72df-4ee8-8be5-a946a1429214"
+const IID_PIPELINE = "765a30f3-f624-4c6f-a828-ace948622445"
+const IID_SWAPCHAIN3 = "94d99bdb-f1f8-4ab0-b236-7da0170edab1"
+const IID_DEBUG = "344488b7-6846-474b-b989-f027448245e0"
+const IID_INFO_QUEUE = "0742a90b-c387-483f-b946-30a7e4e61458"
+
+function check(hr: i32, what: string) {
+    if (hr < i32(0)) { throw new GpuError(`${what} failed (HRESULT 0x${hex8(integer(hr) & 0xFFFFFFFF)})`) }
+}
+
+/** The system's libraries and their functions, found once. */
+class Libs {
+    declare {
+        createFactory: usize = usize(0)
+        createDevice: usize = usize(0)
+        debugInterface: usize = usize(0)
+        serializeRoot: usize = usize(0)
+        compile: usize = usize(0)
+    }
+}
+
+let libs: Libs || null = null
+
+function system(): Libs {
+    const have = libs
+    if (have != null) { return have }
+    if (comptime target.os != "windows") { throw new GpuError(`no Direct3D 12 on ${target.os}`) }
+    if (comptime target.pointerBits != 64) { throw new GpuError("Direct3D 12 needs a 64-bit program here") }
+    const d3d12 = LoadLibraryA("d3d12.dll")
+    if (d3d12 == usize(0)) { throw new GpuError("no Direct3D 12 here (no d3d12.dll)") }
+    const dxgi = LoadLibraryA("dxgi.dll")
+    if (dxgi == usize(0)) { throw new GpuError("no dxgi.dll") }
+    const l = Libs {
+        createFactory: GetProcAddress(dxgi, "CreateDXGIFactory2"),
+        createDevice: GetProcAddress(d3d12, "D3D12CreateDevice"),
+        debugInterface: GetProcAddress(d3d12, "D3D12GetDebugInterface"),
+        serializeRoot: GetProcAddress(d3d12, "D3D12SerializeRootSignature"),
+    }
+    if (l.createFactory == usize(0) || l.createDevice == usize(0) || l.serializeRoot == usize(0)) { throw new GpuError("this Windows has no Direct3D 12 (d3d12.dll or dxgi.dll lacks functions)") }
+    const compiler = LoadLibraryA("d3dcompiler_47.dll")
+    if (compiler != usize(0)) { l.compile = GetProcAddress(compiler, "D3DCompile") }
+    libs = l
+    return l
+}
+
+/** Text of an `ID3DBlob` (a compiler's or a serializer's messages). */
+function blobText(blob: usize): string {
+    if (blob == usize(0)) { return "" }
+    const at = integer(fnptr<(usize) => usize>(slot(blob, 3))(blob))
+    const n = integer(fnptr<(usize) => usize>(slot(blob, 4))(blob))
+    return mem.stringAt(at, n).trim()
+}
+
+function blobBytes(blob: usize): u8[] {
+    const at = integer(fnptr<(usize) => usize>(slot(blob, 3))(blob))
+    const n = integer(fnptr<(usize) => usize>(slot(blob, 4))(blob))
+    return mem.bytesAt(at, n)
+}
+
+/** A zeroed block of `n` bytes (free it with `mem.free`). */
+function zeroed(n: integer): integer {
+    const p = mem.alloc(n)
+    mem.fill(p, 0, n)
+    return p
+}
+
+/** Named as `internal.gpuVk` names them. */
+function vendorName(v: integer): string {
+    switch (v) {
+        case 0x8086: return "intel"
+        case 0x10DE: return "nvidia"
+        case 0x1002: return "amd"
+        case 0x1414: return "microsoft"
+    }
+    return `0x${hex8(v).slice(4, 8)}`
+}
+
+function fits(offset: integer, count: integer, size: integer, unit: integer = 1): boolean {
+    return offset >= 0 && count >= 0 && offset <= size && count <= (size - offset) / unit
+}
+
+// DXGI formats.
+const F_RGBA8 = 28
+const F_RGBA8_SRGB = 29
+const F_BGRA8 = 87
+const F_BGRA8_SRGB = 91
+const F_D32 = 40
+const F_D24S8 = 45
+
+function dxgiFormat(f: string): integer {
+    switch (f) {
+        case "r8unorm": return 61
+        case "rg8unorm": return 49
+        case "rgba8unorm": return F_RGBA8
+        case "rgba8unorm-srgb": return F_RGBA8_SRGB
+        case "bgra8unorm": return F_BGRA8
+        case "bgra8unorm-srgb": return F_BGRA8_SRGB
+        case "r32uint": return 42
+        case "r32sint": return 43
+        case "r32float": return 41
+        case "rg32float": return 16
+        case "rgba16float": return 10
+        case "rgba32float": return 2
+        case "depth32float": case "depth24plus": return F_D32
+        case "depth24plus-stencil8": return F_D24S8
+    }
+    return 0
+}
+
+function vertexFormat(f: string): integer {
+    switch (f) {
+        case "float32": return 41
+        case "float32x2": return 16
+        case "float32x3": return 6
+        case "float32x4": return 2
+        case "uint32": return 42
+        case "sint32": return 43
+        case "uint32x2": return 17
+        case "sint32x2": return 18
+        case "uint32x4": return 3
+        case "sint32x4": return 4
+        case "unorm8x4": return 28
+        case "uint8x4": return 30
+    }
+    throw new GpuError(`the vertex format "${f}" is not known`)
+}
+
+/** Direct3D's blend factor; `alpha`: for the alpha part, where the color factors are their alpha ones. */
+function blendFactor(f: string, alpha: boolean): integer {
+    switch (f) {
+        case "zero": return 1
+        case "one": return 2
+        case "src": return if (alpha) { 5 } else { 3 }
+        case "one-minus-src": return if (alpha) { 6 } else { 4 }
+        case "src-alpha": return 5
+        case "one-minus-src-alpha": return 6
+        case "dst": return if (alpha) { 7 } else { 9 }
+        case "one-minus-dst": return if (alpha) { 8 } else { 10 }
+        case "dst-alpha": return 7
+        case "one-minus-dst-alpha": return 8
+        case "src-alpha-saturated": return 11
+        case "constant": return 14
+        case "one-minus-constant": return 15
+    }
+    throw new GpuError(`the blend factor "${f}" is not known`)
+}
+
+function blendOp(f: string): integer {
+    switch (f) {
+        case "add": return 1
+        case "subtract": return 2
+        case "reverse-subtract": return 3
+        case "min": return 4
+        case "max": return 5
+    }
+    throw new GpuError(`the blend operation "${f}" is not known`)
+}
+
+function compareFunc(f: string): integer {
+    switch (f) {
+        case "never": return 1
+        case "less": return 2
+        case "equal": return 3
+        case "less-equal": return 4
+        case "greater": return 5
+        case "not-equal": return 6
+        case "greater-equal": return 7
+        case "always": return 8
+    }
+    throw new GpuError(`the comparison "${f}" is not known`)
+}
+
+/** The topology for `IASetPrimitiveTopology`, and its kind for the pipeline. */
+function topology(f: string): (integer, integer) {
+    switch (f) {
+        case "point-list": return (1, 1)
+        case "line-list": return (2, 2)
+        case "line-strip": return (3, 2)
+        case "triangle-list": return (4, 3)
+        case "triangle-strip": return (5, 3)
+    }
+    throw new GpuError(`the topology "${f}" is not known`)
+}
+
+function addressMode(f: string): integer {
+    switch (f) {
+        case "repeat": return 1
+        case "mirror-repeat": return 2
+        case "clamp-to-edge": return 3
+    }
+    throw new GpuError(`the address mode "${f}" is not known`)
+}
+
+// Resource states.
+const ST_COMMON = 0
+const ST_VERTEX = 0x1
+const ST_INDEX = 0x2
+const ST_RENDER = 0x4
+const ST_UAV = 0x8
+const ST_DEPTH = 0x10
+const ST_SHADER = 0xC0
+const ST_COPY_DST = 0x400
+const ST_COPY_SRC = 0x800
+
+function readOnly(s: integer): boolean => (s & (ST_RENDER | ST_UAV | ST_DEPTH | ST_COPY_DST)) == 0
+
+class D3dBuf {
+    declare {
+        res: usize
+        size: integer
+        mapped: integer
+        gpu: integer
+    }
+}
+
+class D3dTex {
+    declare {
+        res: usize
+        format: integer
+        /** The format views of it are made in: the `-srgb` one of a window's buffer. */
+        viewFormat: integer
+        name: string
+        width: integer
+        height: integer
+        levels: integer
+        depth: boolean
+        rtv: integer = 0
+        dsv: integer = 0
+        state: integer = 0
+        swapchain: boolean = false
+    }
+}
+
+class D3dModule {
+    declare {
+        spirv: u8[]
+        stage: HlslStage
+        message: string = ""
+    }
+}
+
+/**
+ * The layout of a bind group: the bindings that are views (buffers, textures) and the samplers, each in the
+ * order of their binding numbers.
+ */
+class D3dLayout {
+    declare {
+        group: integer
+        views: HlslBinding[] = []
+        samplers: HlslBinding[] = []
+    }
+}
+
+class D3dPipeline {
+    declare {
+        pso: usize
+        root: usize
+        compute: boolean
+        /**
+         * Its bind groups' layouts (ids of `layouts`), and the root parameters of each group's views and
+         * samplers (-1: none).
+         */
+        groups: integer[] = []
+        viewParams: integer[] = []
+        samplerParams: integer[] = []
+        strides: integer[] = []
+        topology: integer = 4
+    }
+}
+
+class D3dGroup {
+    declare {
+        layout: integer
+        views: integer = 0
+        viewCount: integer = 0
+        samplers: integer = 0
+        samplerCount: integer = 0
+        /** What it binds: buffers and textures with the state each needs. */
+        buffers: integer[] = []
+        bufferStates: integer[] = []
+        textures: integer[] = []
+        writes: boolean = false
+    }
+}
+
+/**
+ * Descriptor heaps a CPU block at a time (render targets, depth views, and the bind groups' own descriptors
+ * before they are copied where shaders see them).
+ */
+class Heaps {
+    declare {
+        kind: integer
+        size: integer
+        increment: integer = 0
+        heaps: usize[] = []
+        start: integer = 0
+        used: integer = 0
+        free: integer[] = []
+    }
+}
+
+/** A window's swapchain. */
+class D3dSurface {
+    declare {
+        hwnd: usize
+        swapchain: usize = usize(0)
+        images: integer[] = []
+        bufferFormat: integer = 0
+        viewFormat: integer = 0
+        wanted: string = ""
+        presentMode: string = "fifo"
+        frames: integer = 2
+        count: integer = 0
+        width: integer = 0
+        height: integer = 0
+        tearing: boolean = false
+        acquired: integer = -1
+        current: integer = 0
+        presented: integer = 0
+        inFlight: integer[] = []
+        configured: boolean = false
+        gone: boolean = false
+    }
+}
+
+/** What a submit has bound so far (the state of one command list). */
+class Rec {
+    declare {
+        list: usize
+        pipeline: integer = 0
+        pipelineSet: boolean = false
+        groups: integer[] = [0, 0, 0, 0, 0, 0, 0, 0]
+        tablesDirty: boolean = true
+        vertex: integer[] = []
+        vertexOffsets: integer[] = []
+        index: integer = 0
+        indexOffset: integer = 0
+        indexFormat: integer = 57
+        bufferStates: Map<integer, integer> = new Map()
+        uavDirty: boolean = false
+        copied: Map<integer, integer> = new Map()
+        copiedSamplers: Map<integer, integer> = new Map()
+        frame: D3dSurface || null = null
+        temps: integer[] = []
+    }
+}
+
+let nextSurface = 1
+
+/** Whether Direct3D 12 can give a device here (it makes one and frees it): a test can skip. */
+export function available(): boolean {
+    try {
+        const b = new D3dBackend()
+        b.requestAdapter("high-performance")
+        b.requestDevice()
+        b.destroy()
+        return true
+    } catch (e) {
+        return false
+    }
+}
+
+/**
+ * The best GPU Direct3D 12 finds (`"high-performance"`: a discrete GPU first; `"low-power"`: an integrated
+ * one first), else WARP, as a `webgpu.Adapter`; WARP only when `AEVIUM_GPU=warp`. A `GpuError` without
+ * Direct3D 12 (not Windows 10 or 11, a 32-bit program).
+ */
+export function requestAdapter(powerPreference: string = "high-performance"): webgpu.Adapter {
+    return webgpu.adapterOf(new D3dBackend(), powerPreference)
+}
+
+/** Installs Direct3D 12 as the backend of `webgpu.requestAdapter()`. */
+export function install() {
+    webgpu.useBackend(new D3dBackend())
+}
+
+/**
+ * The WebGPU context of a window (`webgpu.CanvasContext`): a DXGI swapchain (flip model) on a `"win32"`
+ * window (`display` the `HINSTANCE`, `window` the `HWND`). The device must be Direct3D's.
+ */
+export function windowContext(device: webgpu.Device, kind: string, display: integer, window: integer): webgpu.CanvasContext {
+    const b = device.backend
+    if (b is D3dBackend) {
+        return new webgpu.CanvasContext(b, b.createSurface(kind, display, window))
+    }
+    throw new GpuError("a Direct3D window context needs a device of gpuD3d")
+}
+
+/** Whether Direct3D 12 here can show on windows of `kind` (`"win32"` only): a test can skip. */
+export function canPresent(kind: string): boolean => kind == "win32" && available()
+
+/** Whether the device is Direct3D's (`gpuVk.windowContext` hands those windows over). */
+export function isD3dDevice(device: webgpu.Device): boolean => device.backend is D3dBackend
+
+/** One DXGI adapter and Direct3D 12 device behind `internal.webgpu`. */
+export class D3dBackend implements Backend, Presenter {
+    declare {
+        factory: usize = usize(0)
+        adapter: usize = usize(0)
+        device: usize = usize(0)
+        queue: usize = usize(0)
+        fence: usize = usize(0)
+        fenceValue: integer = 0
+        list: usize = usize(0)
+        allocators: usize[] = []
+        allocatorFences: integer[] = []
+        info: AdapterInfo = AdapterInfo {}
+        warp: boolean = false
+        debug: boolean = false
+        infoQueue: usize = usize(0)
+        /** Room for what Direct3D gives back, and for the structs of one call. */
+        out: integer
+        scratch: integer
+        rtvs: Heaps = Heaps { kind: 2, size: 256 }
+        dsvs: Heaps = Heaps { kind: 3, size: 64 }
+        stagedViews: Heaps = Heaps { kind: 0, size: 4096 }
+        stagedSamplers: Heaps = Heaps { kind: 1, size: 1024 }
+        viewHeap: usize = usize(0)
+        viewCpu: integer = 0
+        viewGpu: integer = 0
+        viewIncrement: integer = 0
+        viewRing: integer = 0
+        samplerHeap: usize = usize(0)
+        samplerCpu: integer = 0
+        samplerGpu: integer = 0
+        samplerIncrement: integer = 0
+        samplerRing: integer = 0
+        buffers: D3dBuf[] = []
+        textures: D3dTex[] = []
+        samplers: integer[] = []
+        modules: D3dModule[] = []
+        layouts: D3dLayout[] = []
+        pipelines: D3dPipeline[] = []
+        groups: D3dGroup[] = []
+        surfaces: D3dSurface[] = []
+        gone: boolean = false
+    }
+
+    constructor() {
+        this.out = zeroed(64)
+        this.scratch = zeroed(4096)
+    }
+
+    private function got(): usize => mem.readUsize(this.out)
+
+    /** `check`, with the debug layer's messages and why the device was lost (when it was). */
+    private function ok(hr: i32, what: string) {
+        if (hr >= i32(0)) { return }
+        this.messages(false)
+        if (this.device != usize(0) && (integer(hr) & 0xFFFFFFFF) == 0x887A0005) {
+            const why = fnptr<(usize) => i32>(slot(this.device, 37))(this.device)
+            throw new GpuError(`${what} failed: the device was lost (reason 0x${hex8(integer(why) & 0xFFFFFFFF)})`)
+        }
+        check(hr, what)
+    }
+
+    function requestAdapter(powerPreference: string): any {
+        const l = system()
+        const pick = process.env("AEVIUM_GPU") ?? ""
+        this.warp = pick == "warp"
+        this.debug = (process.env("AEVIUM_D3D12_DEBUG") ?? "") == "1"
+        if (this.debug && l.debugInterface != usize(0)) {
+            mem.writeUsize(this.out, usize(0))
+            const r = fnptr<(usize, usize) => i32>(l.debugInterface)(guid(IID_DEBUG), usize(this.out))
+            if (r >= i32(0)) {
+                const dbg = this.got()
+                fnptr<(usize) => void>(slot(dbg, 3))(dbg)
+                release(dbg)
+            } else {
+                this.debug = false
+            }
+        }
+        this.ok(fnptr<(u32, usize, usize) => i32>(l.createFactory)(u32(0), guid(IID_FACTORY4), usize(this.out)), "CreateDXGIFactory2")
+        this.factory = this.got()
+        const f = this.factory
+        let chosen = usize(0)
+        if (!this.warp) {
+            // By preference where DXGI 1.6 is there, else in DXGI's order; software adapters skipped
+            mem.writeUsize(this.out, usize(0))
+            let f6 = usize(0)
+            if (fnptr<(usize, usize, usize) => i32>(slot(f, 0))(f, guid(IID_FACTORY6), usize(this.out)) >= i32(0)) { f6 = this.got() }
+            const pref = if (powerPreference == "low-power") { 1 } else { 2 }
+            let i = 0
+            while (chosen == usize(0) && i < 16) {
+                mem.writeUsize(this.out, usize(0))
+                const r = if (f6 != usize(0)) {
+                    fnptr<(usize, u32, u32, usize, usize) => i32>(slot(f6, 29))(f6, u32(i), u32(pref), guid(IID_ADAPTER1), usize(this.out))
+                } else {
+                    fnptr<(usize, u32, usize) => i32>(slot(f, 12))(f, u32(i), usize(this.out))
+                }
+                if (r < i32(0)) { break }
+                const a = this.got()
+                this.ok(fnptr<(usize, usize) => i32>(slot(a, 10))(a, usize(this.scratch)), "IDXGIAdapter1::GetDesc1")
+                const software = (integer(mem.readU32(this.scratch + 304)) & 2) != 0
+                if (!software && fnptr<(usize, u32, usize, usize) => i32>(l.createDevice)(a, u32(0xb000), guid(IID_DEVICE), usize(0)) >= i32(0)) {
+                    chosen = a
+                } else {
+                    release(a)
+                }
+                i += 1
+            }
+            release(f6)
+        }
+        if (chosen == usize(0)) {
+            // WARP: Direct3D 12 drawn by the processor, on every Windows 10 and 11
+            this.ok(fnptr<(usize, usize, usize) => i32>(slot(f, 27))(f, guid(IID_ADAPTER1), usize(this.out)), "IDXGIFactory4::EnumWarpAdapter")
+            chosen = this.got()
+            this.warp = true
+        }
+        this.adapter = chosen
+        this.ok(fnptr<(usize, usize) => i32>(slot(chosen, 10))(chosen, usize(this.scratch)), "IDXGIAdapter1::GetDesc1")
+        const name = mem.readWideString(this.scratch)
+        this.info = AdapterInfo {
+            vendor: vendorName(integer(mem.readU32(this.scratch + 256))),
+            architecture: if (this.warp) { "warp" } else { "" },
+            device: name,
+            description: `${name} (Direct3D 12)`,
+            backend: "d3d12",
+        }
+        return null
+    }
+
+    function adapterInfo(): AdapterInfo => this.info
+
+    function requestDevice(): any {
+        const l = system()
+        if (this.adapter == usize(0)) { throw new GpuError("request the adapter first") }
+        this.ok(fnptr<(usize, u32, usize, usize) => i32>(l.createDevice)(this.adapter, u32(0xb000), guid(IID_DEVICE), usize(this.out)), "D3D12CreateDevice")
+        this.device = this.got()
+        const d = this.device
+        if (this.debug) {
+            mem.writeUsize(this.out, usize(0))
+            if (fnptr<(usize, usize, usize) => i32>(slot(d, 0))(d, guid(IID_INFO_QUEUE), usize(this.out)) >= i32(0)) { this.infoQueue = this.got() }
+        }
+        // The queue, a fence, a command list
+        const qd = zeroed(16)
+        this.ok(fnptr<(usize, usize, usize, usize) => i32>(slot(d, 8))(d, usize(qd), guid(IID_QUEUE), usize(this.out)), "CreateCommandQueue")
+        mem.free(qd)
+        this.queue = this.got()
+        this.ok(fnptr<(usize, u64, u32, usize, usize) => i32>(slot(d, 36))(d, u64(0), u32(0), guid(IID_FENCE), usize(this.out)), "CreateFence")
+        this.fence = this.got()
+        const a = this.allocator()
+        this.ok(fnptr<(usize, u32, u32, usize, usize, usize, usize) => i32>(slot(d, 12))(d, u32(0), u32(0), this.allocators[a], usize(0), guid(IID_LIST), usize(this.out)), "CreateCommandList")
+        this.list = this.got()
+        this.ok(fnptr<(usize) => i32>(slot(this.list, 9))(this.list), "ID3D12GraphicsCommandList::Close")
+        // The heaps shaders see: descriptors of the bind groups in use are copied there
+        this.viewHeap = this.makeHeap(0, 65536, true)
+        this.viewIncrement = this.increment(0)
+        this.viewCpu = this.cpuStart(this.viewHeap)
+        this.viewGpu = this.gpuStart(this.viewHeap)
+        this.samplerHeap = this.makeHeap(1, 2048, true)
+        this.samplerIncrement = this.increment(1)
+        this.samplerCpu = this.cpuStart(this.samplerHeap)
+        this.samplerGpu = this.gpuStart(this.samplerHeap)
+        for (const h of [this.rtvs, this.dsvs, this.stagedViews, this.stagedSamplers]) { h.increment = this.increment(h.kind) }
+        return null
+    }
+
+    private function makeHeap(kind: integer, count: integer, visible: boolean): usize {
+        const hd = zeroed(16)
+        mem.writeU32(hd, u32(kind))
+        mem.writeU32(hd + 4, u32(count))
+        mem.writeU32(hd + 8, u32(if (visible) { 1 } else { 0 }))
+        const d = this.device
+        this.ok(fnptr<(usize, usize, usize, usize) => i32>(slot(d, 14))(d, usize(hd), guid(IID_HEAP), usize(this.out)), "CreateDescriptorHeap")
+        mem.free(hd)
+        return this.got()
+    }
+
+    private function increment(kind: integer): integer => integer(fnptr<(usize, u32) => u32>(slot(this.device, 15))(this.device, u32(kind)))
+
+    private function cpuStart(heap: usize): integer {
+        fnptr<(usize, usize) => usize>(slot(heap, 9))(heap, usize(this.out))
+        return integer(mem.readU64(this.out))
+    }
+
+    private function gpuStart(heap: usize): integer {
+        fnptr<(usize, usize) => usize>(slot(heap, 10))(heap, usize(this.out))
+        return integer(mem.readU64(this.out))
+    }
+
+    /**
+     * `count` descriptors next to each other in CPU heaps of this kind (a new heap when the current one is
+     * full); the handle of the first.
+     */
+    private function take(h: Heaps, count: integer): integer {
+        if (count == 1 && !h.free.isEmpty()) { return h.free.pop() }
+        if (h.heaps.isEmpty() || h.used + count > h.size) {
+            const heap = this.makeHeap(h.kind, Math.max(h.size, count), false)
+            h.heaps.push(heap)
+            h.start = this.cpuStart(heap)
+            h.used = 0
+        }
+        const at = h.start + h.used * h.increment
+        h.used += count
+        return at
+    }
+
+    private function completed(): integer => integer(fnptr<(usize) => u64>(slot(this.fence, 8))(this.fence))
+
+    /** Waits until the GPU has done the work up to fence value `value`. */
+    private function waitFor(value: integer) {
+        if (value <= 0 || this.completed() >= value) { return }
+        // No event: the call itself waits
+        this.ok(fnptr<(usize, u64, usize) => i32>(slot(this.fence, 9))(this.fence, u64(value), usize(0)), "ID3D12Fence::SetEventOnCompletion")
+    }
+
+    /** Waits for all the work submitted (frames in flight too). */
+    private function settle() { this.waitFor(this.fenceValue) }
+
+    /** A command allocator the GPU is done with (its index). */
+    private function allocator(): integer {
+        const done = if (this.fence == usize(0)) { 0 } else { this.completed() }
+        for (const i of 0..this.allocators.length) {
+            if (this.allocatorFences[i] <= done) { return i }
+        }
+        const d = this.device
+        this.ok(fnptr<(usize, u32, usize, usize) => i32>(slot(d, 9))(d, u32(0), guid(IID_ALLOCATOR), usize(this.out)), "CreateCommandAllocator")
+        this.allocators.push(this.got())
+        this.allocatorFences.push(0)
+        return this.allocators.length - 1
+    }
+
+    private function dev(): usize {
+        if (this.device == usize(0)) { throw new GpuError("the device is not there (destroyed, or not requested)") }
+        return this.device
+    }
+
+    /**
+     * The debug layer's messages since the last time (printed); a `GpuError` naming the first error when
+     * `fail`.
+     */
+    private function messages(fail: boolean) {
+        const q = this.infoQueue
+        if (q == usize(0)) { return }
+        const n = integer(fnptr<(usize) => u64>(slot(q, 8))(q))
+        let first = ""
+        for (const i of 0..n) {
+            mem.writeU64(this.out, u64(0))
+            fnptr<(usize, u64, usize, usize) => i32>(slot(q, 5))(q, u64(i), usize(0), usize(this.out))
+            const size = integer(mem.readU64(this.out))
+            if (size <= 0) { continue }
+            const m = zeroed(size)
+            fnptr<(usize, u64, usize, usize) => i32>(slot(q, 5))(q, u64(i), usize(m), usize(this.out))
+            const severity = integer(mem.readU32(m + 4))
+            const text = mem.readCString(integer(mem.readUsize(m + 16)))
+            mem.free(m)
+            const label = if (severity == 0) { "CORRUPTION" } else if (severity == 1) { "ERROR" } else if (severity == 2) { "WARNING" } else { "" }
+            // Clears of textures made without a clear value are only slower: WebGPU has none
+            if (label == "" || text.includes("did not pass any clear value")) { continue }
+            print(`D3D12 ${label}: ${text}`)
+            if (first == "" && severity <= 1) { first = text }
+        }
+        fnptr<(usize) => void>(slot(q, 4))(q)
+        if (fail && first != "") { throw new GpuError(`Direct3D 12: ${first}`) }
+    }
+
+    function createBuffer(size: integer, usage: integer, mapped: boolean): integer {
+        const d = this.dev()
+        // Memory the processor sees and the GPU may write: a custom heap, write-back, system memory
+        const hp = zeroed(20)
+        mem.writeU32(hp, u32(4))
+        mem.writeU32(hp + 4, u32(3))
+        mem.writeU32(hp + 8, u32(1))
+        const room = Math.max(256, (size + 255) / 256 * 256)
+        const rd = this.bufferDesc(room, true)
+        this.ok(fnptr<(usize, usize, u32, usize, u32, usize, usize, usize) => i32>(slot(d, 27))(d, usize(hp), u32(0), usize(rd), u32(ST_COMMON), usize(0), guid(IID_RESOURCE), usize(this.out)), "CreateCommittedResource (a buffer)")
+        mem.free(hp)
+        mem.free(rd)
+        const res = this.got()
+        this.ok(fnptr<(usize, u32, usize, usize) => i32>(slot(res, 8))(res, u32(0), usize(0), usize(this.out)), "ID3D12Resource::Map")
+        const at = integer(this.got())
+        mem.fill(at, 0, room)
+        const gpu = integer(fnptr<(usize) => u64>(slot(res, 11))(res))
+        this.buffers.push(D3dBuf { res: res, size: size, mapped: at, gpu: gpu })
+        return this.buffers.length
+    }
+
+    private function bufferDesc(size: integer, uav: boolean): integer {
+        const rd = zeroed(56)
+        mem.writeU32(rd, u32(1))
+        mem.writeU64(rd + 16, u64(size))
+        mem.writeU32(rd + 24, u32(1))
+        mem.writeU16(rd + 28, u16(1))
+        mem.writeU16(rd + 30, u16(1))
+        mem.writeU32(rd + 36, u32(1))
+        mem.writeU32(rd + 44, u32(1))
+        mem.writeU32(rd + 48, u32(if (uav) { 4 } else { 0 }))
+        return rd
+    }
+
+    private function buf(id: integer): D3dBuf {
+        if (id < 1 || id > this.buffers.length) { throw new GpuError(`no buffer ${id}`) }
+        const b = this.buffers[id - 1]
+        if (b.res == usize(0)) { throw new GpuError(`buffer ${id} was destroyed`) }
+        return b
+    }
+
+    private function write(id: integer, offset: integer, from: integer, bytes: integer) {
+        const b = this.buf(id)
+        if (!fits(offset, bytes, b.size)) { throw new GpuError(`writing ${bytes} bytes at ${offset} of a buffer of ${b.size}`) }
+        // Buffers are written in place: frames still in flight may read this one
+        this.settle()
+        if (bytes > 0) { mem.copy(b.mapped + offset, from, bytes) }
+    }
+    function writeBufferF32(buffer: integer, offset: integer, data: f32[]) { this.write(buffer, offset, mem.data(data), data.length * 4) }
+    function writeBufferU8(buffer: integer, offset: integer, data: u8[]) { this.write(buffer, offset, mem.data(data), data.length) }
+    function writeBufferU32(buffer: integer, offset: integer, data: u32[]) { this.write(buffer, offset, mem.data(data), data.length * 4) }
+    function writeBufferI32(buffer: integer, offset: integer, data: i32[]) { this.write(buffer, offset, mem.data(data), data.length * 4) }
+
+    function mapAsync(buffer: integer, mode: integer, offset: integer, size: integer): any {
+        this.buf(buffer)
+        this.settle()
+        return null
+    }
+    function mappedU8(buffer: integer, offset: integer, size: integer): u8[] {
+        const b = this.buf(buffer)
+        if (!fits(offset, size, b.size)) { throw new GpuError("reading past the end of the buffer") }
+        return mem.bytesAt(b.mapped + offset, size)
+    }
+    function mappedF32(buffer: integer, offset: integer, count: integer): f32[] {
+        const b = this.buf(buffer)
+        if (!fits(offset, count, b.size, 4)) { throw new GpuError("reading past the end of the buffer") }
+        const out: f32[] = []
+        out.reserve(count)
+        for (const i of 0..count) { out.push(f32(0.0)) }
+        if (count > 0) { mem.copy(mem.data(out), b.mapped + offset, count * 4) }
+        return out
+    }
+    function mappedU32(buffer: integer, offset: integer, count: integer): u32[] {
+        const b = this.buf(buffer)
+        if (!fits(offset, count, b.size, 4)) { throw new GpuError("reading past the end of the buffer") }
+        const out: u32[] = []
+        out.reserve(count)
+        for (const i of 0..count) { out.push(u32(0)) }
+        if (count > 0) { mem.copy(mem.data(out), b.mapped + offset, count * 4) }
+        return out
+    }
+    function unmap(buffer: integer) {}
+    function destroyBuffer(buffer: integer) {
+        if (buffer < 1 || buffer > this.buffers.length) { throw new GpuError(`no buffer ${buffer}`) }
+        const b = this.buffers[buffer - 1]
+        if (b.res == usize(0)) { return }
+        this.settle()
+        release(b.res)
+        b.res = usize(0)
+    }
+
+    function createTexture(t: TextureDescriptor): integer {
+        const d = this.dev()
+        const format = dxgiFormat(t.format)
+        if (format == 0) { throw new GpuError(`the texture format "${t.format}" is not known`) }
+        const depth = t.format.startsWith("depth")
+        let flags = 0
+        if ((t.usage & webgpu.TextureUsage.RENDER_ATTACHMENT) != 0) { flags |= if (depth) { 2 } else { 1 } }
+        if ((t.usage & webgpu.TextureUsage.STORAGE_BINDING) != 0) { flags |= 4 }
+        const levels = Math.max(1, t.mipLevelCount)
+        const hp = zeroed(20)
+        mem.writeU32(hp, u32(1))
+        const rd = zeroed(56)
+        mem.writeU32(rd, u32(3))
+        mem.writeU64(rd + 16, u64(t.width))
+        mem.writeU32(rd + 24, u32(t.height))
+        mem.writeU16(rd + 28, u16(1))
+        mem.writeU16(rd + 30, u16(levels))
+        mem.writeU32(rd + 32, u32(format))
+        mem.writeU32(rd + 36, u32(1))
+        mem.writeU32(rd + 48, u32(flags))
+        const r = fnptr<(usize, usize, u32, usize, u32, usize, usize, usize) => i32>(slot(d, 27))(d, usize(hp), u32(0), usize(rd), u32(ST_COMMON), usize(0), guid(IID_RESOURCE), usize(this.out))
+        mem.free(hp)
+        mem.free(rd)
+        this.ok(r, `CreateCommittedResource (a ${t.width}x${t.height} ${t.format} texture)`)
+        this.textures.push(D3dTex { res: this.got(), format: format, viewFormat: format, name: t.format, width: t.width, height: t.height, levels: levels, depth: depth })
+        return this.textures.length
+    }
+
+    private function tex(id: integer): D3dTex {
+        if (id < 1 || id > this.textures.length) { throw new GpuError(`no texture ${id}`) }
+        const t = this.textures[id - 1]
+        if (t.res == usize(0)) { throw new GpuError(`texture ${id} was destroyed`) }
+        return t
+    }
+
+    function writeTexture(texture: integer, mipLevel: integer, x: integer, y: integer, width: integer, height: integer, data: u8[], offset: integer, bytesPerRow: integer) {
+        const t = this.tex(texture)
+        const texel = webgpu.texelSize(t.name)
+        if (mipLevel < 0 || mipLevel >= t.levels) { throw new GpuError("write_texture: no such mip level") }
+        const lw = Math.max(1, t.width >> mipLevel)
+        const lh = Math.max(1, t.height >> mipLevel)
+        if (width < 1 || height < 1 || !fits(x, width, lw) || !fits(y, height, lh)) { throw new GpuError("write_texture: the region is outside the texture") }
+        if (bytesPerRow < width * texel || offset < 0 || offset > data.length || (height > 1 && bytesPerRow > (data.length - offset) / (height - 1))) {
+            throw new GpuError(`write_texture needs more bytes than the ${data.length - Math.min(offset, data.length)} given`)
+        }
+        const bytes = bytesPerRow * (height - 1) + width * texel
+        if (!fits(offset, bytes, data.length)) { throw new GpuError(`write_texture needs ${bytes} bytes, not ${data.length - offset}`) }
+        // Rows 256 bytes apart in a staging buffer, then copied by the GPU
+        const pitch = (width * texel + 255) / 256 * 256
+        const staging = this.createBuffer(pitch * height, webgpu.BufferUsage.COPY_SRC, false)
+        this.settle()
+        const sb = this.buf(staging)
+        const from = mem.data(data) + offset
+        for (const row of 0..height) { mem.copy(sb.mapped + row * pitch, from + row * bytesPerRow, width * texel) }
+        const rec = this.begin(null)
+        this.texState(rec, t, ST_COPY_DST)
+        this.copyRegion(rec, sb, 0, pitch, t, mipLevel, x, y, width, height, true)
+        this.end(rec, true)
+        this.destroyBuffer(staging)
+    }
+
+    function createView(texture: integer): integer {
+        this.tex(texture)
+        return texture
+    }
+
+    function destroyTexture(texture: integer) {
+        if (texture < 1 || texture > this.textures.length) { throw new GpuError(`no texture ${texture}`) }
+        const t = this.textures[texture - 1]
+        if (t.res == usize(0)) { return }
+        this.settle()
+        if (t.rtv != 0) { this.rtvs.free.push(t.rtv) }
+        if (t.dsv != 0) { this.dsvs.free.push(t.dsv) }
+        release(t.res)
+        t.res = usize(0)
+        t.rtv = 0
+        t.dsv = 0
+    }
+
+    function createSampler(s: SamplerDescriptor): integer {
+        // Kept as Direct3D's description: written into each bind group that uses it
+        const sd = zeroed(52)
+        let filter = 0
+        if (s.mipmapFilter == "linear") { filter |= 0x1 }
+        if (s.magFilter == "linear") { filter |= 0x4 }
+        if (s.minFilter == "linear") { filter |= 0x10 }
+        mem.writeU32(sd, u32(filter))
+        mem.writeU32(sd + 4, u32(addressMode(s.addressModeU)))
+        mem.writeU32(sd + 8, u32(addressMode(s.addressModeV)))
+        mem.writeU32(sd + 12, u32(addressMode(s.addressModeW)))
+        mem.writeU32(sd + 20, u32(1))
+        mem.writeU32(sd + 24, u32(1))
+        mem.writeF32(sd + 44, f32(s.lodMinClamp))
+        mem.writeF32(sd + 48, f32(s.lodMaxClamp))
+        this.samplers.push(sd)
+        return this.samplers.length
+    }
+
+    function createShaderModule(s: ShaderModuleDescriptor): integer {
+        if (s.spirv.length < 20 || s.spirv.length % 4 != 0) { throw new GpuError("Direct3D 12 needs the module's SPIR-V (spirv: shaderBinary(f, \"spirv\")), which it turns into HLSL") }
+        let stage = HlslStage { source: "", stage: "" }
+        let message = ""
+        try {
+            stage = hlslOf(s.spirv)
+        } catch (e) {
+            message = e.message
+        }
+        this.modules.push(D3dModule { spirv: s.spirv, stage: stage, message: message })
+        return this.modules.length
+    }
+
+    function shaderMessages(module: integer): any => this.moduleOf(module).message
+
+    private function moduleOf(id: integer): D3dModule {
+        if (id < 1 || id > this.modules.length) { throw new GpuError(`no shader module ${id}`) }
+        return this.modules[id - 1]
+    }
+
+    /** DXBC of a stage (`d3dcompiler_47.dll`, shader model 5.1, strict IEEE arithmetic). */
+    private function compile(st: HlslStage): u8[] {
+        const l = system()
+        if (l.compile == usize(0)) { throw new GpuError("no d3dcompiler_47.dll here (it compiles the shaders)") }
+        const target = if (st.stage == "vertex") { "vs_5_1" } else if (st.stage == "fragment") { "ps_5_1" } else { "cs_5_1" }
+        if ((process.env("AEVIUM_D3D12_HLSL") ?? "") == "1") { print(`// ${st.stage} stage\n${st.source}`) }
+        const src = mem.cString(st.source)
+        const code = zeroed(8)
+        const errors = zeroed(8)
+        const r = fnptr<(usize, usize, usize, usize, usize, string, string, u32, u32, usize, usize) => i32>(l.compile)(usize(src), usize(st.source.length), usize(0), usize(0), usize(0), "main", target, u32(1 << 13), u32(0), usize(code), usize(errors))
+        mem.free(src)
+        const blob = mem.readUsize(code)
+        const eb = mem.readUsize(errors)
+        mem.free(code)
+        mem.free(errors)
+        const text = blobText(eb)
+        release(eb)
+        if (r < i32(0) || blob == usize(0)) {
+            release(blob)
+            throw new GpuError(`the ${st.stage} stage's HLSL does not compile: ${text}`)
+        }
+        const bytes = blobBytes(blob)
+        release(blob)
+        return bytes
+    }
+
+    private function stageOf(m: D3dModule, link: HlslVarying[] || null): HlslStage {
+        if (m.message != "") { throw new GpuError(m.message) }
+        if (link == null) { return m.stage }
+        return hlslOf(m.spirv, link)
+    }
+
+    /**
+     * The bind group layouts and the root signature of these bindings (`"auto"`): per group, a table of its
+     * views and one of its samplers.
+     */
+    private function rootSignature(all: HlslBinding[], p: D3dPipeline, graphics: boolean) {
+        let groupCount = 0
+        for (const b of all) { groupCount = Math.max(groupCount, b.group + 1) }
+        const ranges = zeroed(20 * Math.max(1, all.length))
+        const params = zeroed(32 * Math.max(1, groupCount * 2))
+        let paramCount = 0
+        let rangeAt = 0
+        for (const g of 0..groupCount) {
+            const l = D3dLayout { group: g }
+            for (const b of all) {
+                if (b.group != g) { continue }
+                let seen = false
+                for (const x of l.views) {
+                    if (x.binding == b.binding) { seen = true }
+                }
+                for (const x of l.samplers) {
+                    if (x.binding == b.binding) { seen = true }
+                }
+                if (seen) { continue }
+                if (b.kind == BIND_SAMPLER) { l.samplers.push(b) } else { l.views.push(b) }
+            }
+            l.views.sort((a, b) => a.binding - b.binding)
+            l.samplers.sort((a, b) => a.binding - b.binding)
+            this.layouts.push(l)
+            p.groups.push(this.layouts.length)
+            for (const which of 0..2) {
+                const part = if (which == 0) { l.views } else { l.samplers }
+                if (part.isEmpty()) {
+                    if (which == 0) { p.viewParams.push(-1) } else { p.samplerParams.push(-1) }
+                    continue
+                }
+                const first = rangeAt
+                for (let i = 0; i < part.length; i++) {
+                    const b = part[i]
+                    const at = ranges + rangeAt * 20
+                    const kind = if (b.kind == BIND_SAMPLER) { 3 } else if (b.kind == BIND_STORAGE) { 1 } else { 0 }
+                    mem.writeU32(at, u32(kind))
+                    mem.writeU32(at + 4, u32(1))
+                    mem.writeU32(at + 8, u32(b.binding))
+                    mem.writeU32(at + 12, u32(g))
+                    mem.writeU32(at + 16, u32(i))
+                    rangeAt += 1
+                }
+                const pa = params + paramCount * 32
+                mem.writeU32(pa, u32(0))
+                mem.writeU32(pa + 8, u32(part.length))
+                mem.writeUsize(pa + 16, usize(ranges + first * 20))
+                mem.writeU32(pa + 24, u32(0))
+                if (which == 0) { p.viewParams.push(paramCount) } else { p.samplerParams.push(paramCount) }
+                paramCount += 1
+            }
+        }
+        const rs = zeroed(40)
+        mem.writeU32(rs, u32(paramCount))
+        mem.writeUsize(rs + 8, usize(params))
+        mem.writeU32(rs + 32, u32(if (graphics) { 1 } else { 0 }))
+        const blob = zeroed(8)
+        const errors = zeroed(8)
+        const r = fnptr<(usize, u32, usize, usize) => i32>(system().serializeRoot)(usize(rs), u32(1), usize(blob), usize(errors))
+        mem.free(rs)
+        mem.free(params)
+        mem.free(ranges)
+        const b = mem.readUsize(blob)
+        const eb = mem.readUsize(errors)
+        mem.free(blob)
+        mem.free(errors)
+        const text = blobText(eb)
+        release(eb)
+        if (r < i32(0)) { throw new GpuError(`the root signature does not serialize: ${text}`) }
+        const at = fnptr<(usize) => usize>(slot(b, 3))(b)
+        const n = fnptr<(usize) => usize>(slot(b, 4))(b)
+        const d = this.dev()
+        const made = fnptr<(usize, u32, usize, usize, usize, usize) => i32>(slot(d, 16))(d, u32(0), at, n, guid(IID_ROOT), usize(this.out))
+        release(b)
+        this.ok(made, "CreateRootSignature")
+        p.root = this.got()
+    }
+
+    function createRenderPipeline(r: RenderPipelineDescriptor): integer {
+        const d = this.dev()
+        const vm = this.moduleOf(r.vertex.module.id)
+        const vs = this.stageOf(vm, null)
+        if (vs.stage != "vertex") { throw new GpuError(`the vertex module is a ${vs.stage} stage`) }
+        const all: HlslBinding[] = []
+        for (const b of vs.bindings) { all.push(b) }
+        const vsCode = this.compile(vs)
+        let psCode: u8[] = []
+        const fragment = r.fragment
+        if (fragment != null) {
+            const fs = this.stageOf(this.moduleOf(fragment.module.id), vs.outputs)
+            if (fs.stage != "fragment") { throw new GpuError(`the fragment module is a ${fs.stage} stage`) }
+            for (const b of fs.bindings) { all.push(b) }
+            psCode = this.compile(fs)
+        }
+        const p = D3dPipeline { pso: usize(0), root: usize(0), compute: false }
+        this.rootSignature(all, p, true)
+        const desc = zeroed(656)
+        mem.writeUsize(desc, p.root)
+        mem.writeUsize(desc + 8, usize(mem.data(vsCode)))
+        mem.writeU64(desc + 16, u64(vsCode.length))
+        if (!psCode.isEmpty()) {
+            mem.writeUsize(desc + 24, usize(mem.data(psCode)))
+            mem.writeU64(desc + 32, u64(psCode.length))
+        }
+        // Blending, per target
+        let targetCount = 0
+        if (fragment != null) {
+            if (fragment.targets.length > 8) { throw new GpuError("more than 8 color targets") }
+            targetCount = fragment.targets.length
+            mem.writeU32(desc + 124, u32(1))
+            for (const i of 0..fragment.targets.length) {
+                const t = fragment.targets[i]
+                const f = dxgiFormat(t.format)
+                if (f == 0 || t.format.startsWith("depth")) { throw new GpuError(`the color format "${t.format}" is not known`) }
+                mem.writeU32(desc + 580 + i * 4, u32(f))
+                const at = desc + 128 + i * 40
+                mem.writeU32(at + 8, u32(2))
+                mem.writeU32(at + 12, u32(1))
+                mem.writeU32(at + 16, u32(1))
+                mem.writeU32(at + 20, u32(2))
+                mem.writeU32(at + 24, u32(1))
+                mem.writeU32(at + 28, u32(1))
+                mem.writeU32(at + 32, u32(4))
+                mem.writeU8(at + 36, u8(t.writeMask & 15))
+                const blend = t.blend
+                if (blend != null) {
+                    mem.writeU32(at, u32(1))
+                    mem.writeU32(at + 8, u32(blendFactor(blend.color.srcFactor, false)))
+                    mem.writeU32(at + 12, u32(blendFactor(blend.color.dstFactor, false)))
+                    mem.writeU32(at + 16, u32(blendOp(blend.color.operation)))
+                    mem.writeU32(at + 20, u32(blendFactor(blend.alpha.srcFactor, true)))
+                    mem.writeU32(at + 24, u32(blendFactor(blend.alpha.dstFactor, true)))
+                    mem.writeU32(at + 28, u32(blendOp(blend.alpha.operation)))
+                }
+            }
+        }
+        mem.writeU32(desc + 448, u32(0xFFFFFFFF))
+        // rasterizer: solid, culling, the front face as WebGPU says it, depth clip
+        const prim = r.primitive
+        mem.writeU32(desc + 452, u32(3))
+        mem.writeU32(desc + 456, u32(if (prim.cullMode == "front") { 2 } else if (prim.cullMode == "back") { 3 } else { 1 }))
+        mem.writeU32(desc + 460, u32(if (prim.frontFace == "cw") { 0 } else { 1 }))
+        mem.writeU32(desc + 476, u32(1))
+        // Depth (off unless asked; its test stays a valid one)
+        mem.writeU32(desc + 500, u32(1))
+        mem.writeU32(desc + 504, u32(2))
+        const depth = r.depthStencil
+        if (depth != null) {
+            const df = dxgiFormat(depth.format)
+            if (df != F_D32 && df != F_D24S8) { throw new GpuError(`the depth format "${depth.format}" is not known`) }
+            mem.writeU32(desc + 496, u32(1))
+            mem.writeU32(desc + 500, u32(if (depth.depthWriteEnabled) { 1 } else { 0 }))
+            mem.writeU32(desc + 504, u32(compareFunc(depth.depthCompare)))
+            mem.writeU32(desc + 612, u32(df))
+        }
+        mem.writeU8(desc + 512, u8(0xFF))
+        mem.writeU8(desc + 513, u8(0xFF))
+        for (const face of [516, 532]) {
+            mem.writeU32(desc + face, u32(1))
+            mem.writeU32(desc + face + 4, u32(1))
+            mem.writeU32(desc + face + 8, u32(1))
+            mem.writeU32(desc + face + 12, u32(8))
+        }
+        // Vertex input: location n is TEXCOORDn
+        const buffers = r.vertex.buffers
+        let attributeCount = 0
+        for (const b of buffers) { attributeCount += b.attributes.length }
+        const elements = zeroed(32 * Math.max(1, attributeCount))
+        const semantic = mem.cString("TEXCOORD")
+        let k = 0
+        for (const i of 0..buffers.length) {
+            const vb = buffers[i]
+            p.strides.push(vb.arrayStride)
+            const instance = vb.stepMode == "instance"
+            for (const a of vb.attributes) {
+                const e = elements + k * 32
+                mem.writeUsize(e, usize(semantic))
+                mem.writeU32(e + 8, u32(a.shaderLocation))
+                mem.writeU32(e + 12, u32(vertexFormat(a.format)))
+                mem.writeU32(e + 16, u32(i))
+                mem.writeU32(e + 20, u32(a.offset))
+                mem.writeU32(e + 24, u32(if (instance) { 1 } else { 0 }))
+                mem.writeU32(e + 28, u32(if (instance) { 1 } else { 0 }))
+                k += 1
+            }
+        }
+        mem.writeUsize(desc + 552, usize(elements))
+        mem.writeU32(desc + 560, u32(attributeCount))
+        const (top, kind) = topology(prim.topology)
+        p.topology = top
+        mem.writeU32(desc + 572, u32(kind))
+        mem.writeU32(desc + 576, u32(targetCount))
+        mem.writeU32(desc + 616, u32(1))
+        const result = fnptr<(usize, usize, usize, usize) => i32>(slot(d, 10))(d, usize(desc), guid(IID_PIPELINE), usize(this.out))
+        mem.free(desc)
+        mem.free(elements)
+        mem.free(semantic)
+        this.messages(false)
+        this.ok(result, "CreateGraphicsPipelineState")
+        p.pso = this.got()
+        this.pipelines.push(p)
+        return this.pipelines.length
+    }
+
+    function createComputePipeline(c: ComputePipelineDescriptor): integer {
+        const d = this.dev()
+        const st = this.stageOf(this.moduleOf(c.compute.module.id), null)
+        if (st.stage != "compute") { throw new GpuError(`the compute module is a ${st.stage} stage`) }
+        const code = this.compile(st)
+        const p = D3dPipeline { pso: usize(0), root: usize(0), compute: true }
+        this.rootSignature(st.bindings, p, false)
+        const desc = zeroed(56)
+        mem.writeUsize(desc, p.root)
+        mem.writeUsize(desc + 8, usize(mem.data(code)))
+        mem.writeU64(desc + 16, u64(code.length))
+        const result = fnptr<(usize, usize, usize, usize) => i32>(slot(d, 11))(d, usize(desc), guid(IID_PIPELINE), usize(this.out))
+        mem.free(desc)
+        this.messages(false)
+        this.ok(result, "CreateComputePipelineState")
+        p.pso = this.got()
+        this.pipelines.push(p)
+        return this.pipelines.length
+    }
+
+    private function pipe(id: integer): D3dPipeline {
+        if (id < 1 || id > this.pipelines.length) { throw new GpuError(`no pipeline ${id}`) }
+        return this.pipelines[id - 1]
+    }
+
+    function bindGroupLayout(pipeline: integer, index: integer): integer {
+        const p = this.pipe(pipeline)
+        if (index < 0 || index >= p.groups.length) { throw new GpuError(`the pipeline has no bind group ${index} (its shaders use ${p.groups.length})`) }
+        return p.groups[index]
+    }
+
+    function createBindGroup(layout: integer, entries: BindGroupEntry[]): integer {
+        const d = this.dev()
+        if (layout < 1 || layout > this.layouts.length) { throw new GpuError(`no bind group layout ${layout}`) }
+        const l = this.layouts[layout - 1]
+        const g = D3dGroup { layout: layout, viewCount: l.views.length, samplerCount: l.samplers.length }
+        for (const e of entries) {
+            let known = false
+            for (const b of l.views) {
+                if (b.binding == e.binding) { known = true }
+            }
+            for (const b of l.samplers) {
+                if (b.binding == e.binding) { known = true }
+            }
+            if (!known) { throw new GpuError(`the bind group's layout has no binding ${e.binding}`) }
+        }
+        if (g.viewCount > 0) { g.views = this.take(this.stagedViews, g.viewCount) }
+        if (g.samplerCount > 0) { g.samplers = this.take(this.stagedSamplers, g.samplerCount) }
+        const vd = this.scratch
+        for (let i = 0; i < l.views.length; i++) {
+            const b = l.views[i]
+            const handle = g.views + i * this.stagedViews.increment
+            const e = this.entryOf(entries, b.binding)
+            const r = e.resource
+            mem.fill(vd, 0, 64)
+            if (b.kind == BIND_TEXTURE) {
+                if (r.resourceKind() != webgpu.RESOURCE_TEXTURE) { throw new GpuError(`binding ${b.binding} needs a texture view`) }
+                const t = this.tex(r.resourceId())
+                mem.writeU32(vd, u32(t.viewFormat))
+                mem.writeU32(vd + 4, u32(4))
+                mem.writeU32(vd + 8, u32(0x1688))
+                mem.writeU32(vd + 20, u32(t.levels))
+                fnptr<(usize, usize, usize, u64) => void>(slot(d, 18))(d, t.res, usize(vd), u64(handle))
+                g.textures.push(r.resourceId())
+                continue
+            }
+            if (r.resourceKind() != webgpu.RESOURCE_BUFFER) { throw new GpuError(`binding ${b.binding} needs a buffer`) }
+            const bf = this.buf(r.resourceId())
+            const offset = r.resourceOffset()
+            const size = if (r.resourceSize() < 0) { bf.size - offset } else { r.resourceSize() }
+            if (offset % 16 != 0 || !fits(offset, size, bf.size)) { throw new GpuError(`binding ${b.binding}: ${size} bytes at ${offset} do not fit the buffer (offsets are multiples of 16)`) }
+            // Raw views, R32_TYPELESS: 4 bytes an element, the bytes the binding has
+            mem.writeU32(vd, u32(39))
+            mem.writeU32(vd + 4, u32(1))
+            if (b.kind == BIND_STORAGE) {
+                mem.writeU64(vd + 8, u64(offset / 4))
+                mem.writeU32(vd + 16, u32((size + 3) / 4))
+                mem.writeU32(vd + 32, u32(1))
+                fnptr<(usize, usize, usize, usize, u64) => void>(slot(d, 19))(d, bf.res, usize(0), usize(vd), u64(handle))
+                g.writes = true
+            } else {
+                mem.writeU32(vd + 8, u32(0x1688))
+                mem.writeU64(vd + 16, u64(offset / 4))
+                mem.writeU32(vd + 24, u32((size + 3) / 4))
+                mem.writeU32(vd + 32, u32(1))
+                fnptr<(usize, usize, usize, u64) => void>(slot(d, 18))(d, bf.res, usize(vd), u64(handle))
+            }
+            g.buffers.push(r.resourceId())
+            g.bufferStates.push(if (b.kind == BIND_STORAGE) { ST_UAV } else { ST_SHADER })
+        }
+        for (let i = 0; i < l.samplers.length; i++) {
+            const b = l.samplers[i]
+            const r = this.entryOf(entries, b.binding).resource
+            if (r.resourceKind() != webgpu.RESOURCE_SAMPLER) { throw new GpuError(`binding ${b.binding} needs a sampler`) }
+            const id = r.resourceId()
+            if (id < 1 || id > this.samplers.length) { throw new GpuError(`no sampler ${id}`) }
+            fnptr<(usize, usize, u64) => void>(slot(d, 22))(d, usize(this.samplers[id - 1]), u64(g.samplers + i * this.stagedSamplers.increment))
+        }
+        this.groups.push(g)
+        return this.groups.length
+    }
+
+    private function entryOf(entries: BindGroupEntry[], binding: integer): BindGroupEntry {
+        for (const e of entries) {
+            if (e.binding == binding) { return e }
+        }
+        throw new GpuError(`the bind group has nothing at binding ${binding}`)
+    }
+
+    /** A command list being recorded (for `frame`'s window texture, when not null). */
+    private function begin(frame: D3dSurface || null): Rec {
+        this.dev()
+        // The shader-visible heaps start again while there is room for a whole list
+        if (this.viewRing > 32768 || this.samplerRing > 1024) {
+            this.settle()
+            this.viewRing = 0
+            this.samplerRing = 0
+        }
+        const a = this.allocator()
+        const alloc = this.allocators[a]
+        this.ok(fnptr<(usize) => i32>(slot(alloc, 8))(alloc), "ID3D12CommandAllocator::Reset")
+        const l = this.list
+        this.ok(fnptr<(usize, usize, usize) => i32>(slot(l, 10))(l, alloc, usize(0)), "ID3D12GraphicsCommandList::Reset")
+        // The allocator is in use until this list's fence value is reached
+        this.allocatorFences[a] = this.fenceValue + 1
+        const heaps = zeroed(16)
+        mem.writeUsize(heaps, this.viewHeap)
+        mem.writeUsize(heaps + 8, this.samplerHeap)
+        fnptr<(usize, u32, usize) => void>(slot(l, 28))(l, u32(2), usize(heaps))
+        mem.free(heaps)
+        return Rec { list: l, frame: frame }
+    }
+
+    /** Runs the recorded list; waits for it unless it draws a window's frame. */
+    private function end(rec: Rec, wait: boolean) {
+        const l = rec.list
+        const closed = fnptr<(usize) => i32>(slot(l, 9))(l)
+        this.messages(false)
+        this.ok(closed, "ID3D12GraphicsCommandList::Close")
+        const lists = zeroed(8)
+        mem.writeUsize(lists, l)
+        fnptr<(usize, u32, usize) => void>(slot(this.queue, 10))(this.queue, u32(1), usize(lists))
+        mem.free(lists)
+        this.fenceValue += 1
+        this.ok(fnptr<(usize, usize, u64) => i32>(slot(this.queue, 14))(this.queue, this.fence, u64(this.fenceValue)), "ID3D12CommandQueue::Signal")
+        if (wait) { this.waitFor(this.fenceValue) }
+        for (const t of rec.temps) { this.destroyBuffer(t) }
+        this.messages(true)
+    }
+
+    private function barrier(rec: Rec, res: usize, from: integer, to: integer) {
+        const b = this.scratch + 3072
+        mem.fill(b, 0, 32)
+        mem.writeUsize(b + 8, res)
+        mem.writeU32(b + 16, u32(0xFFFFFFFF))
+        mem.writeU32(b + 20, u32(from))
+        mem.writeU32(b + 24, u32(to))
+        fnptr<(usize, u32, usize) => void>(slot(rec.list, 26))(rec.list, u32(1), usize(b))
+    }
+
+    /** A barrier between work that writes storage buffers and what follows. */
+    private function uavBarrier(rec: Rec) {
+        if (!rec.uavDirty) { return }
+        const b = this.scratch + 3072
+        mem.fill(b, 0, 32)
+        mem.writeU32(b, u32(2))
+        fnptr<(usize, u32, usize) => void>(slot(rec.list, 26))(rec.list, u32(1), usize(b))
+        rec.uavDirty = false
+    }
+
+    private function bufState(rec: Rec, id: integer, want: integer) {
+        const b = this.buf(id)
+        // Buffers are back in the common state after each list
+        const now = rec.bufferStates.get(id) ?? ST_COMMON
+        if (now == want) { return }
+        this.barrier(rec, b.res, now, want)
+        rec.bufferStates.set(id, want)
+    }
+
+    private function texState(rec: Rec, t: D3dTex, want: integer) {
+        if (t.state == want) { return }
+        this.barrier(rec, t.res, t.state, want)
+        t.state = want
+    }
+
+    private function rtv(t: D3dTex): integer {
+        if (t.rtv != 0) { return t.rtv }
+        const h = this.take(this.rtvs, 1)
+        const d = this.dev()
+        if (t.viewFormat != t.format) {
+            const vd = zeroed(24)
+            mem.writeU32(vd, u32(t.viewFormat))
+            mem.writeU32(vd + 4, u32(4))
+            fnptr<(usize, usize, usize, u64) => void>(slot(d, 20))(d, t.res, usize(vd), u64(h))
+            mem.free(vd)
+        } else {
+            fnptr<(usize, usize, usize, u64) => void>(slot(d, 20))(d, t.res, usize(0), u64(h))
+        }
+        t.rtv = h
+        return h
+    }
+
+    private function dsv(t: D3dTex): integer {
+        if (t.dsv != 0) { return t.dsv }
+        const h = this.take(this.dsvs, 1)
+        fnptr<(usize, usize, usize, u64) => void>(slot(this.dev(), 21))(this.dev(), t.res, usize(0), u64(h))
+        t.dsv = h
+        return h
+    }
+
+    /**
+     * Room in a shader-visible heap for `count` descriptors (the ring starts again, after the GPU is done,
+     * when it is full); the index of the first.
+     */
+    private function ring(views: boolean, count: integer): integer {
+        const size = if (views) { 65536 } else { 2048 }
+        const at = if (views) { this.viewRing } else { this.samplerRing }
+        if (at + count > size) {
+            this.settle()
+            if (views) { this.viewRing = 0 } else { this.samplerRing = 0 }
+            return this.ring(views, count)
+        }
+        if (views) { this.viewRing = at + count } else { this.samplerRing = at + count }
+        return at
+    }
+
+    /**
+     * Before a draw or dispatch: the pipeline, the states of what it reads and writes, its bind groups'
+     * tables, its vertex and index buffers.
+     */
+    private function prepare(rec: Rec, compute: boolean) {
+        if (rec.pipeline == 0) { throw new GpuError("draw or dispatch before setPipeline") }
+        const p = this.pipe(rec.pipeline)
+        if (p.compute != compute) { throw new GpuError(if (compute) { "dispatch with a render pipeline" } else { "draw with a compute pipeline" }) }
+        const l = rec.list
+        this.uavBarrier(rec)
+        // states: what the groups bind, then the vertex and index buffers
+        const wants: Map<integer, integer> = new Map()
+        let writes = false
+        for (const gi of 0..p.groups.length) {
+            const id = rec.groups[gi]
+            if (id == 0) {
+                if (p.viewParams[gi] < 0 && p.samplerParams[gi] < 0) { continue }
+                throw new GpuError(`bind group ${gi} is not set`)
+            }
+            const g = this.groups[id - 1]
+            for (let i = 0; i < g.buffers.length; i++) {
+                const was = wants.get(g.buffers[i]) ?? 0
+                wants.set(g.buffers[i], if (readOnly(g.bufferStates[i]) && readOnly(was)) { was | g.bufferStates[i] } else { g.bufferStates[i] })
+            }
+            for (const t of g.textures) { this.texState(rec, this.tex(t), ST_SHADER) }
+            if (g.writes) { writes = true }
+        }
+        if (!compute) {
+            for (let s = 0; s < p.strides.length; s++) {
+                if (s >= rec.vertex.length || rec.vertex[s] == 0) { throw new GpuError(`vertex buffer ${s} is not set`) }
+                const id = rec.vertex[s]
+                const was = wants.get(id) ?? 0
+                wants.set(id, if (readOnly(was)) { was | ST_VERTEX } else { ST_VERTEX })
+            }
+        }
+        for (const id of wants.keys()) { this.bufState(rec, id, wants.get(id) ?? 0) }
+        if (!rec.pipelineSet) {
+            fnptr<(usize, usize) => void>(slot(l, 25))(l, p.pso)
+            fnptr<(usize, usize) => void>(slot(l, if (compute) { 29 } else { 30 }))(l, p.root)
+            if (!compute) { fnptr<(usize, u32) => void>(slot(l, 20))(l, u32(p.topology)) }
+            rec.pipelineSet = true
+            rec.tablesDirty = true
+        }
+        if (rec.tablesDirty) {
+            for (const gi of 0..p.groups.length) {
+                const id = rec.groups[gi]
+                if (id == 0) { continue }
+                const g = this.groups[id - 1]
+                const vp = p.viewParams[gi]
+                const sp = p.samplerParams[gi]
+                const want = this.layouts[p.groups[gi] - 1]
+                if (g.viewCount != want.views.length || g.samplerCount != want.samplers.length) { throw new GpuError(`bind group ${gi} does not fit the pipeline's layout`) }
+                if (vp >= 0) {
+                    let at = rec.copied.get(id) ?? -1
+                    if (at < 0) {
+                        at = this.ring(true, g.viewCount)
+                        fnptr<(usize, u32, u64, u64, u32) => void>(slot(this.device, 24))(this.device, u32(g.viewCount), u64(this.viewCpu + at * this.viewIncrement), u64(g.views), u32(0))
+                        rec.copied.set(id, at)
+                    }
+                    fnptr<(usize, u32, u64) => void>(slot(l, if (compute) { 31 } else { 32 }))(l, u32(vp), u64(this.viewGpu + at * this.viewIncrement))
+                }
+                if (sp >= 0) {
+                    let at = rec.copiedSamplers.get(id) ?? -1
+                    if (at < 0) {
+                        at = this.ring(false, g.samplerCount)
+                        fnptr<(usize, u32, u64, u64, u32) => void>(slot(this.device, 24))(this.device, u32(g.samplerCount), u64(this.samplerCpu + at * this.samplerIncrement), u64(g.samplers), u32(1))
+                        rec.copiedSamplers.set(id, at)
+                    }
+                    fnptr<(usize, u32, u64) => void>(slot(l, if (compute) { 31 } else { 32 }))(l, u32(sp), u64(this.samplerGpu + at * this.samplerIncrement))
+                }
+            }
+            rec.tablesDirty = false
+        }
+        if (!compute) {
+            const views = this.scratch + 2048
+            for (let s = 0; s < p.strides.length; s++) {
+                const b = this.buf(rec.vertex[s])
+                const off = rec.vertexOffsets[s]
+                const v = views + s * 16
+                mem.writeU64(v, u64(b.gpu + off))
+                mem.writeU32(v + 8, u32(Math.max(0, b.size - off)))
+                mem.writeU32(v + 12, u32(p.strides[s]))
+            }
+            if (!p.strides.isEmpty()) { fnptr<(usize, u32, u32, usize) => void>(slot(l, 44))(l, u32(0), u32(p.strides.length), usize(views)) }
+        }
+        if (writes) { rec.uavDirty = true }
+    }
+
+    /** A copy between a buffer (rows `pitch` apart from `offset`) and a texture's region. */
+    private function copyRegion(rec: Rec, b: D3dBuf, offset: integer, pitch: integer, t: D3dTex, level: integer, x: integer, y: integer, w: integer, h: integer, toTexture: boolean) {
+        if (pitch % 256 != 0) { throw new GpuError("bytes_per_row must be a multiple of 256") }
+        let src = b
+        let at = offset
+        // Direct3D places a texture's rows in a buffer at multiples of 512
+        if (offset % 512 != 0) {
+            const temp = this.createBuffer(pitch * h, webgpu.BufferUsage.COPY_SRC | webgpu.BufferUsage.COPY_DST, false)
+            rec.temps.push(temp)
+            src = this.buf(temp)
+            at = 0
+            if (toTexture) {
+                this.barrier(rec, src.res, ST_COMMON, ST_COPY_DST)
+                fnptr<(usize, usize, u64, usize, u64, u64) => void>(slot(rec.list, 15))(rec.list, src.res, u64(0), b.res, u64(offset), u64(pitch * h))
+                this.barrier(rec, src.res, ST_COPY_DST, ST_COPY_SRC)
+            } else {
+                this.barrier(rec, src.res, ST_COMMON, ST_COPY_DST)
+            }
+        }
+        const texLoc = zeroed(48)
+        mem.writeUsize(texLoc, t.res)
+        mem.writeU32(texLoc + 16, u32(level))
+        const bufLoc = zeroed(48)
+        mem.writeUsize(bufLoc, src.res)
+        mem.writeU32(bufLoc + 8, u32(1))
+        mem.writeU64(bufLoc + 16, u64(at))
+        // A depth texture's depth part is read as 32-bit floats
+        mem.writeU32(bufLoc + 24, u32(t.format))
+        mem.writeU32(bufLoc + 28, u32(w))
+        mem.writeU32(bufLoc + 32, u32(h))
+        mem.writeU32(bufLoc + 36, u32(1))
+        mem.writeU32(bufLoc + 40, u32(pitch))
+        const box = zeroed(24)
+        const l = rec.list
+        if (toTexture) {
+            mem.writeU32(box + 12, u32(w))
+            mem.writeU32(box + 16, u32(h))
+            mem.writeU32(box + 20, u32(1))
+            fnptr<(usize, usize, u32, u32, u32, usize, usize) => void>(slot(l, 16))(l, usize(texLoc), u32(x), u32(y), u32(0), usize(bufLoc), usize(box))
+        } else {
+            mem.writeU32(box, u32(x))
+            mem.writeU32(box + 4, u32(y))
+            mem.writeU32(box + 12, u32(x + w))
+            mem.writeU32(box + 16, u32(y + h))
+            mem.writeU32(box + 20, u32(1))
+            fnptr<(usize, usize, u32, u32, u32, usize, usize) => void>(slot(l, 16))(l, usize(bufLoc), u32(0), u32(0), u32(0), usize(texLoc), usize(box))
+            if (src != b) {
+                this.barrier(rec, src.res, ST_COPY_DST, ST_COPY_SRC)
+                fnptr<(usize, usize, u64, usize, u64, u64) => void>(slot(l, 15))(l, b.res, u64(offset), src.res, u64(0), u64(pitch * h))
+            }
+        }
+        mem.free(texLoc)
+        mem.free(bufLoc)
+        mem.free(box)
+    }
+
+    /** The window whose current texture these commands draw into (null: none). */
+    private function frameOf(commands: Command[]): D3dSurface || null {
+        for (const s of this.surfaces) {
+            if (s.acquired < 0 || s.current == 0) { continue }
+            for (const c of commands) {
+                if (c.op == webgpu.CMD_BEGIN_RENDER) {
+                    const pass = c.pass
+                    if (pass == null) { continue }
+                    for (const ca of pass.colorAttachments) {
+                        if (ca.view.id == s.current) { return s }
+                    }
+                } else if (c.op == webgpu.CMD_COPY_TEXTURE_TO_BUFFER || c.op == webgpu.CMD_COPY_BUFFER_TO_TEXTURE) {
+                    if (c.a[0] == s.current || c.a[3] == s.current) { return s }
+                }
+            }
+        }
+        return null
+    }
+
+    function submit(commands: Command[]) {
+        const frame = this.frameOf(commands)
+        const rec = this.begin(frame)
+        const l = rec.list
+        let inRender = false
+        const two = this.scratch + 2560
+        for (const c of commands) {
+            const a = c.a
+            if (c.op == webgpu.CMD_BEGIN_RENDER) {
+                const pass = c.pass
+                if (pass == null) { continue }
+                this.uavBarrier(rec)
+                let w = 0
+                let h = 0
+                const handles = this.scratch + 2816
+                let n = 0
+                for (const ca of pass.colorAttachments) {
+                    const t = this.tex(ca.view.id)
+                    this.texState(rec, t, ST_RENDER)
+                    const handle = this.rtv(t)
+                    mem.writeU64(handles + n * 8, u64(handle))
+                    n += 1
+                    w = t.width
+                    h = t.height
+                    if (ca.loadOp != "load") {
+                        const cv = ca.clearValue
+                        mem.writeF32(two, f32(cv.r))
+                        mem.writeF32(two + 4, f32(cv.g))
+                        mem.writeF32(two + 8, f32(cv.b))
+                        mem.writeF32(two + 12, f32(cv.a))
+                        fnptr<(usize, u64, usize, u32, usize) => void>(slot(l, 48))(l, u64(handle), usize(two), u32(0), usize(0))
+                    }
+                }
+                let dsvAt = usize(0)
+                const da = pass.depthStencilAttachment
+                if (da != null) {
+                    const t = this.tex(da.view.id)
+                    this.texState(rec, t, ST_DEPTH)
+                    const handle = this.dsv(t)
+                    mem.writeU64(handles + 64, u64(handle))
+                    dsvAt = usize(handles + 64)
+                    w = t.width
+                    h = t.height
+                    if (da.depthLoadOp != "load") {
+                        const flags = if (t.format == F_D24S8) { 3 } else { 1 }
+                        fnptr<(usize, u64, u32, f32, u8, u32, usize) => void>(slot(l, 47))(l, u64(handle), u32(flags), f32(da.depthClearValue), u8(0), u32(0), usize(0))
+                    }
+                }
+                fnptr<(usize, u32, usize, i32, usize) => void>(slot(l, 46))(l, u32(n), usize(handles), i32(0), dsvAt)
+                inRender = true
+                this.newPass(rec)
+                this.viewport(rec, 0.0, 0.0, w, h, 0.0, 1.0)
+                this.scissor(rec, 0, 0, w, h)
+            } else if (c.op == webgpu.CMD_BEGIN_COMPUTE) {
+                this.uavBarrier(rec)
+                this.newPass(rec)
+            } else if (c.op == webgpu.CMD_END_PASS) {
+                inRender = false
+            } else if (c.op == webgpu.CMD_SET_PIPELINE) {
+                if (rec.pipeline != a[0]) {
+                    rec.pipeline = a[0]
+                    rec.pipelineSet = false
+                }
+            } else if (c.op == webgpu.CMD_SET_BIND_GROUP) {
+                if (a[0] < 0 || a[0] >= 8) { throw new GpuError(`bind group index ${a[0]}`) }
+                if (a[1] < 1 || a[1] > this.groups.length) { throw new GpuError(`no bind group ${a[1]}`) }
+                rec.groups[a[0]] = a[1]
+                rec.tablesDirty = true
+            } else if (c.op == webgpu.CMD_SET_VERTEX_BUFFER) {
+                this.buf(a[1])
+                while (rec.vertex.length <= a[0]) {
+                    rec.vertex.push(0)
+                    rec.vertexOffsets.push(0)
+                }
+                rec.vertex[a[0]] = a[1]
+                rec.vertexOffsets[a[0]] = a[2]
+            } else if (c.op == webgpu.CMD_SET_INDEX_BUFFER) {
+                this.buf(a[0])
+                rec.index = a[0]
+                rec.indexOffset = a[1]
+                rec.indexFormat = if (c.text == "uint16") { 57 } else { 42 }
+            } else if (c.op == webgpu.CMD_DRAW) {
+                this.prepare(rec, false)
+                fnptr<(usize, u32, u32, u32, u32) => void>(slot(l, 12))(l, u32(a[0]), u32(a[1]), u32(a[2]), u32(a[3]))
+            } else if (c.op == webgpu.CMD_DRAW_INDEXED) {
+                if (rec.index == 0) { throw new GpuError("drawIndexed without an index buffer") }
+                this.bufState(rec, rec.index, ST_INDEX)
+                this.prepare(rec, false)
+                const b = this.buf(rec.index)
+                mem.writeU64(two, u64(b.gpu + rec.indexOffset))
+                mem.writeU32(two + 8, u32(Math.max(0, b.size - rec.indexOffset)))
+                mem.writeU32(two + 12, u32(rec.indexFormat))
+                fnptr<(usize, usize) => void>(slot(l, 43))(l, usize(two))
+                fnptr<(usize, u32, u32, u32, i32, u32) => void>(slot(l, 13))(l, u32(a[0]), u32(a[1]), u32(a[2]), i32(a[3]), u32(a[4]))
+            } else if (c.op == webgpu.CMD_SET_VIEWPORT) {
+                const v = c.nums
+                this.viewportF(rec, v[0], v[1], v[2], v[3], v[4], v[5])
+            } else if (c.op == webgpu.CMD_SET_SCISSOR) {
+                this.scissor(rec, a[0], a[1], a[2], a[3])
+            } else if (c.op == webgpu.CMD_DISPATCH) {
+                this.prepare(rec, true)
+                fnptr<(usize, u32, u32, u32) => void>(slot(l, 14))(l, u32(a[0]), u32(a[1]), u32(a[2]))
+            } else if (c.op == webgpu.CMD_COPY_BUFFER) {
+                this.uavBarrier(rec)
+                const src = this.buf(a[0])
+                const dst = this.buf(a[2])
+                if (!fits(a[1], a[4], src.size) || !fits(a[3], a[4], dst.size)) { throw new GpuError("copyBufferToBuffer: the range is outside a buffer") }
+                this.bufState(rec, a[0], ST_COPY_SRC)
+                this.bufState(rec, a[2], ST_COPY_DST)
+                fnptr<(usize, usize, u64, usize, u64, u64) => void>(slot(l, 15))(l, dst.res, u64(a[3]), src.res, u64(a[1]), u64(a[4]))
+            } else if (c.op == webgpu.CMD_COPY_BUFFER_TO_TEXTURE) {
+                this.uavBarrier(rec)
+                const t = this.tex(a[3])
+                this.bufState(rec, a[0], ST_COPY_SRC)
+                this.texState(rec, t, ST_COPY_DST)
+                this.copyRegion(rec, this.buf(a[0]), a[1], a[2], t, a[4], a[5], a[6], a[7], a[8], true)
+            } else if (c.op == webgpu.CMD_COPY_TEXTURE_TO_BUFFER) {
+                this.uavBarrier(rec)
+                const t = this.tex(a[0])
+                this.texState(rec, t, ST_COPY_SRC)
+                this.bufState(rec, a[4], ST_COPY_DST)
+                this.copyRegion(rec, this.buf(a[4]), a[5], a[6], t, a[1], a[2], a[3], a[7], a[8], false)
+            }
+        }
+        if (frame != null) {
+            this.end(rec, false)
+            // Not waited for: the fence signalled at present covers this work too
+            return
+        }
+        this.end(rec, true)
+    }
+
+    /** A pass starts with nothing bound, as in WebGPU. */
+    private function newPass(rec: Rec) {
+        rec.pipeline = 0
+        rec.pipelineSet = false
+        for (const i of 0..rec.groups.length) { rec.groups[i] = 0 }
+        rec.tablesDirty = true
+        rec.vertex = []
+        rec.vertexOffsets = []
+        rec.index = 0
+    }
+
+    private function viewport(rec: Rec, x: number, y: number, w: integer, h: integer, near: number, far: number) {
+        this.viewportF(rec, x, y, number(w), number(h), near, far)
+    }
+
+    private function viewportF(rec: Rec, x: number, y: number, w: number, h: number, near: number, far: number) {
+        const v = this.scratch + 2304
+        mem.writeF32(v, f32(x))
+        mem.writeF32(v + 4, f32(y))
+        mem.writeF32(v + 8, f32(w))
+        mem.writeF32(v + 12, f32(h))
+        mem.writeF32(v + 16, f32(near))
+        mem.writeF32(v + 20, f32(far))
+        fnptr<(usize, u32, usize) => void>(slot(rec.list, 21))(rec.list, u32(1), usize(v))
+    }
+
+    private function scissor(rec: Rec, x: integer, y: integer, w: integer, h: integer) {
+        const r = this.scratch + 2336
+        mem.writeI32(r, i32(x))
+        mem.writeI32(r + 4, i32(y))
+        mem.writeI32(r + 8, i32(x + w))
+        mem.writeI32(r + 12, i32(y + h))
+        fnptr<(usize, u32, usize) => void>(slot(rec.list, 22))(rec.list, u32(1), usize(r))
+    }
+
+    function workDone(): any {
+        this.settle()
+        return null
+    }
+
+    function preferredFormat(): string => "bgra8unorm"
+
+    /** A surface on a `"win32"` window (`window` the `HWND`); the swapchain is made when it is configured. */
+    function createSurface(kind: string, display: integer, window: integer): integer {
+        this.dev()
+        if (kind != "win32") { throw new GpuError(`Direct3D 12 shows only on Windows' own windows, not "${kind}"`) }
+        this.surfaces.push(D3dSurface { hwnd: usize(window) })
+        return this.surfaces.length
+    }
+
+    private function surf(id: integer): D3dSurface {
+        if (id < 1 || id > this.surfaces.length) { throw new GpuError(`no surface ${id}`) }
+        const s = this.surfaces[id - 1]
+        if (s.gone) { throw new GpuError("the surface was destroyed") }
+        return s
+    }
+
+    function configureSurface(surface: integer, format: string, presentMode: string, frames: integer, alphaMode: string) {
+        const s = this.surf(surface)
+        if (s.acquired >= 0) { throw new GpuError("configure the context between frames (this frame's texture is not presented yet)") }
+        if (presentMode != "fifo" && presentMode != "fifo-relaxed" && presentMode != "mailbox" && presentMode != "immediate" && presentMode != "") {
+            throw new GpuError(`the present mode "${presentMode}" is not known (fifo, fifo-relaxed, mailbox, immediate)`)
+        }
+        // The flip model shows rgba8, bgra8 and rgba16float; -srgb is a view of the plain one
+        let buffer = 0
+        let view = 0
+        switch (format) {
+            case "rgba8unorm": buffer = F_RGBA8; view = F_RGBA8; break
+            case "rgba8unorm-srgb": buffer = F_RGBA8; view = F_RGBA8_SRGB; break
+            case "bgra8unorm": buffer = F_BGRA8; view = F_BGRA8; break
+            case "bgra8unorm-srgb": buffer = F_BGRA8; view = F_BGRA8_SRGB; break
+            case "rgba16float": buffer = 10; view = 10; break
+        }
+        if (buffer == 0) { throw new GpuError(`a window cannot show "${format}"`) }
+        this.settle()
+        const n = Math.max(1, Math.min(3, frames))
+        const mode = if (presentMode == "") { "fifo" } else { presentMode }
+        const tearing = mode == "immediate" && this.canTear()
+        const remake = s.swapchain == usize(0) || s.bufferFormat != buffer || s.tearing != tearing || s.count != Math.max(2, n + 1)
+        s.wanted = format
+        s.presentMode = mode
+        s.frames = n
+        s.viewFormat = view
+        if (remake) {
+            this.dropSwapchain(s)
+            s.bufferFormat = buffer
+            s.tearing = tearing
+            s.count = Math.max(2, n + 1)
+        } else {
+            for (const id of s.images) { this.tex(id).viewFormat = view }
+            for (const id of s.images) {
+                const t = this.tex(id)
+                if (t.rtv != 0) {
+                    this.rtvs.free.push(t.rtv)
+                    t.rtv = 0
+                }
+            }
+        }
+        s.configured = true
+    }
+
+    private function canTear(): boolean {
+        const f = this.factory
+        mem.writeUsize(this.out, usize(0))
+        if (fnptr<(usize, usize, usize) => i32>(slot(f, 0))(f, guid(IID_FACTORY5), usize(this.out)) < i32(0)) { return false }
+        const f5 = this.got()
+        const yes = zeroed(8)
+        const r = fnptr<(usize, u32, usize, u32) => i32>(slot(f5, 28))(f5, u32(0), usize(yes), u32(4))
+        const allowed = r >= i32(0) && mem.readU32(yes) != u32(0)
+        mem.free(yes)
+        release(f5)
+        return allowed
+    }
+
+    private function dropSwapchain(s: D3dSurface) {
+        this.settle()
+        s.inFlight = []
+        for (const id of s.images) { this.destroyTexture(id) }
+        s.images = []
+        release(s.swapchain)
+        s.swapchain = usize(0)
+        s.width = 0
+        s.height = 0
+    }
+
+    /** The swapchain of the window's size (made, or its buffers made again at the new size). */
+    private function sized(s: D3dSurface, w: integer, h: integer) {
+        if (s.swapchain != usize(0) && w == s.width && h == s.height) { return }
+        this.settle()
+        s.inFlight = []
+        for (const id of s.images) { this.destroyTexture(id) }
+        s.images = []
+        const flags = if (s.tearing) { 2048 } else { 0 }
+        if (s.swapchain == usize(0)) {
+            const sd = zeroed(48)
+            mem.writeU32(sd, u32(w))
+            mem.writeU32(sd + 4, u32(h))
+            mem.writeU32(sd + 8, u32(s.bufferFormat))
+            mem.writeU32(sd + 16, u32(1))
+            mem.writeU32(sd + 24, u32(0x20))
+            mem.writeU32(sd + 28, u32(s.count))
+            mem.writeU32(sd + 36, u32(4))
+            mem.writeU32(sd + 44, u32(flags))
+            const f = this.factory
+            const r = fnptr<(usize, usize, usize, usize, usize, usize, usize) => i32>(slot(f, 15))(f, this.queue, s.hwnd, usize(sd), usize(0), usize(0), usize(this.out))
+            mem.free(sd)
+            this.ok(r, "IDXGIFactory2::CreateSwapChainForHwnd")
+            const one = this.got()
+            mem.writeUsize(this.out, usize(0))
+            const q = fnptr<(usize, usize, usize) => i32>(slot(one, 0))(one, guid(IID_SWAPCHAIN3), usize(this.out))
+            release(one)
+            this.ok(q, "IDXGISwapChain3")
+            s.swapchain = this.got()
+            // No Alt+Enter full screen: the app decides
+            fnptr<(usize, usize, u32) => i32>(slot(f, 8))(f, s.hwnd, u32(2))
+        } else {
+            this.ok(fnptr<(usize, u32, u32, u32, u32, u32) => i32>(slot(s.swapchain, 13))(s.swapchain, u32(s.count), u32(w), u32(h), u32(0), u32(flags)), "IDXGISwapChain::ResizeBuffers")
+        }
+        for (const i of 0..s.count) {
+            this.ok(fnptr<(usize, u32, usize, usize) => i32>(slot(s.swapchain, 9))(s.swapchain, u32(i), guid(IID_RESOURCE), usize(this.out)), "IDXGISwapChain::GetBuffer")
+            this.textures.push(D3dTex { res: this.got(), format: s.bufferFormat, viewFormat: s.viewFormat, name: s.wanted, width: w, height: h, levels: 1, depth: false, swapchain: true })
+            s.images.push(this.textures.length)
+        }
+        s.width = w
+        s.height = h
+    }
+
+    /**
+     * The texture of this frame (`getCurrentTexture`): [id, width, height], the same until it is presented;
+     * [] while the window has no size (minimized).
+     */
+    function currentTexture(surface: integer): integer[] {
+        const s = this.surf(surface)
+        if (!s.configured) { throw new GpuError("configure the context first") }
+        if (s.acquired >= 0) { return [s.current, s.width, s.height] }
+        const rect = zeroed(16)
+        GetClientRect(s.hwnd, usize(rect))
+        const w = integer(mem.readI32(rect + 8)) - integer(mem.readI32(rect))
+        const h = integer(mem.readI32(rect + 12)) - integer(mem.readI32(rect + 4))
+        mem.free(rect)
+        if (w <= 0 || h <= 0) { return [] }
+        this.sized(s, w, h)
+        // Frames in flight: at most `frames` frames' work on its way
+        while (s.inFlight.length >= s.frames) {
+            this.waitFor(s.inFlight[0])
+            s.inFlight.remove(0)
+        }
+        const index = integer(fnptr<(usize) => u32>(slot(s.swapchain, 36))(s.swapchain))
+        s.acquired = index
+        s.current = s.images[index]
+        return [s.current, s.width, s.height]
+    }
+
+    /** Shows the frame's texture (after the work submitted for it): false when there was none. */
+    function presentSurface(surface: integer): boolean {
+        const s = this.surf(surface)
+        if (s.acquired < 0) { return false }
+        const t = this.tex(s.current)
+        if (t.state != ST_COMMON) {
+            const rec = this.begin(s)
+            this.texState(rec, t, ST_COMMON)
+            this.end(rec, false)
+        }
+        const sync = if (s.presentMode == "fifo" || s.presentMode == "fifo-relaxed") { 1 } else { 0 }
+        const flags = if (s.tearing) { 0x200 } else { 0 }
+        const r = fnptr<(usize, u32, u32) => i32>(slot(s.swapchain, 8))(s.swapchain, u32(sync), u32(flags))
+        this.fenceValue += 1
+        this.ok(fnptr<(usize, usize, u64) => i32>(slot(this.queue, 14))(this.queue, this.fence, u64(this.fenceValue)), "ID3D12CommandQueue::Signal")
+        s.inFlight.push(this.fenceValue)
+        s.acquired = -1
+        s.current = 0
+        // 0x087A0001: the window is hidden, nothing shown, not an error
+        if (r < i32(0)) { this.ok(r, "IDXGISwapChain::Present") }
+        s.presented += 1
+        this.messages(false)
+        return true
+    }
+
+    function presentedFrames(surface: integer): integer => this.surf(surface).presented
+
+    function destroySurface(surface: integer) {
+        if (surface < 1 || surface > this.surfaces.length) { return }
+        const s = this.surfaces[surface - 1]
+        if (s.gone) { return }
+        this.dropSwapchain(s)
+        s.gone = true
+    }
+
+    function destroy() {
+        if (this.gone) { return }
+        this.gone = true
+        if (this.device == usize(0)) {
+            release(this.adapter)
+            release(this.factory)
+            return
+        }
+        this.settle()
+        for (const s of this.surfaces) {
+            if (!s.gone) {
+                this.dropSwapchain(s)
+                s.gone = true
+            }
+        }
+        for (const b of this.buffers) {
+            release(b.res)
+            b.res = usize(0)
+        }
+        for (const t of this.textures) {
+            release(t.res)
+            t.res = usize(0)
+        }
+        for (const p of this.pipelines) {
+            release(p.pso)
+            release(p.root)
+        }
+        for (const sd of this.samplers) { mem.free(sd) }
+        for (const h of [this.rtvs, this.dsvs, this.stagedViews, this.stagedSamplers]) {
+            for (const heap of h.heaps) { release(heap) }
+        }
+        release(this.viewHeap)
+        release(this.samplerHeap)
+        release(this.list)
+        for (const a of this.allocators) { release(a) }
+        release(this.fence)
+        release(this.queue)
+        release(this.infoQueue)
+        release(this.device)
+        release(this.adapter)
+        release(this.factory)
+        this.device = usize(0)
+        mem.free(this.scratch)
+        mem.free(this.out)
+    }
+}

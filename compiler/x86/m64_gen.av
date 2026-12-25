@@ -1,0 +1,1078 @@
+// The real 64-bit model: what the generator writes for it where the code of the 32-bit dialect does not carry
+// over. Numbers with a fraction: a `number` is one word (the 64 bits of the double in %rax), an `f32` the 32
+// bits of the single, zero-extended; the operators work on SSE2 registers, as in the 32-bit code.
+
+import { Expr, ExprKind, Arg, BinOp } from "../ast.av"
+import { Ty, NumKind } from "../check.av"
+import { Span } from "../source.av"
+import { Gen, Os, fraction, sym, layoutSize } from "../x86.av"
+import { snake } from "../names07.av"
+import * as m64 from "./m64.av"
+import * as m64Mac from "./m64_mac.av"
+import * as m64Tasks from "./m64_tasks.av"
+import * as m64Win from "./m64_win.av"
+import * as gcinc from "./gcinc.av"
+import * as os from "./os.av"
+import * as shared from "./shared.av"
+import * as fexpr from "./fexpr.av"
+import * as ffi from "./ffi.av"
+import { toBytes } from internal.text
+
+// The `bits.*` functions the generator makes itself (`realBits`; the others are library code).
+export const BITS: string[] = ["band", "bor", "bxor", "shl", "shr", "ushr", "bnot"]
+
+// What `realCCall` calls: a symbol, or the address in a stack slot (a virtual word index from the top of the
+// stack).
+export enum CCallee {
+    Sym(s: string)
+    Slot(k: integer)
+}
+
+function cOk(g: Gen, t: Ty): boolean {
+    if (t is Ty.Int || t is Ty.Float || t is Ty.Bool || t is Ty.Num || t is Ty.FnPtr || t is Ty.Str) { return true }
+    if (t is Ty.Struct(s) && g.info.rawTypes.has(s) && !g.info.valueTypes.has(s)) { return true }
+    return false
+}
+
+// A call into other code by the System V convention, with the arguments already on the stack: `args` =.
+export function realCCall(g: Gen, args: (Ty, integer)[], ret: Ty, callee: CCallee, span: Span): boolean {
+    const INT = ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"]
+    for (const (t, _) of args) {
+        if (!cOk(g, t)) {
+            g.unsupported(span, `passing a \`${t.show()}\` to other code (System V: numbers, booleans, strings, \`raw\` objects, \`fnptr\`s)`)
+            return false
+        }
+    }
+    if (!(cOk(g, ret) || ret is Ty.Void) || ret is Ty.Str) {
+        g.unsupported(span, `other code that gives back a \`${ret.show()}\` (numbers, booleans, \`raw\` objects, \`fnptr\`s)`)
+        return false
+    }
+    // A program with tasks: the main thread lets go of being the main task while C runs, as an `extern` call
+    // does
+    let pre = ""
+    let post = ""
+    if (!g.inLib) {
+        const (a, b) = m64Win.cCallHooks(g, -8)
+        pre = a
+        post = b
+    }
+    const hooked = pre != ""
+    // From %r10 = %rsp after %rsi and %rdi are pushed; with the hooks below %rbp and its three words
+    const base = if (hooked) { 48 } else { 16 }
+    const at = (k: integer) => `${base + 8 * k}(%r10)`
+    if (shared.msX64(g)) {
+        return realMsCall(g, args, ret, callee, pre, post)
+    }
+    let ints = 0
+    let floats = 0
+    const regs: string[] = []
+    const stack: integer[] = []
+    for (const (t, k) of args) {
+        if (t is Ty.Str && ints + 2 <= 6) {
+            regs.push(`movq ${at(k)}, ${INT[ints]}`)
+            regs.push(`movq ${at(k + 1)}, ${INT[ints + 1]}`)
+            ints += 2
+        } else if (t is Ty.Str) {
+            stack.push(k)
+            stack.push(k + 1)
+        } else if ((t is Ty.Float || isNumKindOf(t, NumKind.F32)) && floats < 8) {
+            regs.push(`${if (t is Ty.Float) { "movq" } else { "movd" }} ${at(k)}, %xmm${floats}`)
+            floats += 1
+        } else if (t is Ty.Float || isNumKindOf(t, NumKind.F32)) {
+            stack.push(k)
+        } else if (ints < 6) {
+            regs.push(`movq ${at(k)}, ${INT[ints]}`)
+            ints += 1
+        } else {
+            stack.push(k)
+        }
+    }
+    const pad = stack.length % 2
+    const head: string[] = []
+    if (hooked) {
+        head.push("pushq %rbp")
+        head.push("movq %rsp, %rbp")
+        head.push("subq $24, %rsp")
+    }
+    head.push("pushq %rsi")
+    head.push("pushq %rdi")
+    head.push("movq %rsp, %r10")
+    for (const l of head) {
+        g.emit(`m64 ${l}`)
+    }
+    emitHook(g, pre)
+    const lines: string[] = ["andq $-16, %rsp", "subq $8, %rsp", "pushq %r10"]
+    if (pad == 1) {
+        lines.push("subq $8, %rsp")
+    }
+    for (let i = stack.length - 1; i >= 0; i--) {
+        lines.push(`pushq ${at(stack[i])}`)
+    }
+    for (const r of regs) { lines.push(r) }
+    lines.push(`movl $${floats}, %eax`)
+    switch (callee) {
+        case CCallee.Sym(s): lines.push(`call ${s}`); break
+        case CCallee.Slot(k): lines.push(`call *${at(k)}`); break
+    }
+    lines.push(`movq ${8 * (stack.length + pad)}(%rsp), %rsp`)
+    for (const l of lines) {
+        g.emit(`m64 ${l}`)
+    }
+    emitHook(g, post)
+    const tail: string[] = ["popq %rdi", "popq %rsi"]
+    if (hooked) {
+        tail.push("movq %rbp, %rsp")
+        tail.push("popq %rbp")
+    }
+    if (ret is Ty.Bool) {
+        tail.push("movzbl %al, %eax")
+    } else if (ret is Ty.Float) {
+        tail.push("movq %xmm0, %rax")
+    } else if (ret is Ty.Num(rk) && rk == NumKind.F32) {
+        tail.push("movd %xmm0, %eax")
+    }
+    for (const l of tail) {
+        g.emit(`m64 ${l}`)
+    }
+    return true
+}
+
+// The text of `cCallHooks` in a function's code: its local labels (`6:`, `7:`) as labels of this function.
+function emitHook(g: Gen, text: string) {
+    const six = g.label()
+    const seven = g.label()
+    for (const l of text.lines()) {
+        const t = l.trim()
+        if (t == "") {
+            continue
+        } else if (t == "6:") {
+            g.placeLabel(six)
+        } else if (t == "7:") {
+            g.placeLabel(seven)
+        } else {
+            g.emit(`m64 ${t.replaceAll("6f", six).replaceAll("7f", seven)}`)
+        }
+    }
+}
+
+// `realCCall` on Windows: the Microsoft x64 convention.
+function realMsCall(g: Gen, args: (Ty, integer)[], ret: Ty, callee: CCallee, pre: string, post: string): boolean {
+    const INT = ["%rcx", "%rdx", "%r8", "%r9"]
+    const hooked = pre != ""
+    const base = if (hooked) { 48 } else { 16 }
+    const at = (k: integer) => `${base + 8 * k}(%r10)`
+    const n = args.length
+    const extra = if (n > 4) { n - 4 } else { 0 }
+    const room = (32 + 8 * extra + 15) & ~15
+    const head: string[] = []
+    if (hooked) {
+        head.push("pushq %rbp")
+        head.push("movq %rsp, %rbp")
+        head.push("subq $24, %rsp")
+    }
+    head.push("pushq %rsi")
+    head.push("pushq %rdi")
+    head.push("movq %rsp, %r10")
+    for (const l of head) {
+        g.emit(`m64 ${l}`)
+    }
+    emitHook(g, pre)
+    const lines: string[] = ["andq $-16, %rsp", "subq $16, %rsp", "movq %r10, 8(%rsp)", `subq $${room}, %rsp`]
+    const regs: string[] = []
+    for (let j = 0; j < args.length; j++) {
+        const (t, k) = args[j]
+        const load = if (t is Ty.Str) { "leaq" } else { "movq" }
+        const value = at(k)
+        if (j < 4) {
+            if (t is Ty.Float) {
+                regs.push(`movq ${value}, %xmm${j}`)
+            } else if (t is Ty.Num(nk) && nk == NumKind.F32) {
+                regs.push(`movd ${value}, %xmm${j}`)
+            } else {
+                regs.push(`${load} ${value}, ${INT[j]}`)
+            }
+        } else {
+            lines.push(`${load} ${value}, %rax`)
+            lines.push(`movq %rax, ${32 + 8 * (j - 4)}(%rsp)`)
+        }
+    }
+    for (const r of regs) { lines.push(r) }
+    switch (callee) {
+        case CCallee.Sym(s): lines.push(`call ${s}`); break
+        case CCallee.Slot(k): lines.push(`call *${at(k)}`); break
+    }
+    lines.push(`movq ${room + 8}(%rsp), %rsp`)
+    for (const l of lines) {
+        g.emit(`m64 ${l}`)
+    }
+    emitHook(g, post)
+    const tail: string[] = ["popq %rdi", "popq %rsi"]
+    if (hooked) {
+        tail.push("movq %rbp, %rsp")
+        tail.push("popq %rbp")
+    }
+    if (ret is Ty.Bool) {
+        tail.push("movzbl %al, %eax")
+    } else if (ret is Ty.Float) {
+        tail.push("movq %xmm0, %rax")
+    } else if (ret is Ty.Num(rk) && rk == NumKind.F32) {
+        tail.push("movd %xmm0, %eax")
+    }
+    for (const l of tail) {
+        g.emit(`m64 ${l}`)
+    }
+    return true
+}
+
+// A call through a `fnptr` in this model: the address and the arguments pushed, a `fnptr` that is 0 is a
+// panic, then `realCCall`.
+export function realFnptrCall(g: Gen, e: Expr, callee: Expr, args: Arg[], pts0: Ty[], ret0: Ty) {
+    const pts: Ty[] = []
+    for (const t of pts0) { pts.push(g.norm(t)) }
+    const ret = g.norm(ret0)
+    if (args.length != pts.length || args.some((a) => a.name != null)) {
+        g.unsupported(e.span, "a call of a function pointer with named or missing arguments")
+        return
+    }
+    const n = pts.length
+    let cstr = ""
+    if (pts.some((t) => t is Ty.Str)) {
+        const c = g.libNames.get("os_cstr")
+        if (c == null) {
+            g.unsupported(e.span, "a `string` passed through a function pointer (the x86 library code is missing `os_cstr`)")
+            return
+        }
+        g.libUse(c!)
+        cstr = `f_${sym(c!)}`
+    }
+    g.expr(callee)
+    g.emit("pushl %eax")
+    for (let i = 0; i < args.length; i++) {
+        const a = args[i]
+        const t = pts[i]
+        g.expr(a.value)
+        g.convert(g.ty(a.value), t)
+        if (t is Ty.Str) {
+            g.emit("pushl %edx")
+            g.emit("pushl %eax")
+            g.emit(`call ${cstr}`)
+            g.emit("addl $8, %esp")
+        }
+        g.emit("pushl %eax")
+    }
+    const ok = g.label()
+    const msg = "called a function pointer that is 0"
+    g.emit(`movl ${4 * n}(%esp), %eax`)
+    g.emit("testl %eax, %eax")
+    g.emit(`jnz ${ok}`)
+    const l = g.string(msg)
+    g.emit("pushl $0")
+    g.emit("pushl $0")
+    g.emit(`pushl $${toBytes(msg).length}`)
+    g.emit(`pushl $${l}`)
+    g.at(callee.span)
+    g.emit("call av_panic")
+    g.placeLabel(ok)
+    // A C string is an address: one word
+    const slots: (Ty, integer)[] = []
+    for (let j = 0; j < pts.length; j++) {
+        const t = pts[j]
+        slots.push((if (t is Ty.Str) { Ty.Num(NumKind.USize) } else { t }, n - 1 - j))
+    }
+    if (!realCCall(g, slots, ret, CCallee.Slot(n), e.span)) {
+        return
+    }
+    if (cstr != "") {
+        g.emit("pushl %eax")
+        for (let j = 0; j < pts.length; j++) {
+            if (pts[j] is Ty.Str) {
+                g.emit(`pushl ${4 * (1 + n - 1 - j)}(%esp)`)
+                g.emit("call av_free")
+                g.emit("addl $4, %esp")
+            }
+        }
+        g.emit("popl %eax")
+    }
+    g.emit(`addl $${4 * (n + 1)}, %esp`)
+    g.wrap(ret)
+}
+
+// `toFraction` in this model.
+export function realToFraction(g: Gen, from: Ty, to: Ty) {
+    const ff = fraction(from)
+    const ft = fraction(to)
+    if (ff != null && ff! && ft != null && !ft!) {
+        realToSingle(g)
+    } else if (ff != null && !ff! && ft != null && ft!) {
+        g.emit("m64 movd %eax, %xmm0")
+        g.emit("m64 cvtss2sd %xmm0, %xmm0")
+        g.emit("m64 movq %xmm0, %rax")
+    } else if (ff == null && ft != null) {
+        const double = ft!
+        // A boolean counts as 0 here, as in the 32-bit code
+        if (from is Ty.Bool) {
+            g.emit("xorl %eax, %eax")
+        }
+        if (from is Ty.Num(k) && k == NumKind.U64) {
+            g.emit("pushl %eax")
+            g.emit("call av_u2f")
+            g.emit("addl $4, %esp")
+        } else {
+            // Rounded once, to a double, as the x87 does it in the 32-bit code
+            g.convert(from, Ty.Int)
+            if (fexpr.on()) {
+                // The optimizer: no wait for what last wrote %xmm0, x86/fexpr.av
+                g.emit("m64 xorps %xmm0, %xmm0")
+            }
+            g.emit("m64 cvtsi2sdq %rax, %xmm0")
+            g.emit("m64 movq %xmm0, %rax")
+        }
+        if (!double) {
+            realToSingle(g)
+        }
+    }
+}
+
+// The double in %rax as an `f32`.
+function realToSingle(g: Gen) {
+    g.emit("m64 movq %rax, %xmm0")
+    g.emit("m64 cvtsd2ss %xmm0, %xmm0")
+    g.emit("m64 movd %xmm0, %eax")
+}
+
+// An `f32` in %eax (or `reg`) as a double in %rax (or the 64-bit `reg`).
+function realToDouble(g: Gen, reg: string) {
+    g.emit(`m64 movd ${reg}, %xmm0`)
+    g.emit("m64 cvtss2sd %xmm0, %xmm0")
+    g.emit(`m64 movq %xmm0, ${m64.r64(reg)}`)
+}
+
+// `fractionOp` in this model: left in %rax, right in %rbx.
+export function realFractionOp(g: Gen, op: BinOp, double: boolean, name: string) {
+    if (op == BinOp.Rem || op == BinOp.Pow) {
+        // Worked out as doubles: the remainder of two `f32`s is an `f32` exactly
+        if (!double) {
+            realToDouble(g, "%eax")
+            realToDouble(g, "%ebx")
+        }
+        g.emit("pushl %ebx")
+        g.emit("pushl %eax")
+        g.emit(`call ${if (op == BinOp.Rem) { "av_frem" } else { "av_fpow" }}`)
+        g.emit("addl $8, %esp")
+        if (!double) {
+            realToSingle(g)
+        }
+        return
+    }
+    if (double) {
+        g.emit("m64 movq %rax, %xmm0")
+        g.emit("m64 movq %rbx, %xmm1")
+        g.emit(`m64 ${name}sd %xmm1, %xmm0`)
+        g.emit("m64 movq %xmm0, %rax")
+    } else {
+        g.emit("m64 movd %eax, %xmm0")
+        g.emit("m64 movd %ebx, %xmm1")
+        g.emit(`m64 ${name}ss %xmm1, %xmm0`)
+        g.emit("m64 movd %xmm0, %eax")
+    }
+}
+
+// The compare of `fractionCompare` in this model (the flags of `ucomisd` / `ucomiss`): %rax with the register
+// `lo`.
+export function realFractionUcomi(g: Gen, op: BinOp, double: boolean, lo: string) {
+    if (!lo.startsWith("%")) {
+        g.emit(`${m64.LATER}a compare of numbers with a fraction with \`${lo}\``)
+        return
+    }
+    const turned = op == BinOp.Lt || op == BinOp.Le
+    const a = if (double) { "%rax" } else { "%eax" }
+    const b = if (double) { m64.r64(lo) } else { lo }
+    const first = if (turned) { b } else { a }
+    const second = if (turned) { a } else { b }
+    const mv = if (double) { "movq" } else { "movd" }
+    const cmp = if (double) { "ucomisd" } else { "ucomiss" }
+    g.emit(`m64 ${mv} ${first}, %xmm0`)
+    g.emit(`m64 ${mv} ${second}, %xmm1`)
+    g.emit(`m64 ${cmp} %xmm1, %xmm0`)
+}
+
+// `sqrt`, `abs`, `min`, `max` of `number`s in this model (the value(s) in `args`).
+export function realFloatBuiltin(g: Gen, b: string, args: Arg[]) {
+    g.expr(args[0].value)
+    if (b == "sqrt" || b == "abs") {
+        // One word, as `math.sqrt` / `math.abs`
+        realMathOne(g, b)
+    } else {
+        // The first when it is below (`min`) or above (`max`) the second, else the second
+        g.emit("pushl %eax")
+        g.expr(args[1].value)
+        g.emit("m64 movq (%rsp), %xmm0")
+        g.emit("m64 movq %rax, %xmm1")
+        g.emit(if (b == "min") { "m64 ucomisd %xmm0, %xmm1" } else { "m64 ucomisd %xmm1, %xmm0" })
+        const done = g.label()
+        g.emit(`ja ${done}`)
+        g.emit("m64 movsd %xmm1, %xmm0")
+        g.placeLabel(done)
+        g.emit("m64 movq %xmm0, %rax")
+        g.emit("addl $4, %esp")
+    }
+}
+
+// `math.NAME(x)` with x (a `number`) in %rax: true when it is done here.
+export function realMathOne(g: Gen, name: string): boolean {
+    switch (name) {
+        case "abs":
+            g.emit("m64 btrq $63, %rax")
+            return true
+        case "sqrt":
+            g.emit("m64 movq %rax, %xmm0")
+            g.emit("m64 sqrtsd %xmm0, %xmm0")
+            g.emit("m64 movq %xmm0, %rax")
+            return true
+        case "isNan": case "isFinite":
+            g.emit("m64 movq %rax, %rdx")
+            g.emit("m64 shrq $32, %rdx")
+            g.emit("m64 movl %eax, %eax")
+            return false
+        default:
+            return false
+    }
+}
+
+// `math.clamp(x, lo, hi)` in this model: `x.max(lo).min(hi)`.
+export function realClamp(g: Gen, x: Expr, lo: Expr, hi: Expr) {
+    g.emit("subl $12, %esp")
+    const parts = [x, lo, hi]
+    for (let k = 0; k < parts.length; k++) {
+        const a = parts[k]
+        g.expr(a)
+        g.convert(g.ty(a), Ty.Float)
+        g.emit(`movl %eax, ${k * 4}(%esp)`)
+    }
+    g.emit("call av_fmax")
+    g.emit("movl %eax, 4(%esp)")
+    g.emit("movl 8(%esp), %eax")
+    g.emit("movl %eax, (%esp)")
+    g.emit("call av_fmin")
+    g.emit("addl $12, %esp")
+}
+
+// `bits.band` ... `bits.bnot` in this model: one word (the shift counts are taken modulo 64, as for the
+// operators).
+export function realBits(g: Gen, name: string, args: Arg[]) {
+    g.expr(args[0].value)
+    if (name == "bnot") {
+        g.emit("m64 notq %rax")
+        return
+    }
+    g.emit("pushl %eax")
+    g.expr(args[1].value)
+    g.emit("movl %eax, %ecx")
+    g.emit("popl %eax")
+    switch (name) {
+        case "band": g.emit("m64 andq %rcx, %rax"); break
+        case "bor": g.emit("m64 orq %rcx, %rax"); break
+        case "bxor": g.emit("m64 xorq %rcx, %rax"); break
+        case "shl": g.emit("m64 shlq %cl, %rax"); break
+        case "shr": g.emit("m64 sarq %cl, %rax"); break
+        default: g.emit("m64 shrq %cl, %rax"); break
+    }
+}
+
+// `mem.*` in this model, on full 64-bit addresses (an `integer` address is one word): reads, writes,
+// `alloc`/`free`, `stringAt`, `copy`/`fill`, `data`. False: not one of these (the caller goes on).
+export function realMem(g: Gen, e: Expr, name: string, args: Arg[]): boolean {
+    const sn = snake(name)
+    if (sn.startsWith("read_") && !sn.endsWith("_string")) {
+        g.expr(args[0].value)
+        const t = g.ty(e)
+        g.loadAt64("%eax", 0, t)
+        return true
+    }
+    if (sn.startsWith("write_")) {
+        let want = Ty.Int
+        switch (sn.slice(6)) {
+            case "u8": want = Ty.Num(NumKind.U8); break
+            case "u16": want = Ty.Num(NumKind.U16); break
+            case "u32": want = Ty.Num(NumKind.U32); break
+            case "u64": case "usize": want = Ty.Num(NumKind.U64); break
+            case "i8": want = Ty.Num(NumKind.I8); break
+            case "i16": want = Ty.Num(NumKind.I16); break
+            case "i32": want = Ty.Num(NumKind.I32); break
+            case "f32": want = Ty.Num(NumKind.F32); break
+            case "f64": want = Ty.Float; break
+            case "i64": want = Ty.Int; break
+            default: return false
+        }
+        g.expr(args[0].value)
+        g.emit("pushl %eax")
+        g.expr(args[1].value)
+        const t = g.ty(args[1].value)
+        g.convert(t, want)
+        g.emit("popl %ecx")
+        g.storeAt64("%ecx", 0, want)
+        // A word that may be an address: the write barrier
+        if (gcinc.on() && (isNumKindOf(want, NumKind.U64) || want is Ty.Int)) {
+            g.emit("call av_wb")
+        }
+        return true
+    }
+    if (name == "data") {
+        g.expr(args[0].value)
+        g.emit("w movl 8(%eax), %eax")
+        return true
+    }
+    if (name == "copy" || name == "fill") {
+        g.emit("subl $12, %esp")
+        for (let k = 0; k < 3; k++) {
+            g.expr(args[k].value)
+            g.emit(`movl %eax, ${k * 4}(%esp)`)
+        }
+        g.emit(`call ${if (name == "copy") { "av_memmove" } else { "av_memset" }}`)
+        if (name == "copy" && !g.intoNumbers(args[0].value)) {
+            g.wbRange("4(%esp)", "8(%esp)")
+        }
+        g.emit("addl $12, %esp")
+        return true
+    }
+    if (name == "callback") {
+        realCallback(g, args)
+        return true
+    }
+    // 64-bit code has one convention per system: the same entry, `realEntry`
+    if (name == "stdcallCallback") {
+        realCallback(g, args)
+        return true
+    }
+    if (sn.startsWith("atomic_")) {
+        realAtomic(g, sn, args)
+        return true
+    }
+    if (name == "interruptEntry" && g.opts.os == Os.Freestanding) {
+        realInterruptEntry(g, args)
+        return true
+    }
+    if (name == "alloc" || name == "free") {
+        g.expr(args[0].value)
+        g.emit("pushl %eax")
+        g.at(e.span)
+        g.emit(if (name == "alloc") { "call av_alloc_manual" } else { "call av_free" })
+        g.emit("addl $4, %esp")
+        return true
+    }
+    if (name == "stringAt") {
+        g.emit("subl $8, %esp")
+        g.expr(args[0].value)
+        g.emit("movl %eax, (%esp)")
+        g.expr(args[1].value)
+        g.emit("movl %eax, 4(%esp)")
+        g.at(e.span)
+        g.emit("call av_string_at")
+        g.emit("addl $8, %esp")
+        return true
+    }
+    return false
+}
+
+// The `a.name` of an argument, or "".
+function argName(a: Arg): string {
+    const n = a.name
+    return if (n == null) { "" } else { n!.name }
+}
+
+// `asm("...", a: x, ...)` written by the program: its text is 64-bit assembly, as with the old
+// `--arch x86_64`.
+export function realAsm(g: Gen, args: Arg[]) {
+    if (!(args[0].value.kind is ExprKind.Str)) { return }
+    let code = ""
+    if (args[0].value.kind is ExprKind.Str(c)) { code = c }
+    let pair = false
+    for (let i = 1; i < args.length; i++) {
+        if (argName(args[i]) == "result") { pair = true }
+    }
+    const saved = ["%rbx", "%rsi", "%rdi", "%rbp"]
+    for (const r of saved) {
+        g.emit(`m64 pushq ${r}`)
+    }
+    const regs: string[] = []
+    for (let i = 1; i < args.length; i++) {
+        const a = args[i]
+        const an = argName(a)
+        if (an == "changes" || an == "result") { continue }
+        g.expr(a.value)
+        g.emit("pushl %eax")
+        regs.push(if (a.name == null) { "a" } else { an })
+    }
+    for (let i = regs.length - 1; i >= 0; i--) {
+        let r = "di"
+        switch (regs[i]) {
+            case "a": r = "ax"; break
+            case "b": r = "bx"; break
+            case "c": r = "cx"; break
+            case "d": r = "dx"; break
+            case "si": r = "si"; break
+            default: r = "di"; break
+        }
+        g.emit(`m64 popq %r${r}`)
+    }
+    for (const line0 of code.split("\n")) {
+        for (const line of line0.split(";")) {
+            const l = line.trim()
+            if (l != "") {
+                // The programmer's own instructions: the peephole pass leaves them alone
+                g.opaque.push(g.out.length)
+                g.emit(`m64 ${l}`)
+            }
+        }
+    }
+    if (pair) {
+        g.emit("m64 shlq $32, %rdx")
+        g.emit("m64 movl %eax, %eax")
+        g.emit("m64 orq %rdx, %rax")
+    }
+    for (let i = saved.length - 1; i >= 0; i--) {
+        g.emit(`m64 popq ${saved[i]}`)
+    }
+}
+
+function topFnName(g: Gen, e: Expr): string || null {
+    if (e.kind is ExprKind.Ident(n) && g.lookup(n) == null && g.info.fns.has(n)) { return n }
+    return null
+}
+
+// `mem.callback(f)` in this model (Linux): the address of `cbm_<f>`, a System V entry that pushes the
+// register arguments as the internal convention takes them, brought into their canonical form, and calls the
+// function.
+export function realCallback(g: Gen, args: Arg[]) {
+    if (args.length == 0) { return }
+    const arg = args[0]
+    const name = topFnName(g, arg.value)
+    if (name == null) {
+        g.unsupported(arg.value.span, "`mem.callback` of something that is not the name of a top-level function")
+        return
+    }
+    const label = `cbm_${sym(name!)}`
+    if (!g.eqRoutines.some((r) => r.0 == label)) {
+        const s = realEntry(g, label, name!)
+        if (s == null) {
+            g.unsupported(arg.value.span, "`mem.callback` of this function (numbers, booleans, `raw` objects: at most six whole and eight fraction parameters)")
+            return
+        }
+        g.eqRoutines.push((label, s!))
+    }
+    g.emit(`movl $${label}, %eax`)
+}
+
+function wholeNum(t: Ty): boolean {
+    if (t is Ty.Int) { return true }
+    if (t is Ty.Num(k)) { return k == NumKind.U64 || k == NumKind.USize || k == NumKind.U32 || k == NumKind.I32 || k == NumKind.U16 || k == NumKind.U8 }
+    return false
+}
+
+// `mem.interruptEntry(handler[, vector])` in this model (a freestanding program): 0 pushed where the
+// processor pushes no error code, then the vector.
+export function realInterruptEntry(g: Gen, args: Arg[]) {
+    if (args.length == 0) { return }
+    const arg = args[0]
+    const span = arg.value.span
+    const name0 = topFnName(g, arg.value)
+    if (name0 == null) {
+        g.unsupported(span, "`mem.interruptEntry` of something that is not the name of a top-level function")
+        return
+    }
+    const name = name0!
+    const sig = g.info.fns.get(name)!.copy()
+    const params: Ty[] = []
+    for (const (_, t) of sig.params) { params.push(g.norm(t)) }
+    let vector: integer || null = null
+    if (args.length > 1) {
+        const v = args[1]
+        const c = g.constInt(v.value)
+        if (c != null && c! >= 0 && c! < 256) {
+            vector = c!
+        } else {
+            g.unsupported(v.value.span, "`mem.interruptEntry` with a vector not known while compiling (0 to 255)")
+            return
+        }
+    }
+    if (sig.tparams.length > 0 || !(sig.ret is Ty.Void) || sig.refs.some((r) => r) || !params.every((t) => wholeNum(t)) || params.length > 3 || (params.length >= 2 && vector == null)) {
+        g.unsupported(span, "`mem.interruptEntry` of this function (`handler()`, `handler(code)` or `handler(vector, code, frame)` with whole numbers, giving back nothing; the vector given)")
+        return
+    }
+    let hasCode = false
+    if (params.length == 0 || params.length == 1) {
+        hasCode = params.length == 1
+    } else if (vector != null) {
+        const vv = vector!
+        hasCode = vv == 8 || (vv >= 10 && vv <= 14) || vv == 17 || vv == 21 || vv == 29 || vv == 30
+    }
+    const v = vector ?? 0
+    const label = `iem_${sym(name)}_${v}`
+    if (!g.eqRoutines.some((r) => r.0 == label)) {
+        const out: string[] = [`${label}:\n`]
+        const line = (l: string) => {
+            out.push("    m64 ")
+            out.push(l)
+            out.push("\n")
+        }
+        if (!hasCode) {
+            line("pushq $0")
+        }
+        line(`pushq $${v}`)
+        for (const r of ["rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "rbx", "rbp"]) {
+            line(`pushq %${r}`)
+        }
+        for (const l of ["movq %rsp, %rbp", "cld", "andq $-16, %rsp", "subq $512, %rsp", "fxsave (%rsp)", "movq %rsp, %rbx"]) {
+            line(l)
+        }
+        // What the handler takes: (code), or (vector, code, frame); the first one lowest
+        const values: string[] = if (params.length == 1) { ["96(%rbp)"] } else { ["88(%rbp)", "96(%rbp)", "%rbp"] }
+        const take = if (params.length < values.length) { params.length } else { values.length }
+        for (let i = take - 1; i >= 0; i--) {
+            line(`movq ${values[i]}, %rax`)
+            line("pushq %rax")
+        }
+        line(`call f_${sym(name)}`)
+        for (const l of ["movq %rbx, %rsp", "fxrstor (%rsp)", "movq %rbp, %rsp", "popq %rbp", "popq %rbx", "popq %r11", "popq %r10", "popq %r9", "popq %r8", "popq %rdi", "popq %rsi", "popq %rdx", "popq %rcx", "popq %rax", "addq $16, %rsp", "iretq"]) {
+            line(l)
+        }
+        g.eqRoutines.push((label, out.join("")))
+    }
+    g.emit(`movl $${label}, %eax`)
+}
+
+// The plain name of a top-level function of a freestanding program in this model, for boot code and other
+// assembly: a System V entry (`realEntry`) when its parameters and result can cross.
+export function realAlias(g: Gen, name: string): string {
+    if (name == "aevium_putc" || name == "aevium_halt") {
+        return `.global ${name}\n${name}:\n    jmp f_${sym(name)}\n`
+    }
+    const s = realEntry(g, name, name)
+    if (s != null) { return `.global ${name}\n${s!}` }
+    return ""
+}
+
+// The text of `label`, a System V entry of the top-level function `name` (null: a parameter or the result
+// cannot cross).
+function realEntry(g: Gen, label: string, name: string): string || null {
+    return realEntryWith(g, label, name, false)
+}
+
+// `realEntry` of an exported function of a shared library or module (`x86/shared.av`): the arguments are
+// taken first, then the runtime is made ready (`avsh_enter`), then the call.
+export function realExport(g: Gen, name: string): string || null {
+    return realEntryWith(g, name, name, true)
+}
+
+function entryOne(g: Gen, t: Ty): boolean {
+    if (t is Ty.Int || t is Ty.Float || t is Ty.Bool || t is Ty.Num || t is Ty.FnPtr) { return true }
+    if (t is Ty.Struct(s) && g.info.rawTypes.has(s) && !g.info.valueTypes.has(s)) { return true }
+    return false
+}
+
+function realEntryWith(g: Gen, label: string, name: string, isShared: boolean): string || null {
+    const sig = g.info.fns.get(name)!.copy()
+    const params: Ty[] = []
+    for (const (_, t) of sig.params) { params.push(g.norm(t)) }
+    const ret = g.norm(sig.ret)
+    if (sig.tparams.length > 0 || sig.refs.some((r) => r) || !params.every((t) => entryOne(g, t)) || !(entryOne(g, ret) || ret is Ty.Void)) {
+        return null
+    }
+    // Where each parameter is: a register, or the caller's stack beyond the registers, read through %r10 =
+    // %rsp at the entry
+    const regs: (string || null)[] = []
+    const ints = ["%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"]
+    let nextInt = 0
+    let xmm = 0
+    let slot = 0
+    const spill: integer[] = []
+    // The Microsoft x64 convention: the k-th parameter in %rcx, %rdx, %r8, %r9 or %xmm<k> by its position,
+    // the rest after the 32 bytes of shadow space
+    const windows = shared.msX64(g)
+    for (let k = 0; k < params.length; k++) {
+        const t = params[k]
+        if (windows) {
+            if (k < 4) {
+                regs.push(if (fraction(t) != null) { `%xmm${k}` } else { ["%rcx", "%rdx", "%r8", "%r9"][k] })
+                spill.push(0)
+            } else {
+                regs.push(null)
+                spill.push(40 + 8 * (k - 4))
+            }
+            continue
+        }
+        let r: string || null = null
+        if (fraction(t) != null) {
+            xmm += 1
+            if (xmm <= 8) { r = `%xmm${xmm - 1}` }
+        } else if (nextInt < ints.length) {
+            r = ints[nextInt]
+            nextInt += 1
+        }
+        if (r == null) {
+            spill.push(8 + 8 * slot)
+            slot += 1
+        } else {
+            spill.push(0)
+        }
+        regs.push(r)
+    }
+    // A program with tasks reaches its per-thread variables through %r12 (Linux) or %r12/%r13 (Windows,
+    // X64M-21), which a caller in C wants kept
+    const hosted = g.opts.os != Os.Freestanding
+    // Windows with tasks: the entry is reached with or without a context block of `contextSize()` bytes on
+    // the stack
+    const framed = hosted && !isShared && g.tasks && g.opts.os == Os.Windows
+    let s = if (framed) { `${label}:\n    m64 pushq %rbp\n    m64 movq %rsp, %rbp\n    m64 leaq 8(%rbp), %r10\n` } else { `${label}:\n    m64 movq %rsp, %r10\n` }
+    if (hosted) {
+        s += "    m64 pushq %r12\n    m64 pushq %r13\n"
+    }
+    // A program with tasks that C can call back: on a thread the C library made, the thread has no block of
+    // its own
+    if (g.tasks && g.opts.os == Os.Linux && !m64Mac.on() && g.lazyC.size > 0 && !os.dynamic()) {
+        os.noteNeeded("c", "dlopen", true)
+    }
+    const foreign = hosted && !isShared && g.tasks && g.opts.os == Os.Linux && os.dynamic()
+    // Windows: a thread the C library made has 0 in %gs:0x28; the block is made on the stack for the call
+    const winForeign = hosted && !isShared && g.tasks && g.opts.os == Os.Windows
+    g.ffi.foreign = g.ffi.foreign || foreign || winForeign
+    // Linux and Windows programs: a callback that uses top-level variables runs as the main task, `av_ml_in`
+    const asMain = (foreign || winForeign) && (!m64Mac.on() || m64Mac.callbacksAsMain(g.info)) && !shared.on()
+    const mainEntry = if (g.info.globalUsers.has(name)) { "av_ml_in" } else { "av_ml_own" }
+    if (asMain && mainEntry == "av_ml_in") {
+        g.ffi.mainLock = true
+    }
+    if (foreign) {
+        s += "    m64 call av_tk_fenter\n    m64 pushq %rax\n"
+        if (asMain) {
+            s += `    m64 call ${mainEntry}\n    m64 pushq %rax\n`
+        } else {
+            const stop = ffi.foreignStop(g, name, label)
+            if (stop != "") {
+                s += `    m64 testq %rax, %rax\n    jz ${label}_g\n${stop}${label}_g:\n`
+            }
+        }
+    }
+    const ctx = m64Tasks.contextSize()
+    if (winForeign) {
+        // A block of this program: the main one, or one whose `av_ctx_tag` names it
+        const tag = m64Tasks.contextTagOffset()
+        const mine = if (asMain) { `${label}_m` } else { `${label}_h` }
+        s += `    m64 pushq $0\n    m64 movq %gs:0x28, %rax\n    m64 testq %rax, %rax\n    jz ${label}_n\n    m64 leaq av_ctx_main(%rip), %r11\n    m64 cmpq %r11, %rax\n    je ${mine}\n    m64 cmpq %r11, ${tag}(%rax)\n    je ${mine}\n${label}_n:\n    m64 subq $${ctx}, %rsp\n    m64 movq %rsp, %rax\n    m64 call av_tk_fsetup\n    m64 movq %rax, ${ctx}(%rsp)\n`
+        if (asMain) {
+            s += `    jmp ${label}_h\n${label}_m:\n    m64 xorl %eax, %eax\n${label}_h:\n    m64 call ${mainEntry}\n    m64 pushq %rax\n`
+        } else {
+            const stop = ffi.foreignStop(g, name, label)
+            s += stop
+            s += `${label}_h:\n`
+        }
+    }
+    for (let i = params.length - 1; i >= 0; i--) {
+        const t = params[i]
+        const at = spill[i]
+        let r = ""
+        if (regs[i] != null) {
+            r = regs[i]!
+        } else {
+            s += `    m64 movq ${at}(%r10), %rax\n`
+            r = "%rax"
+        }
+        let take = `movq ${r}, %rax`
+        if (isNumKindOf(t, NumKind.F32) && r.startsWith("%xmm")) {
+            take = `movd ${r}, %eax`
+        } else if (t is Ty.Float && r.startsWith("%xmm")) {
+            take = `movq ${r}, %rax`
+        } else if (isNumKindOf(t, NumKind.F32)) {
+            take = "movl %eax, %eax"
+        } else if (t is Ty.Bool || isNumKindOf(t, NumKind.U8)) {
+            take = `movzbl ${low8(r)}, %eax`
+        } else if (isNumKindOf(t, NumKind.I8)) {
+            take = `movsbq ${low8(r)}, %rax`
+        } else if (isNumKindOf(t, NumKind.U16)) {
+            take = `movzwl ${low16(r)}, %eax`
+        } else if (isNumKindOf(t, NumKind.I16)) {
+            take = `movswq ${low16(r)}, %rax`
+        } else if (isNumKindOf(t, NumKind.U32)) {
+            take = `movl ${low32(r)}, %eax`
+        } else if (isNumKindOf(t, NumKind.I32)) {
+            take = `movslq ${low32(r)}, %rax`
+        }
+        s += `    m64 ${take}\n    m64 pushq %rax\n`
+    }
+    if (isShared) {
+        s += "    m64 call avsh_enter\n"
+    }
+    s += `    m64 call f_${sym(name)}\n`
+    if (isShared) {
+        s += "    m64 call avsh_leave\n"
+    }
+    if (params.length > 0) {
+        s += `    m64 addq $${8 * params.length}, %rsp\n`
+    }
+    if (ret is Ty.Float) {
+        s += "    m64 movq %rax, %xmm0\n"
+    } else if (isNumKindOf(ret, NumKind.F32)) {
+        s += "    m64 movd %eax, %xmm0\n"
+    }
+    if (foreign) {
+        if (asMain) {
+            s += "    m64 popq %rdi\n    m64 call av_ml_out\n"
+        }
+        s += "    m64 popq %rdi\n    m64 call av_tk_fleave\n"
+    }
+    if (winForeign) {
+        if (asMain) {
+            s += "    m64 popq %r11\n    m64 call av_ml_out\n"
+        }
+        s += `    m64 popq %rcx\n    m64 testq %rcx, %rcx\n    jz ${label}_d\n    m64 call av_tk_fend\n    m64 addq $${ctx}, %rsp\n${label}_d:\n`
+    }
+    if (hosted) {
+        s += "    m64 popq %r13\n    m64 popq %r12\n"
+    }
+    if (framed) {
+        s += "    m64 popq %rbp\n"
+    }
+    s += "    m64 ret\n"
+    return s
+}
+
+function isNumKindOf(t: Ty, k: NumKind): boolean {
+    if (t is Ty.Num(j)) { return j == k }
+    return false
+}
+
+// The atomic functions of `internal.mem` in this model: one `lock`-prefixed instruction on 4 bytes (`_u32`)
+// or a whole word (`_u64`, `_usize`); the address is a whole word.
+export function realAtomic(g: Gen, name0: string, args: Arg[]) {
+    const name = snake(name0)
+    if (name == "atomic_fence") {
+        g.emit("m64 mfence")
+        return
+    }
+    const rest0 = name.slice("atomic_".length)
+    let op = ""
+    let kind = ""
+    for (let i = rest0.length - 1; i >= 0; i--) {
+        if (rest0.slice(i, i + 1) == "_") {
+            op = rest0.slice(0, i)
+            kind = rest0.slice(i + 1)
+            break
+        }
+    }
+    const u32 = kind == "u32"
+    const want = if (u32) { Ty.Num(NumKind.U32) } else { Ty.Num(NumKind.U64) }
+    const s = if (u32) { "l" } else { "q" }
+    const a = if (u32) { "%eax" } else { "%rax" }
+    const d = if (u32) { "%edx" } else { "%rdx" }
+    // The address, then the values: pushed (the last one stays in %rax)
+    g.expr(args[0].value)
+    const rest = args.length - 1
+    if (rest > 0) {
+        g.emit("pushl %eax")
+        for (let k = 1; k <= rest; k++) {
+            g.expr(args[k].value)
+            const t = g.ty(args[k].value)
+            g.convert(t, want)
+            if (k < rest) {
+                g.emit("pushl %eax")
+            }
+        }
+    }
+    switch (op) {
+        case "load":
+            g.emit(`m64 mov${s} (%rax), ${a}`)
+            break
+        case "store": case "exchange":
+            g.emit("popl %ecx")
+            g.emit(`m64 xchg${s} ${a}, (%rcx)`)
+            break
+        case "add":
+            g.emit("popl %ecx")
+            g.emit(`m64 lock xadd${s} ${a}, (%rcx)`)
+            break
+        default:
+            // compare_exchange: [expected, address] on the stack
+            g.emit("movl %eax, %edx")
+            g.emit("popl %eax")
+            g.emit("popl %ecx")
+            g.emit(`m64 lock cmpxchg${s} ${d}, (%rcx)`)
+            g.emit("sete %al")
+            g.emit("movzbl %al, %eax")
+            break
+    }
+}
+
+// `elementAddress` in this model: the address of element `idx` of the fixed-size array at `off` in the `raw`
+// object `obj` (n elements of `et`), in %eax.
+export function realElementAddress(g: Gen, obj: Expr, idx: Expr, off: integer, n: integer, et: Ty) {
+    g.expr(obj)
+    g.emit("pushl %eax")
+    g.expr(idx)
+    const it = g.ty(idx)
+    g.convert(it, Ty.Int)
+    const ok = g.label()
+    g.emit(`cmpl $${n}, %eax`)
+    g.emit(`jb ${ok}`)
+    g.at(idx.span)
+    g.emit("pushl %eax")
+    g.emit(`pushl $${n}`)
+    g.emit("call av_panic_index")
+    g.placeLabel(ok)
+    g.emit(`w imull $${layoutSize(et)}, %eax, %eax`)
+    g.emit("popl %ecx")
+    g.emit(`w leal ${off}(%ecx,%eax,1), %eax`)
+}
+
+// `__exact_div` in this model: both whole numbers as `number`s, divided (0 divided by anything is 0, not -0);
+// a zero divisor is a panic.
+export function realExactDiv(g: Gen, e: Expr, args: Arg[]) {
+    const ta = g.ty(args[0].value)
+    const tb = g.ty(args[1].value)
+    g.expr(args[0].value)
+    realToFraction(g, ta, Ty.Float)
+    g.emit("pushl %eax")
+    g.expr(args[1].value)
+    const nonzero = g.label()
+    g.emit("testl %eax, %eax")
+    g.emit(`jnz ${nonzero}`)
+    g.at(e.span)
+    g.emit("pushl $0")
+    g.emit("pushl $0")
+    g.emit("pushl $av_msg_div0_len")
+    g.emit("pushl $av_msg_div0")
+    g.emit("call av_panic")
+    g.placeLabel(nonzero)
+    realToFraction(g, tb, Ty.Float)
+    const done = g.label()
+    g.emit("m64 movq %rax, %xmm1")
+    g.emit("m64 movq (%rsp), %xmm0")
+    g.emit("m64 xorpd %xmm2, %xmm2")
+    g.emit("m64 ucomisd %xmm2, %xmm0")
+    g.emit(`je ${done}`)
+    g.emit("m64 divsd %xmm1, %xmm0")
+    g.placeLabel(done)
+    g.emit("m64 movq %xmm0, %rax")
+    g.emit("addl $4, %esp")
+}
+
+// The low 8, 16 and 32 bits of an argument register of System V (`%rdi` .. `%r9`).
+function low8(r: string): string {
+    switch (r) {
+        case "%rdi": return "%dil"
+        case "%rsi": return "%sil"
+        case "%rdx": return "%dl"
+        case "%rcx": return "%cl"
+        case "%rax": return "%al"
+        default: return `${r}b`
+    }
+}
+
+function low16(r: string): string {
+    if (r == "%r8" || r == "%r9") { return `${r}w` }
+    return `%${r.slice(2)}`
+}
+
+function low32(r: string): string {
+    if (r == "%r8" || r == "%r9") { return `${r}d` }
+    return `%e${r.slice(2)}`
+}

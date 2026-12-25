@@ -1,0 +1,444 @@
+// The build cache: a native program whose generated C, C compiler and options are the same as at the last
+// build is not compiled again; the program made then is copied instead.
+
+import * as fs from internal.fs
+import * as process from internal.process
+import * as time from internal.time
+import * as text from internal.text
+import * as pathbuf from "./pathbuf.av"
+import * as modules from "./modules.av"
+import { findManifest } from "./tools.av"
+import { writeAtomic, avExeStamp, makeExecutable } from "./main_shared.av"
+import { AV_VERSION } from "./fix.av"
+import * as heapRelease from "./heap_release.av"
+
+let OFF = false
+
+// `AEVIUM_TIMING=1` prints one line per build step to stderr.
+
+let CLOCK: (number, number) || null = null
+
+export function timing(): boolean {
+    const v = process.env("AEVIUM_TIMING")
+    if (v == null) { return false }
+    const t = v!.trim()
+    return !(t == "" || t == "0" || t == "off" || t == "no" || t == "false")
+}
+
+// Starts the clock (the first call counts; call it at the start of a command).
+export function timingStart() {
+    if (timing()) {
+        if (CLOCK == null) {
+            const now = time.clock()
+            CLOCK = (now, now)
+        }
+    }
+}
+
+function timeLine(step: string, ms: number): string {
+    let s = step
+    while (s.chars().length < 34) { s = s + " " }
+    let n = text.format(ms, 1)
+    while (n.length < 7) { n = " " + n }
+    return `timing: ${s} ${n} ms`
+}
+
+// Prints how long the step that just ended took (the time since the last `lap`).
+export function lap(step: string) {
+    heapRelease.mem(step)
+    if (!timing()) {
+        return
+    }
+    timingStart()
+    if (CLOCK != null) {
+        const now = time.clock()
+        process.printErr(timeLine(step, now - CLOCK!.1))
+        CLOCK = (CLOCK!.0, now)
+    }
+}
+
+// Prints a step that happened inside another one: `since` is when it began; the running lap is not changed,
+// so its time still includes it.
+export function inner(step: string, since: number) {
+    if (timing()) {
+        process.printErr(timeLine(step, time.clock() - since))
+    }
+}
+
+// Prints a line that is not a time (`cache hit`, `cache miss`).
+export function note(what: string) {
+    if (timing()) {
+        process.printErr(`timing: ${what}`)
+    }
+}
+
+// Prints the time since the command started.
+export function total() {
+    if (!timing()) {
+        return
+    }
+    if (CLOCK != null) {
+        process.printErr(timeLine("total", time.clock() - CLOCK!.0))
+    }
+}
+
+// `--no-cache`: this command neither uses nor fills the cache.
+export function setOff() {
+    OFF = true
+}
+
+export function enabled(): boolean {
+    if (OFF) { return false }
+    const v = process.env("AEVIUM_CACHE")
+    if (v == null) { return true }
+    const t = v!.trim().toLowerCase()
+    return !(t == "0" || t == "off" || t == "no" || t == "false")
+}
+
+// The last x86 build of `source` stopped at errors in the program (`main.av` `earlyX86`): the next one checks
+// the program alone first, as builds did before the check with the library came first.
+export function frontFailed(source: string): boolean {
+    if (!enabled()) { return false }
+    const e = Entry.make(source, "front", "front", ".failed", [])
+    return e != null && fs.exists(e!.file())
+}
+
+export function setFrontFailed(source: string, failed: boolean) {
+    if (!enabled()) {
+        return
+    }
+    const e = Entry.make(source, "front", "front", ".failed", [])
+    if (e == null) { return }
+    if (failed) {
+        try { fs.mkdir(e!.dir) } catch (x) { }
+        try { fs.writeFile(e!.file(), "") } catch (x) { }
+    } else {
+        try { fs.remove(e!.file()) } catch (x) { }
+    }
+}
+
+// FNV-1a, 64 bits, from `seed`.
+export function fnv(seed: u64, parts: u8[][]): u64 {
+    let h = seed
+    for (const p of parts) { h = fnvOn(h, p) }
+    return h
+}
+
+// `fnv` of one more part, from the hash `h` of the parts before it.
+export function fnvOn(h0: u64, p: u8[]): u64 => fnvEnd(fnvRun(h0, p))
+
+// `fnvOn` in two steps: the bytes of a part, which may come in several runs, then its end.
+function fnvRun(h0: u64, p: u8[]): u64 {
+    let h = h0
+    for (const b of p) {
+        h = (h ^ u64(b)) * 0x100000001b3
+    }
+    return h
+}
+function fnvEnd(h: u64): u64 => (h ^ 0xff) * 0x100000001b3
+
+// `KeyHash.addText`: the characters of a long text turned into bytes this many at a time.
+const KEY_RUN = 1048576
+
+// The key of a cache entry, fed one part at a time, so that a step's parts need not all be held at once.
+export class KeyHash {
+    declare {
+        a: u64 = 0xcbf29ce484222325
+        b: u64 = 0x84222325cbf29ce4
+    }
+
+    function add(p: u8[]) {
+        self.run(p)
+        self.a = fnvEnd(self.a)
+        self.b = fnvEnd(self.b)
+    }
+
+    // Both sums in one pass over the bytes.
+    function run(p: u8[]) {
+        let x = self.a
+        let y = self.b
+        for (const c of p) {
+            const v = u64(c)
+            x = (x ^ v) * 0x100000001b3
+            y = (y ^ v) * 0x100000001b3
+        }
+        self.a = x
+        self.b = y
+    }
+
+    // `add(text.toBytes(s))`, without the bytes of a long text all at once (a piece of a self-build's `.S`).
+    function addText(s: string) {
+        const n = s.length
+        if (n <= KEY_RUN) {
+            self.add(text.toBytes(s))
+            return
+        }
+        let at = 0
+        while (at < n) {
+            const b = text.toBytes(s.slice(at, at + KEY_RUN))
+            self.run(b)
+            at += KEY_RUN
+        }
+        self.a = fnvEnd(self.a)
+        self.b = fnvEnd(self.b)
+    }
+
+    function text(): string => `${hex16(self.a)}${hex16(self.b)}`
+}
+
+export function hex16(h: u64): string {
+    const digits = "0123456789abcdef"
+    const out: string[] = []
+    for (let i = 15; i >= 0; i -= 1) {
+        const d = integer((h >> u64(i * 4)) & 0xf)
+        out.push(digits.slice(d, d + 1))
+    }
+    return out.join("")
+}
+
+function hex8(h: u64): string => hex16(h).slice(8)
+
+// The cache of the project (or folder) `root`: `<home>/.aevium/cache/<name>-<hash of its path>/` (next to
+// `.aevium/tools` and `.aevium/packages`).
+function cacheDir(root: string): string || null {
+    const base = cacheRoot()
+    if (base == null) { return null }
+    const canon = modules.canonical(root)
+    const h = fnv(0xcbf29ce484222325, [text.toBytes(canon)])
+    const fileName = pathbuf.fileName(canon)
+    let name = ""
+    if (fileName != null) {
+        let n = 0
+        for (const c of fileName!.chars()) {
+            if (n >= 32) { break }
+            const ok = (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || (c >= "0" && c <= "9") || c == "_" || c == "-" || c == "."
+            if (ok) {
+                name = name + c
+                n += 1
+            }
+        }
+    }
+    while (name.startsWith(".")) { name = name.slice(1) }
+    const dir = pathbuf.join(base!, `${name}-${hex16(h)}`)
+    if (!fs.isDir(dir)) {
+        // A project new to the cache: the old ones out first
+        prune(base!)
+    }
+    touch(dir)
+    return dir
+}
+
+// Where the projects' caches are: `AEVIUM_CACHE_DIR` when it is set, else `<home>/.aevium/cache`.
+function cacheRoot(): string || null {
+    const d = process.env("AEVIUM_CACHE_DIR")
+    if (d != null && d! != "") {
+        return d!
+    }
+    let home = process.env("USERPROFILE")
+    if (home == null) { home = process.env("HOME") }
+    if (home == null || home! == "") { return null }
+    return pathbuf.join(pathbuf.join(home!, ".aevium"), "cache")
+}
+
+// A project's cache folder that no build used for this long goes, and never more than this many are kept: one
+// per project folder built in the last month is about what a person works on.
+const KEEP_DAYS = 30
+const MAX_PROJECTS = 256
+
+// The marker whose time says when a build last used a project's cache folder.
+const USED = ".used"
+
+// Marks `dir` as used now (at most once a minute: a build makes several entries).
+function touch(dir: string) {
+    const marker = pathbuf.join(dir, USED)
+    let fresh = false
+    try {
+        fresh = time.now() - fs.modified(marker) < 60 * 1000
+    } catch (e) {
+        fresh = false
+    }
+    if (!fresh) {
+        try {
+            fs.mkdir(dir)
+            // The time is set by hand: on Windows, writing nothing into a file that is already empty leaves
+            // its time as it was
+            fs.writeFile(marker, "")
+            fs.setModified(marker, time.now())
+        } catch (e) { }
+    }
+}
+
+// Removes the project folders of `base` not used for `KEEP_DAYS`, then the least recently used ones beyond
+// `MAX_PROJECTS - 1` (room for the one about to be made).
+function prune(base: string) {
+    let names: string[] = []
+    try { names = fs.readDir(base) } catch (e) { return }
+    const folders: (integer, string)[] = []
+    for (const name of names) {
+        // Only folders `cacheDir` makes, `<name>-<16 hex digits>`: `AEVIUM_CACHE_DIR` may name a folder that
+        // holds other things
+        const b = text.toBytes(name)
+        let ours = b.length >= 17 && b[b.length - 17] == 45
+        if (ours) {
+            for (let i = b.length - 16; i < b.length; i++) {
+                const c = b[i]
+                if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) { ours = false }
+            }
+        }
+        const p = pathbuf.join(base, name)
+        if (!ours || !fs.isDir(p)) {
+            continue
+        }
+        let when = 0
+        try {
+            when = fs.modified(pathbuf.join(p, USED))
+        } catch (e) {
+            try { when = fs.modified(p) } catch (e2) { when = 0 }
+        }
+        folders.push((when, p))
+    }
+    folders.sort((a, b) => if (a.0 != b.0) { if (a.0 < b.0) { -1 } else { 1 } } else { if (a.1 < b.1) { -1 } else if (a.1 > b.1) { 1 } else { 0 } })
+    const now = time.now()
+    const over = if (folders.length > MAX_PROJECTS - 1) { folders.length - (MAX_PROJECTS - 1) } else { 0 }
+    for (let i = 0; i < folders.length; i++) {
+        const (when, p) = folders[i]
+        const old = now - when > KEEP_DAYS * 86400 * 1000
+        if (i < over || old) {
+            try { fs.removeAll(p) } catch (e) { }
+        }
+    }
+}
+
+// One program's place in the cache.
+export class Entry {
+    declare {
+        dir: string
+        // `<stem>-<hash of the source path>`: the start of the entry's file name.
+        name: string
+        key: string
+        ext: string
+    }
+
+    // The entry for the program whose first source file is `source`, made from the C text `c` with the build
+    // options `flags`. `null` when the cache is off.
+    static function forNative(source: string, stem: string, c: string, flags: boolean[]): Entry || null {
+        if (!enabled()) {
+            return null
+        }
+        const flagText: string[] = []
+        for (const f of flags) { flagText.push(if (f) { "1" } else { "0" }) }
+        const cc = process.env("AEVIUM_CC") ?? ""
+        const cflags = process.env("AEVIUM_CFLAGS") ?? ""
+        const parts: u8[][] = [text.toBytes(c), text.toBytes(cc), text.toBytes(cflags), text.toBytes(flagText.join("")), text.toBytes(AV_VERSION), text.toBytes(hostArchName())]
+        return Entry.make(source, stem, "native", if (process.platform() == "windows") { ".exe" } else { "" }, parts)
+    }
+
+    // The entry of a step of the own backends from everything that decides its bytes: `parts`, already in the
+    // key, plus the version and the very file of this `av`. `null` when the cache is off.
+    static function step(source: string, stem: string, kind: string, parts: KeyHash): Entry || null {
+        if (!enabled()) {
+            return null
+        }
+        // The size and time of this `av`'s file: `avExeStamp`, see main_shared.av
+        const stamp = `${AV_VERSION} ${avExeStamp()} ${hostArchName()}`
+        parts.add(text.toBytes(stamp))
+        return Entry.keyed(source, stem, kind, ".bin", parts.text())
+    }
+
+    // A program that projects share, in the user's cache folder; `parts`: what decides it, besides this `av`.
+    static function shared(parts: KeyHash): Entry || null {
+        const base = cacheRoot()
+        if (!enabled() || base == null) { return null }
+        parts.addText(`${AV_VERSION} ${avExeStamp()} ${hostArchName()}`)
+        const key = parts.text()
+        return Entry { dir: pathbuf.join(base!, "shared"), name: `app-${key.slice(0, 8)}`, key: key, ext: ".bin" }
+    }
+
+    // Removes the shared programs not written for `KEEP_DAYS`.
+    function dropOld() {
+        let names: string[] = []
+        try { names = fs.readDir(self.dir) } catch (e) { return }
+        for (const n of names) {
+            const p = pathbuf.join(self.dir, n)
+            try {
+                if (time.now() - fs.modified(p) > KEEP_DAYS * 86400 * 1000) { fs.remove(p) }
+            } catch (e) { }
+        }
+    }
+
+    // `null` when there is no home folder to keep the cache in.
+    static function make(source: string, stem: string, kind: string, ext: string, parts: u8[][]): Entry || null {
+        const k = KeyHash {}
+        for (const p of parts) { k.add(p) }
+        return Entry.keyed(source, stem, kind, ext, k.text())
+    }
+
+    // `make` with the key worked out: `KeyHash`.
+    static function keyed(source: string, stem: string, kind: string, ext: string, key: string): Entry || null {
+        const folder = pathbuf.parent(source) ?? ""
+        const m = findManifest(folder)
+        const root = if (m != null) { m!.root } else { folder }
+        const cd = cacheDir(root)
+        if (cd == null) { return null }
+        const dir = pathbuf.join(cd!, kind)
+        const who = fnv(0xcbf29ce484222325, [text.toBytes(modules.canonical(source))])
+        return Entry { dir: dir, name: `${stem}-${hex8(who)}`, key: key, ext: ext }
+    }
+
+    function file(): string => pathbuf.join(self.dir, `${self.name}.${self.key}${self.ext}`)
+
+    // Writes the program kept for this key to `exe`; false when there is none (or it cannot be copied), and
+    // the program must be compiled.
+    function restore(exe: string): boolean {
+        let bytes: u8[] = []
+        try { bytes = fs.readBytes(self.file()) } catch (e) { return false }
+        try {
+            if (sameBytes(fs.readBytes(exe), bytes)) {
+                return true
+            }
+        } catch (e) { }
+        if (writeAtomic(exe, bytes) != null) {
+            return false
+        }
+        // Linux and macOS: runnable, `chmod 755`; no file-permission call
+        return makeExecutable(exe)
+    }
+
+    // Keeps the program just compiled to `exe`, in place of the program's older entry.
+    function store(exe: string) {
+        let bytes: u8[] = []
+        try { bytes = fs.readBytes(exe) } catch (e) { return }
+        self.storeBytes(bytes)
+    }
+
+    function storeBytes(bytes: u8[]) {
+        try { fs.mkdir(self.dir) } catch (e) { return }
+        const mine = self.file()
+        if (writeAtomic(mine, bytes) != null) {
+            return
+        }
+        // The older entries of the same program
+        const prefix = `${self.name}.`
+        let names: string[] = []
+        try { names = fs.readDir(self.dir) } catch (e) { return }
+        for (const n of names) {
+            const p = pathbuf.join(self.dir, n)
+            if (p != mine && n.startsWith(prefix) && n.endsWith(self.ext) && !n.endsWith(".tmp")) {
+                try { fs.remove(p) } catch (e) { }
+            }
+        }
+    }
+}
+
+function hostArchName(): string {
+    const a = target.arch
+    return if (a == "arm64") { "aarch64" } else { a }
+}
+
+function sameBytes(a: u8[], b: u8[]): boolean {
+    if (a.length != b.length) { return false }
+    for (let i = 0; i < a.length; i++) {
+        if (a[i] != b[i]) { return false }
+    }
+    return true
+}

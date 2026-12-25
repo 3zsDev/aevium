@@ -1,0 +1,1241 @@
+// The language pieces drivers need (a part of the checker).
+
+import { Span, span, demangle } from "./source.av"
+import { Diagnostic, didYouMean } from "./diag.av"
+import {
+    Expr, ExprKind, Stmt, StmtKind, Block, Ident, Arg, TypeExpr, TypeKind, FnDecl, Program, Item, StructDecl,
+    EnumDecl, Variant, RawMember, RawMemberKind, BinOp, NodeId, VisitMut, walkProgramExprs,
+} from "./ast.av"
+import { Checker, Info, Ty, NumKind, FnSig, CallKind, an, pairKey, targetValue, I64_MAX, NO_SPAN } from "./check.av"
+import * as layout from "./layout.av"
+import * as x86 from "./x86.av"
+import * as fix from "./fix.av"
+import * as names07 from "./names07.av"
+import * as stdlib from "./stdlib.av"
+import { VOLATILE, atomicCell, typeText } from "./parser.av"
+
+// Does a literal of a type with members (`ms`) need `lowerRawLiteral`: it gives a member, or leaves a hidden
+// number out.
+export function rawLiteralLowers(ms: RawMember[], info: Info, ty: string, fields: (Ident, Expr)[]): boolean {
+    const given = (n: string): boolean => fields.some((p) => p.0.name == n)
+    return ms.some((m) => given(m.name.name) || (!info.inlineFields.has(pairKey(ty, m.hidden)) && !given(m.hidden) && !info.unionTypes.has(ty)))
+}
+
+// `Reg { enable: 1, tag: 7 }` where `enable` is a bitfield becomes `{ const t = Reg { tag: 7, __bits0: 0 };
+// t.enable = 1; t }`: the hidden numbers start as 0 and each member given goes through its setter, in the
+// order written.
+export function lowerRawLiteral(c: Checker, e: Expr) {
+    const sp = e.span
+    const k = e.kind
+    e.kind = ExprKind.Null
+    if (k is ExprKind.StructLit(name, fields)) {
+        lowerRawLiteralOf(c, e, sp, name, fields)
+        return
+    }
+    panic("unreachable")
+}
+
+function lowerRawLiteralOf(c: Checker, e: Expr, sp: Span, name: Ident, fields: (Ident, Expr)[]) {
+    const members: RawMember[] = c.info.rawMembers.get(name.name) ?? noMembers()
+    const isUnion = c.info.unionTypes.has(name.name)
+    const plain: (Ident, Expr)[] = []
+    const sets: (Ident, Expr)[] = []
+    for (const (f, v) of fields) {
+        if (members.some((m) => m.name.name == f.name)) {
+            sets.push((f, v))
+        } else {
+            plain.push((f, v))
+        }
+    }
+    // The hidden numbers that are not given start as 0.
+    const hidden: string[] = []
+    for (const m of members) {
+        const isInline = c.info.inlineFields.has(pairKey(name.name, m.hidden))
+        const wanted = if (isUnion) { plain.length == 0 && hidden.length == 0 && sets.some((p) => p.0.name == m.name.name) } else { true }
+        if (!isInline && wanted && !hidden.includes(m.hidden) && !plain.some((p) => p.0.name == m.hidden)) {
+            hidden.push(m.hidden)
+        }
+    }
+    for (const h of hidden) {
+        const zero = c.node(sp, ExprKind.Int(0))
+        plain.push((Ident { name: h, span: sp }, zero))
+    }
+    if (sets.length == 0) {
+        e.kind = ExprKind.StructLit(name, plain)
+        return
+    }
+    const tmp = Ident { name: `__raw${e.id}`, span: sp }
+    const lit = c.node(sp, ExprKind.StructLit(name, plain))
+    const stmts: Stmt[] = [Stmt { kind: StmtKind.Let(c.stmtId(), false, tmp.copy(), null, lit, sp) }]
+    for (const (f, v) of sets) {
+        const obj = c.node(sp, ExprKind.Ident(tmp.name))
+        const target = c.node(f.span, ExprKind.Field(obj, f))
+        const vspan = v.span
+        stmts.push(Stmt { kind: StmtKind.Assign(null, target, v, vspan) })
+    }
+    const tail = c.node(sp, ExprKind.Ident(tmp.name))
+    e.kind = ExprKind.Block(Block { stmts: stmts, tail: tail, span: sp })
+}
+
+function noMembers(): RawMember[] {
+    const out: RawMember[] = []
+    return out
+}
+
+// A field written `inline`: it holds another `raw` type (or a fixed number of them), which is not this type
+// itself.
+export function checkInlineField(c: Checker, owner: string, f: Ident, ty: Ty) {
+    const elem = if (ty is Ty.Array(inner)) { inner } else { ty }
+    let why: string || null = null
+    switch (elem) {
+        case Ty.Err:
+            break
+        case Ty.Struct(n):
+            if (n == owner) {
+                why = `\`${demangle(n)}\` cannot hold itself: it would have no end`
+            } else if (!(c.info.rawTypes.has(n) && !c.info.valueTypes.has(n))) {
+                why = `\`${elem.show()}\` is not a \`raw\`, \`packed\` or \`union\` type`
+            }
+            break
+        default:
+            why = `\`${elem.show()}\` is not a \`raw\`, \`packed\` or \`union\` type`
+            break
+    }
+    if (why != null) {
+        c.info.inlineFields.delete(pairKey(owner, f.name))
+        c.err(
+            Diagnostic.error("E0398", "`inline` used wrongly")
+                .primary(f.span, why)
+                .help("`inline` stores another `raw` object inside this one; a reference to an object is written without it"),
+        )
+    }
+}
+
+function structOf(it: Item): StructDecl || null {
+    if (it is Item.Struct(s)) { return s }
+    return null
+}
+
+const BIT_NUMBER_TYPES: string[] = ["u8", "byte", "boolean", "i8", "u16", "i16", "u32", "i32", "u64", "integer", "i64"]
+
+// After the fields of every type are known: no `inline` field holds its own type through others, a group of
+// bitfields starts right where the field before it ends, and an alignment is not below what the fields need.
+export function checkRawLayouts(c: Checker, prog: Program) {
+    if (c.info.rawMembers.size == 0 && c.info.aligns.size == 0 && c.info.fieldAligns.size == 0) {
+        return
+    }
+    // A bitfield of another type than a number: an enum whose values fit in its bits
+    for (const it of prog.items) {
+        const s = structOf(it)
+        if (s == null) { continue }
+        for (const m of s.members) {
+            if (m.kind is RawMemberKind.Bits(_, width)) {
+                if (m.ty.kind is TypeKind.Named(n)) {
+                    if (BIT_NUMBER_TYPES.includes(n.name)) { continue }
+                    let en: EnumDecl || null = null
+                    for (const i of prog.items) {
+                        if (i is Item.Enum(e)) {
+                            if (e.name.name == n.name) {
+                                en = e
+                                break
+                            }
+                        }
+                    }
+                    const shown = demangle(n.name)
+                    const why = bitfieldEnumWhy(en, shown, width)
+                    if (why != null) {
+                        c.err(
+                            Diagnostic.error("E0387", "a bitfield used wrongly")
+                                .primary(n.span, why)
+                                .help("a bitfield is some bits of a whole number, a `boolean`, or a plain enum whose values fit in its bits: `mode: Mode : 2` with `enum Mode { Off, Slow, Fast }`"),
+                        )
+                    }
+                }
+            }
+        }
+    }
+    // A type that holds itself through others: found before any layout is worked out
+    let looped = false
+    for (const it of prog.items) {
+        const s = structOf(it)
+        if (s == null) { continue }
+        const start = s.name.name
+        const todo: string[] = [start]
+        const seen: Set<string> = new Set()
+        let inside = false
+        while (todo.length > 0) {
+            const t = todo.pop()!
+            const si = c.info.structs.get(t)
+            if (si == null) { continue }
+            for (const (f, ft) of si.fields) {
+                if (!c.info.inlineFields.has(pairKey(t, f))) {
+                    continue
+                }
+                let n: string || null = null
+                if (ft is Ty.Struct(x)) {
+                    n = x
+                } else if (ft is Ty.Array(inner)) {
+                    if (inner is Ty.Struct(x)) { n = x }
+                }
+                if (n == null) { continue }
+                inside = inside || n == start
+                if (!seen.has(n)) {
+                    seen.add(n)
+                    todo.push(n)
+                }
+            }
+        }
+        if (inside) {
+            looped = true
+            c.err(
+                Diagnostic.error("E0398", `\`${demangle(start)}\` holds itself`)
+                    .primary(s.name.span, "one of its `inline` fields holds a type that holds this one")
+                    .help("store a reference (a field without `inline`) or a `ptr<...>` in one of them"),
+            )
+        }
+    }
+    if (looped) {
+        c.info.inlineFields.clear()
+        return
+    }
+    for (const it of prog.items) {
+        const s = structOf(it)
+        if (s == null) { continue }
+        const name = s.name.name
+        const si = c.info.structs.get(name)
+        if (!c.info.rawTypes.has(name) || si == null || si.span != s.name.span) {
+            continue
+        }
+        let reported = false
+        const both: (boolean, layout.Layout || null)[] = [(true, layout.layout(c.info, name)), (false, x86.rawLayout(c.info, name))]
+        for (const (wide, l) of both) {
+            if (l == null) { continue }
+            let end = 0
+            for (const (f, at, size) of l.fields) {
+                const gap = at - (if (end < at) { end } else { at })
+                const asked = c.info.fieldAligns.has(pairKey(name, f))
+                if (f.startsWith("__bits") && gap > 0 && !asked && !c.info.unionTypes.has(name) && !reported) {
+                    reported = true
+                    let sp = s.name.span
+                    for (const m of s.members) {
+                        if (m.hidden == f) {
+                            sp = m.name.span
+                            break
+                        }
+                    }
+                    c.err(
+                        Diagnostic.error("E0387", `a gap of ${gap} byte${if (gap == 1) { "" } else { "s" }} before these bitfields`)
+                            .primary(sp, `they start at byte ${at}, the field before them ends at byte ${end}${if (wide) { "" } else { " (in 32-bit code)" }}`)
+                            .note("C compilers disagree about bitfields that follow a gap: some start them inside it")
+                            .help(`fill the gap with a field of its own (\`pad: u8[${gap}]\`), or move the bitfields`),
+                    )
+                }
+                if (at + size > end) { end = at + size }
+            }
+            if (!wide) {
+                continue
+            }
+            // An alignment below what the fields need would change nothing: say so
+            const al = s.align
+            if (al != null) {
+                const n = al.0
+                const asp = al.1
+                const plainAligns = copyAligns(c.info.aligns)
+                plainAligns.delete(name)
+                const saved = c.info.aligns
+                c.info.aligns = plainAligns
+                const nl = layout.layout(c.info, name)
+                const natural = if (nl != null) { nl.align } else { 1 }
+                c.info.aligns = saved
+                if (n < natural) {
+                    c.err(
+                        Diagnostic.error("E0398", `\`align(${n})\` is less than the ${natural} bytes the fields of \`${demangle(name)}\` need`)
+                            .primary(asp, "an alignment can only be raised")
+                            .help(`write \`align(${natural})\` or more, or use a \`packed\` type for a layout without gaps`),
+                    )
+                }
+            }
+        }
+    }
+}
+
+// Why a bitfield of a named type that is not a number is refused (null: it fits).
+function bitfieldEnumWhy(e: EnumDecl || null, shown: string, width: integer): string || null {
+    if (e == null) { return `\`${shown}\` is not an enum` }
+    if (e.tparams.length > 0 || e.variants.some((v: Variant) => v.fields.length > 0)) {
+        return `\`${shown}\` is not a plain enum (its variants carry values)`
+    }
+    for (const v of e.variants) {
+        const x = v.value
+        if (x != null && x.kind is ExprKind.Str) {
+            return `the values of \`${shown}\` are strings`
+        }
+    }
+    const limit = if (width >= 63) { I64_MAX } else { (1 << width) - 1 }
+    for (let i = 0; i < e.variants.length; i += 1) {
+        const v = e.variants[i]
+        let value = i
+        const x = v.value
+        if (x != null) {
+            if (x.kind is ExprKind.Int(k)) { value = k }
+        }
+        if (value < 0 || value > limit) {
+            return `\`${shown}.${v.name.name}\` is ${value}, which does not fit in ${width} bits`
+        }
+    }
+    return null
+}
+
+function copyAligns(m: Map<string, integer>): Map<string, integer> {
+    const out: Map<string, integer> = new Map()
+    for (const (k, v) of m) { out.set(k, v) }
+    return out
+}
+
+// The `toString()` the parser wrote for a type with members (`Parser.finishRaw`) goes when the program has
+// its own in a `create` block, and on the targets that have no text made at run time (`thumb`, `riscv`).
+export function writtenToString(c: Checker, prog: Program) {
+    const written = (m: FnDecl): boolean => m.name.name == "toString" && m.name.span.lo == m.name.span.hi && m.name.span != NO_SPAN
+    // A program's own: `toString`, or `to_string` below language 0.7, `check_decided.toStringHook`
+    const hook = (m: FnDecl): boolean => m.name.name == "toString" || (m.name.name == "to_string" && !fix.atLeast(0, 7))
+    let any = false
+    for (const it of prog.items) {
+        if (it is Item.Impl(im)) {
+            if (im.methods.some(written)) { any = true }
+        }
+    }
+    if (!any) {
+        return
+    }
+    const tv = targetValue("name")
+    let noText = false
+    if (tv != null && tv is ExprKind.Str(n)) { noText = n == "thumb" || n == "riscv" }
+    const own: Set<string> = new Set()
+    for (const it of prog.items) {
+        if (it is Item.Impl(im)) {
+            if (im.methods.some((m) => hook(m) && !written(m))) { own.add(im.target.name) }
+        }
+    }
+    for (const it of prog.items) {
+        if (it is Item.Impl(im)) {
+            if (noText || own.has(im.target.name)) {
+                const kept: FnDecl[] = []
+                for (const m of im.methods) {
+                    if (!written(m)) { kept.push(m) }
+                }
+                im.methods = kept
+            }
+        }
+    }
+}
+
+// Was this method written by the parser for a member of a `raw` type (`Parser.finishRaw`)?
+export function writtenForMember(m: FnDecl): boolean => m.name.span.lo == m.name.span.hi && m.name.span != NO_SPAN
+
+// The type `ptr<T>` and the conversion `ptr<T>(address)`.
+export const PTR = "ptr"
+// What the uses of a pointer are while the program is checked (hidden built-ins; the call's pointee type is
+// in `Info.pointerOps`).
+export const PTR_AT = "__ptr_at"
+export const PTR_GET = "__ptr_get"
+export const PTR_SET = "__ptr_set"
+export const PTR_ADD = "__ptr_add"
+export const PTR_SUB = "__ptr_sub"
+export const PTR_NULL = "__ptr_null"
+export const PTR_BUILTINS: string[] = [PTR_AT, PTR_GET, PTR_SET, PTR_ADD, PTR_SUB, PTR_NULL]
+
+let KEEP_POINTERS = false
+
+// From here on the checker leaves the type `ptr<T>` in what it gives back (the uses of pointers are still
+// rewritten): for editors and `av doc`, which compile nothing.
+export function keepPointerTypes() {
+    KEEP_POINTERS = true
+}
+
+// `Ty.Ptr` anywhere inside `t` becomes `usize` (here the new type).
+function erase(t: Ty): Ty {
+    switch (t) {
+        case Ty.Ptr(_): return Ty.Num(NumKind.USize)
+        case Ty.Array(x): return Ty.Array(erase(x))
+        case Ty.Nullable(x): return Ty.Nullable(erase(x))
+        case Ty.Fn(ps, r): return Ty.Fn(eraseAll(ps), erase(r))
+        case Ty.FnPtr(ps, r): return Ty.FnPtr(eraseAll(ps), erase(r))
+        case Ty.App(n, xs): return Ty.App(n, eraseAll(xs))
+        default: return t
+    }
+}
+
+function eraseAll(ts: Ty[]): Ty[] {
+    const out: Ty[] = []
+    for (const t of ts) { out.push(erase(t)) }
+    return out
+}
+
+function hasPointer(t: Ty): boolean {
+    switch (t) {
+        case Ty.Ptr(_): return true
+        case Ty.Array(x): return hasPointer(x)
+        case Ty.Nullable(x): return hasPointer(x)
+        case Ty.Fn(ps, r): return ps.some((p) => hasPointer(p)) || hasPointer(r)
+        case Ty.FnPtr(ps, r): return ps.some((p) => hasPointer(p)) || hasPointer(r)
+        case Ty.App(_, xs): return xs.some((x) => hasPointer(x))
+        default: return false
+    }
+}
+
+// What a pointer can point at: a number, a boolean, a `raw` object, another pointer.
+function pointeeOk(c: Checker, t: Ty): boolean {
+    switch (t) {
+        case Ty.Int: return true
+        case Ty.Float: return true
+        case Ty.Bool: return true
+        case Ty.Num(_): return true
+        case Ty.Ptr(_): return true
+        case Ty.Err: return true
+        case Ty.FnPtr(_, _): return true
+        case Ty.Struct(s): return c.info.rawTypes.has(s) && !c.info.valueTypes.has(s)
+        default: return false
+    }
+}
+
+// The type `ptr<T>`.
+export function pointerType(c: Checker, args: TypeExpr[], sp: Span): Ty {
+    if (args.length != 1) {
+        c.err(Diagnostic.error("E0399", "`ptr` takes one type").primary(sp, "write the type of what the pointer points at").help("for example: `ptr<u32>`, `ptr<Entry>` (a `raw` type)"))
+        return Ty.Err
+    }
+    // `ptr<volatile u32>`: every access through a pointer already is one access of its width, in order:
+    // `internal.mem`'s reads and writes
+    let a = args[0]
+    if (a.kind is TypeKind.Applied(id, xs, _)) {
+        if (id.name == VOLATILE && xs.length == 1) { a = xs[0] }
+    }
+    const t = c.resolve(a)
+    if (!pointeeOk(c, t)) {
+        c.err(
+            Diagnostic.error("E0399", `a pointer cannot point at ${an(t)}`)
+                .primary(a.span(), "not a number, a boolean or a `raw` type")
+                .note("a `ptr<T>` is an address with the type of what is stored there: the bytes at the address are read as a `T`")
+                .help("point at a number (`ptr<u32>`), a `raw` / `packed` / `union` type (`ptr<Entry>`) or another pointer"),
+        )
+        return Ty.Err
+    }
+    c.pointers = true
+    return Ty.Ptr(t)
+}
+
+// A use of a pointer outside the methods the parser wrote needs manual memory (`modes.av`).
+function pointerUse(c: Checker, sp: Span) {
+    // Nor inside the comparison the compiler makes for `==` on a type with `inline` rows
+    if (!c.writtenFn && !c.info.madeEq.has(c.curKey)) {
+        c.info.pointerUses.push(sp)
+    }
+}
+
+function pointerWhole(c: Checker, a: Arg, what: string) {
+    const t = c.expr(a.value, Ty.Int)
+    if (!t.isInteger() && !t.lenient()) {
+        let d = Diagnostic.error("E0399", `${what} is a whole number`).primary(a.value.span, `this is ${an(t)}`)
+        if (t is Ty.Ptr) { d = d.help("to know how far two pointers are apart, subtract their addresses: `usize(a) - usize(b)`") }
+        c.err(d)
+    }
+}
+
+function noTypes(): TypeExpr[] {
+    const out: TypeExpr[] = []
+    return out
+}
+
+// `ptr<T>(address)` and the hidden built-ins the other uses are written as.
+export function pointerBuiltin(c: Checker, which: string, id: NodeId, args: Arg[], sp: Span): Ty {
+    c.info.calls.set(id, CallKind.Builtin(which))
+    if (which == PTR_AT) {
+        const written = c.typeArgs.get(id) ?? noTypes()
+        const t = pointerType(c, written, sp)
+        if (args.length != 1 || args[0].name != null) {
+            for (const a of args) {
+                c.expr(a.value, null)
+            }
+            c.err(Diagnostic.error("E0399", "`ptr<...>(address)` takes one address").primary(sp, "give the address, as a whole number").help("for example: `ptr<u32>(0xB8000)`, `ptr<Entry>(table.address())`"))
+            return t
+        }
+        const at = c.expr(args[0].value, Ty.Num(NumKind.USize))
+        let fine = false
+        switch (at) {
+            case Ty.Int: fine = true; break
+            case Ty.Num(k): fine = k == NumKind.USize || k == NumKind.U64 || k == NumKind.U32; break
+            case Ty.Ptr(_): fine = true; break
+            case Ty.Err: fine = true; break
+            case Ty.Never: fine = true; break
+            default: break
+        }
+        if (!fine) {
+            c.err(
+                Diagnostic.error("E0399", `a pointer cannot be made from ${an(at)}`)
+                    .primary(args[0].value.span, "expected an address (`usize` or `integer`) or another pointer")
+                    .help("the address of a `raw` object is `object.address()`, of an array's elements `mem.data(array)`"),
+            )
+        }
+        pointerUse(c, sp)
+        if (t is Ty.Ptr(inner)) {
+            c.info.pointerOps.set(id, inner)
+        }
+        return t
+    }
+    const pt = if (args.length > 0) { c.expr(args[0].value, null) } else { Ty.Err }
+    const elem = if (pt is Ty.Ptr(t)) { t } else { Ty.Err }
+    c.info.pointerOps.set(id, elem)
+    if (which == PTR_GET) {
+        if (args.length > 1) {
+            pointerWhole(c, args[1], "the index of a pointer")
+        }
+        pointerUse(c, sp)
+        return elem
+    }
+    if (which == PTR_SET) {
+        if (args.length > 1) {
+            pointerWhole(c, args[1], "the index of a pointer")
+        }
+        if (args.length > 2) {
+            const a = args[2]
+            const vt = c.expr(a.value, elem)
+            const vsp = a.value.span
+            c.expect(elem, vt, vsp, null)
+        }
+        pointerUse(c, sp)
+        return Ty.Void
+    }
+    if (which == PTR_ADD || which == PTR_SUB) {
+        if (args.length > 1) {
+            pointerWhole(c, args[1], "what is added to a pointer")
+        }
+        return pt
+    }
+    return Ty.Bool
+}
+
+// A call of a hidden built-in in place of `e` (`p[i]` becomes `__ptr_get(p, i)`).
+function pointerCall(c: Checker, sp: Span, which: string, args: Expr[]): ExprKind {
+    const callee = c.node(span(sp.file, sp.lo, sp.lo), ExprKind.Ident(which))
+    const out: Arg[] = []
+    for (const value of args) { out.push(Arg { name: null, value: value }) }
+    return ExprKind.Call(callee, out)
+}
+
+// `p[i]` where `p` is a pointer.
+export function pointerIndex(c: Checker, e: Expr) {
+    const k = e.kind
+    e.kind = ExprKind.Null
+    if (k is ExprKind.Index(base, idx)) {
+        e.kind = pointerCall(c, e.span, PTR_GET, [base, idx])
+        return
+    }
+    panic("unreachable")
+}
+
+// `p + n`, `p - n` where `p` is a pointer: `n` elements further or back.
+export function pointerStep(c: Checker, e: Expr) {
+    const k = e.kind
+    e.kind = ExprKind.Null
+    if (k is ExprKind.Binary(op, a, b)) {
+        e.kind = pointerCall(c, e.span, if (op == BinOp.Sub) { PTR_SUB } else { PTR_ADD }, [a, b])
+        return
+    }
+    panic("unreachable")
+}
+
+// `p.isNull()` where `p` is a pointer (`isNull` before language 0.7: `names07Builtin`).
+export function pointerMethod(c: Checker, e: Expr): boolean {
+    if (e.kind is ExprKind.MethodCall(recv, method, args)) {
+        const old = names07.renamed("member", "ptr", method.name) == "isNull"
+        if (!c.pointers || (method.name != "isNull" && !old) || args.length > 0) {
+            return false
+        }
+        const mark = c.diags.length
+        const rt = c.expr(recv, null)
+        while (c.diags.length > mark) { c.diags.pop() }
+        if (!(rt is Ty.Ptr)) {
+            return false
+        }
+        if (old) {
+            c.names07Builtin("ptr", method)
+        }
+        e.kind = ExprKind.Null
+        e.kind = pointerCall(c, e.span, PTR_NULL, [recv])
+        return true
+    }
+    return false
+}
+
+// `p[i] = v`, `p[i] += v` and `p += n` where `p` is a pointer.
+export function pointerAssign(c: Checker, s: Stmt): boolean {
+    if (!c.pointers) {
+        return false
+    }
+    if (!(s.kind is StmtKind.Assign)) { return false }
+    if (s.kind is StmtKind.Assign(op, target, value, sp)) {
+        switch (target.kind) {
+            // `p += n`: `p = p + n`
+            case ExprKind.Ident(n):
+                if (op != null && (op == BinOp.Add || op == BinOp.Sub)) {
+                    const v = c.lookup(n)
+                    if (v != null && v.ty is Ty.Ptr) {
+                        s.kind = StmtKind.Break(NO_SPAN)
+                        const read = c.node(target.span, target.kind.copy())
+                        const sum = c.node(sp, ExprKind.Binary(op, read, value))
+                        s.kind = StmtKind.Assign(null, target, sum, sp)
+                        return true
+                    }
+                }
+                return false
+            case ExprKind.Index(base, idx):
+                const mark = c.diags.length
+                const bt = c.expr(base, null)
+                while (c.diags.length > mark) { c.diags.pop() }
+                if (!(bt is Ty.Ptr)) {
+                    return false
+                }
+                s.kind = StmtKind.Break(NO_SPAN)
+                if (op == null) {
+                    const kind = pointerCall(c, sp, PTR_SET, [base, idx, value])
+                    s.kind = StmtKind.Expr(c.node(sp, kind))
+                    return true
+                }
+                // `p[i] += v`: `{ const at = p + i; at[0] = at[0] + v }` (`p` and `i` worked out once)
+                const name = Ident { name: `__ptr${target.id}`, span: sp }
+                const at0 = pointerCall(c, sp, PTR_ADD, [base, idx])
+                const at = c.node(sp, at0)
+                const decl = Stmt { kind: StmtKind.Let(c.stmtId(), false, name.copy(), null, at, sp) }
+                const p1 = c.node(sp, ExprKind.Ident(name.name))
+                const z1 = c.node(sp, ExprKind.Int(0))
+                const old0 = pointerCall(c, sp, PTR_GET, [p1, z1])
+                const old = c.node(sp, old0)
+                const newValue = c.node(sp, ExprKind.Binary(op, old, value))
+                const p2 = c.node(sp, ExprKind.Ident(name.name))
+                const z2 = c.node(sp, ExprKind.Int(0))
+                const set0 = pointerCall(c, sp, PTR_SET, [p2, z2, newValue])
+                const set = c.node(sp, set0)
+                s.kind = StmtKind.Expr(c.node(sp, ExprKind.Block(Block { stmts: [decl, Stmt { kind: StmtKind.Expr(set) }], tail: null, span: sp })))
+                return true
+            default:
+                return false
+        }
+    }
+    return false
+}
+
+// After everything is checked: every use of a pointer becomes what the backends already have, and the type
+// `ptr<T>` becomes `usize` in everything they read.
+export function lowerPointers(c: Checker, prog: Program) {
+    if (!c.pointers) {
+        return
+    }
+    const tv = targetValue("pointerBits")
+    const word = if (tv != null && tv is ExprKind.Int(bits)) { div(bits, 8) } else { 8 }
+    walkProgramExprs(prog, LowerPointers { c: c, word: word })
+    if (c.nextId + 1 > prog.nextId) { prog.nextId = c.nextId + 1 }
+    c.info.pointerOps.clear()
+    // Editors and `av doc` keep the written types everywhere: nothing is compiled there
+    if (KEEP_POINTERS) {
+        return
+    }
+    // `Info.decls`, for editors, keeps the written type in any case
+    const info = c.info
+    eraseIn(info.types)
+    eraseIn(info.locals)
+    eraseInText(info.globals)
+    eraseIn(info.jsonTargets)
+    eraseIn(info.optRet)
+    eraseIn(info.isTests)
+    eraseIn(info.casts)
+    for (const (_, f) of info.fns) { eraseSig(f) }
+    for (const (name, si) of info.structs) {
+        for (let i = 0; i < si.fields.length; i += 1) {
+            const (f, t) = si.fields[i]
+            if (hasPointer(t)) {
+                info.pointerFields.set(pairKey(name, f), t)
+                si.fields[i] = (f, erase(t))
+            }
+        }
+        const vs = si.variants
+        if (vs != null) {
+            for (let i = 0; i < vs.length; i += 1) {
+                const (vn, fs) = vs[i]
+                const nfs: (string, Ty)[] = []
+                for (const (fname, t) of fs) { nfs.push((fname, erase(t))) }
+                vs[i] = (vn, nfs)
+            }
+        }
+        for (const (_, m) of si.methods) { eraseSig(m.0) }
+    }
+    for (const (_, i) of info.interfaces) {
+        for (const (_, f) of i.methods) { eraseSig(f) }
+        for (let k = 0; k < i.fields.length; k += 1) {
+            const (fname, t) = i.fields[k]
+            i.fields[k] = (fname, erase(t))
+        }
+    }
+    const capKeys: string[] = []
+    for (const (k, _) of info.lambdaCaps) { capKeys.push(k) }
+    for (const k of capKeys) {
+        const caps = info.lambdaCaps.get(k)!
+        const out: (string, Ty)[] = []
+        for (const (n, t) of caps) { out.push((n, erase(t))) }
+        info.lambdaCaps.set(k, out)
+    }
+}
+
+// The types of a map keyed by node id that hold a pointer become `usize`.
+function eraseIn(m: Map<integer, Ty>) {
+    const keys: integer[] = []
+    for (const (k, t) of m) {
+        if (hasPointer(t)) { keys.push(k) }
+    }
+    for (const k of keys) { m.set(k, erase(m.get(k)!)) }
+}
+
+function eraseInText(m: Map<string, Ty>) {
+    const keys: string[] = []
+    for (const (k, t) of m) {
+        if (hasPointer(t)) { keys.push(k) }
+    }
+    for (const k of keys) { m.set(k, erase(m.get(k)!)) }
+}
+
+function eraseSig(f: FnSig) {
+    for (let i = 0; i < f.params.length; i += 1) {
+        const (n, t) = f.params[i]
+        f.params[i] = (n, erase(t))
+    }
+    f.ret = erase(f.ret)
+}
+
+class LowerPointers implements VisitMut {
+    declare {
+        c: Checker
+        // The size of an address in bytes on the target.
+        word: integer
+    }
+
+    function mk(sp: Span, kind: ExprKind, ty: Ty): Expr {
+        self.c.nextId += 1
+        self.c.info.types.set(self.c.nextId, ty)
+        return Expr { id: self.c.nextId, span: sp, kind: kind }
+    }
+
+    // The conversion `name(x)` (`int`, `usize`, `u8`).
+    function conv(name: string, ty: Ty, x: Expr): Expr {
+        const sp = x.span
+        const callee = self.mk(sp, ExprKind.Ident(if (name == "int") { "integer" } else { name }), Ty.Void)
+        const e = self.mk(sp, ExprKind.Call(callee, [Arg { name: null, value: x }]), ty)
+        self.c.info.calls.set(e.id, CallKind.Builtin(name))
+        return e
+    }
+
+    function asInt(x: Expr): Expr {
+        if (self.c.info.ty(x.id) is Ty.Int) {
+            return x
+        }
+        return self.conv("int", Ty.Int, x)
+    }
+
+    // The size of one `t` in bytes, as an `integer`: `T.sizeOf()` for a `raw` type (each backend knows its
+    // own layout).
+    function size(sp: Span, t: Ty): Expr {
+        let n = 8
+        switch (t) {
+            case Ty.Struct(s):
+                const recv = self.mk(sp, ExprKind.Ident(s), Ty.Void)
+                const e = self.mk(sp, ExprKind.MethodCall(recv, Ident { name: "sizeOf", span: sp }, []), Ty.Int)
+                self.c.info.rawOps.set(e.id, "sizeOf")
+                return e
+            case Ty.Bool:
+                n = 1
+                break
+            case Ty.Num(k):
+                n = if (k == NumKind.USize) { self.word } else { div(k.bits(), 8) }
+                break
+            case Ty.Ptr(_):
+                n = self.word
+                break
+            case Ty.FnPtr(_, _):
+                n = self.word
+                break
+            default:
+                break
+        }
+        return self.mk(sp, ExprKind.Int(n), Ty.Int)
+    }
+
+    // The address of element `i` of pointer `p`, as an `integer`.
+    function address(p0: Expr, i0: Expr, t: Ty): Expr {
+        const sp = p0.span
+        const p = self.asInt(p0)
+        if (i0.kind is ExprKind.Int(v)) {
+            if (v == 0) { return p }
+        }
+        const i = self.asInt(i0)
+        const sz = self.size(sp, t)
+        const by = self.mk(sp, ExprKind.Binary(BinOp.Mul, i, sz), Ty.Int)
+        return self.mk(sp, ExprKind.Binary(BinOp.Add, p, by), Ty.Int)
+    }
+
+    // A call of `internal.mem`'s `name`.
+    function mem(sp: Span, name: string, args: Expr[], ty: Ty): Expr {
+        const callee = self.mk(sp, ExprKind.Ident(`mem.${name}`), Ty.Void)
+        const out: Arg[] = []
+        for (const value of args) { out.push(Arg { name: null, value: value }) }
+        const e = self.mk(sp, ExprKind.Call(callee, out), ty)
+        const f = stdlib.findFn("mem", name)
+        if (f != null) {
+            self.c.info.calls.set(e.id, CallKind.Std(f))
+        }
+        return e
+    }
+
+    // The arguments of the call, one after the other; a missing one is `0`.
+    function nextArg(args: Arg[], at: Cursor, sp: Span): Expr {
+        if (at.i < args.length) {
+            at.i += 1
+            return args[at.i - 1].value
+        }
+        return self.mk(sp, ExprKind.Int(0), Ty.Int)
+    }
+
+    function expr(e: Expr) {
+        const ck = self.c.info.calls.get(e.id)
+        if (ck == null) { return }
+        if (!(ck is CallKind.Builtin)) { return }
+        if (ck is CallKind.Builtin(b)) {
+            if (!PTR_BUILTINS.includes(b)) { return }
+            const elem = self.c.info.pointerOps.get(e.id) ?? Ty.Err
+            const sp = e.span
+            const k = e.kind
+            e.kind = ExprKind.Null
+            if (!(k is ExprKind.Call)) { return }
+            if (k is ExprKind.Call(_, args)) {
+                const at = Cursor { i: 0 }
+                self.c.info.calls.delete(e.id)
+                if (b == PTR_AT) {
+                    // `ptr<T>(x)`: the address itself
+                    const x = self.nextArg(args, at, sp)
+                    const callee = self.mk(sp, ExprKind.Ident("usize"), Ty.Void)
+                    e.kind = ExprKind.Call(callee, [Arg { name: null, value: x }])
+                    self.c.info.calls.set(e.id, CallKind.Builtin("usize"))
+                } else if (b == PTR_NULL) {
+                    const p = self.nextArg(args, at, sp)
+                    const zero = self.mk(sp, ExprKind.Int(0), Ty.Num(NumKind.USize))
+                    e.kind = ExprKind.Binary(BinOp.Eq, p, zero)
+                } else if (b == PTR_ADD || b == PTR_SUB) {
+                    const p = self.nextArg(args, at, sp)
+                    const n0 = self.nextArg(args, at, sp)
+                    const n = self.asInt(n0)
+                    const sz = self.size(sp, elem)
+                    const by0 = self.mk(sp, ExprKind.Binary(BinOp.Mul, n, sz), Ty.Int)
+                    const by = self.conv("usize", Ty.Num(NumKind.USize), by0)
+                    e.kind = ExprKind.Binary(if (b == PTR_SUB) { BinOp.Sub } else { BinOp.Add }, p, by)
+                } else if (b == PTR_GET) {
+                    const p = self.nextArg(args, at, sp)
+                    const i = self.nextArg(args, at, sp)
+                    const addr = self.address(p, i, elem)
+                    switch (elem) {
+                        // The `raw` object that lives there: `T.at(address)`
+                        case Ty.Struct(s):
+                            const recv = self.mk(sp, ExprKind.Ident(s), Ty.Void)
+                            e.kind = ExprKind.MethodCall(recv, Ident { name: "at", span: sp }, [Arg { name: null, value: addr }])
+                            self.c.info.rawOps.set(e.id, "at")
+                            break
+                        case Ty.Bool:
+                            const read = self.mem(sp, "readU8", [addr], Ty.Num(NumKind.U8))
+                            const zero = self.mk(sp, ExprKind.Int(0), Ty.Num(NumKind.U8))
+                            e.kind = ExprKind.Binary(BinOp.Ne, read, zero)
+                            break
+                        default:
+                            const (name, ty) = memName(elem)
+                            const r = self.mem(sp, names07.camel(`read_${name}`) ?? "", [addr], ty)
+                            self.c.info.calls.set(e.id, self.c.info.calls.get(r.id)!)
+                            e.kind = r.kind
+                            break
+                    }
+                } else {
+                    const p = self.nextArg(args, at, sp)
+                    const i = self.nextArg(args, at, sp)
+                    const v = self.nextArg(args, at, sp)
+                    const addr = self.address(p, i, elem)
+                    let write: Expr || null = null
+                    switch (elem) {
+                        // A whole `raw` object: its bytes are copied there
+                        case Ty.Struct(_):
+                            const from = self.mk(sp, ExprKind.MethodCall(v, Ident { name: "address", span: sp }, []), Ty.Int)
+                            self.c.info.rawOps.set(from.id, "address")
+                            const sz = self.size(sp, elem)
+                            write = self.mem(sp, "copy", [addr, from, sz], Ty.Void)
+                            break
+                        case Ty.Bool:
+                            const v8 = self.conv("u8", Ty.Num(NumKind.U8), v)
+                            write = self.mem(sp, "writeU8", [addr, v8], Ty.Void)
+                            break
+                        default:
+                            const (name, _) = memName(elem)
+                            write = self.mem(sp, names07.camel(`write_${name}`) ?? "", [addr, v], Ty.Void)
+                            break
+                    }
+                    const w = write!
+                    self.c.info.calls.set(e.id, self.c.info.calls.get(w.id)!)
+                    e.kind = w.kind
+                }
+            }
+        }
+    }
+}
+
+class Cursor {
+    declare {
+        i: integer
+    }
+}
+
+// `internal.mem`'s name for a number type: `u32`, `i64`, `f64`, `usize`.
+function memName(t: Ty): (string, Ty) {
+    switch (t) {
+        case Ty.Int: return ("i64", Ty.Int)
+        case Ty.Float: return ("f64", Ty.Float)
+        case Ty.Bool: return ("u8", Ty.Num(NumKind.U8))
+        case Ty.Num(k): return (k.typeName(), t)
+        default: return ("usize", Ty.Num(NumKind.USize))
+    }
+}
+
+// Calls of a program's own function of that name come first (`Checker.call`).
+export const LAYOUT_BUILTINS: string[] = ["sizeOf", "offsetOf"]
+
+// Set when `sizeOf` / `offsetOf` was worked out for a type with a fixed-size array whose size is a constant
+// not known yet: that check then starts again with those sizes in place (`check_comptime.check`).
+export const LAYOUT_PENDING: Set<string> = new Set()
+
+// Does the layout of the `raw` type `s` hold a fixed-size array whose size is not known yet (0 in
+// `Info.fixedFields` while `check_comptime` works the sizes out)?
+function layoutPending(c: Checker, s: string, depth: integer): boolean {
+    const si = c.info.structs.get(s)
+    if (si == null) { return false }
+    if (depth >= 32) { return false }
+    for (const (f, t) of si.fields) {
+        if (c.info.fixedFields.get(pairKey(s, f)) == 0) { return true }
+        const inner = if (t is Ty.Array(x)) { x } else { t }
+        if (inner is Ty.Struct(n)) {
+            if (c.info.rawTypes.has(n) && n != s && layoutPending(c, n, depth + 1)) { return true }
+        }
+    }
+    return false
+}
+
+// `sizeOf(T)` / `offsetOf(T, field)` (`e` is the call): the call becomes the number, the size or offset on
+// the target being compiled for (`layout.targetLayout`), so it is a constant everywhere one may stand.
+export function layoutBuiltin(c: Checker, e: Expr, which: string, expected: Ty || null): Ty {
+    const sp = e.span
+    if (!(e.kind is ExprKind.Call)) { panic("unreachable") }
+    if (e.kind is ExprKind.Call(_, args)) {
+        const want = if (which == "sizeOf") { 1 } else { 2 }
+        const usage = if (which == "sizeOf") { "sizeOf(Header)" } else { "offsetOf(Header, length)" }
+        if (args.length != want || args.some((a) => a.name != null)) {
+            c.err(
+                Diagnostic.error("E0315", `wrong number of arguments to \`${which}\``)
+                    .primary(sp, if (want == 1) { "expected one type" } else { "expected a type and the name of one of its fields" })
+                    .help(`usage: \`${usage}\``),
+            )
+            e.kind = ExprKind.Int(0)
+            return c.expr(e, expected)
+        }
+        const n = layoutNumber(c, args, which, usage) ?? 0
+        e.kind = ExprKind.Int(n)
+        return c.expr(e, expected)
+    }
+    panic("unreachable")
+}
+
+// The `raw` type a type is, if it is one.
+function rawName(c: Checker, t: Ty): string || null {
+    if (t is Ty.Struct(s)) {
+        if (c.info.rawTypes.has(s) && !c.info.valueTypes.has(s)) { return s }
+    }
+    return null
+}
+
+function layoutNumber(c: Checker, args: Arg[], which: string, usage: string): integer || null {
+    const a0 = args[0].value
+    if (!(a0.kind is ExprKind.Ident)) {
+        c.err(
+            Diagnostic.error("E0341", `\`${which}\` takes the name of a type`)
+                .primary(a0.span, "not a type name")
+                .help(`for example: \`${usage}\`, \`sizeOf(u32)\``),
+        )
+        return null
+    }
+    if (a0.kind is ExprKind.Ident(name)) {
+        // `sizeOf(ptr<T>)`: the parser keeps the whole written type in `typeArgs`
+        let written: TypeExpr || null = null
+        if (name == PTR || name == "fnptr") {
+            const ws = c.typeArgs.get(a0.id)
+            if (ws != null && ws.length > 0) { written = ws[0] }
+        }
+        if (c.lookup(name) != null && written == null) {
+            c.err(
+                Diagnostic.error("E0341", `\`${which}\` takes a type, not the variable \`${demangle(name)}\``)
+                    .primary(a0.span, "a variable")
+                    .help("name the variable's type: `sizeOf(Header)`"),
+            )
+            return null
+        }
+        const t = if (written != null) { c.resolve(written) } else { c.resolve(TypeExpr { kind: TypeKind.Named(Ident { name: name, span: a0.span }) }) }
+        if (t is Ty.Err) {
+            return null
+        }
+        if (which == "sizeOf") {
+            const n = layout.targetScalarSize(t)
+            if (n != null) {
+                return n
+            }
+        }
+        const s0 = rawName(c, t)
+        if (s0 == null) {
+            let why = "it has no fixed size in memory (it is a reference to data the compiler manages)"
+            if (t is Ty.Struct(s) && c.info.valueTypes.has(s)) {
+                why = "a `value class` is laid out by the compiler"
+            } else if (t is Ty.Struct || t is Ty.Enum) {
+                why = "an ordinary class or enum is laid out by the compiler (its objects have a header and may move between versions)"
+            } else if (which == "offsetOf") {
+                why = "only a `raw` / `packed` / `union` class has fields at fixed offsets"
+            }
+            c.err(
+                Diagnostic.error("E0341", `\`${which}\` needs a type with a fixed layout, not ${an(t)}`)
+                    .primary(a0.span, "no fixed layout")
+                    .note(why)
+                    .help(if (which == "sizeOf") { "`sizeOf` takes a number type (`u32`, `usize`, `number`), `boolean`, or a `raw` / `packed` / `union` class" } else { "declare the type as `raw class` (C layout), `packed class` (no gaps) or `union class`" }),
+            )
+            return null
+        }
+        let s = s0
+        if (layoutPending(c, s, 0)) {
+            LAYOUT_PENDING.add(s)
+        }
+        const l0 = layout.targetLayout(c.info, s)
+        if (l0 == null) {
+            c.err(Diagnostic.error("E0341", `\`${which}\` of a generic type`).primary(a0.span, "the layout depends on the type arguments").help("give a type without type parameters"))
+            return null
+        }
+        if (which == "sizeOf") {
+            return l0.size
+        }
+        // `offsetOf(T, field)` / `offsetOf(T, a.b.c)`: the field
+        const a1 = args[1].value
+        const path: (string, Span)[] = []
+        let cur = a1
+        let flat = false
+        while (true) {
+            const ck = cur.kind
+            if (ck is ExprKind.Ident(f)) {
+                path.push((f.split("$")[0], cur.span))
+                flat = true
+                break
+            } else if (ck is ExprKind.Field(recv, f)) {
+                path.push((f.name.split("$")[0], f.span))
+                cur = recv
+            } else {
+                break
+            }
+        }
+        if (!flat) {
+            c.err(Diagnostic.error("E0341", "`offsetOf` takes the name of a field").primary(a1.span, "not a field name").help(`usage: \`${usage}\`; for a field of an \`inline\` field, write the path: \`offsetOf(Outer, header.length)\``))
+            return null
+        }
+        path.reverse()
+        let lay = l0
+        let total = 0
+        for (let i = 0; i < path.length; i += 1) {
+            const (f, fspan) = path[i]
+            const last = i + 1 == path.length
+            let member: RawMember || null = null
+            const ms = c.info.rawMembers.get(s)
+            if (ms != null) {
+                for (const m of ms) {
+                    if (m.name.name == f) {
+                        member = m
+                        break
+                    }
+                }
+            }
+            let hidden = f
+            if (member != null) {
+                if (member.kind is RawMemberKind.Bits) {
+                    c.err(
+                        Diagnostic.error("E0341", `the bitfield \`${f}\` has no byte offset`)
+                            .primary(fspan, "some bits of a number")
+                            .help("take the offset of the first field after the group, or describe the bits with masks and shifts"),
+                    )
+                    return null
+                }
+                hidden = member.hidden
+            }
+            let found: integer || null = null
+            for (const (n, at, _) of lay.fields) {
+                if (n == hidden) {
+                    found = at
+                    break
+                }
+            }
+            if (found == null) {
+                const shown = demangle(s)
+                const all: string[] = []
+                const si = c.info.structs.get(s)
+                if (si != null) {
+                    for (const (n, _) of si.fields) {
+                        if (!n.startsWith("__")) { all.push(n) }
+                    }
+                }
+                if (ms != null) {
+                    for (const m of ms) { all.push(m.name.name) }
+                }
+                const hint = didYouMean(f, all)
+                c.err(
+                    Diagnostic.error("E0341", `\`${shown}\` has no field \`${f}\``)
+                        .primary(fspan, "not a field of this type")
+                        .helpOpt(if (hint != null) { `did you mean \`${hint}\`?` } else { null }),
+                )
+                return null
+            }
+            total += found
+            if (last) {
+                return total
+            }
+            // A step into `f`: only an `inline` member is stored in place
+            let inner: string || null = null
+            if (member != null) {
+                if (member.kind is RawMemberKind.Inline) {
+                    const rt = c.resolve(member.ty)
+                    if (rt is Ty.Struct(n)) {
+                        if (c.info.rawTypes.has(n)) { inner = n }
+                    }
+                }
+            } else if (c.info.inlineFields.has(pairKey(s, f))) {
+                const si = c.info.structs.get(s)
+                if (si != null) {
+                    for (const (n, ft) of si.fields) {
+                        if (n == f) {
+                            if (ft is Ty.Struct(x)) {
+                                if (c.info.rawTypes.has(x)) { inner = x }
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+            if (inner == null) {
+                c.err(
+                    Diagnostic.error("E0341", `\`offsetOf\` cannot go through the field \`${f}\``)
+                        .primary(fspan, "not an `inline` field of a `raw` / `packed` type")
+                        .note("a field that is a reference or a pointer lives elsewhere: its inner fields have no offset in this type")
+                        .help("declare it `inline` (`header: inline Header`), or take the offset in its own type"),
+                )
+                return null
+            }
+            const l = layout.targetLayout(c.info, inner)
+            if (l == null) {
+                c.err(Diagnostic.error("E0341", `\`${which}\` of a generic type`).primary(fspan, "the layout depends on the type arguments"))
+                return null
+            }
+            s = inner
+            lay = l
+        }
+        return null
+    }
+    return null
+}
+
+// A field's written type without `volatile` (`status: volatile u32`), which is recorded for a field of a
+// `raw` / `packed` / `union` type and refused (E0342) on any other.
+export function volatileField(c: Checker, owner: string, f: Ident, t: TypeExpr): TypeExpr {
+    if (t.kind is TypeKind.Applied(id, xs, _)) {
+        if (id.name != VOLATILE || xs.length != 1) {
+            return t
+        }
+        if (c.info.rawTypes.has(owner) && !c.info.valueTypes.has(owner)) {
+            c.info.volatileFields.add(pairKey(owner, f.name))
+        } else {
+            volatileRefused(c, id.span)
+        }
+        return xs[0]
+    }
+    return t
+}
+
+function volatileRefused(c: Checker, sp: Span) {
+    c.err(
+        Diagnostic.error("E0342", "`volatile` is for memory the program does not own alone")
+            .primary(sp, "not allowed here")
+            .note("a variable, a parameter or a field of an ordinary class is kept where the compiler chooses; nothing else reads or writes it")
+            .help("write `volatile` on a field of a `raw` / `packed` / `union` class (`status: volatile u32`) or in a pointer type (`ptr<volatile u32>(address)`); for a value shared with an interrupt handler or another core use `atomic<u32>`"),
+    )
+}
+
+// The types of this file that `resolve` handles first: `volatile T` outside the two places it belongs (E0342:
+// the type `T`), and `atomic<T>` of a type that has no cell (E0343).
+export function lowLevelType(c: Checker, t: TypeExpr): Ty || null {
+    if (t.kind is TypeKind.Applied(id, xs, sp)) {
+        if (id.name == VOLATILE && xs.length == 1) {
+            volatileRefused(c, id.span)
+            return c.resolve(xs[0])
+        }
+        if (id.name == "atomic" && !c.info.structs.has("atomic") && !c.aliases.has("atomic")) {
+            const parts: string[] = []
+            for (const x of xs) { parts.push(typeText(x)) }
+            const written = parts.join(", ")
+            c.err(
+                Diagnostic.error("E0343", `there is no \`atomic<${written}>\``)
+                    .primary(sp, "not one of the atomic types")
+                    .note("the atomic types are `atomic<u32>`, `atomic<i32>`, `atomic<u64>`, `atomic<integer>` and `atomic<usize>` (the number type written as such, not through an alias)")
+                    .help("not every processor has atomic operations on 1 or 2 bytes: keep a small value or a flag in an `atomic<u32>`"),
+            )
+            return Ty.Err
+        }
+    }
+    return null
+}
+
+// The field of an `atomic<T>` cell class that holds the value (`modules.atomicPrelude`).
+export const ATOMIC_FIELD = "__value"
+
+// `atomic<u32>(v)`: the cell `__atomicU32 { __value: v }` (a new `raw` object).
+export function atomicNew(c: Checker, e: Expr, expected: Ty || null): Ty {
+    const sp = e.span
+    const written = c.typeArgs.get(e.id) ?? noTypes()
+    let cell: string || null = null
+    if (written.length == 1 && written[0].kind is TypeKind.Named(t)) {
+        const k = atomicCell(t.name)
+        if (k != null && c.info.structs.has(k)) { cell = k }
+    }
+    if (e.kind is ExprKind.Call(_, args)) {
+        if (cell == null) {
+            for (const a of args) {
+                c.expr(a.value, null)
+            }
+            if (written.length == 0) {
+                c.err(Diagnostic.error("E0343", "`atomic` needs its number type").primary(sp, "which type?").help("for example: `atomic<u32>(0)`"))
+                return Ty.Err
+            }
+            const t = TypeExpr { kind: TypeKind.Applied(Ident { name: "atomic", span: sp }, written, sp) }
+            return c.resolve(t)
+        }
+        if (args.length != 1 || args[0].name != null) {
+            c.err(Diagnostic.error("E0315", "wrong number of arguments to `atomic<...>`").primary(sp, "expected the first value").help("for example: `atomic<u32>(0)`"))
+            for (const a of args) {
+                c.expr(a.value, null)
+            }
+            return Ty.Struct(cell)
+        }
+        const value = args.pop()!.value
+        const at = span(sp.file, sp.lo, sp.lo)
+        e.kind = ExprKind.StructLit(Ident { name: cell, span: at }, [(Ident { name: ATOMIC_FIELD, span: at }, value)])
+        return c.expr(e, expected)
+    }
+    panic("unreachable")
+}

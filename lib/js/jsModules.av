@@ -1,0 +1,983 @@
+//! The JavaScript engine's ECMAScript modules (ECMA-262 16.2): module records, loading through the host's
+//! loader, linking with live bindings, evaluation with top-level await, namespaces, JSON modules and
+//! `import()` / `import.meta`.
+import * as rt from internal.jsRuntime
+import { Val, JsObject, Realm, Prop, JsThrow } from internal.jsRuntime
+import * as fiber from internal.fiber
+import * as bt from internal.jsBuiltins
+import * as jp from internal.jsParse
+import { Binding, Ctx, Env, FIBER_STACK, GenState, Interp, K_EXPORT_DEFAULT, K_PROGRAM, LowerError, MODE_NEXT, NORMAL, Node, ROLE_IMPORTS, asyncStep, coroutineBody, declare, exec, hoistDeclarations, interpOf, lookup, lower, mk, newEnv, newGenState, rawPatternNames } from internal.jsEval
+
+const M_NEW = 0
+const M_LINKING = 1
+const M_LINKED = 2
+const M_EVALUATING = 3
+const M_EVALUATING_ASYNC = 4
+const M_EVALUATED = 5
+
+/** A ModuleRequest: the specifier and its import attributes (only `type` is supported; `bad` names another). */
+class ModRequest {
+    declare {
+        spec: string
+        type: string
+        bad: string
+    }
+}
+
+function requestKey(q: ModRequest): string => q.spec + "\u0000" + q.type + "\u0000" + q.bad
+
+/** An ImportEntry or ExportEntry; `ns` marks a namespace import / `export * as x` (no import name). */
+class ModEntry {
+    declare {
+        exportName: string
+        localName: string
+        request: string
+        importName: string
+        ns: boolean
+    }
+}
+
+function modEntry(exportName: string, localName: string, request: string, importName: string, ns: boolean): ModEntry {
+    return ModEntry { exportName: exportName, localName: localName, request: request, importName: importName, ns: ns }
+}
+
+/** ResolveExport's answer: a binding of a module, its namespace, or "ambiguous". */
+class ModRes {
+    declare {
+        mod: ModRec
+        name: string
+        ns: boolean
+        ambiguous: boolean
+    }
+}
+
+export class ModRec {
+    declare {
+        id: string
+        prog: Node
+        env: Env || null
+        status: integer
+        loaded: boolean
+        hasError: boolean
+        error: Val
+        requests: ModRequest[]
+        deps: Map<string, ModRec>
+        imports: ModEntry[]
+        localExports: ModEntry[]
+        indirectExports: ModEntry[]
+        starExports: string[]
+        namespace: JsObject || null
+        meta: JsObject || null
+        dfsIndex: integer
+        dfsAncestor: integer
+        hasTLA: boolean
+        cycleRoot: ModRec || null
+        asyncEval: boolean
+        asyncOrder: integer
+        pendingDeps: integer
+        asyncParents: ModRec[]
+        topPromise: JsObject || null
+    }
+}
+
+function newModRec(id: string, prog: Node): ModRec {
+    return ModRec {
+        id: id, prog: prog, env: null, status: M_NEW, loaded: false, hasError: false, error: Val.Undef, requests: [],
+        deps: new Map(), imports: [], localExports: [], indirectExports: [], starExports: [], namespace: null, meta: null,
+        dfsIndex: -1, dfsAncestor: -1, hasTLA: prog.flag2, cycleRoot: null, asyncEval: false, asyncOrder: 0,
+        pendingDeps: 0, asyncParents: [], topPromise: null,
+    }
+}
+
+/** The holder object a module env keeps (hidden binding "\u0001module") so code can find its module. */
+class NsData {
+    declare {
+        mod: ModRec
+        names: string[]
+        cache: Map<string, Binding>
+    }
+}
+
+function jsThrow(r: Realm, kind: string, message: string): JsThrow => new JsThrow(Val.Obj(rt.makeError(r, kind, message)))
+
+function exportNameOf(n: jp.Node): string {
+    if (n.type == "Identifier") {
+        return n.name
+    }
+    const v: any = n.value
+    return if (v is string) { v } else { "" }
+}
+
+function addRequest(rec: ModRec, s: jp.Node): string {
+    const src = s.source
+    const q = ModRequest { spec: if (src != null) { exportNameOf(src) } else { "" }, type: "", bad: "" }
+    for (const a of s.attributes) {
+        const k = a.key
+        const key = if (k != null) { exportNameOf(k) } else { "" }
+        const vn: any = a.value
+        let val = ""
+        if (vn is jp.Node) {
+            val = exportNameOf(vn)
+        }
+        if (key == "type") {
+            q.type = val
+        } else if (q.bad == "") {
+            q.bad = key
+        }
+    }
+    const key = requestKey(q)
+    for (const old of rec.requests) {
+        if (requestKey(old) == key) {
+            return key
+        }
+    }
+    rec.requests.push(q)
+    return key
+}
+
+function declNames(d: jp.Node): string[] {
+    const out: string[] = []
+    if (d.type == "VariableDeclaration") {
+        for (const dcl of d.declarations) {
+            rawPatternNames(dcl.id, out)
+        }
+    } else {
+        const id = d.id
+        if (id != null) {
+            out.push(id.name)
+        }
+    }
+    return out
+}
+
+/** ParseModule: lowers the module and reads its import and export entries. */
+function modRecFrom(ip: Interp, id: string, ast: jp.Node): ModRec {
+    let prog = mk(K_PROGRAM)
+    try {
+        prog = lower(ast, true)
+    } catch (e: LowerError) {
+        throw jsThrow(ip.r, "SyntaxError", e.message)
+    }
+    const rec = newModRec(id, prog)
+    const pending: ModEntry[] = []
+    const body: any = ast.body
+    if (body == null || body is jp.Node) {
+        return rec
+    }
+    const xs: jp.Node[] = body
+    for (const s of xs) {
+        if (s.type == "ImportDeclaration") {
+            const key = addRequest(rec, s)
+            for (const sp of s.specifiers) {
+                const lc = sp.local
+                const local = if (lc != null) { lc.name } else { "" }
+                if (sp.type == "ImportNamespaceSpecifier") {
+                    rec.imports.push(modEntry("", local, key, "", true))
+                } else if (sp.type == "ImportDefaultSpecifier") {
+                    rec.imports.push(modEntry("", local, key, "default", false))
+                } else {
+                    const im = sp.imported
+                    rec.imports.push(modEntry("", local, key, if (im != null) { exportNameOf(im) } else { local }, false))
+                }
+            }
+        } else if (s.type == "ExportNamedDeclaration") {
+            const d = s.declaration
+            if (d != null) {
+                for (const nm of declNames(d)) {
+                    rec.localExports.push(modEntry(nm, nm, "", "", false))
+                }
+            } else if (s.source != null) {
+                const key = addRequest(rec, s)
+                for (const sp of s.specifiers) {
+                    rec.indirectExports.push(modEntry(exportNameOf(sp.exported!), "", key, exportNameOf(sp.local!), false))
+                }
+            } else {
+                for (const sp of s.specifiers) {
+                    pending.push(modEntry(exportNameOf(sp.exported!), exportNameOf(sp.local!), "", "", false))
+                }
+            }
+        } else if (s.type == "ExportDefaultDeclaration") {
+            let local = "*default*"
+            const d = s.declaration
+            if (d != null && (d.type == "FunctionDeclaration" || d.type == "ClassDeclaration")) {
+                const did = d.id
+                if (did != null) {
+                    local = did.name
+                }
+            }
+            rec.localExports.push(modEntry("default", local, "", "", false))
+        } else if (s.type == "ExportAllDeclaration") {
+            const key = addRequest(rec, s)
+            const ex = s.exported
+            if (ex != null) {
+                rec.indirectExports.push(modEntry(exportNameOf(ex), "", key, "", true))
+            } else {
+                rec.starExports.push(key)
+            }
+        }
+    }
+    // `import { a } from "m"; export { a }` re-exports m's binding, and
+    // `import * as ns from "m"; export { ns }` m's namespace
+    for (const e of pending) {
+        let found: ModEntry || null = null
+        for (const ie of rec.imports) {
+            if (ie.localName == e.localName) {
+                found = ie
+                break
+            }
+        }
+        if (found == null) {
+            rec.localExports.push(e)
+        } else if (found.ns) {
+            rec.indirectExports.push(modEntry(e.exportName, "", found.request, "", true))
+        } else {
+            rec.indirectExports.push(modEntry(e.exportName, "", found.request, found.importName, false))
+        }
+    }
+    return rec
+}
+
+/** A JSON module: one default export, evaluated when it is loaded. */
+function jsonModule(ip: Interp, id: string, source: string): ModRec {
+    const r = ip.r
+    const v = bt.jsonParseText(r, source)
+    const rec = newModRec(id, mk(K_PROGRAM))
+    const ctx = Ctx { thisVal: Val.Undef, thisInit: true, func: null, home: null, newTarget: Val.Undef, strict: true, gen: null, args: [] }
+    const env = newEnv(ip.genv, ctx)
+    env.vars.set("*default*", Binding { value: v, mutable: false, init: true, lexical: true })
+    rec.env = env
+    rec.localExports.push(modEntry("default", "*default*", "", "", false))
+    rec.status = M_EVALUATED
+    rec.loaded = true
+    rec.cycleRoot = rec
+    return rec
+}
+
+/** HostLoadImportedModule through the host's loader (synchronous). */
+function hostLoad(ip: Interp, q: ModRequest, referrer: string): ModRec {
+    const r = ip.r
+    if (q.bad != "") {
+        throw jsThrow(r, "SyntaxError", `Unsupported import attribute '${q.bad}'`)
+    }
+    if (q.type != "" && q.type != "json") {
+        throw jsThrow(r, "TypeError", `Unsupported module type '${q.type}'`)
+    }
+    const loader = ip.loader
+    if (loader == null) {
+        throw jsThrow(r, "TypeError", `Cannot load module '${q.spec}': the host has no module loader`)
+    }
+    const got = loader(q.spec, referrer, q.type)
+    if (got.length < 2) {
+        throw jsThrow(r, "TypeError", `Cannot find module '${q.spec}' imported from '${referrer}'`)
+    }
+    const key = if (q.type == "json") { got[0] + "\u0000json" } else { got[0] }
+    const old = knownModule(ip, key)
+    if (old != null) {
+        return old
+    }
+    if (q.type == "json") {
+        const jm = jsonModule(ip, key, got[1])
+        ip.modules.set(key, jm)
+        return jm
+    }
+    let ast = jp.parseScript("")
+    try {
+        ast = jp.parseModule(got[1])
+    } catch (e: jp.JsSyntaxError) {
+        throw jsThrow(r, "SyntaxError", e.message)
+    }
+    const rec = modRecFrom(ip, key, ast)
+    ip.modules.set(key, rec)
+    return rec
+}
+
+/** LoadRequestedModules: every module the graph from `rec` imports. */
+function loadRequests(ip: Interp, rec: ModRec) {
+    if (rec.loaded) {
+        return
+    }
+    rec.loaded = true
+    try {
+        for (const q of rec.requests) {
+            const key = requestKey(q)
+            const have = rec.deps.get(key)
+            if (have != null) {
+                loadRequests(ip, have)
+                continue
+            }
+            const dep = hostLoad(ip, q, rec.id)
+            rec.deps.set(key, dep)
+            loadRequests(ip, dep)
+        }
+    } catch (e: JsThrow) {
+        // A later import tries again (the host gives the same answer for the same request)
+        rec.loaded = false
+        throw e
+    }
+}
+
+function depOf(m: ModRec, key: string): ModRec {
+    const d = m.deps.get(key)
+    if (d == null) {
+        throw new Error(`module ${m.id}: request not loaded`)
+    }
+    return d
+}
+
+/** A module's binding `name`: its own, or an import it re-exports (`import * as ns ...; export { ns }`). */
+function moduleBinding(m: ModRec, name: string): Binding || null {
+    const env = m.env
+    if (env == null) {
+        return null
+    }
+    const own = env.vars.get(name)
+    if (own != null) {
+        return own
+    }
+    const imp = env.parent
+    return if (imp != null) { imp.vars.get(name) } else { null }
+}
+
+function sameRes(a: ModRes, b: ModRes): boolean => a.mod == b.mod && a.name == b.name && a.ns == b.ns
+
+/** ResolveExport (16.2.1.6.3). */
+function resolveExport(m: ModRec, name: string, seen: ModRes[]): ModRes || null {
+    for (const s of seen) {
+        if (s.mod == m && s.name == name) {
+            return null
+        }
+    }
+    seen.push(ModRes { mod: m, name: name, ns: false, ambiguous: false })
+    for (const e of m.localExports) {
+        if (e.exportName == name) {
+            return ModRes { mod: m, name: e.localName, ns: false, ambiguous: false }
+        }
+    }
+    for (const e of m.indirectExports) {
+        if (e.exportName == name) {
+            const dep = depOf(m, e.request)
+            if (e.ns) {
+                return ModRes { mod: dep, name: "", ns: true, ambiguous: false }
+            }
+            return resolveExport(dep, e.importName, seen)
+        }
+    }
+    if (name == "default") {
+        return null
+    }
+    let star: ModRes || null = null
+    for (const key of m.starExports) {
+        const res = resolveExport(depOf(m, key), name, seen)
+        if (res != null) {
+            if (res.ambiguous) {
+                return res
+            }
+            if (star == null) {
+                star = res
+            } else if (!sameRes(star, res)) {
+                return ModRes { mod: m, name: name, ns: false, ambiguous: true }
+            }
+        }
+    }
+    return star
+}
+
+/** GetExportedNames (16.2.1.6.2). */
+function exportedNames(m: ModRec, visited: ModRec[]): string[] {
+    for (const v of visited) {
+        if (v == m) {
+            return []
+        }
+    }
+    visited.push(m)
+    const names: string[] = []
+    for (const e of m.localExports) {
+        names.push(e.exportName)
+    }
+    for (const e of m.indirectExports) {
+        names.push(e.exportName)
+    }
+    for (const key of m.starExports) {
+        for (const n of exportedNames(depOf(m, key), visited)) {
+            if (n != "default" && !names.includes(n)) {
+                names.push(n)
+            }
+        }
+    }
+    return names
+}
+
+function nsDataOf(o: JsObject): NsData {
+    const d: any = o.slot
+    if (d is NsData) {
+        return d
+    }
+    throw new Error("not a module namespace")
+}
+
+/** The current value of export `name` of a namespace (a ReferenceError before the binding is initialized). */
+function nsValue(ip: Interp, d: NsData, name: string): Val {
+    const cached = d.cache.get(name)
+    let b = Binding { value: Val.Undef, mutable: false, init: false, lexical: true }
+    if (cached != null) {
+        b = cached
+    } else {
+        const res = resolveExport(d.mod, name, [])
+        if (res == null || res.ambiguous) {
+            return Val.Undef
+        }
+        if (res.ns) {
+            b = Binding { value: Val.Obj(getNamespace(ip, res.mod)), mutable: false, init: true, lexical: true }
+        } else {
+            const found = moduleBinding(res.mod, res.name)
+            if (found == null) {
+                return rt.throwError(ip.r, "ReferenceError", `Cannot access '${name}' before initialization`)
+            }
+            b = found
+        }
+        d.cache.set(name, b)
+    }
+    if (!b.init) {
+        return rt.throwError(ip.r, "ReferenceError", `Cannot access '${name}' before initialization`)
+    }
+    return b.value
+}
+
+function nsGetOwn(ip: Interp, o: JsObject, key: string): Prop || null {
+    if (rt.isSymbolKey(key)) {
+        return o.props.get(key)
+    }
+    const d = nsDataOf(o)
+    if (!d.names.includes(key)) {
+        return null
+    }
+    return rt.dataProp(nsValue(ip, d, key), true, true, false)
+}
+
+/** The module namespace exotic object's internal methods (10.4.6), one record per realm. */
+function nsExotic(ip: Interp): rt.Exotic {
+    const r = ip.r
+    const got = r.exotics.get("Module")
+    if (got != null) {
+        return got
+    }
+    const ex = rt.newExotic()
+    ex.getOwn = (o: JsObject, key: string): Prop || null => nsGetOwn(ip, o, key)
+    ex.defineOwn = (o: JsObject, key: string, desc: rt.Desc): boolean => {
+        if (rt.isSymbolKey(key)) {
+            return rt.ordinaryDefine(o, key, desc)
+        }
+        const cur = nsGetOwn(ip, o, key)
+        if (cur == null) {
+            return false
+        }
+        if ((desc.hasConfigurable && desc.configurable) || (desc.hasEnumerable && !desc.enumerable) || desc.hasGet || desc.hasSet || (desc.hasWritable && !desc.writable)) {
+            return false
+        }
+        if (desc.hasValue) {
+            return rt.sameValue(desc.value, cur.value)
+        }
+        return true
+    }
+    ex.hasKey = (o: JsObject, key: string): boolean => if (rt.isSymbolKey(key)) { o.props.get(key) != null } else { nsDataOf(o).names.includes(key) }
+    ex.getKey = (o: JsObject, key: string, recv: Val): Val => {
+        if (rt.isSymbolKey(key)) {
+            const p = o.props.get(key)
+            return if (p != null) { p.value } else { Val.Undef }
+        }
+        const d = nsDataOf(o)
+        if (!d.names.includes(key)) {
+            return Val.Undef
+        }
+        return nsValue(ip, d, key)
+    }
+    ex.setKey = (o: JsObject, key: string, v: Val, recv: Val): boolean => false
+    ex.delKey = (o: JsObject, key: string): boolean => {
+        if (rt.isSymbolKey(key)) {
+            const p = o.props.get(key)
+            if (p == null) {
+                return true
+            }
+            if (!p.configurable) {
+                return false
+            }
+            o.props.delete(key)
+            return true
+        }
+        return !nsDataOf(o).names.includes(key)
+    }
+    ex.keyList = (o: JsObject): string[] => {
+        const out = nsDataOf(o).names.copy()
+        for (const k of rt.ordinaryOwnKeys(o)) {
+            out.push(k)
+        }
+        return out
+    }
+    ex.getProto = (o: JsObject): JsObject || null => null
+    ex.setProto = (o: JsObject, p: JsObject || null): boolean => p == null
+    ex.isExt = (o: JsObject): boolean => false
+    ex.preventExt = (o: JsObject): boolean => true
+    r.exotics.set("Module", ex)
+    return ex
+}
+
+/** GetModuleNamespace: made once per module; the export names in code unit order. */
+function getNamespace(ip: Interp, m: ModRec): JsObject {
+    const have = m.namespace
+    if (have != null) {
+        return have
+    }
+    const r = ip.r
+    const names: string[] = []
+    for (const n of exportedNames(m, [])) {
+        const res = resolveExport(m, n, [])
+        if (res != null && !res.ambiguous) {
+            names.push(n)
+        }
+    }
+    names.sort((a: string, b: string) => integer(bt.compareUnits(a, b)))
+    const o = rt.newObjectWith(r, null, "Module")
+    o.props.set(r.symToStringTag.key, rt.dataProp(Val.Str("Module"), false, false, false))
+    o.extensible = false
+    o.slot = NsData { mod: m, names: names, cache: new Map() }
+    o.exotic = nsExotic(ip)
+    m.namespace = o
+    return o
+}
+
+function moduleCtx(): Ctx => Ctx { thisVal: Val.Undef, thisInit: true, func: null, home: null, newTarget: Val.Undef, strict: true, gen: null, args: [] }
+
+/** InitializeEnvironment, first half: the module env with its own declarations (imports come after). */
+function initModuleEnv(ip: Interp, m: ModRec) {
+    const ctx = moduleCtx()
+    const imp = newEnv(ip.genv, ctx)
+    imp.role = ROLE_IMPORTS
+    const env = newEnv(imp, ctx)
+    env.fnScope = true
+    const holder = rt.newObjectWith(ip.r, null, "ModuleHolder")
+    holder.slot = m
+    env.vars.set("\u0001module", Binding { value: Val.Obj(holder), mutable: false, init: true, lexical: true })
+    m.env = env
+    for (const s of m.prog.list) {
+        if (s.k == K_EXPORT_DEFAULT) {
+            declare(env, "*default*", true, false, true)
+        }
+    }
+    hoistDeclarations(ip, m.prog.list, env, false)
+    for (const v of m.prog.vars) {
+        if (env.vars.get(v) == null) {
+            declare(env, v, true, true)
+        }
+    }
+}
+
+function resolveFailure(ip: Interp, m: ModRec, key: string, name: string, res: ModRes || null): JsThrow {
+    let spec = key
+    for (const q of m.requests) {
+        if (requestKey(q) == key) {
+            spec = q.spec
+        }
+    }
+    if (res != null && res.ambiguous) {
+        return jsThrow(ip.r, "SyntaxError", `The requested module '${spec}' contains conflicting star exports for name '${name}'`)
+    }
+    return jsThrow(ip.r, "SyntaxError", `The requested module '${spec}' does not provide an export named '${name}'`)
+}
+
+/** InitializeEnvironment, second half: checks the re-exports and binds the imports. */
+function bindModuleImports(ip: Interp, m: ModRec) {
+    for (const e of m.indirectExports) {
+        const res = resolveExport(m, e.exportName, [])
+        if (res == null || res.ambiguous) {
+            throw resolveFailure(ip, m, e.request, if (e.ns) { e.exportName } else { e.importName }, res)
+        }
+    }
+    const env = m.env!
+    const imp = env.parent!
+    for (const ie of m.imports) {
+        const dep = depOf(m, ie.request)
+        if (ie.ns) {
+            imp.vars.set(ie.localName, Binding { value: Val.Obj(getNamespace(ip, dep)), mutable: false, init: true, lexical: true })
+            continue
+        }
+        const res = resolveExport(dep, ie.importName, [])
+        if (res == null || res.ambiguous) {
+            throw resolveFailure(ip, m, ie.request, ie.importName, res)
+        }
+        if (res.ns) {
+            imp.vars.set(ie.localName, Binding { value: Val.Obj(getNamespace(ip, res.mod)), mutable: false, init: true, lexical: true })
+            continue
+        }
+        const b = moduleBinding(res.mod, res.name)
+        if (b == null) {
+            throw resolveFailure(ip, m, ie.request, ie.importName, null)
+        }
+        imp.vars.set(ie.localName, b)
+    }
+}
+
+function collectUnlinked(m: ModRec, order: ModRec[]) {
+    if (m.status != M_NEW) {
+        return
+    }
+    m.status = M_LINKING
+    for (const q of m.requests) {
+        collectUnlinked(depOf(m, requestKey(q)), order)
+    }
+    order.push(m)
+}
+
+/** Link(): every unlinked module of the graph; on an error they all go back to unlinked. */
+function linkModule(ip: Interp, root: ModRec) {
+    const order: ModRec[] = []
+    collectUnlinked(root, order)
+    try {
+        for (const m of order) {
+            initModuleEnv(ip, m)
+        }
+        for (const m of order) {
+            bindModuleImports(ip, m)
+        }
+    } catch (e: JsThrow) {
+        for (const m of order) {
+            m.status = M_NEW
+            m.env = null
+            m.namespace = null
+        }
+        throw e
+    }
+    for (const m of order) {
+        m.status = M_LINKED
+    }
+}
+
+/** ExecuteModule without top-level await. */
+function execModuleSync(ip: Interp, m: ModRec) {
+    const env = m.env!
+    for (const s of m.prog.list) {
+        const c = exec(ip, s, env)
+        if (c != NORMAL) {
+            break
+        }
+    }
+}
+
+/** ExecuteAsyncModule: the body runs like an async function; settling calls back into the module graph. */
+function execModuleAsync(ip: Interp, m: ModRec) {
+    const r = ip.r
+    const env = m.env!
+    const gs = newGenState(env, true, false)
+    env.ctx.gen = gs
+    gs.body = coroutineBody(ip, gs, (): Val => {
+        execModuleSync(ip, m)
+        return Val.Undef
+    })
+    const p = rt.newPromise(r)
+    gs.promise = p
+    rt.promiseThenHost(r, p, (v: Val): Val => {
+        asyncModuleFulfilled(ip, m)
+        return Val.Undef
+    }, (e: Val): Val => {
+        asyncModuleRejected(ip, m, e)
+        return Val.Undef
+    })
+    asyncStep(ip, gs)
+}
+
+function gatherAncestors(m: ModRec, list: ModRec[]) {
+    for (const p of m.asyncParents) {
+        const root = p.cycleRoot
+        const rootFailed = root != null && root.hasError
+        if (!list.includes(p) && !rootFailed) {
+            p.pendingDeps -= 1
+            if (p.pendingDeps == 0) {
+                list.push(p)
+                if (!p.hasTLA) {
+                    gatherAncestors(p, list)
+                }
+            }
+        }
+    }
+}
+
+function asyncModuleFulfilled(ip: Interp, m: ModRec) {
+    if (m.status == M_EVALUATED) {
+        return
+    }
+    m.asyncEval = false
+    m.status = M_EVALUATED
+    const tp = m.topPromise
+    if (tp != null) {
+        rt.resolvePromise(ip.r, tp, Val.Undef)
+    }
+    const list: ModRec[] = []
+    gatherAncestors(m, list)
+    list.sort((a: ModRec, b: ModRec) => a.asyncOrder - b.asyncOrder)
+    for (const x of list) {
+        if (x.status == M_EVALUATED) {
+            continue
+        }
+        if (x.hasTLA) {
+            execModuleAsync(ip, x)
+            continue
+        }
+        let failed = false
+        let err = Val.Undef
+        try {
+            execModuleSync(ip, x)
+        } catch (e: JsThrow) {
+            failed = true
+            err = e.value
+        }
+        if (failed) {
+            asyncModuleRejected(ip, x, err)
+        } else {
+            x.asyncEval = false
+            x.status = M_EVALUATED
+            const xp = x.topPromise
+            if (xp != null) {
+                rt.resolvePromise(ip.r, xp, Val.Undef)
+            }
+        }
+    }
+}
+
+function asyncModuleRejected(ip: Interp, m: ModRec, e: Val) {
+    if (m.status == M_EVALUATED) {
+        return
+    }
+    m.hasError = true
+    m.error = e
+    m.status = M_EVALUATED
+    m.asyncEval = false
+    for (const p of m.asyncParents) {
+        asyncModuleRejected(ip, p, e)
+    }
+    const tp = m.topPromise
+    if (tp != null) {
+        rt.rejectPromise(ip.r, tp, e)
+    }
+}
+
+/** InnerModuleEvaluation (16.2.1.5.3.1). */
+function innerEvaluate(ip: Interp, m: ModRec, stack: ModRec[], index0: integer): integer {
+    let index = index0
+    if (m.status == M_EVALUATING_ASYNC || m.status == M_EVALUATED) {
+        if (m.hasError) {
+            throw new JsThrow(m.error)
+        }
+        return index
+    }
+    if (m.status == M_EVALUATING) {
+        return index
+    }
+    m.status = M_EVALUATING
+    m.dfsIndex = index
+    m.dfsAncestor = index
+    m.pendingDeps = 0
+    index += 1
+    stack.push(m)
+    for (const q of m.requests) {
+        let req = depOf(m, requestKey(q))
+        index = innerEvaluate(ip, req, stack, index)
+        if (req.status == M_EVALUATING) {
+            m.dfsAncestor = Math.min(m.dfsAncestor, req.dfsAncestor)
+        } else {
+            const root = req.cycleRoot
+            if (root != null) {
+                req = root
+            }
+            if (req.hasError) {
+                throw new JsThrow(req.error)
+            }
+        }
+        if (req.asyncEval) {
+            m.pendingDeps += 1
+            req.asyncParents.push(m)
+        }
+    }
+    if (m.pendingDeps > 0 || m.hasTLA) {
+        m.asyncEval = true
+        ip.asyncOrder += 1
+        m.asyncOrder = ip.asyncOrder
+        if (m.pendingDeps == 0) {
+            execModuleAsync(ip, m)
+        }
+    } else {
+        execModuleSync(ip, m)
+    }
+    if (m.dfsAncestor == m.dfsIndex) {
+        while (true) {
+            const top = stack.pop()!
+            top.status = if (top.asyncEval) { M_EVALUATING_ASYNC } else { M_EVALUATED }
+            top.cycleRoot = m
+            if (top == m) {
+                break
+            }
+        }
+    }
+    return index
+}
+
+/** Evaluate(): a promise for the module graph's evaluation. */
+function evaluateModule(ip: Interp, m0: ModRec): JsObject {
+    const r = ip.r
+    let m = m0
+    if (m.status == M_EVALUATING_ASYNC || m.status == M_EVALUATED) {
+        const root = m.cycleRoot
+        if (root != null) {
+            m = root
+        }
+    }
+    const have = m.topPromise
+    if (have != null) {
+        return have
+    }
+    const p = rt.newPromise(r)
+    m.topPromise = p
+    const stack: ModRec[] = []
+    try {
+        innerEvaluate(ip, m, stack, 0)
+    } catch (e: JsThrow) {
+        for (const x of stack) {
+            x.status = M_EVALUATED
+            x.hasError = true
+            x.error = e.value
+        }
+        rt.rejectPromise(r, p, e.value)
+        return p
+    }
+    if (!m.asyncEval) {
+        if (m.hasError) {
+            rt.rejectPromise(r, p, m.error)
+        } else {
+            rt.resolvePromise(r, p, Val.Undef)
+        }
+    }
+    return p
+}
+
+/** The module whose code `env` belongs to, or null in a script. */
+function moduleOf(env: Env): ModRec || null {
+    const b = lookup(env, "\u0001module")
+    if (b != null) {
+        if (b.value is Val.Obj(h)) {
+            const s: any = h.slot
+            if (s is ModRec) {
+                return s
+            }
+        }
+    }
+    return null
+}
+
+/** `import.meta` (`Interp.importMetaHook`): the module's own object, made on first use. */
+function moduleImportMeta(ip: Interp, env: Env): Val {
+    const m = moduleOf(env)
+    if (m == null) {
+        return Val.Undef
+    }
+    const have = m.meta
+    if (have != null) {
+        return Val.Obj(have)
+    }
+    const o = rt.newObjectWith(ip.r, null, "Object")
+    m.meta = o
+    const hook = ip.metaHook
+    if (hook != null) {
+        hook(m.id, o)
+    }
+    return Val.Obj(o)
+}
+
+/** Sets the host's module loader: given (specifier, referrer id, type: "" or "json") it gives [resolved id, source text], or [] when there is no such module. */
+export function setModuleLoader(r: Realm, loader: (string, string, string) => string[]) {
+    const ip = useModules(r)
+    ip.loader = loader
+}
+
+/** Sets the host's HostGetImportMetaProperties: called with a module's id and its new `import.meta` object (a browser puts `url` and `resolve` on it). */
+export function setImportMetaHook(r: Realm, hook: (string, JsObject) => void) {
+    const ip = useModules(r)
+    ip.metaHook = hook
+}
+
+/**
+ * Loads, links and evaluates the module `ast` (resolved id `id`), then runs the job queue. A failure (also a
+ * rejected top-level await) is thrown as a JsThrow. Gives the module's namespace object.
+ */
+export function runModule(r: Realm, ast: jp.Node, id: string): Val {
+    const ip = useModules(r)
+    const rec = modRecFrom(ip, id, ast)
+    if (rt.turnedOff(r)) { return Val.Undef }
+    const outer = rt.beginTurn(r)
+    let p = r.objectProto
+    try {
+        ip.modules.set(id, rec)
+        loadRequests(ip, rec)
+        linkModule(ip, rec)
+        p = evaluateModule(ip, rec)
+    } catch (e) {
+        throw rt.turnError(r, e, outer)
+    } finally {
+        if (outer) { rt.endTurn(r) }
+    }
+    rt.runJobs(r)
+    const d = rt.promiseData(Val.Obj(p))
+    if (d != null && d.state == rt.REJECTED) {
+        throw new JsThrow(d.value)
+    }
+    return Val.Obj(getNamespace(ip, rec))
+}
+
+/** The realm's interpreter, with `import()` and `import.meta` done by this module from now on. */
+function useModules(r: Realm): Interp {
+    const ip = interpOf(r)
+    ip.importHook = importJob
+    ip.importMetaHook = moduleImportMeta
+    ip.moduleWalk = (w: rt.Walk, m: any) => {
+        if (m is ModRec) {
+            const e = m.env
+            const walk = r.envWalk
+            if (e != null && walk != null) { walk(w, e) }
+        }
+    }
+    return ip
+}
+
+/**
+ * The rest of `import(specifier, options)` (`Interp.importHook`): the module is loaded, linked and evaluated
+ * in a job, which settles `p` with its namespace or the error.
+ */
+function importJob(ip: Interp, spec: string, type: string, env: Env, p: JsObject) {
+    const r = ip.r
+    const q = ModRequest { spec: spec, type: type, bad: "" }
+    const m = moduleOf(env)
+    const referrer = if (m != null) { m.id } else { ip.scriptId }
+    rt.enqueue(r, () => {
+        try {
+            const rec = hostLoad(ip, q, referrer)
+            loadRequests(ip, rec)
+            linkModule(ip, rec)
+            const ep = evaluateModule(ip, rec)
+            rt.promiseThenHost(r, ep, (v: Val): Val => {
+                rt.resolvePromise(r, p, Val.Obj(getNamespace(ip, rec)))
+                return Val.Undef
+            }, (e: Val): Val => {
+                rt.rejectPromise(r, p, e)
+                return Val.Undef
+            })
+        } catch (e: JsThrow) {
+            rt.rejectPromise(r, p, e.value)
+        }
+    })
+}
+
+/** The module record of resolved id `key`, if it was loaded. */
+function knownModule(ip: Interp, key: string): ModRec || null {
+    const s: any = ip.modules.get(key)
+    if (s is ModRec) {
+        return s
+    }
+    return null
+}

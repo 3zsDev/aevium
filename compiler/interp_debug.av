@@ -1,0 +1,2510 @@
+// The debugger's core (`av debug`, `docs/reference/debugging.md`): breakpoints, stepping, frames and values,
+// inside the interpreter.
+
+import { Interp, Value, Scope, Frame, Tables, RefVal, RefRoot, Obj, Flow, FlowKind } from "./interp.av"
+import { newInterp, initGlobals, flowOf, flowOfB } from "./interp.av"
+import * as tasks from "./interp_tasks.av"
+import { Program, FnDecl, Expr, ExprKind, Stmt, StmtKind, Block, Ident, Item, Pattern, InterpPart } from "./ast.av"
+import { Sources, Span, demangle } from "./source.av"
+import { Info, Ty, spanKey, showTy, check } from "./check.av"
+import { Diagnostic, Level, places } from "./diag.av"
+import { loadOverriding, canonical, isTuple } from "./modules.av"
+import * as modes from "./modes.av"
+import { avModuleOf } from "./stdlib.av"
+import * as chars from "./chars.av"
+import * as process from internal.process
+import { toBytes, fromCode } from internal.text
+
+// Why the program stopped.
+export class Stop {
+    declare {
+        // `entry`, `step`, `breakpoint`, `function breakpoint`, `pause` or `exception`.
+        reason: string
+        // The task that stopped (0: the main one).
+        task: integer
+        // The breakpoints that were hit.
+        bps: integer[] = []
+        // For an error: its message.
+        message: string || null = null
+        // For an error: no `catch` will take it.
+        uncaught: boolean = false
+        // For an error: it was thrown (`throw`), not a panic.
+        thrown: boolean = false
+    }
+}
+
+// How to go on.
+export enum Resume {
+    Continue
+    // Stop at the next statement, inside a function it calls too.
+    Step
+    // Stop at the next statement of this function (or of its caller).
+    Next
+    // Stop when this function has returned.
+    Finish
+}
+
+// A front end: the terminal prompt or the Debug Adapter Protocol.
+export interface Front {
+    // Before the first statement: set breakpoints; says how to start.
+    function start(s: Session): Resume
+    // The program stopped; returns when it should go on.
+    function stopped(s: Session, stop: Stop): Resume
+    // Requests arrived while the program runs (`Options.attention` was set).
+    function poll(s: Session) {
+    }
+    // The program ended with this exit code (its error report is already on stderr).
+    function finished(code: integer)
+}
+
+export class FileInfo {
+    declare {
+        id: integer
+        // As messages show it (`src/app.av`, `internal/csv.av`).
+        name: string
+        path: string
+        // A library module written in Aevium (no file on disk).
+        library: boolean
+    }
+}
+
+export class TaskInfo {
+    declare {
+        id: integer
+        name: string
+        state: string
+    }
+}
+
+export class FrameInfo {
+    declare {
+        name: string
+        file: integer
+        line: integer
+        col: integer
+    }
+}
+
+export class ScopeInfo {
+    declare {
+        name: string
+        handle: integer
+        count: integer
+    }
+}
+
+export class VarInfo {
+    declare {
+        name: string
+        // The value as `print` shows it inside an array (strings in quotes).
+        value: string
+        ty: string
+        // Non-zero when the value has parts to show (`Session.variables`).
+        handle: integer
+        // An expression that names this value in its frame (for `set` and watches).
+        evalName: string || null
+    }
+}
+
+export class BpInfo {
+    declare {
+        id: integer
+        verified: boolean
+        file: integer || null
+        line: integer
+        functionName: string || null
+        cond: string || null
+        message: string || null
+    }
+}
+
+// What a `Session` call refuses, and why.
+export class DebugFail extends Error {
+}
+
+// What a front end can ask while the program is stopped (and, for breakpoints, while it runs).
+export interface Session {
+    function files(): FileInfo[]
+    // The file a name or path given by a person means (`app.av`, `src/util.av`, a full path).
+    function findFile(text: string): integer || null
+    function sourceText(file: integer): string
+    // Writes out what the program printed so far.
+    function flushOutput()
+    function tasks(): TaskInfo[]
+    // Innermost first.
+    function frames(task: integer): FrameInfo[]
+    function scopes(task: integer, frame: integer): ScopeInfo[]
+    function variables(handle: integer): VarInfo[]
+    // `hover`: only names and fields (`p.x`, `xs[2]`), which run no code.
+    function evaluate(task: integer, frame: integer, text: string, hover: boolean): VarInfo || DebugFail
+    // Runs a statement in the frame (`x = 5`).
+    function execute(task: integer, frame: integer, text: string): boolean || DebugFail
+    // `target = value` in the frame; a `const` or a parameter may be changed too.
+    function assign(task: integer, frame: integer, target: string, value: string): VarInfo || DebugFail
+    // Gives `name` (a variable of a scope or a part of a value) a new value, written as code.
+    function setVariable(handle: integer, name: string, value: string): VarInfo || DebugFail
+    function addBreakpoint(file: integer, line: integer, cond: string || null): BpInfo
+    function addFunctionBreakpoint(name: string, cond: string || null): BpInfo
+    // Replaces the line breakpoints of a file (the Debug Adapter Protocol's way).
+    function setBreakpoints(file: integer, lines: BpLine[]): BpInfo[]
+    function setFunctionBreakpoints(names: BpName[]): BpInfo[]
+    function deleteBreakpoint(id: integer): boolean
+    function deleteAllBreakpoints()
+    function breakpoints(): BpInfo[]
+    // Stop at errors that nothing catches / at every error.
+    function setErrorStops(uncaught: boolean, all: boolean)
+    function errorStops(): (boolean, boolean)
+    // A breakpoint that is removed at the next stop ("run to this line").
+    function runTo(file: integer, line: integer): integer || DebugFail
+    // Stop at the next statement (any task).
+    function pause()
+}
+
+export class BpLine {
+    declare {
+        line: integer
+        cond: string || null
+    }
+}
+
+export class BpName {
+    declare {
+        name: string
+        cond: string || null
+    }
+}
+
+// Set by a front end when requests arrive while the program runs.
+export class Attention {
+    declare {
+        on: boolean = false
+        probe: (() => boolean) || null = null
+        count: integer = 0
+    }
+}
+
+const PROBE_EVERY = 64
+
+// How `run` starts.
+export class Options {
+    declare {
+        // Strict mode, as `av run --strict` (for checking expressions as the program was).
+        strict: boolean
+        color: boolean
+        attention: Attention || null = null
+    }
+}
+
+// `av profile` (`profile.av`): what the debugger's hooks hand the profiler.
+export interface Profiler {
+    function hook(task: integer, depth: integer, nameOf: (integer) => string, enter: Entered || null, at: Span)
+    function finish(sources: Sources, code: integer)
+}
+
+// A function or lambda that starts, for the profiler.
+export class Entered {
+    declare {
+        f: FnDecl || null
+        body: Expr || null
+        span: Span
+    }
+}
+
+// Runs the program under the debugger; returns its exit code.
+export function run(prog: Program, info: Info, sources: Sources, opts: Options, front: Front): integer {
+    const it = newInterp(prog, info, sources)
+    tasks.setTaskColor(it, opts.color)
+    it.t.info = info
+    const mainT = it.t
+    const d = newDebugger(prog, sources, opts, mainT, front)
+    d.frames.push(DFrame { root: Root.Top, base: it.globals, env: it.globals, at: NO_SPAN, serial: 0 })
+    it.dbg = d
+    const f = d.front!
+    d.front = null
+    const how = f.start(DebugSession { it: it })
+    d.front = f
+    d.mode = if (how == Resume.Continue) { Mode.Run } else { Mode.Entry }
+    let result: boolean || Flow = initGlobals(it, prog)
+    if (flowOfB(result) == null) {
+        const main = it.fns.get("main")
+        if (main != null) {
+            it.stack[0].at = null
+            const r = flowOf(it.callFn(main, [], null, "main"))
+            result = if (r != null) { r } else { true }
+        }
+    }
+    it.out.flush()
+    let code = 0
+    const fl = flowOfB(result)
+    if (fl != null && (fl.kind == FlowKind.Panic || fl.kind == FlowKind.Throw)) {
+        process.writeErr(it.flowReport(fl, optsColor(it)))
+        tasks.stopRunners(it)
+        code = 101
+    } else {
+        code = tasks.finishProgram(it, optsColor(it))
+    }
+    it.out.flush()
+    const dd = it.dbg
+    if (dd != null) {
+        const fr = dd.front
+        if (fr != null) {
+            dd.front = null
+            fr.finished(code)
+        }
+    }
+    return code
+}
+
+// `av profile`: runs the program with a debugger whose hooks only measure; the profiler reports when the
+// program ends (also through `process.exit`).
+export function runProfiled(prog: Program, info: Info, sources: Sources, color: boolean, p: Profiler): integer {
+    const it = newInterp(prog, info, sources)
+    tasks.setTaskColor(it, color)
+    const d = newDebugger(prog, sources, Options { strict: false, color: color }, it.t, null)
+    d.profile = p
+    it.dbg = d
+    let result: boolean || Flow = initGlobals(it, prog)
+    if (flowOfB(result) == null) {
+        const main = it.fns.get("main")
+        if (main != null) {
+            it.stack[0].at = null
+            const r = flowOf(it.callFn(main, [], null, "main"))
+            result = if (r != null) { r } else { true }
+        }
+    }
+    it.out.flush()
+    let code = 0
+    const fl = flowOfB(result)
+    if (fl != null && (fl.kind == FlowKind.Panic || fl.kind == FlowKind.Throw)) {
+        process.writeErr(it.flowReport(fl, color))
+        tasks.stopRunners(it)
+        code = 101
+    } else {
+        code = tasks.finishProgram(it, color)
+    }
+    it.out.flush()
+    profileFinish(it, code)
+    return code
+}
+
+function optsColor(it: Interp): boolean {
+    const d = it.dbg
+    return d != null && d.opts.color
+}
+
+const NO_SPAN = Span { file: 0, lo: 0, hi: 0 }
+
+enum Root {
+    Top
+    Fn(f: FnDecl)
+    Lambda(body: Expr)
+}
+
+// The debugger's view of one frame of `Interp.stack` (same position).
+class DFrame {
+    declare {
+        root: Root
+        // The scope made when the frame started (its parameters).
+        base: Scope
+        // The scope of the statement running now.
+        env: Scope
+        // That statement (or a block's last expression); empty before the first one.
+        at: Span
+        // Tells two calls apart.
+        serial: integer
+    }
+    function copy(): DFrame => DFrame { root: self.root, base: self.base, env: self.env, at: self.at, serial: self.serial }
+}
+
+// The frames of a call stack that `internal.fiber` set aside (`interp_fiber.av`), with its `try` depth: a
+// `resume` or a `suspend` swaps them with the running ones, as `switchTask` does.
+export class FiberFrames {
+    declare {
+        frames: DFrame[] = []
+        tryDepth: integer = 0
+    }
+}
+
+enum Mode {
+    Run
+    // Stop at the first statement.
+    Entry
+    Step(task: integer, depth: integer, serial: integer, file: integer, line: integer)
+    Next(task: integer, depth: integer, serial: integer, file: integer, line: integer)
+    Finish(task: integer, depth: integer)
+}
+
+// A stop point: a statement or a block's last expression.
+class Point {
+    declare {
+        s: Stmt || null
+        e: Expr || null
+    }
+    function isAt(s: Stmt || null, e: Expr || null): boolean {
+        if (s != null) { return self.s == s }
+        if (e != null) { return self.e == e }
+        return false
+    }
+}
+
+class Bp {
+    declare {
+        id: integer
+        // `null` for a function breakpoint.
+        file: integer || null
+        line: integer
+        functionName: string || null
+        cond: string || null
+        // Removed at the next stop (`runTo`).
+        temp: boolean
+        // The stop points it stops at (a line breakpoint) or the functions (a function breakpoint).
+        points: Point[] = []
+        fns: FnDecl[] = []
+        message: string || null
+    }
+}
+
+class Slot {
+    declare {
+        name: string
+        value: Value
+        evalName: string || null
+        ty: Ty || null
+    }
+}
+
+enum HandleKind {
+    // A list of named values (a scope).
+    List(slots: Slot[])
+    // The parts of a value.
+    Parts(v: Value, base: string || null)
+}
+
+class Handle {
+    declare {
+        task: integer
+        frame: integer
+        kind: HandleKind
+    }
+}
+
+// An expression written into the program and checked (see the top of the file).
+class Probe {
+    declare {
+        stmt: Stmt
+        tables: Tables
+        fns: FnDecl[]
+    }
+}
+
+class ProbeMade {
+    declare {
+        probe: Probe || null
+        err: string
+    }
+}
+
+// The side stack of a task that is not the current one, and its `try` depth.
+class Side {
+    declare {
+        frames: DFrame[]
+        tryDepth: integer
+    }
+}
+
+// Breakpoints at one stop point / function.
+class PointBps {
+    declare {
+        p: Point
+        ids: integer[] = []
+    }
+}
+
+class FnBps {
+    declare {
+        f: FnDecl
+        ids: integer[] = []
+    }
+}
+
+class Pending {
+    declare {
+        task: integer
+        depth: integer
+        ids: integer[]
+    }
+}
+
+export class Debugger {
+    declare {
+        front: Front || null
+        opts: Options
+        prog: Program
+        sources: Sources
+        mainT: Tables
+        // The side stack of the task `curTask`; the other tasks' are in `others`.
+        frames: DFrame[] = []
+        tryDepth: integer = 0
+        curTask: integer = 0
+        others: Map<integer, Side> = new Map()
+        serial: integer = 0
+        // Per file: line -> the first stop point of that line in each function (copy).
+        lines: Map<integer, Map<integer, Point[]>> = new Map()
+        // Where each variable was declared, by its name.
+        declSpans: Map<string, Span[]> = new Map()
+        bps: Bp[] = []
+        nextBp: integer = 1
+        // Stop point -> breakpoints there.
+        bpKeys: PointBps[] = []
+        // Function -> breakpoints on it.
+        fnBps: FnBps[] = []
+        // A function breakpoint was hit: stop at the first statement of that frame.
+        pendingFn: Pending || null = null
+        errUncaught: boolean = true
+        errAll: boolean = false
+        mode: Mode = Mode.Run
+        pause: boolean = false
+        // While an expression of the debugger runs: no stops, no side-stack changes.
+        evaluating: integer = 0
+        // Where an error stopped the program (the innermost frame's place).
+        stopAt: Span || null = null
+        handles: Handle[] = []
+        probes: Map<string, ProbeMade> = new Map()
+        // `av test --coverage`: the debugger only counts how often each line (file, line) runs, at the same
+        // stop points.
+        coverage: Map<string, u64> || null = null
+        // `av profile`: the hooks only measure, and never stop.
+        profile: Profiler || null = null
+    }
+
+    // Makes `task`'s side stack the current one.
+    function switchTask(task: integer) {
+        if (task == self.curTask) {
+            return
+        }
+        self.others.set(self.curTask, Side { frames: self.frames, tryDepth: self.tryDepth })
+        const s = self.others.get(task)
+        self.others.delete(task)
+        if (s != null) {
+            self.frames = s.frames
+            self.tryDepth = s.tryDepth
+        } else {
+            self.frames = []
+            self.tryDepth = 0
+        }
+        self.curTask = task
+    }
+
+    function framesOf(task: integer): DFrame[] {
+        if (task == self.curTask) {
+            return self.frames
+        }
+        const s = self.others.get(task)
+        if (s != null) { return s.frames }
+        const none: DFrame[] = []
+        return none
+    }
+
+    function lineOf(sp: Span): integer => self.sources.get(sp.file).lineCol(sp.lo).0
+
+    // The stop point a breakpoint at `line` of `file` stops at: the next line with code.
+    function resolveLine(file: integer, line: integer): (integer, Point[]) || null {
+        const lines = self.lines.get(file)
+        if (lines == null) { return null }
+        let best = -1
+        for (const (l, _) of lines) {
+            if (l >= line && (best < 0 || l < best)) { best = l }
+        }
+        if (best < 0) { return null }
+        const keys: Point[] = []
+        for (const p of lines.get(best)!) { keys.push(p) }
+        const r: (integer, Point[]) = (best, keys)
+        return r
+    }
+
+    // The functions a name means: `add`, `Point.area`, or `area` (a method of any type).
+    function functionsNamed(name: string): FnDecl[] {
+        const out: FnDecl[] = []
+        for (const item of self.prog.items) {
+            switch (item) {
+                case Item.Fn(f):
+                    if (demangle(f.name.name) == name) { out.push(f) }
+                    break
+                case Item.Impl(im):
+                    for (const m of im.methods) {
+                        const full = demangle(`${im.target.name}.${m.name.name}`)
+                        if (full == name || (!name.includes(".") && m.name.name == name)) {
+                            out.push(m)
+                        }
+                    }
+                    break
+                default:
+                    break
+            }
+        }
+        return out
+    }
+
+    function reindex() {
+        self.bpKeys = []
+        self.fnBps = []
+        for (const b of self.bps) {
+            if (b.functionName != null) {
+                for (const f of b.fns) {
+                    let found: FnBps || null = null
+                    for (const e of self.fnBps) {
+                        if (e.f == f) { found = e }
+                    }
+                    if (found == null) {
+                        const fresh = FnBps { f: f }
+                        self.fnBps.push(fresh)
+                        found = fresh
+                    }
+                    found!.ids.push(b.id)
+                }
+            } else {
+                for (const p of b.points) {
+                    let found: PointBps || null = null
+                    for (const e of self.bpKeys) {
+                        if (e.p.isAt(p.s, p.e)) { found = e }
+                    }
+                    if (found == null) {
+                        const fresh = PointBps { p: p }
+                        self.bpKeys.push(fresh)
+                        found = fresh
+                    }
+                    found!.ids.push(b.id)
+                }
+            }
+        }
+    }
+
+    function infoOf(b: Bp): BpInfo {
+        return BpInfo {
+            id: b.id,
+            verified: b.points.length > 0 || b.fns.length > 0,
+            file: b.file,
+            line: b.line,
+            functionName: b.functionName,
+            cond: b.cond,
+            message: b.message,
+        }
+    }
+
+    function newLineBp(file: integer, line0: integer, cond: string || null, temp: boolean): BpInfo {
+        const id = self.nextBp
+        self.nextBp += 1
+        let line = line0
+        let keys: Point[] = []
+        let message: string || null = null
+        const r = self.resolveLine(file, line0)
+        if (r != null) {
+            line = r.0
+            keys = r.1
+        } else {
+            message = "no code on this line or after it"
+        }
+        const b = Bp { id: id, file: file, line: line, functionName: null, cond: nonBlank(cond), temp: temp, points: keys, message: message }
+        const info = self.infoOf(b)
+        self.bps.push(b)
+        self.reindex()
+        return info
+    }
+
+    function newFnBp(name: string, cond: string || null): BpInfo {
+        const id = self.nextBp
+        self.nextBp += 1
+        const fns = self.functionsNamed(name.trim())
+        let file: integer || null = null
+        let line = 0
+        if (fns.length > 0) {
+            file = fns[0].name.span.file
+            line = self.lineOf(fns[0].name.span)
+        }
+        const message: string || null = if (fns.length == 0) { `no function named \`${name.trim()}\`` } else { null }
+        const b = Bp { id: id, file: file, line: line, functionName: name.trim(), cond: nonBlank(cond), temp: false, fns: fns, message: message }
+        const info = self.infoOf(b)
+        self.bps.push(b)
+        self.reindex()
+        return info
+    }
+
+    function mainInfo(): Info => self.mainT.info!
+}
+
+function nonBlank(c: string || null): string || null {
+    if (c == null || c.trim() == "") { return null }
+    return c
+}
+
+// What `av test --coverage` found for one file: its path, and each line that holds code (a statement starts
+// there) with how often it ran (0: never).
+export class FileCoverage {
+    declare {
+        path: string
+        lines: (integer, u64)[] = []
+    }
+}
+
+// Attaches a debugger that only counts the lines that run (`av test --coverage`). Without it the hooks cost
+// what they always cost: one test of `Interp.dbg`.
+export function startCoverage(it: Interp, prog: Program, sources: Sources) {
+    const d = newDebugger(prog, sources, Options { strict: false, color: false }, it.t, null)
+    d.coverage = new Map()
+    it.dbg = d
+}
+
+// The counts so far, per file that has code (files of the standard library left out).
+export function takeCoverage(it: Interp): FileCoverage[] {
+    const out: FileCoverage[] = []
+    const d = it.dbg
+    if (d == null) {
+        return out
+    }
+    let counts = d.coverage
+    d.coverage = null
+    if (counts == null) { counts = new Map() }
+    for (const (file, lines) of d.lines) {
+        const sf = d.sources.get(file)
+        if (sf.path == "" || sf.name.startsWith("<") || sf.path.startsWith("<")) {
+            continue
+        }
+        const ls: integer[] = []
+        for (const (l, _) of lines) { ls.push(l) }
+        ls.sort()
+        const pairs: (integer, u64)[] = []
+        for (const l of ls) {
+            const c = counts!.get(`${file}:${l}`)
+            pairs.push((l, if (c != null) { c } else { u64(0) }))
+        }
+        out.push(FileCoverage { path: sf.path, lines: pairs })
+    }
+    return out
+}
+
+// In coverage mode: counts the line of `at` and says so (the debugger proper is not there).
+function covered(it: Interp, at: Span): boolean {
+    const d = it.dbg!
+    if (d.profile != null) {
+        profileHook(it, null, at)
+        return true
+    }
+    const c = d.coverage
+    if (c == null) { return false }
+    if (at.lo != at.hi) {
+        const key = `${at.file}:${d.sources.get(at.file).lineCol(at.lo).0}`
+        const n = c.get(key)
+        c.set(key, if (n != null) { n + u64(1) } else { u64(1) })
+    }
+    return true
+}
+
+function newDebugger(prog: Program, sources: Sources, opts: Options, mainT: Tables, front: Front || null): Debugger {
+    const d = Debugger { front: front, opts: opts, prog: prog, sources: sources, mainT: mainT }
+    for (const item of prog.items) {
+        switch (item) {
+            case Item.Fn(f):
+                if (!demangle(f.name.name).startsWith("__")) {
+                    addUnit(d, (cb) => walkFn(f, cb))
+                }
+                break
+            case Item.Impl(im):
+                for (const m of im.methods) {
+                    addUnit(d, (cb) => walkFn(m, cb))
+                }
+                break
+            default:
+                break
+        }
+    }
+    // The top-level statements of each file, together
+    addUnit(d, (cb) => {
+        for (const item of prog.items) {
+            if (item is Item.Stmt(s)) { walkStmt(s, cb) }
+        }
+    })
+    return d
+}
+
+function addUnit(d: Debugger, walk: ((Seen) => void) => void) {
+    const seen: Set<string> = new Set()
+    walk((x) => {
+        switch (x) {
+            case Seen.Name(i):
+                let list = d.declSpans.get(i.name)
+                if (list == null) {
+                    const fresh: Span[] = []
+                    d.declSpans.set(i.name, fresh)
+                    list = fresh
+                }
+                list!.push(i.span)
+                break
+            default:
+                const sp = seenSpan(x)
+                if (sp.lo == sp.hi) {
+                    break
+                }
+                const line = d.sources.get(sp.file).lineCol(sp.lo).0
+                const k = `${sp.file}:${line}`
+                if (!seen.has(k)) {
+                    seen.add(k)
+                    let byLine = d.lines.get(sp.file)
+                    if (byLine == null) {
+                        const fresh: Map<integer, Point[]> = new Map()
+                        d.lines.set(sp.file, fresh)
+                        byLine = fresh
+                    }
+                    let pts = byLine!.get(line)
+                    if (pts == null) {
+                        const fresh: Point[] = []
+                        byLine!.set(line, fresh)
+                        pts = fresh
+                    }
+                    pts!.push(seenPoint(x))
+                }
+                break
+        }
+    })
+}
+
+enum Seen {
+    Stmt(s: Stmt)
+    // The last expression of a block.
+    Tail(e: Expr)
+    // A declared name.
+    Name(i: Ident)
+}
+
+// Where it is.
+function seenSpan(x: Seen): Span {
+    switch (x) {
+        case Seen.Stmt(s): return s.span()
+        case Seen.Tail(e): return e.span
+        case Seen.Name(i): return i.span
+    }
+}
+
+// The stop point the interpreter's hook reports for it.
+function seenPoint(x: Seen): Point {
+    switch (x) {
+        case Seen.Stmt(s): return Point { s: s, e: null }
+        case Seen.Tail(e): return Point { s: null, e: e }
+        default: return Point { s: null, e: null }
+    }
+}
+
+function walkFn(f: FnDecl, cb: (Seen) => void) {
+    for (const p of f.params) {
+        cb(Seen.Name(p.name))
+        const d = p.default
+        if (d != null) {
+            walkExpr(d, cb)
+        }
+    }
+    walkBlock(f.body, cb)
+}
+
+function walkBlock(b: Block, cb: (Seen) => void) {
+    for (const s of b.stmts) {
+        walkStmt(s, cb)
+    }
+    const t = b.tail
+    if (t != null) {
+        cb(Seen.Tail(t))
+        walkExpr(t, cb)
+    }
+}
+
+function walkStmt(s: Stmt, cb: (Seen) => void) {
+    cb(Seen.Stmt(s))
+    switch (s.kind) {
+        case StmtKind.Let(_, _, name, _, value, _):
+            cb(Seen.Name(name))
+            walkExpr(value, cb)
+            break
+        case StmtKind.Assign(_, target, value, _):
+            walkExpr(target, cb)
+            walkExpr(value, cb)
+            break
+        case StmtKind.Expr(e):
+            walkExpr(e, cb)
+            break
+        case StmtKind.Throw(e, _):
+            walkExpr(e, cb)
+            break
+        case StmtKind.Return(e, _):
+            if (e != null) {
+                walkExpr(e, cb)
+            }
+            break
+        case StmtKind.Break(_):
+            break
+        case StmtKind.Continue(_):
+            break
+        case StmtKind.While(cond, body, _):
+            walkExpr(cond, cb)
+            walkBlock(body, cb)
+            break
+        case StmtKind.For(_, _, variable, iter, body, _):
+            cb(Seen.Name(variable))
+            walkExpr(iter, cb)
+            walkBlock(body, cb)
+            break
+        case StmtKind.CFor(init, cond, update, body, _):
+            if (init != null) {
+                walkStmt(init, cb)
+            }
+            if (cond != null) {
+                walkExpr(cond, cb)
+            }
+            if (update != null) {
+                walkStmt(update, cb)
+            }
+            walkBlock(body, cb)
+            break
+        case StmtKind.Try(body, handler, finallyBlock, _):
+            walkBlock(body, cb)
+            if (handler != null) {
+                const v = handler.0
+                if (v != null) {
+                    cb(Seen.Name(v))
+                }
+                walkBlock(handler.1, cb)
+            }
+            if (finallyBlock != null) {
+                walkBlock(finallyBlock, cb)
+            }
+            break
+    }
+}
+
+function walkPattern(p: Pattern, cb: (Seen) => void) {
+    switch (p) {
+        case Pattern.Bind(i):
+            cb(Seen.Name(i))
+            break
+        case Pattern.Variant(_, _, binds, _):
+            for (const b of binds) { walkPattern(b, cb) }
+            break
+        default:
+            break
+    }
+}
+
+function walkExpr(e: Expr, cb: (Seen) => void) {
+    switch (e.kind) {
+        case ExprKind.Interp(parts):
+            for (const p of parts) {
+                if (p is InterpPart.Expr(x)) {
+                    walkExpr(x, cb)
+                }
+            }
+            break
+        case ExprKind.Array(xs):
+            for (const x of xs) { walkExpr(x, cb) }
+            break
+        case ExprKind.Unary(_, x):
+            walkExpr(x, cb)
+            break
+        case ExprKind.Await(x):
+            walkExpr(x, cb)
+            break
+        case ExprKind.Field(x, _):
+            walkExpr(x, cb)
+            break
+        case ExprKind.OptField(x, _):
+            walkExpr(x, cb)
+            break
+        case ExprKind.Is(value, _, _):
+            walkExpr(value, cb)
+            break
+        case ExprKind.Binary(_, a, b):
+            walkExpr(a, cb)
+            walkExpr(b, cb)
+            break
+        case ExprKind.Index(a, b):
+            walkExpr(a, cb)
+            walkExpr(b, cb)
+            break
+        case ExprKind.Range(lo, hi, _):
+            walkExpr(lo, cb)
+            walkExpr(hi, cb)
+            break
+        case ExprKind.Call(callee, args):
+            walkExpr(callee, cb)
+            for (const a of args) { walkExpr(a.value, cb) }
+            break
+        case ExprKind.MethodCall(recv, _, args):
+            walkExpr(recv, cb)
+            for (const a of args) { walkExpr(a.value, cb) }
+            break
+        case ExprKind.OptMethodCall(recv, _, args):
+            walkExpr(recv, cb)
+            for (const a of args) { walkExpr(a.value, cb) }
+            break
+        case ExprKind.If(cond, then, els):
+            walkExpr(cond, cb)
+            walkBlock(then, cb)
+            if (els != null) {
+                walkExpr(els, cb)
+            }
+            break
+        case ExprKind.Block(b):
+            walkBlock(b, cb)
+            break
+        case ExprKind.Match(scrut, arms):
+            walkExpr(scrut, cb)
+            for (const a of arms) {
+                for (const p of a.pats) { walkPattern(p, cb) }
+                const g = a.guard
+                if (g != null) {
+                    walkExpr(g, cb)
+                }
+                walkExpr(a.body, cb)
+            }
+            break
+        case ExprKind.Lambda(params, _, body):
+            for (const p of params) {
+                cb(Seen.Name(p.name))
+                const d = p.default
+                if (d != null) {
+                    walkExpr(d, cb)
+                }
+            }
+            walkExpr(body, cb)
+            break
+        case ExprKind.StructLit(_, fields):
+            for (const (_, x) of fields) { walkExpr(x, cb) }
+            break
+        case ExprKind.New(_, args):
+            for (const a of args) { walkExpr(a.value, cb) }
+            break
+        default:
+            break
+    }
+}
+
+// The name a function's frames show (`main`, `Point.area`).
+function fnDisplay(target: string || null, name: string): string {
+    if (target != null) {
+        return demangle(`${target}.${name}`)
+    }
+    return demangle(name)
+}
+
+function dbgOf(it: Interp): Debugger => it.dbg!
+
+// `internal.fiber` (`interp_fiber.av`): makes `other` the running task's frames; gives the ones that were
+// (none without the debugger).
+export function debugFiberFrames(it: Interp, other: FiberFrames): FiberFrames {
+    const task = tasks.currentTask(it)
+    const d = it.dbg
+    if (d == null) {
+        return other
+    }
+    d.switchTask(task)
+    const was = FiberFrames { frames: d.frames, tryDepth: d.tryDepth }
+    d.frames = other.frames
+    d.tryDepth = other.tryDepth
+    return was
+}
+
+export function debugStmt(it: Interp, s: Stmt, env: Scope) {
+    if (!covered(it, s.span())) {
+        debugAt(it, s.span(), s, null, env)
+    }
+}
+
+export function debugTail(it: Interp, e: Expr, env: Scope) {
+    if (!covered(it, e.span)) {
+        debugAt(it, e.span, null, e, env)
+    }
+}
+
+// A function (`f`) or a lambda (its `body`) starts; `scope` holds its parameters.
+export function debugEnter(it: Interp, f: FnDecl || null, body: Expr || null, scope: Scope) {
+    const d0 = dbgOf(it)
+    if (d0.coverage != null || d0.profile != null) {
+        if (d0.profile != null) {
+            let at = Entered { f: null, body: null, span: NO_SPAN }
+            if (f != null) {
+                at = Entered { f: f, body: null, span: f.name.span }
+            } else if (body != null) {
+                at = Entered { f: null, body: body, span: body.span }
+            }
+            profileHook(it, at, NO_SPAN)
+        }
+        return // (coverage and the profiler keep no frames)
+    }
+    const task = tasks.currentTask(it)
+    const depth = it.stack.length
+    const globals = it.globals
+    // The side stacks of tasks that have ended: `parallel` over many items makes many
+    if (d0.others.size > 64) {
+        const live: Set<integer> = new Set()
+        for (const v of tasks.taskViews(it)) { live.add(v.id) }
+        const gone: integer[] = []
+        for (const (t, _) of d0.others) {
+            if (!live.has(t)) { gone.push(t) }
+        }
+        for (const t of gone) { d0.others.delete(t) }
+    }
+    const d = d0
+    if (d.evaluating > 0) {
+        return
+    }
+    d.switchTask(task)
+    const keep = if (depth > 0) { depth - 1 } else { 0 }
+    while (d.frames.length > keep) { d.frames.pop() }
+    while (d.frames.length + 1 < depth) {
+        d.frames.push(DFrame { root: Root.Top, base: globals, env: globals, at: NO_SPAN, serial: 0 })
+    }
+    d.serial += 1
+    let root = Root.Top
+    if (f != null) {
+        root = Root.Fn(f)
+    } else if (body != null) {
+        root = Root.Lambda(body)
+    }
+    d.frames.push(DFrame { root: root, base: scope, env: scope, at: NO_SPAN, serial: d.serial })
+    if (f != null && d.fnBps.length > 0) {
+        for (const e of d.fnBps) {
+            if (e.f == f) {
+                const ids: integer[] = []
+                for (const i of e.ids) { ids.push(i) }
+                d.pendingFn = Pending { task: task, depth: depth, ids: ids }
+                break
+            }
+        }
+    }
+}
+
+// The program ends here (`process.exit`, or no task can go on): the front end hears of it.
+export function debugExit(it: Interp, code: integer) {
+    it.out.flush()
+    const d = dbgOf(it)
+    const f = d.front
+    if (f != null) {
+        d.front = null
+        f.finished(code)
+    }
+    profileFinish(it, code)
+}
+
+// `av profile`: one hook (see `Profiler.hook`).
+function profileHook(it: Interp, enter: Entered || null, at: Span) {
+    const task = tasks.currentTask(it)
+    const stack = it.stack
+    const nameOf = (i: integer): string => if (i >= 0 && i < stack.length) { stack[i].name } else { "?" }
+    const d = it.dbg
+    if (d != null) {
+        const p = d.profile
+        if (p != null) {
+            p.hook(task, stack.length, nameOf, enter, at)
+        }
+    }
+}
+
+// `av profile`: the program ends; the profiler reports (once).
+function profileFinish(it: Interp, code: integer) {
+    const d = it.dbg
+    if (d != null) {
+        const p = d.profile
+        if (p != null) {
+            p.finish(it.sources, code)
+        }
+    }
+}
+
+// Entering (`true`) or leaving the body of a `try` that has a `catch`.
+export function debugTry(it: Interp, enter: boolean) {
+    const task = tasks.currentTask(it)
+    const d = dbgOf(it)
+    d.switchTask(task)
+    if (enter) {
+        d.tryDepth += 1
+    } else if (d.tryDepth > 0) {
+        d.tryDepth -= 1
+    }
+}
+
+// What a thrown value says (an `Error`'s message, else the value shown).
+export function thrownText(it: Interp, v: Value): string {
+    if (v is Value.Struct(o) && it.isErrorClass(o.name)) {
+        return if (o.fields.length > 0) { it.display(o.fields[0]) } else { "" }
+    }
+    return it.display(v)
+}
+
+// An error starts at `at` (a panic, a `throw`, or an error a typed `catch` passes on).
+export function debugError(it: Interp, at: Span, message: string, thrown: boolean) {
+    const task = tasks.currentTask(it)
+    const depth = it.stack.length
+    const d = dbgOf(it)
+    if (d.evaluating > 0 || d.front == null) {
+        return
+    }
+    d.switchTask(task)
+    const uncaught = d.tryDepth == 0
+    if (!(d.errAll || (d.errUncaught && uncaught))) {
+        return
+    }
+    while (d.frames.length > depth) { d.frames.pop() }
+    d.stopAt = at
+    const m = if (message.startsWith("error:")) { message.slice(6, message.length).trimStart() } else { message }
+    debugStop(it, Stop { reason: "exception", task: task, message: demangle(m), uncaught: uncaught, thrown: thrown })
+}
+
+function plainStop(reason: string, task: integer): Stop => Stop { reason: reason, task: task }
+
+function stepStops(d: Debugger, task: integer, depth: integer, serial: integer, at: Span): boolean {
+    switch (d.mode) {
+        case Mode.Run: return false
+        case Mode.Entry: return true
+        case Mode.Step(t, dp, s, file, l):
+            if (t != task) { return false }
+            return depth != dp || serial != s || at.file != file || d.lineOf(at) != l
+        case Mode.Next(t, dp, s, file, l):
+            if (t != task) { return false }
+            return depth < dp || (depth == dp && serial == s && (at.file != file || d.lineOf(at) != l))
+        case Mode.Finish(t, dp): return t == task && depth < dp
+    }
+}
+
+class Cond {
+    declare {
+        id: integer
+        cond: string || null
+    }
+}
+
+function condsOf(d: Debugger, ids: integer[]): Cond[] {
+    const out: Cond[] = []
+    for (const id of ids) {
+        let cond: string || null = null
+        for (const b of d.bps) {
+            if (b.id == id) {
+                cond = b.cond
+                break
+            }
+        }
+        out.push(Cond { id: id, cond: cond })
+    }
+    return out
+}
+
+function debugAt(it: Interp, at: Span, ks: Stmt || null, ke: Expr || null, env: Scope) {
+    if (at.lo == at.hi) {
+        return // (code the checker made, written nowhere)
+    }
+    const task = tasks.currentTask(it)
+    const depth = it.stack.length
+    const globals = it.globals
+    const hidden = it.stack.length > 0 && it.stack[it.stack.length - 1].name.startsWith("__")
+    const d = dbgOf(it)
+    if (d.evaluating > 0) {
+        return
+    }
+    d.switchTask(task)
+    while (d.frames.length > depth) { d.frames.pop() }
+    while (d.frames.length < depth) {
+        d.frames.push(DFrame { root: Root.Top, base: globals, env: globals, at: NO_SPAN, serial: 0 })
+    }
+    const fr = d.frames[d.frames.length - 1]
+    fr.at = at
+    fr.env = env
+    let poll = false
+    const att = d.opts.attention
+    if (att != null) {
+        const probe = att.probe
+        if (!att.on && probe != null) {
+            att.count += 1
+            if (att.count >= PROBE_EVERY) {
+                att.count = 0
+                if (probe!()) { att.on = true }
+            }
+        }
+        if (att.on) {
+            att.on = false
+            poll = true
+        }
+    }
+    if (poll) {
+        const front = d.front
+        if (front != null) {
+            d.front = null
+            front.poll(DebugSession { it: it })
+            dbgOf(it).front = front
+        }
+    }
+    const serial = if (d.frames.length > 0) { d.frames[d.frames.length - 1].serial } else { 0 }
+    let stop: Stop || null = null
+    let conds: Cond[] = []
+    const pending = d.pendingFn
+    if (d.pause) {
+        stop = plainStop("pause", task)
+    } else if (pending != null && pending.task == task && pending.depth == depth) {
+        conds = condsOf(d, pending.ids)
+        stop = plainStop("function breakpoint", task)
+    } else if (d.bpKeys.length > 0) {
+        for (const e of d.bpKeys) {
+            if (e.p.isAt(ks, ke)) {
+                conds = condsOf(d, e.ids)
+                stop = plainStop("breakpoint", task)
+                break
+            }
+        }
+    }
+    if (stop == null && !hidden) {
+        if (stepStops(d, task, depth, serial, at)) {
+            stop = plainStop(if (d.mode is Mode.Entry) { "entry" } else { "step" }, task)
+        }
+    }
+    const p2 = d.pendingFn
+    if (p2 != null && p2.task == task && depth <= p2.depth) {
+        d.pendingFn = null
+    }
+    if (stop == null) {
+        return
+    }
+    const st = stop!
+    // Conditions of the breakpoints hit: stop if one has none or one is true.
+    if (conds.length > 0) {
+        const hit: integer[] = []
+        for (const c of conds) {
+            const cond = c.cond
+            if (cond == null) {
+                hit.push(c.id)
+                continue
+            }
+            const r = probeValue(it, task, depth - 1, cond, false)
+            switch (r) {
+                case e: DebugFail:
+                    hit.push(c.id)
+                    st.message = `the condition \`${cond}\` of breakpoint ${c.id} could not be worked out: ${e.message}`
+                    break
+                case v: Value:
+                    if (v is Value.Bool(b) && b) { hit.push(c.id) }
+                    break
+            }
+        }
+        if (hit.length == 0) {
+            // No breakpoint applies, but stepping may still stop here
+            const d2 = dbgOf(it)
+            let stepStop = false
+            switch (d2.mode) {
+                case Mode.Entry:
+                    stepStop = true
+                    break
+                case Mode.Finish(t, dp):
+                    stepStop = t == task && depth < dp
+                    break
+                default:
+                    stepStop = !(d2.mode is Mode.Run) && stepStops(d2, task, depth, serial, at)
+                    break
+            }
+            if (!stepStop || hidden) {
+                return
+            }
+            debugStop(it, plainStop("step", task))
+            return
+        }
+        // A breakpoint of `runTo` is not one the person set
+        const d2 = dbgOf(it)
+        const kept: integer[] = []
+        for (const id of hit) {
+            if (d2.bps.some((b) => b.id == id && !b.temp)) { kept.push(id) }
+        }
+        st.bps = kept
+        if (kept.length == 0) {
+            st.reason = "step"
+        }
+    }
+    debugStop(it, st)
+}
+
+// The program stops: the front end decides how it goes on.
+function debugStop(it: Interp, stop: Stop) {
+    it.out.flush()
+    const task = stop.task
+    const live: Set<integer> = new Set()
+    for (const v of tasks.taskViews(it)) { live.add(v.id) }
+    const d = dbgOf(it)
+    // The side stacks of tasks that have ended
+    const gone: integer[] = []
+    for (const (t, _) of d.others) {
+        if (!live.has(t)) { gone.push(t) }
+    }
+    for (const t of gone) { d.others.delete(t) }
+    d.pause = false
+    d.pendingFn = null
+    d.mode = Mode.Run
+    const before = d.bps.length
+    d.bps = d.bps.filter((b) => !b.temp)
+    if (d.bps.length != before) {
+        d.reindex()
+    }
+    d.handles = []
+    const front = d.front
+    d.front = null
+    if (front == null) {
+        return
+    }
+    const how = front.stopped(DebugSession { it: it }, stop)
+    it.out.flush()
+    const depth = it.stack.length
+    const d2 = dbgOf(it)
+    d2.front = front
+    d2.handles = []
+    d2.stopAt = null
+    d2.switchTask(task)
+    let serial = 0
+    let at = NO_SPAN
+    if (d2.frames.length > 0) {
+        const last = d2.frames[d2.frames.length - 1]
+        serial = last.serial
+        at = last.at
+    }
+    const line = d2.lineOf(at)
+    switch (how) {
+        case Resume.Continue:
+            d2.mode = Mode.Run
+            break
+        case Resume.Step:
+            d2.mode = Mode.Step(task, depth, serial, at.file, line)
+            break
+        case Resume.Next:
+            d2.mode = Mode.Next(task, depth, serial, at.file, line)
+            break
+        case Resume.Finish:
+            d2.mode = Mode.Finish(task, depth)
+            break
+    }
+}
+
+// One visible frame: position in `stack`, name, place.
+class FrameAt {
+    declare {
+        i: integer
+        name: string
+        place: Span
+    }
+}
+
+// The visible frames of a task, innermost first.
+function frameList(it: Interp, task: integer): FrameAt[] {
+    const d = dbgOf(it)
+    const running = task == tasks.currentTask(it)
+    let stack: Frame[] = []
+    if (running) {
+        stack = it.stack
+    } else {
+        for (const v of tasks.taskViews(it)) {
+            if (v.id == task) {
+                const fs = v.frames
+                if (fs != null) { stack = fs }
+                break
+            }
+        }
+    }
+    const shadow = d.framesOf(task)
+    const n = stack.length
+    const out: FrameAt[] = []
+    for (let i = n - 1; i >= 0; i -= 1) {
+        const fr = stack[i]
+        let stmt: Span || null = null
+        if (i < shadow.length) {
+            const s = shadow[i].at
+            if (s.lo != s.hi) { stmt = s }
+        }
+        // The top level is not a frame of its own while `main` runs, as in stack traces
+        if (task == 0 && i == 0 && n > 1 && fr.at == null) {
+            continue
+        }
+        const innermost = i + 1 == n
+        let place: Span || null = null
+        const stopAt = d.stopAt
+        if (innermost && running && stopAt != null) {
+            place = stopAt
+        } else {
+            const c = fr.at
+            if (c != null && stmt != null && (!innermost || !running)) {
+                place = if (c.file == stmt.file && stmt.lo <= c.lo && c.hi <= stmt.hi) { c } else { stmt }
+            } else if (stmt != null) {
+                place = stmt
+            } else {
+                place = c
+            }
+        }
+        if (place != null) {
+            out.push(FrameAt { i: i, name: fr.name, place: place })
+        }
+    }
+    return out
+}
+
+class FrameNamed {
+    declare {
+        f: DFrame
+        name: string
+    }
+}
+
+function shadowFrame(it: Interp, task: integer, frame: integer): FrameNamed || DebugFail {
+    const list = frameList(it, task)
+    if (frame < 0 || frame >= list.length) {
+        return new DebugFail(`there is no frame ${frame}`)
+    }
+    const at = list[frame]
+    const fs = dbgOf(it).framesOf(task)
+    if (at.i < fs.length) {
+        return FrameNamed { f: fs[at.i].copy(), name: at.name }
+    }
+    return new DebugFail("this frame's variables are not known")
+}
+
+// The scopes from the statement's to the function's (innermost first), the function's own (parameters), and
+// for a lambda the scopes it captured.
+class Chain {
+    declare {
+        blocks: Scope[] = []
+        base: Scope || null = null
+        captured: Scope[] = []
+    }
+}
+
+function scopeChain(it: Interp, f: DFrame): Chain {
+    const out = Chain {}
+    if (f.root is Root.Top) {
+        return out
+    }
+    let cur: Scope || null = f.env
+    while (cur != null) {
+        const s = cur
+        if (s == it.globals) {
+            break
+        }
+        if (out.base == null && s == f.base) {
+            out.base = s
+        } else if (out.base == null) {
+            out.blocks.push(s)
+        } else if (f.root is Root.Lambda) {
+            out.captured.push(s)
+        } else {
+            break
+        }
+        cur = s.parent
+    }
+    return out
+}
+
+// The visible variables of some scopes (innermost first; a name hidden by an inner one is left out, and so
+// are the compiler's own `__` names). `paramsOnly`: null all, true / false only the parameters / the others.
+function slots(it: Interp, scopes: Scope[], seen: Set<string>, paramsOnly: boolean || null, f: DFrame || null): Slot[] {
+    const out: Slot[] = []
+    const params: string[] = []
+    if (f != null && f.root is Root.Fn(d)) {
+        for (const p of d.params) { params.push(p.name.name) }
+    }
+    const near: Span || null = if (f != null) { f.at } else { null }
+    for (const s of scopes) {
+        const group: Slot[] = []
+        for (let k = s.names.length - 1; k >= 0; k -= 1) {
+            const n = s.names[k]
+            if (n.startsWith("__")) {
+                continue
+            }
+            const isParam = params.includes(n) || n == "this"
+            if (paramsOnly != null && paramsOnly != isParam) {
+                continue
+            }
+            const shown = demangle(n)
+            if (seen.has(shown)) {
+                continue
+            }
+            seen.add(shown)
+            const ty = declType(it, n, near)
+            group.push(Slot { name: shown, value: s.vals[k], evalName: shown, ty: ty })
+        }
+        group.reverse()
+        for (const g of group) { out.push(g) }
+    }
+    return out
+}
+
+// The declared type of a variable (here by its text, the declaration nearest before `near` when there are
+// several).
+function declType(it: Interp, name: string, near: Span || null): Ty || null {
+    const d = dbgOf(it)
+    const list = d.declSpans.get(name)
+    if (list == null || list.length == 0) { return null }
+    let sp = list[0]
+    if (near != null && list.length > 1) {
+        for (const s of list) {
+            if (s.file == near.file && s.lo <= near.lo && (sp.file != near.file || sp.lo > near.lo || s.lo >= sp.lo)) { sp = s }
+        }
+    }
+    const key = spanKey(sp)
+    const here = it.info.decls.get(key)
+    if (here != null) { return here.0 }
+    const main = d.mainInfo().decls.get(key)
+    if (main != null) { return main.0 }
+    return null
+}
+
+// The top-level variables of the file the frame's code is in (and those of no file).
+function globalSlots(it: Interp, file: integer || null): Slot[] {
+    const g = it.globals
+    const seen: Set<string> = new Set()
+    const out: Slot[] = []
+    for (let k = g.names.length - 1; k >= 0; k -= 1) {
+        const n = g.names[k]
+        if (n.startsWith("__")) {
+            continue
+        }
+        // `name$3`: a top-level name of file 3
+        const dollar = lastDollar(n)
+        if (dollar >= 0 && file != null) {
+            const owner = parseU32(n.slice(dollar + 1, n.length))
+            if (owner != null && owner != file) {
+                continue
+            }
+        }
+        const shown = demangle(n)
+        if (seen.has(shown)) {
+            continue
+        }
+        seen.add(shown)
+        let ty = dbgOf(it).mainInfo().globals.get(n)
+        if (ty == null) { ty = declType(it, n, null) }
+        out.push(Slot { name: shown, value: g.vals[k], evalName: shown, ty: ty })
+    }
+    out.reverse()
+    return out
+}
+
+function lastDollar(s: string): integer {
+    const cs = s.chars()
+    for (let i = cs.length - 1; i >= 0; i -= 1) {
+        if (cs[i] == "$") { return s.slice(0, i).length }
+    }
+    return -1
+}
+
+function parseU32(s: string): integer || null {
+    let t = s
+    if (t.startsWith("+")) { t = t.slice(1, t.length) }
+    if (t == "") { return null }
+    let v = 0
+    for (const c of t.chars()) {
+        if (c < "0" || c > "9") { return null }
+        v = v * 10 + (c.codePointAt(0) - 48)
+        if (v > 4294967295) { return null }
+    }
+    return v
+}
+
+function parseIndex(s: string): integer || null {
+    let t = s
+    if (t.startsWith("+")) { t = t.slice(1, t.length) }
+    if (t == "") { return null }
+    let v = 0
+    for (const c of t.chars()) {
+        if (c < "0" || c > "9") { return null }
+        v = v * 10 + (c.codePointAt(0) - 48)
+        if (v > 1000000000000000) { return null }
+    }
+    return v
+}
+
+// The value a `ref` names, read without stopping the program.
+function refPeek(it: Interp, r: RefVal): Value || null {
+    let v = Value.Void
+    switch (r.root) {
+        case RefRoot.Var(s, i):
+            if (i < 0 || i >= s.vals.length) { return null }
+            v = s.vals[i]
+            break
+        case RefRoot.Field(o, i):
+            if (i < 0 || i >= o.fields.length) { return null }
+            v = o.fields[i]
+            break
+        case RefRoot.Elem(a, i):
+            if (i < 0 || i >= a.items.length) { return null }
+            v = a.items[i]
+            break
+    }
+    for (const k of r.path) {
+        if (!(v is Value.Struct)) { return null }
+        if (v is Value.Struct(o)) {
+            if (k < 0 || k >= o.fields.length) { return null }
+            v = o.fields[k]
+        }
+    }
+    return v
+}
+
+// The name of field `i` of the type `name`.
+function fieldName(it: Interp, name: string, i: integer): string {
+    const s = it.info.structs.get(name)
+    if (s != null && i < s.fields.length) { return s.fields[i].0 }
+    return ""
+}
+
+// What a `ref` names, in words: `total`, `Point.x`, `element 2 of an array`.
+function refPlace(it: Interp, r: RefVal): string {
+    let v: Value || null = null
+    let text = ""
+    switch (r.root) {
+        case RefRoot.Var(s, i):
+            if (i >= 0 && i < s.vals.length) {
+                v = s.vals[i]
+                text = demangle(s.names[i])
+            }
+            break
+        case RefRoot.Field(o, i):
+            if (i >= 0 && i < o.fields.length) { v = o.fields[i] }
+            text = `${demangle(o.name)}.${fieldName(it, o.name, i)}`
+            break
+        case RefRoot.Elem(a, i):
+            if (i >= 0 && i < a.items.length) { v = a.items[i] }
+            text = `element ${i} of an array`
+            break
+    }
+    for (const k of r.path) {
+        const cur = v
+        if (cur == null || !(cur is Value.Struct)) { break }
+        if (cur is Value.Struct(o)) {
+            text += `.${fieldName(it, o.name, k)}`
+            v = if (k < o.fields.length) { o.fields[k] } else { null }
+        }
+    }
+    return text
+}
+
+function valueText(it: Interp, v: Value): string {
+    switch (v) {
+        case Value.Ref(r):
+            const t = refPeek(it, r)
+            if (t != null) { return valueText(it, t) }
+            return "<no longer there>"
+        case Value.FnRef(f): return `<fn ${demangle(f.name.name)}>`
+        case Value.Closure(_): return "<fn>"
+        default: return it.debugShown(v)
+    }
+}
+
+function kindText(it: Interp, v: Value): string {
+    switch (v) {
+        case Value.Void: return "void"
+        case Value.Int(_): return "integer"
+        case Value.Float(_): return "number"
+        case Value.UInt(_): return "u64"
+        case Value.F32(_): return "f32"
+        case Value.Bool(_): return "boolean"
+        case Value.Str(_): return "string"
+        case Value.Array(a): return `array (${a.items.length} element${if (a.items.length == 1) { "" } else { "s" }})`
+        case Value.Struct(o):
+            if (isTuple(o.name)) { return "tuple" }
+            if (it.info.valueTypes.has(o.name)) { return `${demangle(o.name)} (value type)` }
+            return demangle(o.name)
+        case Value.Closure(_): return "function (lambda)"
+        case Value.FnRef(_): return "function"
+        case Value.Null: return "null"
+        case Value.Py(_): return "Python object"
+        case Value.Enum(ev): return demangle(ev.name)
+        case Value.Map(t): return `Map (${t.len()} entries)`
+        case Value.Set(t): return `Set (${t.len()} elements)`
+        case Value.Ref(r): return `ref to ${refPlace(it, r)}`
+        case Value.Chan(_): return "Channel"
+        case Value.Task(_): return "Task"
+    }
+}
+
+// The parts of a value: (name, value, expression that names it).
+function parts(it: Interp, v: Value, base: string || null): Slot[] {
+    const sub = (suffix: string): string || null => if (base != null) { `${base}${suffix}` } else { null }
+    const out: Slot[] = []
+    switch (v) {
+        case Value.Array(a):
+            for (let i = 0; i < a.items.length && i < 10000; i++) {
+                out.push(Slot { name: `[${i}]`, value: a.items[i], evalName: sub(`[${i}]`), ty: null })
+            }
+            break
+        case Value.Struct(o):
+            const s = it.info.structs.get(o.name)
+            if (s != null) {
+                for (let i = 0; i < s.fields.length && i < o.fields.length; i++) {
+                    const (n, t) = s.fields[i]
+                    out.push(Slot { name: n, value: o.fields[i], evalName: sub(`.${n}`), ty: t })
+                }
+            }
+            break
+        case Value.Enum(ev):
+            const s = it.info.structs.get(ev.name)
+            if (s != null) {
+                const vs = s.variants
+                if (vs != null && ev.tag < vs.length) {
+                    const fields = vs[ev.tag].1
+                    for (let i = 0; i < fields.length && i < ev.fields.length; i++) {
+                        const (n, t) = fields[i]
+                        out.push(Slot { name: n, value: ev.fields[i], evalName: null, ty: t })
+                    }
+                }
+            }
+            break
+        case Value.Map(t):
+            for (const e of t.iter()) {
+                out.push(Slot { name: it.debug(e.k), value: e.v, evalName: sub(`.get(${it.debug(e.k)})`), ty: null })
+            }
+            break
+        case Value.Set(t):
+            const es = t.iter()
+            for (let i = 0; i < es.length; i++) {
+                out.push(Slot { name: `[${i}]`, value: es[i].k, evalName: null, ty: null })
+            }
+            break
+        case Value.Closure(c):
+            // What the lambda captured: the scopes it was made in, up to the top level
+            const seen: Set<string> = new Set()
+            let cur: Scope || null = c.env
+            while (cur != null) {
+                const s = cur
+                if (s == it.globals) {
+                    break
+                }
+                for (let k = s.names.length - 1; k >= 0; k -= 1) {
+                    const n = s.names[k]
+                    if (n.startsWith("__") || seen.has(n)) {
+                        continue
+                    }
+                    seen.add(n)
+                    out.push(Slot { name: demangle(n), value: s.vals[k], evalName: null, ty: declType(it, n, null) })
+                }
+                cur = s.parent
+            }
+            break
+        case Value.Ref(r):
+            const t = refPeek(it, r)
+            if (t != null) { return parts(it, t, base) }
+            break
+        default:
+            break
+    }
+    return out
+}
+
+function hasParts(it: Interp, v: Value): boolean {
+    switch (v) {
+        case Value.Array(a): return a.items.length > 0
+        case Value.Struct(o): return o.fields.length > 0
+        case Value.Enum(ev): return ev.fields.length > 0
+        case Value.Map(t): return !t.isEmpty()
+        case Value.Set(t): return !t.isEmpty()
+        case Value.Closure(_): return parts(it, v, null).length > 0
+        case Value.Ref(r):
+            const t = refPeek(it, r)
+            return t != null && hasParts(it, t)
+        default: return false
+    }
+}
+
+function plainTy(t: Ty): boolean => !(t is Ty.Err || t is Ty.Infer || t is Ty.Dyn || t is Ty.Param)
+
+function varInfo(it: Interp, task: integer, frame: integer, s: Slot): VarInfo {
+    const value = valueText(it, s.value)
+    let ty = kindText(it, s.value)
+    const st = s.ty
+    if (!(s.value is Value.Ref) && st != null && plainTy(st)) {
+        ty = demangle(showTy(st))
+    }
+    let handle = 0
+    if (hasParts(it, s.value)) {
+        const d = dbgOf(it)
+        d.handles.push(Handle { task: task, frame: frame, kind: HandleKind.Parts(s.value, s.evalName) })
+        handle = d.handles.length
+    }
+    return VarInfo { name: s.name, value: value, ty: ty, handle: handle, evalName: s.evalName }
+}
+
+function identChar(c: string): boolean => c == "_" || chars.isAlphanumeric(c.codePointAt(0))
+
+class Found {
+    declare {
+        v: Value
+        ty: Ty || null
+    }
+}
+
+// `p.x`, `xs[2]`, `this.name`: read straight from the frame, without compiling anything.
+function simplePath(it: Interp, env: Scope, text: string, near: Span): Found || null {
+    const t = text.trim().chars()
+    let end = 0
+    while (end < t.length && identChar(t[end])) { end += 1 }
+    const first = t.slice(0, end).join("")
+    let rest = t.slice(end, t.length)
+    if (first == "" || (t[0] >= "0" && t[0] <= "9") || first == "true" || first == "false" || first == "null") {
+        return null
+    }
+    let v: Value || null = null
+    let cur: Scope || null = env
+    while (cur != null) {
+        const s = cur
+        for (let k = s.names.length - 1; k >= 0; k -= 1) {
+            if (s.names[k] == first) {
+                v = s.vals[k]
+                break
+            }
+        }
+        if (v != null) { break }
+        cur = s.parent
+    }
+    if (v == null) { return null }
+    let val = v!
+    if (rest.length == 0) {
+        return Found { v: val, ty: declType(it, first, near) }
+    }
+    if (val is Value.Ref(r)) {
+        const peeked = refPeek(it, r)
+        if (peeked == null) { return null }
+        val = peeked
+    }
+    while (rest.length > 0) {
+        if (rest[0] == ".") {
+            let e = 1
+            while (e < rest.length && identChar(rest[e])) { e += 1 }
+            const name = rest.slice(1, e).join("")
+            if (!(val is Value.Struct)) { return null }
+            if (val is Value.Struct(o)) {
+                const s = it.info.structs.get(o.name)
+                if (s == null) { return null }
+                let i = -1
+                for (let k = 0; k < s.fields.length; k++) {
+                    if (s.fields[k].0 == name) {
+                        i = k
+                        break
+                    }
+                }
+                if (i < 0 || i >= o.fields.length) { return null }
+                val = o.fields[i]
+            }
+            rest = rest.slice(e, rest.length)
+        } else if (rest[0] == "[") {
+            let e = 1
+            while (e < rest.length && rest[e] != "]") { e += 1 }
+            if (e >= rest.length) { return null }
+            const i = parseIndex(rest.slice(1, e).join("").trim())
+            if (i == null) { return null }
+            if (!(val is Value.Array)) { return null }
+            if (val is Value.Array(a)) {
+                if (i >= a.items.length) { return null }
+                val = a.items[i]
+            }
+            rest = rest.slice(e + 1, rest.length)
+        } else {
+            return null
+        }
+    }
+    return Found { v: val, ty: null }
+}
+
+// Compiles `text` (an expression, or with `stmt` a statement) where frame `frame` of `task` is, and runs it
+// there.
+function probeValue(it: Interp, task: integer, frame: integer, text: string, stmt: boolean): Value || DebugFail {
+    const fn0 = shadowFrameAt(it, task, frame)?
+    const probe = probeFor(it, fn0.f, fn0.name, text, stmt)?
+    return runProbe(it, probe, fn0.f.env)
+}
+
+// Like `shadowFrame`, but `index` is a position in the side stack (innermost = last).
+function shadowFrameAt(it: Interp, task: integer, index: integer): FrameNamed || DebugFail {
+    const fs = dbgOf(it).framesOf(task)
+    if (index < 0 || index >= fs.length) {
+        return new DebugFail("this frame's variables are not known")
+    }
+    let name = ""
+    if (task == tasks.currentTask(it) && index < it.stack.length) {
+        name = it.stack[index].name
+    }
+    return FrameNamed { f: fs[index].copy(), name: name }
+}
+
+function probeText(text: string): string {
+    let t = text.trim()
+    while (t.endsWith(";")) { t = t.slice(0, t.length - 1) }
+    return t.trim()
+}
+
+function probeFor(it: Interp, f: DFrame, frameName: string, text0: string, stmt: boolean): Probe || DebugFail {
+    const text = probeText(text0)
+    if (text == "") {
+        return new DebugFail("nothing to work out")
+    }
+    if (f.at.lo == f.at.hi) {
+        return new DebugFail("this frame has not started a statement yet")
+    }
+    const file = it.sources.get(f.at.file)
+    // Where to write it: before the statement running in the frame, or before the nearest statement around it
+    // that starts where a statement can start.
+    const around: Span[] = []
+    const at = f.at
+    const cb = (x: Seen) => {
+        if (x is Seen.Stmt || x is Seen.Tail) {
+            const sp = seenSpan(x)
+            if (sp.file == at.file && sp.lo <= at.lo && at.hi <= sp.hi && sp.lo < sp.hi) {
+                around.push(sp)
+            }
+        }
+    }
+    switch (f.root) {
+        case Root.Fn(d):
+            walkFn(d, cb)
+            break
+        case Root.Lambda(b):
+            walkExpr(b, cb)
+            break
+        case Root.Top:
+            for (const item of dbgOf(it).prog.items) {
+                if (item is Item.Stmt(s)) {
+                    walkStmt(s, cb)
+                }
+            }
+            break
+    }
+    if (around.length == 0) {
+        around.push(f.at)
+    }
+    around.sort((a, b) => if (a.hi - a.lo != b.hi - b.lo) { (a.hi - a.lo) - (b.hi - b.lo) } else { b.lo - a.lo })
+    let place: Span || null = null
+    for (const s of around) {
+        if (canStart(file.bytes, s.lo)) {
+            place = s
+            break
+        }
+    }
+    if (place == null) {
+        return new DebugFail("expressions cannot be worked out at this place")
+    }
+    const pl = place!
+    const key = `${pl.file}\u{0}${pl.lo}\u{0}${text}\u{0}${stmt}`
+    const d = dbgOf(it)
+    const known = d.probes.get(key)
+    if (known != null) {
+        const p = known.probe
+        if (p != null) { return p }
+        return new DebugFail(known.err)
+    }
+    const made = makeProbe(it, pl, frameName, text, stmt)
+    switch (made) {
+        case e: DebugFail:
+            dbgOf(it).probes.set(key, ProbeMade { probe: null, err: e.message })
+            return e
+        case p: Probe:
+            dbgOf(it).probes.set(key, ProbeMade { probe: p, err: "" })
+            return p
+    }
+}
+
+// A statement can start at byte `lo`: only spaces since the line start or after `{`, `}`, `;`, and the word
+// there is not `catch`, `else` or `finally`.
+function canStart(t: u8[], lo: integer): boolean {
+    let lineStart = lo
+    while (lineStart > 0 && t[lineStart - 1] != u8(10)) { lineStart -= 1 }
+    let e = lo
+    while (e > lineStart && isSpaceByte(t[e - 1])) { e -= 1 }
+    let s = lineStart
+    while (s < e && isSpaceByte(t[s])) { s += 1 }
+    const empty = s >= e
+    const last = if (empty) { u8(0) } else { t[e - 1] }
+    let w = lo
+    let word = ""
+    while (w < t.length && (isWordByte(t[w]))) {
+        word += fromCodeByte(t[w])
+        w += 1
+    }
+    // A letter that is not ASCII continues the word: it is then none of the three
+    if (w < t.length && t[w] >= u8(0x80)) { word += "?" }
+    return (empty || last == u8(123) || last == u8(125) || last == u8(59)) && word != "catch" && word != "else" && word != "finally"
+}
+
+function isSpaceByte(b: u8): boolean => b == u8(32) || b == u8(9) || b == u8(13) || b == u8(10) || b == u8(12) || b == u8(11)
+
+function isWordByte(b: u8): boolean {
+    const c = integer(b)
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+function fromCodeByte(b: u8): string => fromCode(integer(b))
+
+class StmtIn {
+    declare {
+        s: Stmt
+        unit: string
+    }
+}
+
+function makeProbe(it: Interp, place: Span, frameName: string, text: string, stmt: boolean): Probe || DebugFail {
+    const sources = it.sources
+    const file = sources.get(place.file)
+    const code = if (stmt) { `${text}; ` } else { `(${text}); ` }
+    const at = place.lo
+    const codeBytes = toBytes(code)
+    const newText = file.textOf(0, at) + code + file.textOf(at, file.bytes.length)
+    const lo = at
+    const hi = at + codeBytes.length
+    const entry = sources.get(0).path
+    const strict = dbgOf(it).opts.strict
+    const ovr: (string, string) = (file.path, newText)
+    const loaded = loadOverriding(entry, ovr)
+    const newSources = loaded.sources
+    const inProbe = (sp: Span): boolean => sp.file == place.file && lo <= sp.lo && sp.lo < hi
+    const firstError = (diags: Diagnostic[]): string || null => {
+        const errors: Diagnostic[] = diags.filter((x) => x.level == Level.Error)
+        if (errors.length == 0) { return null }
+        let d = errors[0]
+        for (const x of errors) {
+            const ps = x.primarySpan()
+            if (ps != null && inProbe(ps)) {
+                d = x
+                break
+            }
+        }
+        let label: string || null = null
+        for (const l of d.labels) {
+            if (inProbe(l.span)) {
+                if (l.msg != "") { label = l.msg }
+                break
+            }
+        }
+        const shown = places(demangle(d.msg), newSources)
+        if (label != null) { return `${shown} (${label})` }
+        return shown
+    }
+    const e1 = firstError(loaded.diags)
+    if (e1 != null) {
+        return new DebugFail(e1)
+    }
+    const prog = loaded.prog
+    const md = modes.take(newSources, prog, loaded.ctx)
+    const (info, cdiags) = check(prog, strict || md.strict, loaded.ctx)
+    const e2 = firstError(cdiags)
+    if (e2 != null) {
+        return new DebugFail(e2)
+    }
+    // The statement: in the function the frame runs (several copies may hold it).
+    const found: StmtIn[] = []
+    const look = (unit: string, walk: ((Seen) => void) => void) => {
+        const first: Stmt[] = []
+        walk((x) => {
+            if (first.length == 0 && x is Seen.Stmt(s)) {
+                if (inProbe(s.span())) {
+                    first.push(s)
+                }
+            }
+        })
+        if (first.length > 0) {
+            found.push(StmtIn { s: first[0], unit: unit })
+        }
+    }
+    for (const item of prog.items) {
+        switch (item) {
+            case Item.Fn(f):
+                look(fnDisplay(null, f.name.name), (cb) => walkFn(f, cb))
+                break
+            case Item.Impl(im):
+                for (const m of im.methods) {
+                    look(fnDisplay(im.target.name, m.name.name), (cb) => walkFn(m, cb))
+                }
+                break
+            case Item.Stmt(s):
+                look("<top level>", (cb) => walkStmt(s, cb))
+                break
+            default:
+                break
+        }
+    }
+    if (found.length == 0) {
+        return new DebugFail("the expression could not be found after compiling it")
+    }
+    let stmtRef = found[0].s
+    for (const x of found) {
+        if (x.unit == frameName) {
+            stmtRef = x.s
+            break
+        }
+    }
+    const tmp = newInterp(prog, info, it.sources)
+    const tables = tmp.t
+    tables.info = info
+    const fns: FnDecl[] = []
+    for (const item of prog.items) {
+        switch (item) {
+            case Item.Fn(f):
+                fns.push(f)
+                break
+            case Item.Impl(im):
+                for (const m of im.methods) { fns.push(m) }
+                break
+            default:
+                break
+        }
+    }
+    return Probe { stmt: stmtRef, tables: tables, fns: fns }
+}
+
+// Runs a compiled expression with the scope `env`; the program's state (its stack, the error being handled,
+// the tables in use) is as it was afterwards.
+function runProbe(it: Interp, p: Probe, env: Scope): Value || DebugFail {
+    const depth = it.stack.length
+    const trace = it.trace
+    it.trace = []
+    const caughtLen = it.caught.length
+    const pyErr = it.pyErr
+    it.pyErr = null
+    const curStd = it.curStd
+    const info = it.info
+    // Functions of the program run with its tables, those of the expression with its own.
+    const map: (FnDecl, Tables)[] = []
+    for (const f of p.fns) { map.push((f, p.tables)) }
+    const mainT = dbgOf(it).mainT
+    for (const (_, f) of it.fns) { map.push((f, mainT)) }
+    for (const (_, inner) of it.methods) {
+        for (const (_, f) of inner) { map.push((f, mainT)) }
+    }
+    const fnTables = it.fnTables
+    it.fnTables = map
+    const savedT = it.swapTables(p.tables)
+    dbgOf(it).evaluating += 1
+    let r: Value || Flow = Value.Void
+    if (p.stmt.kind is StmtKind.Expr(e)) {
+        r = it.eval(e, env)
+    } else {
+        const x = flowOfB(it.exec(p.stmt, env))
+        r = if (x != null) { x } else { Value.Void }
+    }
+    dbgOf(it).evaluating -= 1
+    it.swapTables(savedT)
+    it.info = info
+    it.fnTables = fnTables
+    while (it.stack.length > depth) { it.stack.pop() }
+    while (it.caught.length > caughtLen) { it.caught.pop() }
+    it.trace = trace
+    const py = it.pyErr
+    it.pyErr = pyErr
+    it.curStd = curStd
+    switch (r) {
+        case v: Value:
+            if (v is Value.Ref(rv)) {
+                const t = refPeek(it, rv)
+                if (t == null) { return new DebugFail("the place this `ref` names is no longer there") }
+                return t
+            }
+            return v
+        case fl: Flow:
+            switch (fl.kind) {
+                case FlowKind.Ret: return fl.v
+                case FlowKind.Panic:
+                    if (py != null) { return new DebugFail(`${py.kind}: ${py.msg}`) }
+                    const msg: string = fl.message
+                    const m = if (msg.startsWith("error:")) { msg.slice(6, msg.length).trimStart() } else { msg }
+                    return new DebugFail(`panic: ${demangle(m)}`)
+                case FlowKind.Throw: return new DebugFail(`error: ${thrownText(it, fl.v)}`)
+                default: return Value.Void
+            }
+    }
+}
+
+export class DebugSession implements Session {
+    declare {
+        it: Interp
+    }
+
+    function files(): FileInfo[] {
+        const out: FileInfo[] = []
+        const fs = self.it.sources.files
+        for (let i = 0; i < fs.length; i++) {
+            const f = fs[i]
+            if (f.name == "<built-in>") { continue }
+            out.push(FileInfo { id: i, name: f.name, path: f.path, library: avModuleOf(f.path) != null })
+        }
+        return out
+    }
+
+    function findFile(text: string): integer || null {
+        const want = text.replaceAll("\\", "/")
+        const wantLow = want.toLowerCase()
+        const files = self.files()
+        // A whole path, the name as messages show it, then the end of a path
+        const canon = canonical(text).replaceAll("\\", "/").toLowerCase()
+        for (const f of files) {
+            if (f.path.replaceAll("\\", "/").toLowerCase() == canon) { return f.id }
+        }
+        for (const f of files) {
+            if (f.name == want) { return f.id }
+        }
+        for (const f of files) {
+            if (f.name.toLowerCase() == wantLow) { return f.id }
+        }
+        for (const f of files) {
+            const p = f.path.replaceAll("\\", "/").toLowerCase()
+            if (p.endsWith(`/${wantLow}`) || f.name.toLowerCase().endsWith(`/${wantLow}`)) { return f.id }
+        }
+        return null
+    }
+
+    function sourceText(file: integer): string {
+        const fs = self.it.sources.files
+        if (file >= 0 && file < fs.length) { return fs[file].text }
+        return ""
+    }
+
+    function flushOutput() {
+        self.it.out.flush()
+    }
+
+    function tasks(): TaskInfo[] {
+        const it = self.it
+        const current = tasks.currentTask(it)
+        const out: TaskInfo[] = []
+        for (const v of tasks.taskViews(it)) {
+            const name = if (v.id == 0) { "main" } else { `task ${v.id}` }
+            const state = if (v.id == current) { "stopped" } else if (!v.started) { "not started" } else { v.state }
+            out.push(TaskInfo { id: v.id, name: name, state: state })
+        }
+        return out
+    }
+
+    function frames(task: integer): FrameInfo[] {
+        const out: FrameInfo[] = []
+        for (const f of frameList(self.it, task)) {
+            const (line, col) = self.it.sources.get(f.place.file).lineCol(f.place.lo)
+            out.push(FrameInfo { name: f.name, file: f.place.file, line: line, col: col })
+        }
+        return out
+    }
+
+    function scopes(task: integer, frame: integer): ScopeInfo[] {
+        const it = self.it
+        const out: ScopeInfo[] = []
+        const r = shadowFrame(it, task, frame)
+        switch (r) {
+            case _: DebugFail: return out
+            case x: FrameNamed:
+                const f = x.f
+                const ch = scopeChain(it, f)
+                const seen: Set<string> = new Set()
+                const locals = slots(it, ch.blocks, seen, null, f)
+                const base: Scope[] = []
+                const b = ch.base
+                if (b != null) { base.push(b) }
+                // A lambda's own scope holds only its parameters; a function's may hold `this` too
+                let params: Slot[] = []
+                if (f.root is Root.Lambda) {
+                    params = slots(it, base, seen, null, null)
+                } else {
+                    params = slots(it, base, seen, true, f)
+                    for (const s of slots(it, base, seen, false, f)) { locals.push(s) }
+                }
+                const captured = slots(it, ch.captured, seen, null, null)
+                const file: integer || null = if (f.at.lo != f.at.hi) { f.at.file } else { null }
+                const globals = globalSlots(it, file)
+                const groups: (string, Slot[])[] = [("Locals", locals), ("Parameters", params), ("Captured", captured), ("Globals", globals)]
+                for (const (name, list) of groups) {
+                    if (list.length == 0 && name != "Locals") {
+                        continue
+                    }
+                    const d = dbgOf(it)
+                    d.handles.push(Handle { task: task, frame: frame, kind: HandleKind.List(list) })
+                    out.push(ScopeInfo { name: name, handle: d.handles.length, count: list.length })
+                }
+                return out
+        }
+    }
+
+    function variables(handle: integer): VarInfo[] {
+        const it = self.it
+        const out: VarInfo[] = []
+        const d = dbgOf(it)
+        if (handle < 1 || handle > d.handles.length) { return out }
+        const h = d.handles[handle - 1]
+        let list: Slot[] = []
+        switch (h.kind) {
+            case HandleKind.List(l):
+                list = l
+                break
+            case HandleKind.Parts(v, base):
+                list = parts(it, v, base)
+                break
+        }
+        for (const s of list) { out.push(varInfo(it, h.task, h.frame, s)) }
+        return out
+    }
+
+    function evaluate(task: integer, frame: integer, text: string, hover: boolean): VarInfo || DebugFail {
+        const it = self.it
+        const fn0 = shadowFrame(it, task, frame)?
+        const found = simplePath(it, fn0.f.env, text, fn0.f.at)
+        if (found != null) {
+            return varInfo(it, task, frame, Slot { name: text.trim(), value: found.v, evalName: text.trim(), ty: found.ty })
+        }
+        if (hover) {
+            return new DebugFail("not a variable")
+        }
+        const probe = probeFor(it, fn0.f, fn0.name, text, false)?
+        const v = runProbe(it, probe, fn0.f.env)?
+        return varInfo(it, task, frame, Slot { name: text.trim(), value: v, evalName: text.trim(), ty: null })
+    }
+
+    function execute(task: integer, frame: integer, text: string): boolean || DebugFail {
+        const it = self.it
+        const fn0 = shadowFrame(it, task, frame)?
+        const probe = probeFor(it, fn0.f, fn0.name, text, true)?
+        runProbe(it, probe, fn0.f.env)?
+        return true
+    }
+
+    function setVariable(handle: integer, name: string, value: string): VarInfo || DebugFail {
+        const it = self.it
+        const d = dbgOf(it)
+        if (handle < 1 || handle > d.handles.length) { return new DebugFail("this variable is no longer shown") }
+        const h = d.handles[handle - 1]
+        let evalName: string || null = null
+        let list: Slot[] = []
+        switch (h.kind) {
+            case HandleKind.List(l):
+                list = l
+                break
+            case HandleKind.Parts(v, base):
+                list = parts(it, v, base)
+                break
+        }
+        for (const s of list) {
+            if (s.name == name) {
+                evalName = s.evalName
+                break
+            }
+        }
+        if (evalName == null) { return new DebugFail(`\`${name}\` cannot be changed from here`) }
+        const v = self.assign(h.task, h.frame, evalName!, value)?
+        v.name = name
+        return v
+    }
+
+    function assign(task: integer, frame: integer, target0: string, value: string): VarInfo || DebugFail {
+        const it = self.it
+        const target = target0.trim()
+        const done = self.execute(task, frame, `${target} = ${value}`)
+        switch (done) {
+            case e: DebugFail:
+                const cs = target.chars()
+                let plain = cs.length > 0 && (cs[0] == "_" || chars.isAlphabetic(cs[0].codePointAt(0)))
+                for (const c of cs) {
+                    if (!identChar(c)) { plain = false }
+                }
+                if (!plain) {
+                    return e
+                }
+                // A `const` or a parameter: the program cannot assign it, the debugger can
+                const fn0 = shadowFrame(it, task, frame)?
+                const text = `if (true) { let av_debug_value = ${target}; av_debug_value = (${value}); av_debug_value } else { ${target} }`
+                const pr = probeFor(it, fn0.f, fn0.name, text, false)
+                let probe: Probe || null = null
+                switch (pr) {
+                    case e2: DebugFail:
+                        if (e2.message.includes("av_debug_value")) { return e }
+                        return e2
+                    case p: Probe:
+                        probe = p
+                        break
+                }
+                const v = runProbe(it, probe!, fn0.f.env)?
+                dbgOf(it).evaluating += 1
+                const r = flowOfB(it.assignVar(fn0.f.env, target, v, fn0.f.at))
+                dbgOf(it).evaluating -= 1
+                if (r != null && r.kind == FlowKind.Panic) {
+                    return new DebugFail(r.message)
+                }
+                break
+            case _: boolean:
+                break
+        }
+        return self.evaluate(task, frame, target, false)
+    }
+
+    function addBreakpoint(file: integer, line: integer, cond: string || null): BpInfo {
+        return dbgOf(self.it).newLineBp(file, line, cond, false)
+    }
+
+    function addFunctionBreakpoint(name: string, cond: string || null): BpInfo {
+        return dbgOf(self.it).newFnBp(name, cond)
+    }
+
+    function setBreakpoints(file: integer, lines: BpLine[]): BpInfo[] {
+        const d = dbgOf(self.it)
+        d.bps = d.bps.filter((b) => b.functionName != null || b.temp || b.file != file)
+        const out: BpInfo[] = []
+        for (const l of lines) { out.push(d.newLineBp(file, l.line, l.cond, false)) }
+        d.reindex()
+        return out
+    }
+
+    function setFunctionBreakpoints(names: BpName[]): BpInfo[] {
+        const d = dbgOf(self.it)
+        d.bps = d.bps.filter((b) => b.functionName == null)
+        const out: BpInfo[] = []
+        for (const n of names) { out.push(d.newFnBp(n.name, n.cond)) }
+        d.reindex()
+        return out
+    }
+
+    function deleteBreakpoint(id: integer): boolean {
+        const d = dbgOf(self.it)
+        const before = d.bps.length
+        d.bps = d.bps.filter((b) => b.id != id)
+        d.reindex()
+        return d.bps.length != before
+    }
+
+    function deleteAllBreakpoints() {
+        const d = dbgOf(self.it)
+        d.bps = d.bps.filter((b) => b.temp)
+        d.reindex()
+    }
+
+    function breakpoints(): BpInfo[] {
+        const d = dbgOf(self.it)
+        const out: BpInfo[] = []
+        for (const b of d.bps) {
+            if (!b.temp) { out.push(d.infoOf(b)) }
+        }
+        return out
+    }
+
+    function setErrorStops(uncaught: boolean, all: boolean) {
+        const d = dbgOf(self.it)
+        d.errUncaught = uncaught
+        d.errAll = all
+    }
+
+    function errorStops(): (boolean, boolean) {
+        const d = dbgOf(self.it)
+        const r: (boolean, boolean) = (d.errUncaught, d.errAll)
+        return r
+    }
+
+    function runTo(file: integer, line: integer): integer || DebugFail {
+        const d = dbgOf(self.it)
+        const b = d.newLineBp(file, line, null, true)
+        if (b.verified) {
+            return b.line
+        }
+        d.bps = d.bps.filter((x) => x.id != b.id)
+        d.reindex()
+        const m = b.message
+        return new DebugFail(if (m != null) { m } else { "" })
+    }
+
+    function pause() {
+        dbgOf(self.it).pause = true
+    }
+}

@@ -1,0 +1,234 @@
+//! The x86 target's part of `internal.random` (see core.av for how these files work): the random bytes of the
+//! system (`random_bytes`, which lib/crypto/random.av reaches as `internal.osRandom`), and `Math.random()`
+//! (`random_float`).
+"use manual memory"
+import * as mem from internal.mem
+
+extern function av_is_windows(): boolean
+extern function av_sys(n: u32, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize): i32
+extern function av_w_SystemFunction036(buffer: usize, length: u32): u32
+
+/** The system call `os_bytes` makes, for its message. */
+function os_call(): string {
+    if (av_is_windows()) { return "RtlGenRandom (SystemFunction036, Windows)" }
+    if (comptime target.os == "macos") { return "getentropy (macOS)" }
+    if (comptime target.os == "wasi") { return "random_get (WASI)" }
+    return "getrandom (Linux)"
+}
+
+/**
+ * `count` bytes from the operating system: Windows RtlGenRandom (1 MiB a call), Linux getrandom, macOS
+ * getentropy, WASI random_get (runtime/wasi/wasi.av).
+ */
+function os_bytes(count: integer): u8[] {
+    const out: u8[] = []
+    if (count == 0) { return out }
+    const at = mem.alloc(count)
+    let done = 0
+    let ok = true
+    if (av_is_windows()) {
+        while (ok && done < count) {
+            let n = count - done
+            if (n > 1048576) { n = 1048576 }
+            ok = (av_w_SystemFunction036(usize(at + done), u32(n)) & 255) != 0
+            done += n
+        }
+    } else {
+        // getrandom(buffer, length, 0), which may give fewer bytes or be interrupted
+        while (ok && done < count) {
+            const got = av_sys(355, usize(at + done), usize(count - done), 0, 0, 0, 0)
+            if (got > 0) {
+                done += integer(got)
+            } else if (got != -4) {
+                ok = false
+            }
+        }
+    }
+    // Copied, and wiped here: no second copy of a key stays in memory given back
+    for (const i of 0..count) {
+        if (ok) { out.push(mem.readU8(at + i)) }
+        mem.writeU8(at + i, u8(0))
+    }
+    mem.free(at)
+    if (!ok) { panic(`random: ${os_call()} gave no random bytes, so the program stops (there is no weaker source to fall back on)`) }
+    return out
+}
+
+// A freestanding program's random bytes come from the source the kernel set with `random.setSource`, else
+// from the processor's instruction through the health tests below, else the program stops.
+let kernel_source: ((count: integer) => u8[]) || null = null
+
+export function random_setSource(read: (count: integer) => u8[]) {
+    if (comptime target.freestanding) {
+        kernel_source = read
+    } else {
+        panic("random.setSource is for programs without an operating system (a kernel's random source): here random bytes come from the operating system")
+    }
+}
+
+// x86, by `op`: 0, 1, 2 the %eax, %ebx, %ecx of `cpuid` leaf `leaf`.
+function x86_op(op: integer, leaf: integer): integer {
+    if (comptime target.arch == "x86_64") {
+        if (op == 0) { return asm("m64 cpuid", a: leaf, c: 0, changes: "b, d") & 0xFFFFFFFF }
+        if (op == 1) { return asm("m64 cpuid; m64 movl %ebx, %eax", a: leaf, c: 0, changes: "b, d") & 0xFFFFFFFF }
+        if (op == 2) { return asm("m64 cpuid; m64 movl %ecx, %eax", a: leaf, c: 0, changes: "b, d") & 0xFFFFFFFF }
+        if (op == 3) { return asm("m64 .byte 0x48, 0x0f, 0xc7, 0xf0, 0x72, 0x08, 0xf3, 0x90, 0xff, 0xc9, 0x75, 0xf4, 0x31, 0xc0", c: 10) }
+        if (op == 4) { return asm("m64 .byte 0x48, 0x0f, 0xc7, 0xf8, 0x72, 0x08, 0xf3, 0x90, 0xff, 0xc9, 0x75, 0xf4, 0x31, 0xc0", c: 1000) }
+    }
+    if (comptime target.arch == "x86") {
+        if (op == 0) { return asm("cpuid", a: leaf, c: 0, changes: "b, d") & 0xFFFFFFFF }
+        if (op == 1) { return asm("cpuid; mov %ebx, %eax", a: leaf, c: 0, changes: "b, d") & 0xFFFFFFFF }
+        if (op == 2) { return asm("cpuid; mov %ecx, %eax", a: leaf, c: 0, changes: "b, d") & 0xFFFFFFFF }
+        if (op == 3) { return asm(".byte 0x0f, 0xc7, 0xf0, 0x72, 0x08, 0xf3, 0x90, 0xff, 0xc9, 0x75, 0xf5, 0x31, 0xc0", c: 10) & 0xFFFFFFFF }
+        if (op == 4) { return asm(".byte 0x0f, 0xc7, 0xf8, 0x72, 0x08, 0xf3, 0x90, 0xff, 0xc9, 0x75, 0xf5, 0x31, 0xc0", c: 1000) & 0xFFFFFFFF }
+    }
+    return 0
+}
+
+// The kernel's processor source: `rdseed`, else `rdrand`, every word through the health tests of
+// SP 800-90B 4.4 with the cutoffs for half the word's bits claimed.
+let x86_has = -1
+let x86_now = 0
+let x86_dropped = 0
+let x86_why = ""
+// The health tests' state: samples, the repetition count test's value and run, the adaptive proportion test's
+// value, count and place in its window.
+let h_samples = 0
+let h_rct_v = 0
+let h_rct_n = 0
+let h_apt_v = 0
+let h_apt_n = 0
+let h_apt_seen = 0
+
+// 0: the word passes; 1 the repetition count test failed; 2 the adaptive proportion test.
+function x86_feed(w: integer, rct: integer, apt: integer): integer {
+    h_samples += 1
+    if (h_rct_n > 0 && w == h_rct_v) {
+        h_rct_n += 1
+    } else {
+        h_rct_v = w
+        h_rct_n = 1
+    }
+    if (h_rct_n >= rct) { return 1 }
+    if (h_apt_seen == 0) {
+        h_apt_v = w
+        h_apt_n = 1
+        h_apt_seen = 1
+        return 0
+    }
+    if (w == h_apt_v) { h_apt_n += 1 }
+    h_apt_seen += 1
+    if (h_apt_n >= apt) { return 2 }
+    if (h_apt_seen == 512) { h_apt_seen = 0 }
+    return 0
+}
+
+/**
+ * One tested word of the processor (8 bytes in 64-bit code, 4 in 32-bit code); stops the program when no
+ * instruction is left.
+ */
+function x86_word(): integer {
+    if (x86_has < 0) {
+        let has = 0
+        if (x86_op(0, 0) >= 7 && ((x86_op(1, 7) >> 18) & 1) == 1) { has = has | 1 }
+        if (((x86_op(2, 1) >> 30) & 1) == 1) { has = has | 2 }
+        x86_has = has
+    }
+    const rct = if (comptime target.arch == "x86_64") { 2 } else { 3 }
+    const apt = if (comptime target.arch == "x86_64") { 2 } else { 3 }
+    while (true) {
+        // Each call works on its own copy: another core may stop the instruction meanwhile
+        let now = x86_now
+        if (now == 0) {
+            if ((x86_has & 1) != 0 && (x86_dropped & 1) == 0) {
+                now = 1
+            } else if ((x86_has & 2) != 0 && (x86_dropped & 2) == 0) {
+                now = 2
+            }
+            if (now == 0) {
+                if (x86_dropped == 0) {
+                    panic("no random source: this processor has no random number instruction (x86: rdseed or rdrand; arm64: rndrrs or rndr) and the kernel set none with random.setSource")
+                }
+                panic(`no random source left: ${x86_why}; and the kernel set none with random.setSource`)
+            }
+            h_samples = 0
+            h_rct_n = 0
+            h_apt_seen = 0
+            x86_now = now
+        }
+        const name = if (now == 1) { "rdseed" } else { "rdrand" }
+        const w = x86_op(if (now == 1) { 4 } else { 3 }, 0)
+        let why = ""
+        if (w == 0) {
+            why = if (now == 1) { "it gave no number in 1000 tries, or gave 0" } else { "it gave no number in 10 tries, or gave 0" }
+        } else {
+            const r = x86_feed(w, rct, apt)
+            if (r == 1) { why = "the repetition count test failed (the same word twice in a row)" }
+            if (r == 2) { why = "the adaptive proportion test failed (one word too often in a window)" }
+        }
+        if (why != "") {
+            if (x86_why != "") { x86_why += "; " }
+            x86_why += `${name} stopped: ${why}`
+            x86_dropped = x86_dropped | now
+            x86_now = 0
+        } else if (h_samples > 1024) {
+            return w
+        }
+    }
+    return 0
+}
+
+/** `count` bytes of a freestanding program (see above). */
+function free_bytes(count: integer): u8[] {
+    const out: u8[] = []
+    const src = kernel_source
+    if (src != null) {
+        while (out.length < count) {
+            const got = src(count - out.length)
+            if (got.length == 0) { panic(`the random source set with random.setSource gave no bytes (${out.length} of ${count} so far)`) }
+            for (const b of got) {
+                if (out.length < count) { out.push(b) }
+            }
+        }
+        return out
+    }
+    while (out.length < count) {
+        let w = 0
+        let size = 0
+        if (comptime target.arch == "x86" || target.arch == "x86_64") {
+            w = x86_word()
+            size = if (comptime target.arch == "x86_64") { 8 } else { 4 }
+        } else {
+            panic("no random source: this processor has no random number instruction (x86: rdseed or rdrand; arm64: rndrrs or rndr) and the kernel set none with random.setSource")
+        }
+        for (const k of 0..size) {
+            if (out.length < count) { out.push(u8((w >> (8 * k)) & 255)) }
+        }
+    }
+    return out
+}
+
+/** `count` random bytes: the operating system's, or a freestanding program's (above). */
+function secure_bytes(count: integer): u8[] {
+    if (comptime target.freestanding) {
+        return free_bytes(count)
+    } else {
+        return os_bytes(count)
+    }
+}
+
+export function random_bytes(count: integer): u8[] {
+    if (count < 0) { return [] }
+    return secure_bytes(count)
+}
+
+/**
+ * `Math.random()`: 53 random bits / 2^53, as lib/crypto/randomDraw.av `random` (x86.av, arm64/libs.av and
+ * wasi/libs.av call it for `math.random`).
+ */
+export function random_float(): number {
+    const b = secure_bytes(7)
+    let v = integer(b[0]) % 32
+    for (let i = 1; i < 7; i++) { v = v * 256 + integer(b[i]) }
+    return number(v) / 9007199254740992.0
+}

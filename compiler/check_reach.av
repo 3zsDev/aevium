@@ -1,0 +1,992 @@
+// What a program reaches, so that the backends leave out what it does not (dead code elimination). Library
+// modules are checked whole, but a program that imports `internal.tls` for one function should not carry the
+// rest of TLS and X.509 into its C, nor a web page the GPU code of `runtime/web.av` it never draws with.
+
+import * as process from internal.process
+import * as strings from internal.strings
+import { Span, Sources } from "./source.av"
+import {
+    Program, Item, FnDecl, Stmt, StmtKind, Expr, ExprKind, InterpPart, BinOp, UseKind, NodeId, TypeExpr, TypeKind, VALUE_LAYOUT, accessorName, ANY_OP_EQ,
+} from "./ast.av"
+import { Visit, visitExprs, visitStmt } from "./cgen.av"
+import { avModuleOf, X86_MODULES } from "./stdlib.av"
+import { CANCELLED } from "./check_tasks.av"
+import { Info, Ty, FnSig, CallKind, MethodKind, BYTES, TO_NUMBER, FNPTR_AT, externSymbol, pairKey, unpair, NO_SPAN } from "./check.av"
+
+// What the roots of a build are, besides the program's own code.
+export value class Roots {
+    declare {
+        // A freestanding program: every function of the entry file that has a plain name is kept.
+        plainFns: boolean = false
+        // With `plainFns`: only those of the entry file.
+        entryOnly: boolean = false
+        // Everything is a root (`AEVIUM_DCE=off`: what `nativeUse` finds is what is written).
+        everything: boolean = false
+        // A program with no threads (a kernel, firmware), where any task use is refused: `prune` keeps in
+        // `Info.taskUses` only the uses in code it keeps.
+        threadless: boolean = false
+        // The caller lets go of `prog` and `info` after `prune`
+        consume: boolean = false
+    }
+}
+
+// The result of `analyze`.
+export class Live {
+    declare {
+        // Per item of the program: is it kept (for `Item.Impl`: is any of its methods kept)?
+        items: boolean[] = []
+        // (type, method) of the methods kept (`pairKey`).
+        methods: Set<string> = new Set()
+        // Struct and enum types kept.
+        types: Set<string> = new Set()
+        // Functions kept (`Item.Fn` names).
+        fns: Set<string> = new Set()
+        // Expressions in kept code: `ids[id] == 1` (`addId`, `hasId`; ids above `IDS_MAX`, if any, in
+        // `idsOver`).
+        ids: u8[] = []
+        idsOver: Set<integer> = new Set()
+        // Standard library modules used by kept code (`fs`, `net`, `mem`, ...).
+        stdModules: Set<string> = new Set()
+        // `asm(...)` calls in kept code.
+        asm: Span[] = []
+        // The statements kept of `ANY_OP_EQ`'s body, by index; null: all of them.
+        anyOps: Set<integer> || null = null
+        // The first use (by place) of something only native code can do, in kept code.
+        native: (Span, string) || null = null
+    }
+}
+
+// Node ids are numbered from 0 by the parser: `Live.ids` is a table up to this one.
+const IDS_MAX = 1 << 26
+
+function addId(live: Live, id: integer) {
+    if (id < 0 || id > IDS_MAX) {
+        live.idsOver.add(id)
+        return
+    }
+    while (live.ids.length <= id) { live.ids.push(0) }
+    live.ids[id] = 1
+}
+
+function hasId(live: Live, id: integer): boolean {
+    if (id < 0 || id > IDS_MAX) { return live.idsOver.has(id) }
+    return id < live.ids.length && live.ids[id] == 1
+}
+
+// Is dead code elimination turned off (`AEVIUM_DCE=off`)?
+export function disabled(): boolean {
+    const v = process.env("AEVIUM_DCE")
+    if (v == null) { return false }
+    const w = v.trim().toLowerCase()
+    return w == "0" || w == "off" || w == "no" || w == "false"
+}
+
+// Methods every reached type keeps, whether or not their name is seen in the program.
+function alwaysKept(m: string): boolean => m == "constructor" || m == "toString" || m == "to_string" || m.startsWith("__op_")
+
+// A top-level `let` whose value cannot do anything when it is worked out (no calls, `new`, `await`; lambdas
+// and literals of objects are made but not run).
+function quiet(e: Expr): boolean {
+    switch (e.kind) {
+        case ExprKind.Int(_): return true
+        case ExprKind.Float(_): return true
+        case ExprKind.Bool(_): return true
+        case ExprKind.Str(_): return true
+        case ExprKind.Null: return true
+        case ExprKind.Ident(_): return true
+        case ExprKind.Lambda(_, _, _): return true
+        case ExprKind.Interp(parts):
+            for (const p of parts) {
+                if (p is InterpPart.Expr(x)) {
+                    if (!quiet(x)) { return false }
+                }
+            }
+            return true
+        case ExprKind.Array(xs): return xs.every((x) => quiet(x))
+        case ExprKind.Unary(_, x): return quiet(x)
+        case ExprKind.Field(x, _): return quiet(x)
+        case ExprKind.OptField(x, _): return quiet(x)
+        case ExprKind.Binary(op, a, b): return !(op == BinOp.Div || op == BinOp.Rem) && quiet(a) && quiet(b)
+        case ExprKind.StructLit(_, fields): return fields.every((f) => quiet(f.1))
+        // The hidden built-ins that literals become: `__bytes("...")`, `__to_number(1)`
+        case ExprKind.Call(callee, args):
+            if (callee.kind is ExprKind.Ident(n)) {
+                if (n == BYTES || n == TO_NUMBER) { return args.every((a) => quiet(a.value)) }
+            }
+            return false
+        default: return false
+    }
+}
+
+enum Unit {
+    Item(i: integer)
+    Method(i: integer, k: integer)
+}
+
+// A method of a type: its name, the item, the index in the `Impl`.
+class MethodAt {
+    declare {
+        name: string
+        item: integer
+        index: integer
+    }
+}
+
+function pushList<T>(m: Map<string, T[]>, k: string, x: T) {
+    const have = m.get(k)
+    if (have != null) {
+        have.push(x)
+    } else {
+        m.set(k, [x])
+    }
+}
+
+class Walk {
+    declare {
+        prog: Program
+        info: Info
+        // `union` types are not native-only (the Python target: a union keeps its bytes in a `bytearray`,
+        // python.av).
+        layouts: boolean = false
+        fnItems: Map<string, integer> = new Map()
+        typeItems: Map<string, integer> = new Map()
+        // Methods by type: (method name, item, index in the `Impl`).
+        impls: Map<string, MethodAt[]> = new Map()
+        // Methods by name: (type, item, index).
+        byName: Map<string, MethodAt[]> = new Map()
+        globals: Map<string, integer[]> = new Map()
+        // The functions that give fields their default values, by type (gen50: not a scan of all of them per type).
+        defaults: Map<string, string[]> = new Map()
+        usedNames: Set<string> = new Set()
+        seenItems: Set<integer> = new Set()
+        // (item, index) as `pairKey`
+        seenMethods: Set<string> = new Set()
+        queue: Unit[] = []
+        live: Live = Live {}
+        // The program's own code imports JavaScript or Python: code there may call any method of an object it
+        // is given, by name.
+        allMethods: boolean = false
+    }
+
+    function pushItem(i: integer) {
+        if (!self.seenItems.has(i)) {
+            self.seenItems.add(i)
+            self.queue.push(Unit.Item(i))
+        }
+    }
+    function pushMethod(i: integer, k: integer) {
+        const key = pairKey(`${i}`, `${k}`)
+        if (!self.seenMethods.has(key)) {
+            self.seenMethods.add(key)
+            self.queue.push(Unit.Method(i, k))
+        }
+    }
+    // Its tables let go of, and the program and `Info` it was given: a word left on the stack that still
+    // names the walk held them on through the build's tools, with `Live`'s ids and the `Info` they hung from.
+    function letGo() {
+        self.prog = Program {}
+        self.info = Info {}
+        self.fnItems = new Map()
+        self.typeItems = new Map()
+        self.impls = new Map()
+        self.byName = new Map()
+        self.globals = new Map()
+        self.defaults = new Map()
+        self.usedNames = new Set()
+        self.seenItems = new Set()
+        self.seenMethods = new Set()
+        self.queue = []
+        self.live = Live {}
+    }
+    function native(at: Span, what: string) {
+        const have = self.live.native
+        let earlier = false
+        if (have != null) {
+            const s = have.0
+            earlier = s.file < at.file || (s.file == at.file && s.lo <= at.lo)
+        }
+        if (!earlier) {
+            self.live.native = (at, what)
+        }
+    }
+    // A name used as a value: a function, a global, a type (`Color.Red`, `Point.origin()`).
+    function name(n: string) {
+        const fi = self.fnItems.get(n)
+        if (fi != null) {
+            self.pushItem(fi)
+        }
+        const is = self.globals.get(n)
+        if (is != null) {
+            for (const i of is.copy()) {
+                self.pushItem(i)
+            }
+        }
+        if (self.typeItems.has(n)) {
+            self.typeName(n)
+        }
+        const parts = strings.splitOnce(n, "::")
+        if (parts != null) {
+            self.live.stdModules.add(parts.0)
+        }
+    }
+    // A method name (or field name) seen in reached code.
+    function methodName(m: string) {
+        if (self.usedNames.has(m)) {
+            return
+        }
+        self.usedNames.add(m)
+        const list = self.byName.get(m)
+        if (list == null) { return }
+        for (const x of list.copy()) {
+            if (self.live.types.has(x.name)) {
+                self.pushMethod(x.item, x.index)
+            }
+        }
+    }
+    function ty(t: Ty) {
+        switch (t) {
+            case Ty.Array(x):
+                self.ty(x)
+                break
+            case Ty.Nullable(x):
+                self.ty(x)
+                break
+            case Ty.Fn(ps, r):
+                for (const p of ps) {
+                    self.ty(p)
+                }
+                self.ty(r)
+                break
+            case Ty.FnPtr(ps, r):
+                for (const p of ps) {
+                    self.ty(p)
+                }
+                self.ty(r)
+                break
+            case Ty.Struct(n):
+                self.typeName(n)
+                break
+            case Ty.Enum(n):
+                self.typeName(n)
+                break
+            case Ty.App(n, xs):
+                self.typeName(n)
+                for (const x of xs) {
+                    self.ty(x)
+                }
+                break
+            default:
+                break
+        }
+    }
+    function typeName(n: string) {
+        const parts = strings.splitOnce(n, "::")
+        if (parts != null) {
+            self.live.stdModules.add(parts.0)
+        }
+        const i = self.typeItems.get(n)
+        if (i == null) { return }
+        if (self.live.types.has(n)) {
+            return
+        }
+        self.live.types.add(n)
+        self.pushItem(i)
+        const p = self.info.parents.get(n)
+        if (p != null) {
+            self.typeName(p)
+        }
+        const si = self.info.structs.get(n)
+        if (si != null) {
+            for (const (_, t) of si.fields) {
+                self.ty(t)
+            }
+            const vs = si.variants
+            if (vs != null) {
+                for (const (_, fs) of vs) {
+                    for (const (_, t) of fs) {
+                        self.ty(t)
+                    }
+                }
+            }
+        }
+        // The functions that give fields their default values: also named by typed `json.parse` when a field
+        // is missing
+        const ds = self.defaults.get(n)
+        if (ds != null) {
+            for (const d of ds.copy()) {
+                self.name(d)
+            }
+        }
+        const ms = self.impls.get(n)
+        if (ms != null) {
+            for (const x of ms.copy()) {
+                if (self.allMethods || alwaysKept(x.name) || self.usedNames.has(x.name)) {
+                    self.pushMethod(x.item, x.index)
+                }
+            }
+        }
+    }
+    // A value tested against an interface: what the interface asks for stays in every type, called or not.
+    function fits(t: Ty) {
+        switch (t) {
+            case Ty.Nullable(x):
+                self.fits(x)
+                break
+            case Ty.Union(xs):
+                for (const x of xs) { self.fits(x) }
+                break
+            case Ty.Interface(n):
+                const i = self.info.interfaces.get(n)
+                if (i != null) {
+                    for (const (m, _) of i.methods) { self.methodName(m) }
+                    for (const (f, _) of i.fields) { self.fieldName(f) }
+                }
+                break
+            default:
+                break
+        }
+    }
+    function sig(s: FnSig) {
+        for (const (_, t) of s.params) {
+            self.ty(t)
+        }
+        self.ty(s.ret)
+    }
+    function expr(e: Expr) {
+        const info = self.info
+        addId(self.live, e.id)
+        const t = info.types.get(e.id)
+        if (t != null) {
+            self.ty(t)
+        }
+        for (const table of [info.casts, info.isTests, info.jsonTargets]) {
+            const x = table.get(e.id)
+            if (x != null) {
+                self.ty(x)
+                self.fits(x)
+            }
+        }
+        if (info.rawOps.has(e.id)) {
+            self.native(e.span, "using the address of a `raw` object (`Type.at(...)`, `.address()`, an `inline` or `atomic` field)")
+        }
+        switch (e.kind) {
+            case ExprKind.Ident(n):
+                self.name(n)
+                break
+            case ExprKind.Call(callee, _):
+                const k = info.calls.get(e.id)
+                if (k != null) {
+                    switch (k) {
+                        case CallKind.Fn(n):
+                            self.name(n)
+                            break
+                        case CallKind.Std(f):
+                            self.live.stdModules.add(f.module)
+                            if (f.module == "mem") {
+                                self.native(e.span, "`internal.mem` (raw memory)")
+                            }
+                            break
+                        case CallKind.Builtin(b):
+                            if (b == "asm") {
+                                self.live.asm.push(e.span)
+                                self.native(e.span, "inline assembly (`asm`)")
+                            } else if (b == FNPTR_AT) {
+                                self.native(e.span, "a function pointer made from an address (`fnptr<...>(address)`)")
+                            }
+                            break
+                        default:
+                            break
+                    }
+                }
+                if (externSymbol(e) != null) {
+                    self.native(e.span, "an `extern const`")
+                }
+                if (callee.kind is ExprKind.Ident(n)) {
+                    if (n == "asm" && !info.calls.has(e.id)) {
+                        self.live.asm.push(e.span)
+                    }
+                }
+                break
+            case ExprKind.MethodCall(_, method, _):
+                self.methodCall(e, method.name)
+                break
+            case ExprKind.OptMethodCall(_, method, _):
+                self.methodCall(e, method.name)
+                break
+            case ExprKind.Field(_, f):
+                self.fieldName(f.name)
+                break
+            case ExprKind.OptField(_, f):
+                self.fieldName(f.name)
+                break
+            case ExprKind.StructLit(name, _):
+                self.typeName(name.name)
+                self.methodName("constructor")
+                break
+            case ExprKind.New(name, _):
+                self.typeName(name.name)
+                self.methodName("constructor")
+                break
+            default:
+                break
+        }
+    }
+    // The `MethodCall` / `OptMethodCall` case of `expr`.
+    function methodCall(e: Expr, m: string) {
+        self.methodName(m)
+        const k = self.info.methods.get(e.id)
+        if (k != null) {
+            if (k is MethodKind.Struct(t)) {
+                self.typeName(t)
+            } else if (k is MethodKind.Static(t)) {
+                self.typeName(t)
+            }
+        }
+    }
+    // The `Field` / `OptField` case of `expr`.
+    function fieldName(f: string) {
+        self.methodName(f)
+        self.methodName(accessorName(false, f))
+        self.methodName(accessorName(true, f))
+    }
+    function stmt(s: Stmt) {
+        let id: integer || null = null
+        if (s.kind is StmtKind.Let(i, _, _, _, _, _)) { id = i }
+        if (s.kind is StmtKind.For(i, _, _, _, _, _)) { id = i }
+        if (id != null) {
+            const t = self.info.locals.get(id!)
+            if (t != null) {
+                self.ty(t)
+            }
+        }
+    }
+    function walkExpr(e: Expr) {
+        visitExprs(e, V { w: self })
+    }
+    function walkStmt(s: Stmt) {
+        visitStmt(s, V { w: self })
+    }
+    function walkFn(f: FnDecl) {
+        for (const p of f.params) {
+            const d = p.default
+            if (d != null) {
+                self.walkExpr(d)
+            }
+        }
+        for (const s of f.body.stmts) {
+            self.walkStmt(s)
+        }
+        const t = f.body.tail
+        if (t != null) {
+            self.walkExpr(t)
+        }
+    }
+    function drain() {
+        while (self.queue.length > 0) {
+            self.unit(self.queue.pop())
+        }
+    }
+    // `ANY_OP_EQ` (see the top of the file), once everything else is walked: its tests for reached classes,
+    // until those reach no further class with a test.
+    function anyOps() {
+        const i = self.fnItems.get(ANY_OP_EQ)
+        if (i == null || self.seenItems.has(i)) { return }
+        const it = self.prog.items[i]
+        if (it is Item.Fn(f)) {
+            self.seenItems.add(i)
+            self.live.fns.add(ANY_OP_EQ)
+            const t = f.body.tail
+            if (t != null) { self.walkExpr(t) }
+            const kept: Set<integer> = new Set()
+            let more = true
+            while (more) {
+                more = false
+                for (let k = 0; k < f.body.stmts.length; k++) {
+                    const c = testedClass(f.body.stmts[k])
+                    if (kept.has(k) || (c != null && !self.live.types.has(c))) { continue }
+                    kept.add(k)
+                    more = true
+                    self.walkStmt(f.body.stmts[k])
+                    self.drain()
+                }
+            }
+            self.live.anyOps = kept
+        }
+    }
+    function unit(u: Unit) {
+        const prog = self.prog
+        switch (u) {
+            case Unit.Item(i):
+                const it = prog.items[i]
+                switch (it) {
+                    case Item.Fn(f):
+                        self.live.fns.add(f.name.name)
+                        const sg = self.info.fns.get(f.name.name)
+                        if (sg != null) {
+                            self.sig(sg)
+                        }
+                        if (f.external) {
+                            self.native(f.name.span, "an `extern function`")
+                        }
+                        self.walkFn(f)
+                        break
+                    case Item.Stmt(s):
+                        if (s.kind is StmtKind.Let(_, _, _, _, value, sp)) {
+                            if (externSymbol(value) != null) {
+                                self.native(sp, "an `extern const`")
+                            }
+                        }
+                        self.walkStmt(s)
+                        break
+                    case Item.Struct(s):
+                        if (s.layout == 3 && !self.layouts) {
+                            self.native(s.name.span, "a `union` type")
+                        }
+                        if (s.layout != VALUE_LAYOUT && !self.layouts && self.info.fixedFields.keys().some((k) => unpair(k).0 == s.name.name)) {
+                            self.native(s.name.span, "a `raw` type with a fixed-size array")
+                        }
+                        for (const x of s.extras) {
+                            const d = x.default
+                            if (d != null) {
+                                self.walkExpr(d)
+                            }
+                        }
+                        break
+                    case Item.Enum(en):
+                        for (const v of en.variants) {
+                            const x = v.value
+                            if (x != null) {
+                                self.walkExpr(x)
+                            }
+                        }
+                        break
+                    default:
+                        break
+                }
+                break
+            case Unit.Method(i, k):
+                const item = prog.items[i]
+                if (item is Item.Impl(im)) {
+                    const m = im.methods[k]
+                    self.live.methods.add(pairKey(im.target.name, m.name.name))
+                    const si = self.info.structs.get(im.target.name)
+                    if (si != null) {
+                        const ms = si.methods.get(m.name.name)
+                        if (ms != null) {
+                            self.sig(ms.0)
+                        }
+                    }
+                    if (m.external) {
+                        self.native(m.name.span, "an `extern function`")
+                    }
+                    self.walkFn(m)
+                }
+                break
+        }
+    }
+}
+
+// The class `C` of a statement `if (x is C) { ... }`; null for any other statement.
+function testedClass(s: Stmt): string || null {
+    if (s.kind is StmtKind.Expr(e)) {
+        if (e.kind is ExprKind.If(cond, _, _)) {
+            if (cond.kind is ExprKind.Is(_, t, _)) {
+                if (t.kind is TypeKind.Named(n)) { return n.name }
+            }
+        }
+    }
+    return null
+}
+
+class V implements Visit {
+    declare {
+        w: Walk
+    }
+    function expr(e: Expr) {
+        self.w.expr(e)
+    }
+    function stmt(s: Stmt) {
+        self.w.stmt(s)
+    }
+}
+
+// The file an item is declared in, for the roots; null for the items that are not roots.
+function itemFile(it: Item): integer || null {
+    switch (it) {
+        case Item.Fn(f): return f.name.span.file
+        case Item.Struct(s): return s.name.span.file
+        case Item.Enum(en): return en.name.span.file
+        case Item.Impl(im): return im.target.span.file
+        case Item.Stmt(s): return s.span().file
+        default: return null
+    }
+}
+
+// A top-level `let` whose value is `quiet`.
+function quietLet(s: Stmt): boolean {
+    if (s.kind is StmtKind.Let(_, _, _, _, value, _)) { return quiet(value) }
+    return false
+}
+
+// Every item is a root: `x86` library code, `roots.everything`.
+function rootAll(w: Walk, i: integer, it: Item) {
+    switch (it) {
+        case Item.Impl(im):
+            w.typeName(im.target.name)
+            for (let k = 0; k < im.methods.length; k++) {
+                w.pushMethod(i, k)
+            }
+            break
+        case Item.Struct(s):
+            w.typeName(s.name.name)
+            break
+        case Item.Enum(en):
+            w.typeName(en.name.name)
+            break
+        default:
+            w.pushItem(i)
+            break
+    }
+}
+
+// What `prog` reaches (see the top of this file).
+export function analyze(prog: Program, info: Info, sources: Sources, roots: Roots): Live {
+    return analyzeWith(prog, info, sources, roots, false)
+}
+
+function analyzeWith(prog: Program, info: Info, sources: Sources, roots: Roots, layouts: boolean): Live {
+    const w = Walk { prog: prog, info: info, layouts: layouts }
+    for (const (k, f) of info.fieldDefaults) {
+        pushList(w.defaults, unpair(k).0, f)
+    }
+    // Outside library code: `runtime/web.av` talks to the browser through its own JS module, which is handed
+    // no Aevium objects
+    for (const it of prog.items) {
+        if (it is Item.Use(u)) {
+            if (u.kind == UseKind.Js || u.kind == UseKind.Py) {
+                const file = u.span.file
+                const lib = file >= 0 && file < sources.files.length && avModuleOf(sources.files[file].path) != null
+                if (!lib) { w.allMethods = true }
+            }
+        }
+    }
+    // The x86 target's own library code: all of it, see the top of the file
+    const x86Lib: Set<integer> = new Set()
+    for (let i = 0; i < sources.files.length; i++) {
+        const m = avModuleOf(sources.files[i].path)
+        if (m != null && X86_MODULES.includes(m)) { x86Lib.add(i) }
+    }
+    for (let i = 0; i < prog.items.length; i++) {
+        switch (prog.items[i]) {
+            case Item.Fn(f):
+                w.fnItems.set(f.name.name, i)
+                break
+            case Item.Struct(s):
+                w.typeItems.set(s.name.name, i)
+                break
+            case Item.Enum(en):
+                w.typeItems.set(en.name.name, i)
+                break
+            case Item.Impl(im):
+                for (let k = 0; k < im.methods.length; k++) {
+                    const m = im.methods[k]
+                    pushList(w.impls, im.target.name, MethodAt { name: m.name.name, item: i, index: k })
+                    pushList(w.byName, m.name.name, MethodAt { name: im.target.name, item: i, index: k })
+                }
+                break
+            case Item.Stmt(s):
+                if (s.kind is StmtKind.Let(_, _, name, _, _, _)) {
+                    pushList(w.globals, name.name, i)
+                }
+                break
+            default:
+                break
+        }
+    }
+    const exports: Set<string> = new Set()
+    for (const e of prog.exports) {
+        if (e.span.file == 0) { exports.add(e.name) }
+    }
+    for (let i = 0; i < prog.items.length; i++) {
+        const it = prog.items[i]
+        const f0 = itemFile(it)
+        if (f0 == null) { continue }
+        const file = f0!
+        if (x86Lib.has(file)) {
+            rootAll(w, i, it)
+            continue
+        }
+        switch (it) {
+            case Item.Stmt(s):
+                if (!quietLet(s)) { w.pushItem(i) }
+                break
+            case Item.Fn(f):
+                if (f.name.name == "main" || (file == 0 && exports.has(f.name.name))) {
+                    w.pushItem(i)
+                } else if (roots.plainFns && (file == 0 || !roots.entryOnly) && !f.name.name.includes("$") && !f.name.name.startsWith("__")) {
+                    w.pushItem(i)
+                }
+                break
+            case Item.Struct(s):
+                if (file == 0 && exports.has(s.name.name)) { w.typeName(s.name.name) }
+                break
+            case Item.Enum(en):
+                if (file == 0 && exports.has(en.name.name)) { w.typeName(en.name.name) }
+                break
+            default:
+                break
+        }
+    }
+    // Exported globals of the entry file
+    for (const n of exports.values()) {
+        w.name(n)
+        // An exported class or enum: all of its methods are part of what the file offers
+        const ms = w.impls.get(n)
+        if (ms != null) {
+            for (const x of ms.copy()) {
+                w.pushMethod(x.item, x.index)
+            }
+        }
+    }
+    // An entry file with no `main`, no top-level code and no exports: nothing would be kept, and what it
+    // cannot do on this target would go unsaid
+    let entryCode = false
+    for (const it of prog.items) {
+        if (it is Item.Stmt(s)) {
+            if (s.span().file == 0 && !quietLet(s)) { entryCode = true }
+        }
+    }
+    if (!entryCode && exports.size == 0 && !w.fnItems.has("main")) {
+        for (let i = 0; i < prog.items.length; i++) {
+            if (prog.items[i] is Item.Fn(f)) {
+                if (f.name.span.file == 0 && f.name.span != NO_SPAN) { w.pushItem(i) }
+            }
+        }
+    }
+    if (roots.everything) {
+        for (let i = 0; i < prog.items.length; i++) {
+            rootAll(w, i, prog.items[i])
+        }
+    }
+    w.typeName("Error")
+    if (info.usesTasks) {
+        w.typeName(CANCELLED)
+    }
+    w.drain()
+    // The function the checker made for `==` of objects held in `any`s: library code calls it, json.av
+    // `dyn_same`
+    w.anyOps()
+    const live = w.live
+    const items: boolean[] = []
+    for (let i = 0; i < prog.items.length; i++) {
+        switch (prog.items[i]) {
+            case Item.Impl(im):
+                items.push(!w.typeItems.has(im.target.name) || live.types.has(im.target.name))
+                break
+            case Item.Use(u):
+                items.push(u.kind != UseKind.Std || live.stdModules.has(u.module))
+                break
+            case Item.Interface(_):
+                items.push(true)
+                break
+            default:
+                items.push(w.seenItems.has(i))
+                break
+        }
+    }
+    live.items = items
+    w.letGo()
+    return live
+}
+
+// What `prune` no longer needs of `analyze`'s result, let go of in place: see `Walk.letGo`.
+function letGoLive(live: Live) {
+    live.items = []
+    live.methods = new Set()
+    live.types = new Set()
+    live.fns = new Set()
+    live.ids = []
+    live.anyOps = null
+    live.idsOver = new Set()
+    live.stdModules = new Set()
+    live.asm = []
+}
+
+// The program and `Info` with only what is reached (see the top of the file), or `null` when dead code
+// elimination is off.
+export function prune(prog: Program, info0: Info, sources: Sources, roots: Roots): (Program, Info) || null {
+    if (disabled()) {
+        return null
+    }
+    const live = analyze(prog, info0, sources, roots)
+    const items: Item[] = []
+    const droppedTypes: Set<string> = new Set()
+    const droppedFns: Set<string> = new Set()
+    // (type, method) as `pairKey`
+    const droppedMethods: Set<string> = new Set()
+    // A set made once: a scan of every item for each type's methods would be quadratic
+    const typeNames: Set<string> = new Set()
+    for (const it of prog.items) {
+        if (it is Item.Struct(s)) { typeNames.add(s.name.name) }
+        if (it is Item.Enum(e)) { typeNames.add(e.name.name) }
+    }
+    for (let i = 0; i < prog.items.length; i++) {
+        const it = prog.items[i]
+        const keep = live.items[i]
+        switch (it) {
+            case Item.Struct(s):
+                if (!keep) {
+                    droppedTypes.add(s.name.name)
+                } else {
+                    items.push(if (roots.consume) { it } else { it.copy() })
+                }
+                break
+            case Item.Enum(en):
+                if (!keep) {
+                    droppedTypes.add(en.name.name)
+                } else {
+                    items.push(if (roots.consume) { it } else { it.copy() })
+                }
+                break
+            case Item.Fn(f):
+                if (!keep) {
+                    droppedFns.add(f.name.name)
+                } else {
+                    const own = if (roots.consume) { it } else { it.copy() }
+                    const tests = live.anyOps
+                    if (f.name.name == ANY_OP_EQ && tests != null) {
+                        if (own is Item.Fn(g)) {
+                            const stmts: Stmt[] = []
+                            for (let k = 0; k < g.body.stmts.length; k++) {
+                                if (tests.has(k)) { stmts.push(g.body.stmts[k]) }
+                            }
+                            g.body.stmts = stmts
+                        }
+                    }
+                    items.push(own)
+                }
+                break
+            case Item.Impl(im0):
+                if (keep && typeNames.has(im0.target.name)) {
+                    const im = if (roots.consume) { im0 } else { im0.copy() }
+                    const kept: FnDecl[] = []
+                    for (const m of im.methods) {
+                        const k = pairKey(im.target.name, m.name.name)
+                        if (live.methods.has(k)) {
+                            kept.push(m)
+                        } else {
+                            droppedMethods.add(k)
+                        }
+                    }
+                    im.methods = kept
+                    items.push(if (roots.consume) { it } else { Item.Impl(im) })
+                } else if (keep) {
+                    items.push(if (roots.consume) { it } else { it.copy() })
+                }
+                break
+            default:
+                if (keep) {
+                    items.push(if (roots.consume) { it } else { it.copy() })
+                }
+                break
+        }
+    }
+    const p = Program {}
+    p.items = items
+    for (const x of prog.exports) { p.exports.push(x.copy()) }
+    p.nextId = prog.nextId
+    for (const s of prog.nsRefs) { p.nsRefs.push(s) }
+    for (const a of prog.aliases) { p.aliases.push(a.copy()) }
+    for (const (k, v) of prog.typeArgs) {
+        const ts: TypeExpr[] = []
+        for (const t of v) { ts.push(t.copy()) }
+        p.typeArgs.set(k, ts)
+    }
+    for (const (k, v) of prog.strictEqs) { p.strictEqs.set(k, v) }
+    for (const (k, v) of prog.switches) { p.switches.set(k, v.copy()) }
+    for (const (k, v) of prog.ifaceRefs) { p.ifaceRefs.set(k, v.copy()) }
+    const info = if (roots.consume) { info0 } else { info0.copy() }
+    for (const n of droppedTypes.values()) { info.structs.delete(n) }
+    for (const k of droppedMethods.values()) {
+        const (t, m) = unpair(k)
+        const si = info.structs.get(t)
+        if (si != null) {
+            si.methods.delete(m)
+        }
+    }
+    info.structOrder = info.structOrder.filter((n) => !droppedTypes.has(n))
+    info.enumOrder = info.enumOrder.filter((n) => !droppedTypes.has(n))
+    for (const c of info.parents.keys()) {
+        if (droppedTypes.has(c)) { info.parents.delete(c) }
+    }
+    for (const k of info.fieldDefaults.keys()) {
+        if (droppedTypes.has(unpair(k).0)) { info.fieldDefaults.delete(k) }
+    }
+    for (const n of info.fns.keys()) {
+        if (droppedFns.has(n)) { info.fns.delete(n) }
+    }
+    for (const id of info.jsonTargets.keys()) {
+        if (!hasId(live, id)) { info.jsonTargets.delete(id) }
+    }
+    for (const id of info.calls.keys()) {
+        const k = info.calls.get(id)!
+        if (k is CallKind.Std && !hasId(live, id)) { info.calls.delete(id) }
+    }
+    for (const id of info.rawOps.keys()) {
+        if (!hasId(live, id)) { info.rawOps.delete(id) }
+    }
+    info.asmUses = live.asm.copy()
+    for (const id of info.genericValues.keys()) {
+        if (!hasId(live, id)) { info.genericValues.delete(id) }
+    }
+    if (roots.threadless) {
+        info.taskUses = liveTaskUses(prog, info0, live)
+        info.usesTasks = info.taskUses.length > 0
+        if (!info.usesTasks) {
+            // As check_tasks.av does for a program without tasks: no function value is sent, so no lambda
+            // gets a copier of what it captures
+            info.fnNosend.clear()
+            info.lambdaCaps.clear()
+            info.selfLambdas.clear()
+        }
+    }
+    letGoLive(live)
+    return (p, info)
+}
+
+// The task uses of `Info.taskUses` (`spawn`, channels, `parallel`, `sleep`, and the `Channel` / `Task` types
+// written anywhere) that lie in code `live` keeps.
+function liveTaskUses(prog: Program, info: Info, live: Live): Span[] {
+    const kept: Span[] = []
+    const dropped: Span[] = []
+    for (let i = 0; i < prog.items.length; i++) {
+        const into = if (live.items[i]) { kept } else { dropped }
+        switch (prog.items[i]) {
+            case Item.Fn(f): into.push(f.span); break
+            case Item.Struct(s): into.push(s.span); break
+            case Item.Enum(e): into.push(e.span); break
+            case Item.Impl(im): into.push(im.span); break
+            case Item.Interface(d): into.push(d.span); break
+            case Item.Stmt(s): into.push(s.span()); break
+            default: break
+        }
+    }
+    const out: Span[] = []
+    for (const u of info.taskUses) {
+        if (!spanWithin(u, dropped) || spanWithin(u, kept)) { out.push(u) }
+    }
+    return out
+}
+
+function spanWithin(u: Span, spans: Span[]): boolean {
+    for (const s of spans) {
+        if (s.file == u.file && s.lo <= u.lo && u.hi <= s.hi) { return true }
+    }
+    return false
+}
+
+// The first use of something only native code can do in the code `prog` reaches.
+export function nativeUse(prog: Program, info: Info, sources: Sources, layouts: boolean = false): (Span, string) || null {
+    const live = analyzeWith(prog, info, sources, Roots { everything: disabled() }, layouts)
+    return live.native
+}

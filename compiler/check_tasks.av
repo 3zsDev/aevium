@@ -1,0 +1,1457 @@
+// Tasks and channels (`docs/reference/concurrency.md`): `spawn { ... }`, `Channel<T>()`, `Task<T>`,
+// `parallel(xs, f)` and `sleep(ms)`. A part of the checker.
+
+import { Span, span, demangle } from "./source.av"
+import { Diagnostic, Level } from "./diag.av"
+import {
+    Expr, ExprKind, Stmt, StmtKind, Block, Ident, Arg, Param, TypeExpr, TypeKind, Program, Item, StructDecl, ImplDecl,
+    BinOp, NodeId, VisitMut, walkProgramExprs, walkBody, walkExpr, SPAWN, CHANNEL_TYPE, TASK_TYPE,
+} from "./ast.av"
+import { avModuleOf } from "./stdlib.av"
+import { isTuple } from "./modules.av"
+import { typeExpr } from "./check_decided.av"
+import { noteTryReceive } from "./check_v06.av"
+import { Checker, Ty, Info, CallKind, MethodKind, IdentRes, fits, an, nullable, nonNull, spanKey, pairKey, NO_SPAN } from "./check.av"
+
+export const CHANNEL_METHODS: string[] = ["send", "receive", "tryReceive", "receiveWithin", "close"]
+export const TASK_METHODS: string[] = ["wait", "waitWithin", "cancel"]
+// The built-in functions of this file. A program's own function or variable with one of these names hides the
+// built-in one (they are not in `BUILTINS`, which cannot be redefined).
+export const TASK_BUILTINS: string[] = ["Channel", "parallel", "sleep", "cancelled"]
+// `select { ... }` is written by the parser as `__select(ms, which, channels...)` and an `if` per arm
+// (`Parser.selectStmt`).
+export const SELECT = "__select"
+export const SELECTED = "__selected"
+// The class of the error a task gets when it is asked to stop (`task.cancel()`).
+export const CANCELLED = "Cancelled"
+export const CANCELLED_MESSAGE = "the task was cancelled"
+// `__main_task()`: whether the code runs in the main task.
+export const MAIN_TASK = "__main_task"
+
+// One use of an outside variable in a task's code.
+export class Capture {
+    declare {
+        name: string
+        ty: Ty
+        mutable: boolean
+        isRef: boolean
+        global: boolean
+        // Where the task uses it (the first use).
+        span: Span
+        decl: Span
+    }
+    function copy(): Capture => Capture { name: self.name, ty: self.ty, mutable: self.mutable, isRef: self.isRef, global: self.global, span: self.span, decl: self.decl }
+}
+
+export class TaskFrame {
+    declare {
+        // `Checker.scopes.length` where the task's lambda starts: names found below are captures.
+        depth: integer
+        captures: Capture[] = []
+    }
+}
+
+// keys: `(Span, String)` -> `pairKey(spanKey(span), name)` of check.av.
+export class TaskState {
+    declare {
+        frames: TaskFrame[] = []
+        // Function key (`Checker.curKey`) -> the top-level variables it uses that belong to the main task:
+        // (name, where).
+        globalUses: Map<string, (string, Span)[]> = new Map()
+        // Key of a task's code, where the task is written
+        tasks: (string, Span)[] = []
+        // -> where the outside variable is declared (for the editor).
+        places: Map<string, Span> = new Map()
+        // Only for the `async` inference, which must still see what that code waits for.
+        mainOnly: (string, string)[] = []
+        // The lambdas being checked, innermost last: what makes each one unsendable (rule 4).
+        lambdas: LambdaFrame[] = []
+        // Keys of the lambdas checked (`<lambda N>`) -> what makes them unsendable, so far ("": nothing).
+        lambdaReasons: Map<string, string> = new Map()
+        // Key of a lambda -> the key of the code it is written in.
+        owners: Map<string, string> = new Map()
+        // Types the program makes values of: only their methods can be behind an interface (`finishTasks`).
+        made: Set<string> = new Set()
+        // Where the variables of nested functions that call themselves are declared: constants for the rules
+        // here, and for assignments (E0320).
+        nested: Set<string> = new Set()
+        // (key of the code, type) for each entry of `made`, and the body of each lambda key.
+        madeBy: (string, string)[] = []
+        lambdaSpans: Map<string, Span> = new Map()
+        // The `const`s of library modules that the library's functions change (`libraryWrites`), with where.
+        written: Map<string, Span> = new Map()
+    }
+}
+
+// What the bodies of a file give the task rules (`finishTasks`), kept by the editor so that a check of the
+// changed files only still follows calls into the others.
+export class TaskFacts {
+    declare {
+        edges: (string, string)[] = []
+        uses: (string, string, Span)[] = []
+        tasks: (string, Span)[] = []
+        owners: (string, string)[] = []
+        made: (string, string)[] = []
+        // The types its typed `json.parse` calls make (`jsonMade`), kept apart: they are found by node id,
+        // not by the key of the code.
+        json: string[] = []
+    }
+    function copy(): TaskFacts {
+        return TaskFacts { edges: self.edges.copy(), uses: self.uses.copy(), tasks: self.tasks.copy(), owners: self.owners.copy(), made: self.made.copy(), json: self.json.copy() }
+    }
+}
+
+// The types a typed `json.parse` of type `t` makes values of, for the task rules: the type, the elements of
+// arrays, what may be null, and the arguments of generic types (not their fields).
+export function jsonMade(t0: Ty): string[] {
+    const names: string[] = []
+    const stack: Ty[] = [t0]
+    while (stack.length > 0) {
+        const t = stack.pop()
+        switch (t) {
+            case Ty.Struct(n):
+                names.push(n)
+                break
+            case Ty.Enum(n):
+                names.push(n)
+                break
+            case Ty.App(n, xs):
+                names.push(n)
+                for (const x of xs) { stack.push(x) }
+                break
+            case Ty.Array(x):
+                stack.push(x)
+                break
+            case Ty.Nullable(x):
+                stack.push(x)
+                break
+            default:
+                break
+        }
+    }
+    return names
+}
+
+// On while the editor keeps results (`collectTaskFacts`): `finishTasks` leaves the program's facts in
+// `FACTS_OUT`.
+let COLLECT = false
+let FACTS_OUT: (TaskFacts, Map<string, Span>) || null = null
+// Facts of files whose bodies were left out (`check.checkSkipping`), added before the rules run.
+let FACTS_IN: TaskFacts[] = []
+
+// Turns collecting on or off; gives what the last check left (facts, lambda key -> body).
+export function collectTaskFacts(on: boolean): (TaskFacts, Map<string, Span>) || null {
+    COLLECT = on
+    const out = FACTS_OUT
+    FACTS_OUT = null
+    return out
+}
+
+// The facts of the files whose bodies the next check leaves out.
+export function taskFactsIn(f: TaskFacts[]) {
+    FACTS_IN = f
+}
+
+// A lambda being checked (rule 4 at the top of this file).
+export class LambdaFrame {
+    declare {
+        key: string
+        // `Checker.scopes.length` where the lambda starts.
+        depth: integer
+        // Why the lambda cannot be sent, by the first variable of the code around it that cannot go with it.
+        capture: string || null = null
+        // The variables of the code around it that it uses: (name, type).
+        captures: (string, Ty)[] = []
+    }
+}
+
+// The key a lambda's body is checked under (`Checker.curKey`) and its verdict is kept by (`Info.fnNosend`):
+// the id of the body, which the interpreter's closures keep too.
+export function lambdaKey(body: NodeId): string => `<lambda ${body}>`
+
+export function channelOf(t: Ty): Ty || null {
+    if (t is Ty.App(n, xs)) {
+        if (n == CHANNEL_TYPE && xs.length == 1) { return xs[0] }
+    }
+    return null
+}
+
+export function taskOf(t: Ty): Ty || null {
+    if (t is Ty.App(n, xs)) {
+        if (n == TASK_TYPE && xs.length == 1) { return xs[0] }
+    }
+    return null
+}
+
+// A type whose values never change and hold no objects: tasks may read a top-level `const` of such a type
+// directly.
+export function simpleConst(t: Ty): boolean {
+    switch (t) {
+        case Ty.Int: return true
+        case Ty.Float: return true
+        case Ty.Num(_): return true
+        case Ty.Bool: return true
+        case Ty.Str: return true
+        case Ty.Null: return true
+        case Ty.Nullable(x): return simpleConst(x)
+        default: return channelOf(t) != null
+    }
+}
+
+// Whether a value of type `t` is, or holds, an object of a class that code can change: a library `const` of
+// such a type is shared by every task that reads it (rule 3).
+function holdsObject(c: Checker, t: Ty, seen: string[]): boolean {
+    switch (t) {
+        case Ty.Dyn: return true
+        case Ty.Interface(_): return true
+        case Ty.Array(x): return holdsObject(c, x, seen)
+        case Ty.Nullable(x): return holdsObject(c, x, seen)
+        case Ty.Union(xs): return xs.some((x) => holdsObject(c, x, seen))
+        case Ty.App(n, xs):
+            if (n == CHANNEL_TYPE) { return false }
+            if (xs.some((x) => holdsObject(c, x, seen))) { return true }
+            if (n == "Map" || n == "Set" || isTuple(n)) { return false }
+            return holdsObjectNamed(c, n, seen)
+        case Ty.Struct(n): return !isTuple(n) && holdsObjectNamed(c, n, seen)
+        case Ty.Enum(n): return holdsObjectNamed(c, n, seen)
+        default: return false
+    }
+}
+
+function holdsObjectNamed(c: Checker, n: string, seen: string[]): boolean {
+    if (seen.includes(n)) { return false }
+    seen.push(n)
+    const si = c.info.structs.get(n)
+    if (si == null) { return false }
+    const vs = si.variants
+    if (vs == null && !c.info.valueTypes.has(n)) { return true }
+    for (const (_, ft) of si.fields) {
+        if (holdsObject(c, ft, seen)) { return true }
+    }
+    if (vs != null) {
+        for (const (_, payload) of vs) {
+            for (const (_, ft) of payload) {
+                if (holdsObject(c, ft, seen)) { return true }
+            }
+        }
+    }
+    return false
+}
+
+// A library module's top-level `let` that every task shares: a value that holds no object.
+function sharedSetting(t: Ty): boolean => t is Ty.Int || t is Ty.Float || t is Ty.Num || t is Ty.Bool
+
+// `__main_task()` as the condition of an `if`.
+export function mainTaskTest(cond: Expr): boolean {
+    if (cond.kind is ExprKind.Call(callee, args)) {
+        if (args.length == 0 && callee.kind is ExprKind.Ident(n)) { return n == MAIN_TASK }
+    }
+    return false
+}
+
+// A typed empty parameter list for `simpleArgs`.
+function noParams(): (string, Ty)[] {
+    const out: (string, Ty)[] = []
+    return out
+}
+
+// check.av `staticStr`: the name as listed, when it is in the list.
+function staticStr(list: string[], name: string): string || null => if (list.includes(name)) { name } else { null }
+
+// `Checker.modules.paths[file]` is a library module written in Aevium.
+function libraryFile(c: Checker, file: integer): boolean {
+    return file >= 0 && file < c.modules.paths.length && avModuleOf(c.modules.paths[file]) != null
+}
+
+// `__main_task()`, in a library module written in Aevium (elsewhere it is an unknown name).
+export function mainTaskCall(c: Checker, id: NodeId, sp: Span): Ty || null {
+    if (!libraryFile(c, sp.file)) {
+        return null
+    }
+    c.info.calls.set(id, CallKind.Builtin(MAIN_TASK))
+    return Ty.Bool
+}
+
+// Checks the code that `if (__main_task())` runs under a key of its own (rule 3 above).
+export function mainOnly<T>(c: Checker, f: (Checker) => T): T {
+    const key = `${c.curKey} <main task>`
+    const outer = c.curKey
+    c.curKey = key
+    const r = f(c)
+    c.curKey = outer
+    if (!c.ts.mainOnly.some((x) => x.0 == outer && x.1 == key)) {
+        c.ts.mainOnly.push((outer, key))
+    }
+    return r
+}
+
+// Does the program's own code hide the built-in name?
+function taskNameFree(c: Checker, name: string): boolean {
+    return c.lookup(name) == null && !c.info.fns.has(name) && !c.info.structs.has(name)
+}
+
+// `Channel<T>` / `Task<T>` written as a type, unless the program has its own type of that name. `null`: not
+// one of them.
+export function taskType(c: Checker, t: TypeExpr): Ty || null {
+    let id = Ident { name: "", span: NO_SPAN }
+    let args: TypeExpr[] = []
+    let sp = NO_SPAN
+    switch (t.kind) {
+        case TypeKind.Applied(i, xs, s):
+            id = i
+            args = xs
+            sp = s
+            break
+        case TypeKind.Named(i):
+            id = i
+            sp = i.span
+            break
+        default:
+            return null
+    }
+    let hidden = ""
+    // The hidden names are written by the checker itself, for a task's parameters
+    if (id.name == "Channel" || id.name == CHANNEL_TYPE) {
+        hidden = CHANNEL_TYPE
+    } else if (id.name == "Task" || id.name == TASK_TYPE) {
+        hidden = TASK_TYPE
+    } else {
+        return null
+    }
+    if (c.info.structs.has(id.name) || c.info.interfaces.has(id.name) || c.tscope.some((m) => m.has(id.name))) {
+        return null
+    }
+    if (args.length != 1) {
+        c.err(
+            Diagnostic.error("E0369", `\`${id.name}\` needs the type of ${if (hidden == CHANNEL_TYPE) { "the values it carries" } else { "the task's result" }}`)
+                .primary(sp, if (args.length == 0) { "missing type argument" } else { "one type argument is expected" })
+                .help(`for example: \`${id.name}<integer>\``),
+        )
+        return Ty.Err
+    }
+    c.info.usesTasks = true
+    c.info.taskUses.push(sp)
+    const inner = c.resolve(args[0])
+    if (hidden == CHANNEL_TYPE && id.name != CHANNEL_TYPE) {
+        mustSend(c, inner, args[0].span(), "a channel cannot carry")
+    }
+    return Ty.App(hidden, [inner])
+}
+
+// Why a value of type `t` cannot be given to another task (`null`: it can).
+export function unsendable(c: Checker, t: Ty, seen: string[]): string || null {
+    switch (t) {
+        // A function as such can be sent: whether this one can is known for each function value, and checked
+        // when it is sent: rule 4, `Info.fnNosend`
+        case Ty.Fn(_, _): return null
+        case Ty.Dyn: return "an `any` value could be anything, also something that cannot be copied"
+        case Ty.Array(x): return unsendable(c, x, seen)
+        case Ty.Nullable(x): return unsendable(c, x, seen)
+        case Ty.App(n, xs):
+            if (n == CHANNEL_TYPE) { return null }
+            if (n == TASK_TYPE) { return "a `Task` belongs to the task that started it" }
+            for (const x of xs) {
+                const why = unsendable(c, x, seen)
+                if (why != null) {
+                    return why
+                }
+            }
+            return unsendableNamed(c, n, seen)
+        case Ty.Struct(n): return unsendableNamed(c, n, seen)
+        case Ty.Enum(n): return unsendableNamed(c, n, seen)
+        default: return null
+    }
+}
+
+// The `Struct` / `Enum` / `App` case of `unsendable`, after the type arguments.
+function unsendableNamed(c: Checker, n: string, seen: string[]): string || null {
+    if (n == "Map" || n == "Set" || seen.includes(n)) {
+        return null
+    }
+    seen.push(n)
+    if (c.info.rawTypes.has(n) && !c.info.valueTypes.has(n)) {
+        return `\`${demangle(n)}\` is a low-level type that lives at a fixed place in memory`
+    }
+    const si = c.info.structs.get(n)
+    if (si == null) { return null }
+    const fields: (string, Ty)[] = []
+    for (const x of si.fields) { fields.push(x) }
+    const vs = si.variants
+    if (vs != null) {
+        for (const (_, payload) of vs) {
+            for (const x of payload) { fields.push(x) }
+        }
+    }
+    for (const (f, ft) of fields) {
+        // The `cause` of an error is whatever was caught: copied as far as it can be
+        if (f == "cause" && c.info.isErrorClass(n)) {
+            continue
+        }
+        const why = unsendable(c, ft, seen)
+        if (why != null) {
+            return if (why.startsWith("its field") || why.startsWith("the field")) {
+                why
+            } else {
+                `the field \`${f}\` of \`${demangle(n)}\` is ${an(ft)}: ${why}`
+            }
+        }
+    }
+    // A value of a class may be an object of one of its child classes
+    const children: string[] = []
+    for (const (ch, p) of c.info.parents) {
+        if (p == n) { children.push(ch) }
+    }
+    for (const ch of children) {
+        const why = unsendable(c, Ty.Struct(ch), seen)
+        if (why != null) {
+            return why
+        }
+    }
+    return null
+}
+
+// Reports E0482 when a value of type `t` cannot be sent. `what` starts the message: "a channel cannot carry",
+// "a task cannot use" ...
+function mustSend(c: Checker, t: Ty, sp: Span, what: string): boolean {
+    const why = unsendable(c, t, [])
+    if (why == null) { return true }
+    c.err(
+        Diagnostic.error("E0482", `${what} ${an(t)}`)
+            .primary(sp, "this cannot be copied to another task")
+            .note(why!)
+            .note("tasks do not share data: every value that goes from one task to another is copied")
+            .help("send plain data (numbers, strings, arrays, maps, objects of classes) and build the rest inside the task"),
+    )
+    return false
+}
+
+// Called by `Checker.ident` for every use of a variable: notes what a task's code takes from outside, and
+// which functions use top-level variables.
+export function taskUse(c: Checker, id: NodeId, name: string, sp: Span) {
+    const v = c.lookup(name)
+    if (v == null) { return }
+    let ty = v.ty
+    const decl = v.span
+    const res = v.res
+    // A nested function that calls itself is a constant here: `TaskState.nested`
+    const mutable = v.mutable && !c.ts.nested.has(spanKey(decl))
+    // A use of a parameter that stands for an outside variable: where that one is declared
+    const real = c.ts.places.get(pairKey(spanKey(decl), name))
+    if (real != null) {
+        c.info.taskDecls.set(id, real)
+    }
+    // A variable narrowed by a null check is declared again further in: find the first one
+    let depth = 0
+    for (let k = 0; k < c.scopes.length; k++) {
+        const x = c.scopes[k].get(name)
+        if (x != null && x.span == decl) {
+            depth = k
+            break
+        }
+    }
+    const global = res == IdentRes.Global
+    // Rule 4: a lambda that uses a variable of the code around it can be sent when the variable is a `const`
+    // or a parameter whose value can be copied
+    if (!global && c.ts.lambdas.some((l) => depth < l.depth)) {
+        let declared = ty
+        if (depth < c.scopes.length) {
+            const x = c.scopes[depth].get(name)
+            if (x != null) { declared = x.wide ?? x.ty }
+        }
+        const around = `it uses \`${name}\` of the code around it`
+        let why: string || null = null
+        if (name == "this") {
+            why = `${around} (a function that uses \`${name}\` cannot be sent)`
+        } else if (mutable) {
+            why = `${around}, a variable that can change (only \`const\`s and parameters can go with a function)`
+        } else if (c.rv.decls.has(spanKey(decl))) {
+            why = `${around}, a reference`
+        } else {
+            const w = unsendable(c, declared, [])
+            if (w != null) { why = `${around}, which cannot be copied: ${w}` }
+        }
+        for (const l of c.ts.lambdas) {
+            if (!(depth < l.depth)) { continue }
+            if (l.capture == null) {
+                l.capture = why
+            }
+            if (!l.captures.some((x) => x.0 == name)) {
+                l.captures.push((name, declared))
+            }
+        }
+    }
+    if (global && !mutable && simpleConst(ty)) {
+        return
+    }
+    // A `const` of a library module written in Aevium, such as the tables of `internal.hash`: the library
+    // only reads them, so any task may
+    const library = libraryFile(c, decl.file)
+    // Not one that holds an object of a class: tasks would share it and could change it
+    if (global && !mutable && library && !holdsObject(c, ty, []) && !c.ts.written.has(name)) {
+        return
+    }
+    // A setting of a library module, such as the color choice of `internal.term`: one number or boolean that
+    // every task shares
+    if (global && library && sharedSetting(ty)) {
+        return
+    }
+    if (ty is Ty.Infer) {
+        return
+    }
+    // The type the variable has where the task starts, not as narrowed inside the task
+    if (c.ts.frames.length > 0) {
+        const f = c.ts.frames[c.ts.frames.length - 1]
+        const upto = if (f.depth < c.scopes.length) { f.depth } else { c.scopes.length }
+        for (let k = upto - 1; k >= 0; k--) {
+            const x = c.scopes[k].get(name)
+            if (x != null) {
+                ty = x.ty
+                break
+            }
+        }
+    }
+    if (c.ts.frames.length > 0) {
+        const frame = c.ts.frames[c.ts.frames.length - 1]
+        if (depth < frame.depth) {
+            if (!frame.captures.some((x) => x.name == name)) {
+                const isRef = c.rv.decls.has(spanKey(decl))
+                frame.captures.push(Capture { name: name, ty: ty, mutable: mutable, isRef: isRef, global: global, span: sp, decl: decl })
+            }
+        }
+    } else if (global && !name.startsWith("__ready$")) {
+        // `__ready$*`: the set-up flags of an import cycle, `modules.Guards`
+        const have = c.ts.globalUses.get(c.curKey)
+        if (have != null) {
+            have.push((name, sp))
+        } else {
+            c.ts.globalUses.set(c.curKey, [(name, sp)])
+        }
+    }
+}
+
+// Checks the lambda of a task (`args[at]` of the call) and makes parameters and arguments of what it uses
+// from outside.
+function taskLambda(c: Checker, args: Arg[], at: integer, given: Ty[], word: Span, what: string): Ty {
+    const key0 = `<task ${args[at].value.id}>`
+    if (!c.ts.tasks.some((x) => x.0 == key0)) {
+        c.ts.tasks.push((key0, word))
+    }
+    const outerKey = c.curKey
+    c.curKey = key0
+    const fresh = args.length == at + 1
+    let refsRefused = false
+    if (fresh) {
+        // First look: which outside variables does the code use?
+        const mark = c.diags.length
+        c.ts.frames.push(TaskFrame { depth: c.scopes.length })
+        c.expr(args[at].value, Ty.Fn(given.copy(), Ty.Infer))
+        const frame = c.ts.frames.pop()
+        while (c.diags.length > mark) { c.diags.pop() }
+        for (const cap of frame.captures) {
+            const shown = demangle(cap.name)
+            if (cap.name == "this") {
+                c.err(
+                    Diagnostic.error("E0481", `${what} cannot use \`${cap.name}\``)
+                        .primary(cap.span, "the object would be shared between two tasks")
+                        .help("copy what the task needs into a `const` first: `const name = this.name`, and use that"),
+                )
+            } else if (cap.isRef) {
+                refsRefused = true
+                c.err(
+                    Diagnostic.error("E0481", `${what} cannot use the reference \`${shown}\``)
+                        .primary(cap.span, "a `ref` is another name for a place of the task that made it")
+                        .secondary(cap.decl, "declared as a `ref` here")
+                        .help(`copy the value first: \`const copy = ${shown}\`, and use \`copy\` in the task`),
+                )
+            } else if (cap.mutable && !cap.name.startsWith("__ready$")) {
+                // `__ready$*`: an import cycle's set-up flag, `modules.Guards`: only top-level code sets it,
+                // so the task's copy is never out of date
+                const help = if (nonNull(cap.ty) is Ty.Fn) {
+                    `write it as a function inside this one: \`function ${shown}(...) { ... }\`; such functions can call themselves and each other, and go to another task`
+                } else {
+                    `copy it first: \`const now = ${shown}\`, and use \`now\` in the task; to get a result back, use the task's value (\`.wait()\`) or a \`Channel\``
+                }
+                c.err(
+                    Diagnostic.error("E0480", `${what} cannot use the variable \`${shown}\`, which can change`)
+                        .primary(cap.span, "used in the task here")
+                        .secondary(cap.decl, if (cap.global) { "a top-level variable, declared with `let` here" } else { "declared with `let` here" })
+                        .note("a task gets its own copy of what it uses, so the two would not see each other's changes")
+                        .help(help),
+                )
+            } else if (mustSend(c, cap.ty, cap.span, `${what} cannot use \`${shown}\`:`)) {
+                // The parameters made here share one declaration place: just inside the lambda, where nothing
+                // else is declared and no lambda inside it begins.
+                const lam = args[at].value.span
+                const place = span(lam.file, lam.lo + 1, lam.lo + 1)
+                const ty = typeExpr(cap.ty, place)
+                if (args[at].value.kind is ExprKind.Lambda(params, _, _)) {
+                    params.push(Param { name: Ident { name: cap.name, span: place }, ty: ty, default: null, isRef: false })
+                } else {
+                    continue
+                }
+                const real = c.ts.places.get(pairKey(spanKey(cap.decl), cap.name)) ?? cap.decl
+                c.ts.places.set(pairKey(spanKey(place), cap.name), real)
+                const value = c.node(place, ExprKind.Ident(cap.name))
+                args.push(Arg { name: null, value: value })
+            }
+        }
+    }
+    // The arguments are read by the task that starts the new one.
+    const key = c.curKey
+    c.curKey = outerKey
+    const tys = given
+    for (let k = at + 1; k < args.length; k++) {
+        const t = c.expr(args[k].value, null)
+        tys.push(t)
+    }
+    c.curKey = key
+    // The frame stays: a use that was refused above is still an outside name, and must not be counted as a
+    // use of a top-level variable by this function
+    c.ts.frames.push(TaskFrame { depth: c.scopes.length })
+    const mark = c.diags.length
+    const ft = c.expr(args[at].value, Ty.Fn(tys, Ty.Infer))
+    c.ts.frames.pop()
+    if (refsRefused) {
+        // Said above, in terms of tasks; not once more as "a `ref` inside another function"
+        const lam = args[at].value.span
+        const kept: Diagnostic[] = []
+        for (let k = 0; k < c.diags.length; k++) {
+            const d = c.diags[k]
+            const ps = d.primarySpan()
+            const inside = ps != null && ps.file == lam.file && ps.lo >= lam.lo && ps.hi <= lam.hi
+            if (!(k >= mark && d.code == "E0434" && inside)) { kept.push(d) }
+        }
+        while (c.diags.length > 0) { c.diags.pop() }
+        for (const d of kept) { c.diags.push(d) }
+    }
+    c.curKey = outerKey
+    if (ft is Ty.Fn(_, r)) { return r }
+    return Ty.Err
+}
+
+// `__spawn(() => { ... })`, written by the parser for `spawn { ... }`.
+export function spawnCall(c: Checker, e: Expr): Ty {
+    const id = e.id
+    let word = e.span
+    let args: Arg[] = []
+    if (e.kind is ExprKind.Call(callee, xs)) {
+        word = callee.span
+        args = xs
+    }
+    if (args.length == 0 || !(args[0].value.kind is ExprKind.Lambda)) {
+        return Ty.Err
+    }
+    c.info.calls.set(id, CallKind.Builtin(SPAWN))
+    c.info.usesTasks = true
+    c.info.taskUses.push(word)
+    const body = args[0].value.span
+    let r = taskLambda(c, args, 0, [], word, "a task")
+    if (r is Ty.Never) {
+        // A task that only fails, `spawn { panic(...) }`: its function gives nothing
+        const lam = args[0].value.id
+        const lt = c.info.types.get(lam)
+        if (lt != null && lt is Ty.Fn(ps, _)) {
+            c.info.types.set(lam, Ty.Fn(ps, Ty.Void))
+        }
+        r = Ty.Void
+    }
+    if (!(r is Ty.Err)) {
+        mustSend(c, r, body, "a task cannot give back")
+    }
+    return Ty.App(TASK_TYPE, [r])
+}
+
+// `Channel<T>()`, `parallel(xs, f)`, `sleep(ms)`, unless the program has its own function of that name.
+// `null`: not one of them.
+export function taskBuiltin(c: Checker, id: NodeId, sp: Span, word: Span, name: string, args: Arg[], expected: Ty || null): Ty || null {
+    const b0 = staticStr(TASK_BUILTINS, name)
+    if (b0 == null) { return null }
+    const b = b0!
+    if (!taskNameFree(c, b)) {
+        return null
+    }
+    c.refuseSpread(args)
+    c.info.calls.set(id, CallKind.Builtin(b))
+    c.info.usesTasks = true
+    c.info.taskUses.push(word)
+    switch (b) {
+        case "Channel":
+            return channelBuiltin(c, id, sp, word, args, expected)
+        case "sleep":
+            c.simpleArgs("`sleep`", [("milliseconds", Ty.Int)], args, sp)
+            c.directAsync.add(c.curKey)
+            return Ty.Void
+        // Whether the task that runs this has been asked to stop: `task.cancel()`
+        case "cancelled":
+            c.simpleArgs("`cancelled`", noParams(), args, sp)
+            return Ty.Bool
+        default:
+            return parallelBuiltin(c, sp, word, args)
+    }
+}
+
+function channelBuiltin(c: Checker, id: NodeId, sp: Span, word: Span, args: Arg[], expected: Ty || null): Ty {
+    const written = c.typeArgs.get(id)
+    let elem: Ty || null = null
+    if (written != null) {
+        if (written.length == 1) {
+            elem = c.resolve(written[0])
+        } else {
+            const at = written[0].span().to(written[written.length - 1].span())
+            c.err(
+                Diagnostic.error("E0369", `\`Channel\` takes one type argument, but ${written.length} were given`)
+                    .primary(at, "wrong number of type arguments")
+                    .help("for example: `Channel<integer>()`"),
+            )
+            elem = Ty.Err
+        }
+    } else if (expected != null) {
+        elem = channelOf(expected!)
+    }
+    c.optArgs("`Channel`", [("capacity", Ty.Int)], 0, args, sp)
+    if (elem == null) {
+        c.err(
+            Diagnostic.error("E0369", "`Channel` needs the type of the values it carries")
+                .primary(word, "missing type argument")
+                .help("for example: `Channel<integer>()`"),
+        )
+        return Ty.Err
+    }
+    if (writtenHere(c.typeArgs, id)) {
+        const at = c.typeArgs.get(id)![0].span()
+        mustSend(c, elem!, at, "a channel cannot carry")
+    }
+    return Ty.App(CHANNEL_TYPE, [elem!])
+}
+
+function parallelBuiltin(c: Checker, sp: Span, word: Span, args: Arg[]): Ty {
+    c.directAsync.add(c.curKey)
+    if (args.length < 2 || args.some((a) => a.name != null)) {
+        for (const a of args) {
+            c.expr(a.value, null)
+        }
+        c.err(
+            Diagnostic.error("E0484", "`parallel` takes an array and a function")
+                .primary(sp, `${args.length} argument(s) given`)
+                .help("for example: `parallel(urls, url => fetchSize(url))` or `parallel(urls, fetchSize)`"),
+        )
+        return Ty.Err
+    }
+    const at = c.expr(args[0].value, null)
+    let elem: Ty = Ty.Err
+    if (at is Ty.Array(x)) {
+        elem = x
+    } else if (!(at is Ty.Err)) {
+        c.err(
+            Diagnostic.error("E0484", "`parallel` takes an array and a function")
+                .primary(args[0].value.span, `this is ${an(at)}, not an array`)
+                .help("for example: `parallel(urls, url => fetchSize(url))`"),
+        )
+    }
+    if (!(elem is Ty.Err)) {
+        mustSend(c, elem, args[0].value.span, "`parallel` cannot hand out")
+    }
+    const fspan = args[1].value.span
+    let r: Ty = Ty.Err
+    let fnName: string || null = null
+    if (args[1].value.kind is ExprKind.Ident(f)) {
+        if (args.length == 2 && c.lookup(f) == null && c.info.fns.has(f)) { fnName = f }
+    }
+    if (args[1].value.kind is ExprKind.Lambda(params, _, _)) {
+        const extra = args.length - 2
+        if (params.length != 1 + extra) {
+            c.err(
+                Diagnostic.error("E0484", "the function for `parallel` takes one parameter: the item")
+                    .primary(fspan, `this takes ${params.length}`)
+                    .help("for example: `parallel(urls, url => fetchSize(url))`"),
+            )
+            return Ty.Err
+        }
+        r = taskLambda(c, args, 1, [elem], word, "the function of `parallel`")
+    } else if (fnName != null) {
+        const key = `<task ${args[1].value.id}>`
+        if (!c.ts.tasks.some((x) => x.0 == key)) {
+            c.ts.tasks.push((key, word))
+        }
+        const outer = c.curKey
+        c.curKey = key
+        const ft = c.expr(args[1].value, null)
+        c.curKey = outer
+        if (ft is Ty.Fn(ps, fr)) {
+            if (ps.length != 1) {
+                c.err(
+                    Diagnostic.error("E0484", "the function for `parallel` takes one parameter: the item")
+                        .primary(fspan, `this takes ${ps.length}`)
+                        .help("wrap it in a lambda: `parallel(items, item => f(item, other))`"),
+                )
+                return Ty.Err
+            }
+            c.expect(ps[0], elem, args[0].value.span, (fspan, `\`${argsName(args[1].value)}\` takes ${an(ps[0])}`))
+            r = fr
+        } else {
+            r = Ty.Err
+        }
+    } else {
+        c.expr(args[1].value, null)
+        c.err(
+            Diagnostic.error("E0484", "`parallel` needs a lambda or the name of a function")
+                .primary(fspan, "a function kept in a variable may use variables of this task")
+                .note("every call runs in a task of its own, with its own copies of what the function uses; that is only known for a function written here")
+                .help("write the call out: `parallel(items, item => f(item))`"),
+        )
+        return Ty.Err
+    }
+    if (r is Ty.Err) { return Ty.Err }
+    if (r is Ty.Void || r is Ty.Never) { return Ty.Void }
+    mustSend(c, r, fspan, "the function of `parallel` cannot give back")
+    return Ty.Array(r)
+}
+
+// `__select(ms, which, channels...)`, written by the parser for `select { ... }` (see `SELECT`).
+export function selectCall(c: Checker, e: Expr): Ty {
+    const id = e.id
+    let word = e.span
+    let args: Arg[] = []
+    if (e.kind is ExprKind.Call(callee, xs)) {
+        word = callee.span
+        args = xs
+    }
+    c.info.calls.set(id, CallKind.Builtin(SELECT))
+    c.info.usesTasks = true
+    c.info.taskUses.push(word)
+    c.directAsync.add(c.curKey)
+    for (let i = 0; i < args.length; i++) {
+        const a = args[i]
+        const t = c.expr(a.value, if (i < 2) { Ty.Int } else { null })
+        if (i < 2) {
+            c.expect(Ty.Int, t, a.value.span, null)
+            continue
+        }
+        if (channelOf(t) != null || t is Ty.Err) {
+            continue
+        }
+        c.err(
+            Diagnostic.error("E0966", `\`from\` takes a channel, not ${an(t)}`)
+                .primary(a.value.span, "not a `Channel`")
+                .help("each arm of `select` receives from a channel: `job from jobs => ...`, where `jobs` is a `Channel<T>`"),
+        )
+        // The arm's value is then unknown, without another error
+        if (a.value.kind is ExprKind.Ident(n)) {
+            for (let k = c.scopes.length - 1; k >= 0; k--) {
+                const v = c.scopes[k].get(n)
+                if (v != null) {
+                    v.ty = Ty.Err
+                    break
+                }
+            }
+        }
+    }
+    return Ty.Int
+}
+
+// A method call on a `Channel<T>` or a `Task<T>`.
+export function taskMethod(c: Checker, id: NodeId, rt: Ty, method: Ident, args: Arg[], sp: Span): Ty {
+    c.info.usesTasks = true
+    c.info.taskUses.push(method.span)
+    const tt = taskOf(rt)
+    if (tt != null) {
+        const t = tt!
+        const m0 = staticStr(TASK_METHODS, method.name)
+        if (m0 == null) {
+            return c.noMethod(rt, method.name, method.span, TASK_METHODS, args)
+        }
+        const m = m0!
+        c.info.methods.set(id, MethodKind.Task(m))
+        if (m == "waitWithin") {
+            c.simpleArgs(`\`${rt.show()}.${m}\``, [("milliseconds", Ty.Int)], args, sp)
+            c.directAsync.add(c.curKey)
+            // A task without a result: whether it ended in time
+            return if (t is Ty.Void || t is Ty.Never) { Ty.Bool } else { nullable(t) }
+        }
+        if (m == "cancel") {
+            c.simpleArgs(`\`${rt.show()}.${m}\``, noParams(), args, sp)
+            return Ty.Void
+        }
+        c.simpleArgs(`\`${rt.show()}.${m}\``, noParams(), args, sp)
+        c.directAsync.add(c.curKey)
+        return t
+    }
+    const t = channelOf(rt) ?? Ty.Err
+    if (method.name == SELECTED) {
+        // A case of `select` takes the value `__select` took: nothing waits here
+        c.info.methods.set(id, MethodKind.Channel(SELECTED))
+        return t
+    }
+    const m0 = staticStr(CHANNEL_METHODS, method.name)
+    if (m0 == null) {
+        return c.noMethod(rt, method.name, method.span, CHANNEL_METHODS, args)
+    }
+    const m = m0!
+    c.info.methods.set(id, MethodKind.Channel(m))
+    if (m == "tryReceive") {
+        // Since 0.6 it never waits: `check_v06.av`
+        noteTryReceive(c, id, method)
+    }
+    let params: (string, Ty)[] = []
+    let ret: Ty = Ty.Void
+    switch (m) {
+        case "send":
+            params = [("value", t)]
+            ret = Ty.Void
+            break
+        case "receive":
+            ret = t
+            break
+        case "tryReceive":
+            ret = nullable(t)
+            break
+        case "receiveWithin":
+            params = [("milliseconds", Ty.Int)]
+            ret = nullable(t)
+            break
+        default:
+            ret = Ty.Void
+            break
+    }
+    c.simpleArgs(`\`${rt.show()}.${m}\``, params, args, sp)
+    if (m != "close") {
+        c.directAsync.add(c.curKey)
+    }
+    return ret
+}
+
+// `for (const x of channel) { body }`: every value until the channel is closed and empty.
+export function channelLoop(c: Checker, mutable: boolean, variable: Ident, iter: Expr, body: Block, sp: Span): Stmt {
+    const at = span(sp.file, sp.lo, sp.lo)
+    const n = c.stmtId()
+    const ch = `__ch${n}`
+    const got = `__got${n}`
+    // Each hidden name gets a declaration place of its own: the backends tell variables apart by them
+    const chAt = at
+    const gotAt = span(iter.span.file, iter.span.lo, iter.span.lo)
+    const recv = c.node(at, ExprKind.Ident(ch))
+    // The backends' `tryReceive` waits while the channel is open
+    const take = c.node(iter.span, ExprKind.MethodCall(recv, Ident { name: "tryReceive", span: gotAt }, []))
+    const read = c.node(at, ExprKind.Ident(got))
+    const isNull = c.node(at, ExprKind.Null)
+    const cond = c.node(at, ExprKind.Binary(BinOp.Eq, read, isNull))
+    const stop = Block { stmts: [Stmt { kind: StmtKind.Break(at) }], tail: null, span: at }
+    const test = c.node(at, ExprKind.If(cond, stop, null))
+    // After the `break`, the checker knows that the value is not null
+    const value = c.node(variable.span, ExprKind.Ident(got))
+    const stmts: Stmt[] = []
+    stmts.push(Stmt { kind: StmtKind.Let(c.stmtId(), false, Ident { name: got, span: gotAt }, null, take, gotAt) })
+    stmts.push(Stmt { kind: StmtKind.Expr(test) })
+    stmts.push(Stmt { kind: StmtKind.Let(c.stmtId(), mutable, variable.copy(), null, value, variable.span) })
+    for (const s of body.stmts) { stmts.push(s) }
+    body.stmts = stmts
+    const yes = c.node(at, ExprKind.Bool(true))
+    const lp = Stmt { kind: StmtKind.While(yes, body, sp) }
+    const first = Stmt { kind: StmtKind.Let(c.stmtId(), false, Ident { name: ch, span: chAt }, null, iter, chAt) }
+    return Stmt { kind: StmtKind.Expr(c.node(sp, ExprKind.Block(Block { stmts: [first, lp], tail: null, span: sp }))) }
+}
+
+function pushTo(m: Map<string, string[]>, k: string, x: string) {
+    const have = m.get(k)
+    if (have != null) {
+        have.push(x)
+    } else {
+        m.set(k, [x])
+    }
+}
+
+// A static field is kept as the hidden top-level variable `Type__field`.
+function shownGlobal(name: string): string {
+    const shown = demangle(name)
+    return if (shown.startsWith("__")) { shown } else { shown.replaceAll("__", ".") }
+}
+
+// Rule 3 of this file: a function that a task calls must not use the main task's top-level variables (E0483).
+export function finishTasks(c: Checker) {
+    // The editor's check of the changed files only: what the other files' bodies gave, kept from the last
+    // whole check
+    const kept = FACTS_IN
+    FACTS_IN = []
+    // This check's own facts: the kept ones stay with the editor
+    if (COLLECT) {
+        const f = TaskFacts {}
+        for (const (k, cs) of c.callGraph) {
+            for (const x of cs.values()) { f.edges.push((k, x)) }
+        }
+        for (const (k, us) of c.ts.globalUses) {
+            for (const (n, sp) of us) { f.uses.push((k, n, sp)) }
+        }
+        f.tasks = c.ts.tasks.copy()
+        for (const (a, b) of c.ts.owners) { f.owners.push((a, b)) }
+        f.made = c.ts.madeBy.copy()
+        const spans: Map<string, Span> = new Map()
+        for (const (k, v) of c.ts.lambdaSpans) { spans.set(k, v) }
+        FACTS_OUT = (f, spans)
+    }
+    // Only the task rules read them, and only when some task is started
+    if (kept.some((f) => f.tasks.length > 0) || c.ts.tasks.length > 0) {
+        for (const f of kept) {
+            for (const (k, x) of f.edges) {
+                const have = c.callGraph.get(k)
+                if (have != null) {
+                    have.add(x)
+                } else {
+                    const s: Set<string> = new Set()
+                    s.add(x)
+                    c.callGraph.set(k, s)
+                }
+            }
+            for (const (k, n, sp) of f.uses) {
+                const have = c.ts.globalUses.get(k)
+                if (have != null) {
+                    have.push((n, sp))
+                } else {
+                    c.ts.globalUses.set(k, [(n, sp)])
+                }
+            }
+            for (const x of f.tasks) { c.ts.tasks.push(x) }
+            for (const (a, b) of f.owners) { c.ts.owners.set(a, b) }
+            for (const (k, t) of f.made) {
+                c.ts.made.add(t)
+                c.ts.madeBy.push((k, t))
+            }
+            for (const j of f.json) { c.ts.made.add(j) }
+        }
+    }
+    // A call of an interface's method (`<interface>.I|m`) may reach that method of each type that implements
+    // the interface and that the program has values of.
+    const graph: Map<string, Set<string>> = new Map()
+    for (const (k, cs) of c.callGraph) {
+        const s: Set<string> = new Set()
+        for (const x of cs.values()) { s.add(x) }
+        graph.set(k, s)
+    }
+    // made: by `new` or a literal, an enum's variants, and what typed `json.parse` makes
+    const made: Set<string> = new Set()
+    for (const x of c.ts.made.values()) { made.add(x) }
+    for (const (_, v) of c.info.variants) { made.add(v.0) }
+    for (const (_, t) of c.info.jsonTargets) {
+        for (const x of jsonMade(t)) { made.add(x) }
+    }
+    const byMethod: Map<string, string[]> = new Map()
+    for (const (s, si) of c.info.structs) {
+        for (const m of si.methods.keys()) {
+            pushTo(byMethod, m, s)
+        }
+    }
+    // Per interface, once: the types that can be behind it and their parent classes
+    const behindIface: Map<string, Set<string>> = new Map()
+    for (const (_, callees) of graph) {
+        const dynamic: (string, string)[] = []
+        for (const x of callees.values()) {
+            if (x.startsWith("<interface>.")) {
+                const r = x.slice("<interface>.".length)
+                const bar = r.indexOf("|")
+                if (bar >= 0) {
+                    dynamic.push((r.slice(0, bar), r.slice(bar + 1)))
+                }
+            }
+        }
+        for (const (i, m) of dynamic) {
+            const ss = byMethod.get(m)
+            if (ss == null) { continue }
+            for (const s of ss) {
+                // The method of a parent class runs for the objects of its child classes
+                let reach = behindIface.get(i)
+                if (reach == null) {
+                    const set: Set<string> = new Set()
+                    for (const x of made.values()) {
+                        if (fits(i, x)) {
+                            let cur: string || null = x
+                            while (cur != null) {
+                                const t = cur!
+                                if (set.has(t)) {
+                                    break
+                                }
+                                set.add(t)
+                                cur = c.info.parents.get(t)
+                            }
+                        }
+                    }
+                    behindIface.set(i, set)
+                    reach = set
+                }
+                if (reach!.has(s)) {
+                    callees.add(`${s}.${m}`)
+                }
+            }
+        }
+    }
+    // Rule 4: which function values cannot be sent.
+    const rev: Map<string, string[]> = new Map()
+    for (const (k, callees) of graph) {
+        for (const x of callees.values()) {
+            pushTo(rev, x, k)
+        }
+    }
+    const why: Map<string, string> = new Map()
+    const todo: string[] = []
+    const users: string[] = []
+    for (const (k, u) of c.ts.globalUses) {
+        if (u.length > 0) { users.push(k) }
+    }
+    users.sort()
+    for (const k of users) {
+        const uses = c.ts.globalUses.get(k)!
+        const shown = shownGlobal(uses[0].0)
+        why.set(k, `it uses the top-level variable \`${shown}\`, which belongs to the main task`)
+        todo.push(k)
+    }
+    while (todo.length > 0) {
+        const k = todo.pop()
+        const reason = why.get(k)!
+        const callers = (rev.get(k) ?? noNames()).copy()
+        callers.sort()
+        for (const x of callers) {
+            if (!why.has(x)) {
+                why.set(x, reason)
+                todo.push(x)
+            }
+        }
+    }
+    const globalUsers: Map<string, string> = new Map()
+    for (const (k, w) of why) {
+        if (!k.startsWith("<")) { globalUsers.set(k, w) }
+    }
+    c.info.globalUsers = globalUsers
+    const nosend: Map<string, string> = new Map()
+    for (const (k, capture) of c.ts.lambdaReasons) {
+        if (capture.length > 0) {
+            nosend.set(k, capture)
+        } else {
+            const w = why.get(k)
+            if (w != null) {
+                nosend.set(k, w)
+            }
+        }
+    }
+    for (const (k, w) of why) {
+        if (!k.startsWith("<")) {
+            nosend.set(k, w)
+        }
+    }
+    for (const k of c.info.lambdaCaps.keys()) {
+        if (nosend.has(k)) { c.info.lambdaCaps.delete(k) }
+    }
+    for (const k of c.info.selfLambdas.values()) {
+        if (nosend.has(k)) { c.info.selfLambdas.delete(k) }
+    }
+    // In a program without tasks no function value is ever sent: nothing to mark
+    if (!c.info.usesTasks) {
+        nosend.clear()
+        c.info.lambdaCaps.clear()
+        c.info.selfLambdas.clear()
+    }
+    c.info.fnNosend = nosend
+    if (c.ts.tasks.length == 0) {
+        return
+    }
+    // In the order written: a use reached by two tasks is reported for the first, the same whichever files
+    // were checked again
+    const tasks = c.ts.tasks.copy()
+    tasks.sort((a, b) => compareSpans(a.1, b.1))
+    // One report per use of a variable, for the first task that reaches it
+    const reported: Set<string> = new Set()
+    for (const (key, word) of tasks) {
+        const seen: Set<string> = new Set()
+        const work: string[] = [key]
+        const found: (string, Span, string)[] = []
+        while (work.length > 0) {
+            const k = work.pop()
+            if (seen.has(k)) {
+                continue
+            }
+            seen.add(k)
+            const us = c.ts.globalUses.get(k)
+            if (us != null) {
+                for (const (name, sp) of us) {
+                    found.push((name, sp, k))
+                }
+            }
+            const next: string[] = []
+            const gs = graph.get(k)
+            if (gs != null) {
+                for (const x of gs.values()) { next.push(x) }
+            }
+            next.sort()
+            for (const x of next) { work.push(x) }
+        }
+        found.sort((a, b) => compareFound(a, b))
+        for (const (name, sp, k0) of found) {
+            const rk = pairKey(spanKey(sp), name)
+            if (reported.has(rk)) {
+                continue
+            }
+            reported.add(rk)
+            const shown = shownGlobal(name)
+            // A lambda is named by the function it is written in
+            let k = k0
+            let o = c.ts.owners.get(k)
+            while (o != null) {
+                k = o!
+                o = c.ts.owners.get(k)
+            }
+            const f = demangle(k)
+            let d = Diagnostic.error("E0483", `a task cannot use the top-level variable \`${shown}\``)
+                .primary(sp, `used here, in \`${f}\``)
+                .secondary(word, `this task runs \`${f}\``)
+                .note("top-level variables belong to the main task; another task may only read a `const` number, boolean, string or channel")
+            const changed = c.ts.written.get(name)
+            if (changed != null) {
+                d = d.secondary(changed!, `\`${shown}\` is changed here, so it is the main task's`)
+                    .note("a library `const` that its functions change (a table filled on first use, for example) is the main task's: build it at the top level, or keep it behind `if (__main_task())` and let other tasks make their own")
+            }
+            c.err(d.help(`give \`${f}\` the value as a parameter, so that the task gets a copy of its own`))
+        }
+    }
+}
+
+// A typed empty list of names.
+function noNames(): string[] {
+    const out: string[] = []
+    return out
+}
+
+function compareSpans(a: Span, b: Span): integer {
+    if (a.file != b.file) { return if (a.file < b.file) { -1 } else { 1 } }
+    if (a.lo != b.lo) { return if (a.lo < b.lo) { -1 } else { 1 } }
+    if (a.hi != b.hi) { return if (a.hi < b.hi) { -1 } else { 1 } }
+    return 0
+}
+
+function compareFound(a: (string, Span, string), b: (string, Span, string)): integer {
+    if (a.1.file != b.1.file) { return if (a.1.file < b.1.file) { -1 } else { 1 } }
+    if (a.1.lo != b.1.lo) { return if (a.1.lo < b.1.lo) { -1 } else { 1 } }
+    if (a.0 != b.0) { return if (a.0 < b.0) { -1 } else { 1 } }
+    return 0
+}
+
+// The `const`s of library modules that code in a function changes: `T.push(x)`, `T.set(k, v)`, `T[i] = x`,
+// `T.f.g = x`, `T.get(k)!.push(x)` ... (`TaskState.written`).
+export function libraryWrites(c: Checker, prog: Program) {
+    const consts: Set<string> = new Set()
+    for (const it of prog.items) {
+        if (it is Item.Stmt(s)) {
+            if (s.kind is StmtKind.Let(_, mutable, name, _, _, _)) {
+                if (!mutable && libraryFile(c, name.span.file)) { consts.add(name.name) }
+            }
+        }
+    }
+    if (consts.size == 0) { return }
+    const w = Writes { consts, out: c.ts.written }
+    const late = LateCode { inner: w }
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Fn(d):
+                if (libraryFile(c, d.span.file)) { walkFunctionBody(d.params, d.body, w) }
+                break
+            case Item.Impl(im):
+                if (libraryFile(c, im.span.file)) {
+                    for (const m of im.methods) { walkFunctionBody(m.params, m.body, w) }
+                }
+                break
+            case Item.Interface(i):
+                if (libraryFile(c, i.span.file)) {
+                    for (const m of i.defaults) { walkFunctionBody(m.params, m.body, w) }
+                }
+                break
+            // top-level code: only the lambdas in it run later
+            case Item.Stmt(s):
+                if (libraryFile(c, s.span().file)) { walkStmtOf(s, late) }
+                break
+            default:
+                break
+        }
+    }
+}
+
+function walkFunctionBody(params: Param[], body: Block, v: VisitMut) {
+    for (const p of params) {
+        if (p.default != null) { walkExpr(p.default!, v) }
+    }
+    walkBody(body, v)
+}
+
+// One statement, through a block made for it.
+function walkStmtOf(s: Stmt, v: VisitMut) {
+    walkBody(Block { stmts: [s], tail: null, span: s.span() }, v)
+}
+
+// Methods that change the array, map or set they are called on.
+const CHANGING_METHODS: string[] = [
+    "push", "pop", "shift", "unshift", "insert", "remove", "splice", "reverse", "sort", "fill", "clear",
+    "reserve", "truncate", "set", "delete", "add", "append",
+]
+
+// The top-level name a change to `e` lands in: `T`, `T.f`, `T[i]`, `T.get(k)!`, `T ?? x` ...
+function changedRoot(e: Expr): string || null {
+    switch (e.kind) {
+        case ExprKind.Ident(n): return n
+        case ExprKind.Field(x, _): return changedRoot(x)
+        case ExprKind.Index(x, _): return changedRoot(x)
+        case ExprKind.Binary(op, l, _):
+            if (op == BinOp.Coalesce) { return changedRoot(l) }
+            return null
+        // The entry of a map or array, not a copy
+        case ExprKind.MethodCall(r, m, _):
+            if (m.name == "get" || m.name == "at") { return changedRoot(r) }
+            return null
+        default:
+            return null
+    }
+}
+
+// The visitor of `libraryWrites` for function bodies.
+class Writes implements VisitMut {
+    declare {
+        consts: Set<string>
+        out: Map<string, Span>
+    }
+    function note(target: Expr, sp: Span) {
+        const n = changedRoot(target)
+        if (n != null && self.consts.has(n!) && !self.out.has(n!)) { self.out.set(n!, sp) }
+    }
+    function expr(e: Expr) {
+        switch (e.kind) {
+            case ExprKind.MethodCall(r, m, _):
+                if (CHANGING_METHODS.includes(m.name)) { self.note(r, e.span) }
+                break
+            case ExprKind.OptMethodCall(r, m, _):
+                if (CHANGING_METHODS.includes(m.name)) { self.note(r, e.span) }
+                break
+            default:
+                break
+        }
+    }
+    function stmt(s: Stmt) {
+        if (s.kind is StmtKind.Assign(_, target, _, sp)) {
+            // `T.f = x`, `T[i] = x`: not `x = ...` of a name, which the checker refuses for a const
+            if (!(target.kind is ExprKind.Ident)) { self.note(target, sp) }
+        }
+    }
+}
+
+// The visitor of `libraryWrites` for top-level code: the bodies of its lambdas.
+class LateCode implements VisitMut {
+    declare {
+        inner: Writes
+    }
+    function expr(e: Expr) {
+        if (e.kind is ExprKind.Lambda(_, _, body)) { walkExpr(body, self.inner) }
+    }
+}
+
+// The visitor `Wants` of `cancelledClass`.
+class Wants implements VisitMut {
+    declare {
+        yes: boolean = false
+    }
+    function expr(e: Expr) {
+        switch (e.kind) {
+            case ExprKind.MethodCall(_, method, args):
+                if (method.name == "cancel" && args.length == 0) { self.yes = true }
+                break
+            case ExprKind.Ident(n):
+                if (n == CANCELLED) { self.yes = true }
+                break
+            case ExprKind.New(name, _):
+                if (name.name == CANCELLED) { self.yes = true }
+                break
+            default:
+                break
+        }
+    }
+    function ty(t: TypeExpr) {
+        if (t.kind is TypeKind.Named(i)) {
+            if (i.name == CANCELLED) { self.yes = true }
+        }
+    }
+}
+
+// `class Cancelled extends Error {}`, the error a task gets at its next wait after `task.cancel()`.
+export function cancelledClass(c: Checker, prog: Program) {
+    let own = false
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Struct(s):
+                if (s.name.name == CANCELLED) { own = true }
+                break
+            case Item.Enum(e):
+                if (e.name.name == CANCELLED) { own = true }
+                break
+            case Item.Interface(i):
+                if (i.name.name == CANCELLED) { own = true }
+                break
+            // A function or top-level variable of that name: the JS target would have two
+            case Item.Fn(f):
+                if (f.name.name == CANCELLED) { own = true }
+                break
+            case Item.Stmt(s):
+                if (s.kind is StmtKind.Let(_, _, name, _, _, _)) {
+                    if (name.name == CANCELLED) { own = true }
+                }
+                break
+            default:
+                break
+        }
+    }
+    if (own || prog.aliases.some((a) => a.name.name == CANCELLED)) {
+        return
+    }
+    const wants = Wants {}
+    walkProgramExprs(prog, wants)
+    if (!wants.yes) {
+        return
+    }
+    const sp = NO_SPAN
+    const decl = StructDecl {
+        parent: Ident { name: "Error", span: sp },
+        parentArgs: [],
+        name: Ident { name: CANCELLED, span: sp },
+        tparams: [],
+        bounds: [],
+        fields: [],
+        span: sp,
+        layout: 0,
+        extras: [],
+        isAbstract: false,
+        statics: [],
+        isClass: true,
+        align: null,
+        members: [],
+    }
+    // After `Error`, which `program` puts first
+    let at = 0
+    for (let i = 0; i < prog.items.length; i++) {
+        const it = prog.items[i]
+        if (it is Item.Impl(im)) {
+            if (im.target.name == "Error" && im.target.span == sp) {
+                at = i + 1
+                break
+            }
+        }
+    }
+    prog.items.insert(at, Item.Impl(ImplDecl { target: Ident { name: CANCELLED, span: sp }, ifaces: [], methods: [], span: sp }))
+    prog.items.insert(at, Item.Struct(decl))
+}
+
+// Does the program have the built-in class `Cancelled` (`cancelledClass`), which the backends raise?
+export function hasCancelledClass(info: Info): boolean {
+    const si = info.structs.get(CANCELLED)
+    return si != null && si.span == NO_SPAN && si.fields.length == 2 && si.variants == null
+}
+
+function writtenHere(typeArgs: Map<integer, TypeExpr[]>, id: NodeId): boolean {
+    const t = typeArgs.get(id)
+    return t != null && t.length == 1
+}
+
+function argsName(e: Expr): string {
+    if (e.kind is ExprKind.Ident(n)) { return demangle(n) }
+    return "the function"
+}

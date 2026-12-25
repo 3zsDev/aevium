@@ -1,0 +1,1757 @@
+//! The engine of app mode: the page drawn by the GPU (`--gpu`).
+
+import { Canvas, DrawList, DrawOp, pictureBox, PageGpu, layerPicture, readsUnder, asPicture, OP_FILL, OP_SHAPED, OP_RING, OP_SHADOW, OP_ROUND, OP_LINE, OP_PIECE, OP_BLIT, OP_BITMAP, OP_GROUP, OP_ROUNDED, OP_TRANSFORM, OP_FILTER, snap, stopColor, softPad, softPiece, toneOf, pieceBox, transformedArea, planeBack, bitmapSquares, insetHole, shadeOf, colorPiece, sideColor, downOf, grown, shrunk } from internal.uiPaint
+import { Node } from internal.uiDom
+import { fontAt, shownBackwards, hasColorText, inkRoom } from internal.uiLayout
+import { straight } from internal.uiCanvasInk
+import * as webgpu from internal.webgpu
+import * as image from internal.image
+import * as time from internal.time
+import { Vec2, Vec4, vec2, vec4 } from internal.vec
+import { Sampler2D, texture } from internal.shader
+import { BufferUsage, TextureUsage, ShaderModuleDescriptor, VertexAttribute, VertexBufferLayout, ColorTargetState, RenderPipelineDescriptor, VertexState, FragmentState, BindGroupDescriptor, BindGroupEntry, UniformData } from internal.webgpu
+
+/** What a shape gives its pixels, all in device pixels of the texture drawn into. */
+value class ShapeVary {
+    declare {
+        position: Vec4
+        box: Vec4
+        rad: Vec4
+        ibox: Vec4
+        irad: Vec4
+        bg: Vec4
+        c01: Vec4
+        c23: Vec4
+        down: Vec4
+        idown: Vec4
+        bw: Vec4
+        band: Vec4
+        snaps: Vec4
+        grad: Vec4
+    }
+}
+
+/** The shaders' own functions (static: a shader of an engine module calls only methods of its value types). */
+value class Px {
+    declare {
+        unused: number
+    }
+
+    /**
+     * Corner `c` (0 or 1 each way) of the device rectangle `rect` (x0, y0, x1, y1) in clip space, on a
+     * texture of `size.x` x `size.y` pixels.
+     */
+    static function cornerOf(rect: Vec4, c: Vec2, size: Vec4): Vec4 {
+        const x = rect.x + (rect.z - rect.x) * c.x
+        const y = rect.y + (rect.w - rect.y) * c.y
+        return vec4(x / size.x * 2.0 - 1.0, 1.0 - y / size.y * 2.0, 0.0, 1.0)
+    }
+
+    /**
+     * A color (straight alpha) at coverage `k`, premultiplied, its alpha a whole step of 255 as the CPU's
+     * `put` makes it.
+     */
+    static function pm(c: Vec4, k: number): Vec4 {
+        const a = Math.floor(c.w * 255.0 * k + 0.5) / 255.0
+        return vec4(c.x * a, c.y * a, c.z * a, a)
+    }
+
+    /** `top` over `under` (both premultiplied). */
+    static function over(top: Vec4, under: Vec4): Vec4 {
+        const f = 1.0 - top.w
+        return vec4(top.x + under.x * f, top.y + under.y * f, top.z + under.z * f, top.w + under.w * f)
+    }
+
+    /** How far (px, py) is outside the box `b` (x, y, w, h) with radii `r`: `uiPaint.distance`. */
+    static function sdBox(px: number, py: number, b: Vec4, r: Vec4, down: Vec4): number {
+        const hx = b.z / 2.0
+        const hy = b.w / 2.0
+        const dx = px - (b.x + hx)
+        const dy = py - (b.y + hy)
+        const rr = if (dx < 0.0) { if (dy < 0.0) { r.x } else { r.w } } else { if (dy < 0.0) { r.y } else { r.z } }
+        const ry = if (dx < 0.0) { if (dy < 0.0) { down.x } else { down.w } } else { if (dy < 0.0) { down.y } else { down.z } }
+        if (Math.abs(ry - rr) > 0.0001) {
+            const ex = Math.abs(dx) - hx + rr
+            const ey = Math.abs(dy) - hy + ry
+            if (ex <= 0.0 || ey <= 0.0) { return Math.max(ex - rr, ey - ry) }
+            const ux = ex / rr
+            const uy = ey / ry
+            const far = Math.sqrt(ux * ux + uy * uy)
+            const steep = Math.sqrt(ux * ux / (rr * rr) + uy * uy / (ry * ry))
+            if (steep < 0.000001) { return -Math.min(rr, ry) }
+            return far * (far - 1.0) / steep
+        }
+        const qx = Math.abs(dx) - hx + rr
+        const qy = Math.abs(dy) - hy + rr
+        if (qx <= 0.0 || qy <= 0.0) { return Math.max(qx, qy) - rr }
+        return Math.sqrt(qx * qx + qy * qy) - rr
+    }
+
+    /** The color packed in two numbers (`pushTwo`): red and green, blue and alpha. */
+    static function two(a: number, b: number): Vec4 {
+        const r = Math.floor((a + 0.5) / 256.0)
+        const bl = Math.floor((b + 0.5) / 256.0)
+        return vec4(r / 255.0, (Math.floor(a + 0.5) - r * 256.0) / 255.0, bl / 255.0, (Math.floor(b + 0.5) - bl * 256.0) / 255.0)
+    }
+
+    static function coverageOf(d: number): number => Math.max(0.0, Math.min(1.0, 0.5 - d))
+
+    /** Whether bit `bit` (1, 2, 4) of the whole number `flags` is set. */
+    static function hasFlag(flags: number, bit: number): boolean => Math.floor(flags / bit) - Math.floor(flags / (bit * 2.0)) * 2.0 >= 0.5
+
+    /**
+     * `paintShaped`: background (a color, or the gradient's ramp) and borders; the straight rows (away from
+     * the corners, without a gradient) filled whole as the CPU fills them.
+     */
+    static function shapedPixel(v: ShapeVary, x: number, y: number, col: number, ramp: Sampler2D): Vec4 {
+        const flags = Math.floor(v.band.z + 0.5)
+        const bordered = Px.hasFlag(flags, 1.0)
+        const shaded = Px.hasFlag(flags, 2.0)
+        const innerOk = Px.hasFlag(flags, 4.0)
+        if (!shaded && y > v.band.x && y < v.band.y) {
+            let row = vec4(0.0, 0.0, 0.0, 0.0)
+            if (col >= v.snaps.x && col < v.snaps.y) { row = Px.pm(v.bg, 1.0) }
+            if (col >= v.snaps.x && col < v.snaps.z) { row = Px.over(Px.pm(Px.two(v.c23.z, v.c23.w), 1.0), row) }
+            if (col >= v.snaps.w && col < v.snaps.y) { row = Px.over(Px.pm(Px.two(v.c01.z, v.c01.w), 1.0), row) }
+            return row
+        }
+        const outer = Px.coverageOf(Px.sdBox(x, y, v.box, v.rad, v.down))
+        if (outer <= 0.0) { return vec4(0.0, 0.0, 0.0, 0.0) }
+        let back = v.bg
+        if (shaded) {
+            // `uiPaint.shadeT`: linear, radial or conic, repeating over snaps.z to snaps.w
+            const kind = Math.floor(v.snaps.x + 0.5)
+            // Laid out inside the borders, going on under them as if repeated
+            let dx = x - v.ibox.x
+            let dy = y - v.ibox.y
+            if (v.ibox.z > 0.0) { dx = dx - Math.floor(dx / v.ibox.z) * v.ibox.z }
+            if (v.ibox.w > 0.0) { dy = dy - Math.floor(dy / v.ibox.w) * v.ibox.w }
+            let t = 0.0
+            if (kind < 0.5) {
+                if (v.grad.z > 0.0) { t = ((dx - v.ibox.z / 2.0) * v.grad.x + (dy - v.ibox.w / 2.0) * v.grad.y) / v.grad.z + 0.5 }
+            } else if (kind < 1.5) {
+                const ex = (dx - v.grad.x) / Math.max(0.0001, v.grad.z)
+                const ey = (dy - v.grad.y) / Math.max(0.0001, v.snaps.y)
+                t = Math.sqrt(ex * ex + ey * ey)
+            } else {
+                const a = Math.atan2(dx - v.grad.x, v.grad.y - dy) * 57.29577951308232 - v.grad.z
+                t = a / 360.0
+                t = t - Math.floor(t)
+            }
+            if (v.snaps.w > v.snaps.z) {
+                t = (t - v.snaps.z) / (v.snaps.w - v.snaps.z)
+                t = t - Math.floor(t)
+            }
+            t = Math.max(0.0, Math.min(1.0, t))
+            back = texture(ramp, vec2((t * 255.0 + 0.5) / 256.0, v.grad.w))
+        }
+        let out = Px.pm(back, outer)
+        // A gradient over the background color
+        if (shaded) { out = Px.over(out, Px.pm(v.bg, outer)) }
+        if (bordered) {
+            let inner = 0.0
+            if (innerOk) { inner = Px.coverageOf(Px.sdBox(x, y, v.ibox, v.irad, v.idown)) }
+            if (outer - inner > 0.0) {
+                // The side the pixel is on: the nearest edge, as a share of its border
+                const dt = (y - v.box.y) / v.bw.x
+                const dr = (v.box.x + v.box.z - x) / v.bw.y
+                const db = (v.box.y + v.box.w - y) / v.bw.z
+                const dl = (x - v.box.x) / v.bw.w
+                const least = Math.min(Math.min(dt, db), Math.min(dl, dr))
+                let side = Px.two(v.c23.z, v.c23.w)
+                if (least == dt) {
+                    side = Px.two(v.c01.x, v.c01.y)
+                } else if (least == dr) {
+                    side = Px.two(v.c01.z, v.c01.w)
+                } else if (least == db) {
+                    side = Px.two(v.c23.x, v.c23.y)
+                }
+                out = Px.over(Px.pm(side, outer - inner), out)
+            }
+        }
+        return out
+    }
+}
+
+shader vertex function shapeVs(c: Vec2, rect: Vec4, box: Vec4, rad: Vec4, ibox: Vec4, irad: Vec4, bg: Vec4, c01: Vec4, c23: Vec4, down: Vec4, idown: Vec4, bw: Vec4, band: Vec4, snaps: Vec4, grad: Vec4, uniform canvasSize: Vec4): ShapeVary {
+    return ShapeVary { position: Px.cornerOf(rect, c, canvasSize), box: box, rad: rad, ibox: ibox, irad: irad, bg: bg, c01: c01, c23: c23, down: down, idown: idown, bw: bw, band: band, snaps: snaps, grad: grad }
+}
+
+shader fragment function shapeFs(v: ShapeVary, uniform ramp: Sampler2D): Vec4 {
+    const x = v.position.x
+    const y = v.position.y
+    const mode = Math.floor(v.band.w + 0.5)
+    let k = 0.0
+    if (mode < 0.5) {
+        // A rectangle: its quad is the pixels `Canvas.fill` fills
+        return Px.pm(v.bg, 1.0)
+    } else if (mode < 1.5) {
+        return Px.shapedPixel(v, x, y, Math.floor(x), ramp)
+    } else if (mode < 2.5) {
+        // `paintRing`, rounded
+        k = Px.coverageOf(Px.sdBox(x, y, v.box, v.rad, v.down)) - Px.coverageOf(Px.sdBox(x, y, v.ibox, v.irad, v.idown))
+    } else if (mode < 3.5) {
+        // `fillRound`
+        k = Px.coverageOf(Px.sdBox(x, y, v.box, v.rad, v.down))
+    } else if (mode < 4.5) {
+        // `paintShadow`: not under the box itself; a blurred edge from all to nothing over twice the blur
+        if (Px.coverageOf(Px.sdBox(x, y, v.ibox, v.irad, v.idown)) >= 1.0) { return vec4(0.0, 0.0, 0.0, 0.0) }
+        const d = Px.sdBox(x, y, v.box, v.rad, v.down)
+        if (v.grad.x < 1.0) {
+            k = Px.coverageOf(d)
+        } else {
+            const t = Math.max(0.0, Math.min(1.0, 0.5 - d / (2.0 * v.grad.y)))
+            k = t * t * (3.0 - 2.0 * t)
+        }
+    } else if (mode > 5.5) {
+        // `paintInsetShadow`: inside the padding box, all but the hole, its edge blurred as a shadow's
+        const inside = Px.coverageOf(Px.sdBox(x, y, v.ibox, v.irad, v.idown))
+        if (inside <= 0.0) { return vec4(0.0, 0.0, 0.0, 0.0) }
+        const d = Px.sdBox(x, y, v.box, v.rad, v.down)
+        let open = 0.0
+        if (v.grad.x < 1.0) {
+            open = Px.coverageOf(d)
+        } else {
+            const t = Math.max(0.0, Math.min(1.0, 0.5 - d / (2.0 * v.grad.y)))
+            open = t * t * (3.0 - 2.0 * t)
+        }
+        k = inside * (1.0 - open)
+    } else {
+        // `lineSeg`: from box.xy to box.zw, grad.x on each side, round ends
+        const dx = v.box.z - v.box.x
+        const dy = v.box.w - v.box.y
+        const len2 = Math.max(0.000001, dx * dx + dy * dy)
+        const t = Math.max(0.0, Math.min(1.0, ((x - v.box.x) * dx + (y - v.box.y) * dy) / len2))
+        const qx = x - (v.box.x + t * dx)
+        const qy = y - (v.box.y + t * dy)
+        k = Px.coverageOf(Math.sqrt(qx * qx + qy * qy) - v.grad.x)
+    }
+    if (k <= 0.0) { return vec4(0.0, 0.0, 0.0, 0.0) }
+    return Px.pm(v.bg, k)
+}
+
+/**
+ * What a textured piece gives its pixels: the map from a device pixel to the texture's pixels, the color, the
+ * rounded box a picture is cut to, `misc`, and `bounds`.
+ */
+value class TexVary {
+    declare {
+        position: Vec4
+        ma: Vec4
+        mb: Vec4
+        color: Vec4
+        box: Vec4
+        rad: Vec4
+        misc: Vec4
+        bounds: Vec4
+        down: Vec4
+    }
+}
+
+shader vertex function texVs(c: Vec2, rect: Vec4, ma: Vec4, mb: Vec4, color: Vec4, box: Vec4, rad: Vec4, misc: Vec4, bounds: Vec4, down: Vec4, uniform canvasSize: Vec4): TexVary {
+    return TexVary { position: Px.cornerOf(rect, c, canvasSize), ma: ma, mb: mb, color: color, box: box, rad: rad, misc: misc, bounds: bounds, down: down }
+}
+
+shader fragment function texFs(v: TexVary, uniform src: Sampler2D): Vec4 {
+    const x = v.position.x
+    const y = v.position.y
+    const tx = v.ma.x * x + v.ma.z * y + v.mb.x
+    const ty = v.ma.y * x + v.ma.w * y + v.mb.y
+    const mode = Math.floor(v.misc.x + 0.5)
+    if (mode < 0.5) {
+        // text: its coverage in the text's color, `k * ca / 255` as the CPU has it
+        const k = Math.floor(texture(src, vec2(tx / v.mb.z, ty / v.mb.w)).x * 255.0 + 0.5)
+        const ca = Math.floor(v.color.w * 255.0 + 0.5)
+        let a = k
+        if (ca < 254.5) { a = Math.floor(k * ca / 255.0) }
+        const f = a / 255.0
+        return vec4(v.color.x * f, v.color.y * f, v.color.z * f, f)
+    }
+    if (mode < 1.5) {
+        // A picture, one pixel for one, repeated every misc.y / misc.z pixels, cut to a rounded box
+        let ix = Math.floor(tx)
+        let iy = Math.floor(ty)
+        if (v.misc.y > 0.5) { ix = ix - Math.floor(ix / v.misc.y) * v.misc.y }
+        if (v.misc.z > 0.5) { iy = iy - Math.floor(iy / v.misc.z) * v.misc.z }
+        if (ix < 0.0 || iy < 0.0 || ix >= v.mb.z || iy >= v.mb.w) { return vec4(0.0, 0.0, 0.0, 0.0) }
+        const p = texture(src, vec2((ix + 0.5) / v.mb.z, (iy + 0.5) / v.mb.w))
+        let a = Math.floor(p.w * 255.0 + 0.5)
+        if (v.misc.w > 0.5) { a = Math.floor(a * Px.coverageOf(Px.sdBox(x, y, v.box, v.rad, v.down)) + 0.5) }
+        const f = a / 255.0
+        return vec4(p.x * f, p.y * f, p.z * f, f)
+    }
+    if (mode < 2.5) {
+        // A `<canvas>`: the column and row `paintBitmap` picks, in whole numbers
+        const sw = integer(v.mb.z + 0.5)
+        const sh = integer(v.mb.w + 0.5)
+        const bx0 = integer(Math.floor(v.bounds.x + 0.5))
+        const by0 = integer(Math.floor(v.bounds.y + 0.5))
+        const bw = integer(v.bounds.z + 0.5)
+        const bh = integer(v.bounds.w + 0.5)
+        let cx = (integer(Math.floor(x)) - bx0) * sw / bw
+        let cy = (integer(Math.floor(y)) - by0) * sh / bh
+        if (cx > sw - 1) { cx = sw - 1 }
+        if (cy > sh - 1) { cy = sh - 1 }
+        const p = texture(src, vec2((number(cx) + 0.5) / v.mb.z, (number(cy) + 0.5) / v.mb.w))
+        const f = Math.floor(p.w * 255.0 + 0.5) / 255.0
+        return vec4(p.x * f, p.y * f, p.z * f, f)
+    }
+    // (a layer: premultiplied, inside its bounds, times the opacity; seen in perspective: divided by how far it is)
+    const far = v.misc.y * x + v.misc.z * y + v.misc.w
+    if (far <= 0.0) { return vec4(0.0, 0.0, 0.0, 0.0) }
+    const lx = tx / far
+    const ly = ty / far
+    if (lx < v.bounds.x || lx >= v.bounds.z || ly < v.bounds.y || ly >= v.bounds.w) { return vec4(0.0, 0.0, 0.0, 0.0) }
+    const p = texture(src, vec2(lx / v.mb.z, ly / v.mb.w))
+    let a = v.color.w
+    if (v.box.z > 0.0) { a = a * Px.coverageOf(Px.sdBox(x, y, v.box, v.rad, v.down)) }
+    return vec4(p.x * a, p.y * a, p.z * a, p.w * a)
+}
+
+const MODE_FILL = 0.0
+const MODE_SHAPED = 1.0
+const MODE_RING = 2.0
+const MODE_ROUND = 3.0
+const MODE_SHADOW = 4.0
+const MODE_LINE = 5.0
+const MODE_INSET = 6.0
+
+const TEX_TEXT = 0.0
+const TEX_PICTURE = 1.0
+const TEX_BITMAP = 2.0
+const TEX_LAYER = 3.0
+
+/** Floats per instance: a shape's 14 vectors, a textured piece's 9. */
+const SHAPE_FLOATS = 56
+const TEX_FLOATS = 36
+
+/** The text atlas (coverage, one byte a pixel) and the gradient ramps (a row of 256 colors each). */
+const ATLAS_W = 4096
+const ATLAS_H = 2048
+const RAMP_ROWS = 256
+/** The colour atlas: 4 bytes a pixel (`uiPaint.colorPiece`). */
+const COLOR_W = 2048
+const COLOR_H = 1024
+
+// What the textures kept between frames may take, in pixels (4 bytes each).
+
+/** A piece of text of more pixels than this (a line of letters 300 pixels high) gets a texture of its own: two would fill an atlas. */
+const BIG_PIECE = 1 << 20
+/** The textures of big pieces of text, of pictures and of `<canvas>`es, each: over it the ones drawn the longest time ago go. */
+const KEPT_PIXELS = 1 << 26
+const KEPT_COUNT = 256
+/** The layers (`opacity`, `transform`) that wait to be mixed in: over it the pass is cut in two, and the layers mixed in by then are used again. */
+const LAYER_PIXELS = 1 << 26
+/** A layer texture no frame needed for so many frames is let go. */
+const LAYER_FRAMES = 120
+
+/** A draw call: the pipeline (0 shapes, 1 textured), the texture's bind group, its instances. */
+class Draw {
+    declare {
+        pipe: integer
+        bind: webgpu.BindGroup || null
+        bindId: integer
+        first: integer
+        count: integer
+    }
+}
+
+/**
+ * A render pass: into `target` (null: the frame's texture), cleared to `clear` (premultiplied), or drawn over
+ * what is there (`load`: it goes on with a pass that was cut).
+ */
+class Pass {
+    declare {
+        target: webgpu.Texture || null
+        clear: number[]
+        draws: Draw[]
+        load: boolean
+        base: integer
+        basePixels: integer
+    }
+}
+
+/** A texture kept between frames, its bind group, what it shows, its size. */
+class Kept {
+    declare {
+        tex: webgpu.Texture
+        bind: webgpu.BindGroup
+        key: string
+        img: image.Image || null
+        used: integer
+        w: integer
+        h: integer
+    }
+}
+
+/** Pixels written into a texture once the frames still on the GPU are done with it. */
+class Upload {
+    declare {
+        tex: webgpu.Texture
+        x: integer
+        y: integer
+        w: integer
+        h: integer
+        bytes: u8[]
+        offset: integer
+        row: integer
+    }
+}
+
+/**
+ * A coverage in the atlas: where (x, y), how large, and where its top left is from the pixel the text starts
+ * in (`ax`, `ay`: the built-in font's squares).
+ */
+class Spot {
+    declare {
+        x: integer
+        y: integer
+        w: integer
+        h: integer
+        ax: integer
+        ay: integer
+    }
+}
+
+/** The buffer on the GPU that the numbers of one kind of drawing are sent in, frame after frame. */
+class Room {
+    declare {
+        buf: webgpu.Buffer || null
+        cap: integer
+        quiet: integer
+    }
+
+    /** The list for the numbers of the next frame: `list` emptied, its memory kept (a new one when much of it was not used for a while). */
+    function next(list: f32[]): f32[] {
+        if (this.quiet < 0) { return [] }
+        list.clear()
+        return list
+    }
+
+    function send(d: webgpu.Device, list: f32[]) {
+        const need = list.length * 4
+        this.quiet = if (this.cap > ROOM_LEAST && need * 8 < this.cap) { Math.max(this.quiet, 0) + 1 } else { 0 }
+        const less = this.quiet > ROOM_FRAMES
+        if (need > this.cap || less) {
+            const old = this.buf
+            if (old != null) { old.destroy() }
+            this.cap = Math.max(need * 2, ROOM_LEAST)
+            this.buf = d.createBuffer(webgpu.BufferDescriptor { size: this.cap, usage: BufferUsage.VERTEX | BufferUsage.COPY_DST })
+            this.quiet = if (less) { -1 } else { 0 }
+        }
+        if (need > 0) { d.queue.writeBuffer(this.buf!, 0, list) }
+    }
+}
+
+const ROOM_LEAST: integer = 65536
+const ROOM_FRAMES: integer = 120
+
+function push4(out: f32[], a: number, b: number, c: number, d: number) {
+    out.push(f32(a))
+    out.push(f32(b))
+    out.push(f32(c))
+    out.push(f32(d))
+}
+
+function zeros(out: f32[], vectors: integer) {
+    for (const i of 0..vectors * 4) { out.push(f32(0.0)) }
+}
+
+/**
+ * A CSS color value (`uiCss.color`: -1 transparent, 255 minus the alpha in the top byte) as red, green, blue
+ * and alpha from 0 to 1 (straight).
+ */
+function pushColor(out: f32[], c: integer) {
+    if (c < 0) {
+        zeros(out, 1)
+        return
+    }
+    out.push(f32(number((c >> 16) & 255) / 255.0))
+    out.push(f32(number((c >> 8) & 255) / 255.0))
+    out.push(f32(number(c & 255) / 255.0))
+    out.push(f32(number(255 - ((c >> 24) & 255)) / 255.0))
+}
+
+function clipOf(cv: Canvas): integer[] => [cv.cx0, cv.cy0, cv.cx1, cv.cy1]
+
+/**
+ * The device rectangle x0..x1, y0..y1 of a list cut to `clip`, then moved by (-dx, -dy) into the texture
+ * drawn into.
+ */
+function cut(x0: number, y0: number, x1: number, y1: number, clip: integer[], dx: integer, dy: integer): number[] {
+    const a = Math.max(x0, number(clip[0]))
+    const b = Math.max(y0, number(clip[1]))
+    const c = Math.min(x1, number(clip[2]))
+    const d = Math.min(y1, number(clip[3]))
+    return [a - number(dx), b - number(dy), c - number(dx), d - number(dy)]
+}
+
+function empty(q: number[]): boolean => q[2] <= q[0] || q[3] <= q[1]
+
+/** The radii inside a border (`uiPaint.innerRadii`). */
+function innerRadii(r: number[], n: Node): number[] => shrunk(r, n.bt, n.br, n.bb, n.bl)
+
+/** The radii across (in device pixels, `k` of them per page pixel); `pushDown`: those down. */
+function pushRadii(out: f32[], r: number[], k: number) { push4(out, r[0] * k, r[1] * k, r[2] * k, r[3] * k) }
+function pushDown(out: f32[], r: number[], k: number) { push4(out, downOf(r, 0) * k, downOf(r, 1) * k, downOf(r, 2) * k, downOf(r, 3) * k) }
+
+/** Two colors in one vector: red and green, blue and alpha of each in one number (the shader's `Px.two`). */
+function pushTwo(out: f32[], a: integer, b: integer) {
+    const of = (c: integer, high: boolean): number => if (c < 0) { 0.0 } else if (high) { number((c >> 8) & 0xFFFF) } else { number((c & 255) * 256 + 255 - ((c >> 24) & 255)) }
+    push4(out, of(a, true), of(a, false), of(b, true), of(b, false))
+}
+
+function isRounded(r: number[]): boolean => r[0] > 0.0 || r[1] > 0.0 || r[2] > 0.0 || r[3] > 0.0
+
+function premultiplied(): webgpu.BlendState => webgpu.BlendState {
+    color: webgpu.BlendComponent { srcFactor: "one", dstFactor: "one-minus-src-alpha" },
+    alpha: webgpu.BlendComponent { srcFactor: "one", dstFactor: "one-minus-src-alpha" },
+}
+
+/**
+ * The page drawn by the GPU: `uiPaint`'s drawing list replayed with WebGPU into a texture that is read back
+ * (`readPage`), or into the window's swapchain.
+ */
+export class GpuPage implements PageGpu {
+    declare {
+        device: webgpu.Device || null
+        failed: string
+        name: string
+        windowMaker: ((webgpu.Device) => webgpu.CanvasContext) || null
+        context: webgpu.CanvasContext || null
+        windowFormat: string
+        shapePipes: Map<string, webgpu.RenderPipeline>
+        texPipes: Map<string, webgpu.RenderPipeline>
+        sizeGroups: Map<string, webgpu.BindGroup>
+        corners: webgpu.Buffer || null
+        shapeRoom: Room
+        texRoom: Room
+        nearest: webgpu.Sampler || null
+        linear: webgpu.Sampler || null
+        atlas: Kept || null
+        atlasBytes: u8[]
+        atlasDirty0: integer
+        atlasDirty1: integer
+        spots: Map<string, Spot>
+        shelfX: integer
+        shelfY: integer
+        shelfH: integer
+        atlasFull: boolean
+        /** The colour atlas (red, green, blue, coverage a pixel: pieces of text with emoji, `uiPaint.colorPiece`), made at the first such piece. */
+        colorAtlas: Kept || null
+        colorBytes: u8[]
+        colorDirty0: integer
+        colorDirty1: integer
+        colorX: integer
+        colorY: integer
+        colorH: integer
+        ramp: Kept || null
+        rampBytes: u8[]
+        rampCount: integer
+        // The rows of this frame, by their colors and stops: equal gradients share one
+        rampRows: Map<string, integer>
+        pictures: Kept[]
+        bitmaps: Kept[]
+        layerPool: Kept[]
+        layerPixels: integer
+        bigPieces: Kept[]
+        // Layer textures replaced in the last frame
+        retired: Kept[]
+        layerNext: integer
+        filterPool: Kept[]
+        uploads: Upload[]
+        frameNo: integer
+        shapes: f32[]
+        texs: f32[]
+        passes: Pass[]
+        offscreen: Kept || null
+        shown: integer
+        times: string
+        readBuf: webgpu.Buffer || null
+        readSize: integer
+    }
+
+    constructor() {
+        this.device = null
+        this.failed = ""
+        this.name = ""
+        this.windowMaker = null
+        this.context = null
+        this.windowFormat = "bgra8unorm"
+        this.shapePipes = new Map()
+        this.texPipes = new Map()
+        this.sizeGroups = new Map()
+        this.corners = null
+        this.shapeRoom = Room { buf: null, cap: 0, quiet: 0 }
+        this.texRoom = Room { buf: null, cap: 0, quiet: 0 }
+        this.nearest = null
+        this.linear = null
+        this.atlas = null
+        this.atlasBytes = []
+        this.atlasDirty0 = ATLAS_H
+        this.atlasDirty1 = 0
+        this.spots = new Map()
+        this.shelfX = 0
+        this.shelfY = 0
+        this.shelfH = 0
+        this.atlasFull = false
+        this.colorAtlas = null
+        this.colorBytes = []
+        this.colorDirty0 = COLOR_H
+        this.colorDirty1 = 0
+        this.colorX = 0
+        this.colorY = 0
+        this.colorH = 0
+        this.ramp = null
+        this.rampBytes = []
+        this.rampCount = 0
+        this.rampRows = new Map()
+        this.pictures = []
+        this.bitmaps = []
+        this.layerPool = []
+        this.layerPixels = 0
+        this.bigPieces = []
+        this.retired = []
+        this.layerNext = 0
+        this.filterPool = []
+        this.uploads = []
+        this.frameNo = 0
+        this.shapes = []
+        this.texs = []
+        this.passes = []
+        this.offscreen = null
+        this.shown = 0
+        this.times = ""
+        this.readBuf = null
+        this.readSize = 0
+    }
+
+    /** The window's module, once the window is there: how this page gets the window's WebGPU context. */
+    function attach(f: (webgpu.Device) => webgpu.CanvasContext) { this.windowMaker = f }
+
+    function ready(): boolean => this.open() != null
+
+    function describe(): string => if (this.failed != "") { `no Vulkan device (${this.failed.replaceAll("gpu: ", "")})` } else { this.name }
+
+    function canShow(): boolean => this.windowMaker != null && this.open() != null
+
+    function presented(): integer => this.shown
+
+    function timing(): string => this.times
+
+    function readPage(list: DrawList, background: integer): u32[] {
+        const o = this.offscreenFor(list)
+        this.drawFrame(list, background, o.tex, "rgba8unorm")
+        // Copied into a buffer kept for the size, rows 256 bytes apart as WebGPU wants them
+        const d = this.dev()
+        const row = (list.w * 4 + 255) / 256 * 256
+        let b = this.readBuf
+        if (b == null || this.readSize != row * list.h) {
+            if (b != null) { b.destroy() }
+            const made = d.createBuffer(webgpu.BufferDescriptor { size: row * list.h, usage: BufferUsage.COPY_DST | BufferUsage.MAP_READ })
+            this.readBuf = made
+            this.readSize = row * list.h
+            b = made
+        }
+        const e = d.createCommandEncoder()
+        e.copyTextureToBuffer(webgpu.TexelCopyTextureInfo { texture: o.tex }, webgpu.TexelCopyBufferInfo { buffer: b!, bytesPerRow: row }, list.w, list.h)
+        d.queue.submit([e.finish()])
+        b!.mapAsync(webgpu.MapMode.READ)
+        const px = b!.getMappedRange()
+        b!.unmap()
+        const out: u32[] = []
+        out.reserve(list.w * list.h)
+        for (const y of 0..list.h) {
+            let at = y * row
+            const end = at + list.w * 4
+            while (at < end) {
+                out.push(u32((integer(px[at]) << 16) | (integer(px[at + 1]) << 8) | integer(px[at + 2])))
+                at += 4
+            }
+        }
+        return out
+    }
+
+    function drawPage(list: DrawList, background: integer) {
+        // A submit that draws into no window's frame is waited for
+        const o = this.offscreenFor(list)
+        this.drawFrame(list, background, o.tex, "rgba8unorm")
+    }
+
+    function showPage(list: DrawList, background: integer): boolean {
+        const d = this.open()
+        const make = this.windowMaker
+        if (d == null || make == null) { return false }
+        const ctx = this.context ?? this.windowContext(d, make)
+        // The window may be of another size than the page for a frame while it is resized: what is outside
+        // the page stays the page's color
+        this.drawFrame(list, background, ctx.getCurrentTexture(), this.windowFormat)
+        const ok = ctx.present()
+        if (ok) { this.shown += 1 }
+        return ok
+    }
+
+    private function windowContext(d: webgpu.Device, make: (webgpu.Device) => webgpu.CanvasContext): webgpu.CanvasContext {
+        const made = make(d)
+        made.configure(webgpu.CanvasConfiguration { device: d, format: this.windowFormat, presentMode: "fifo", desiredMaximumFrameLatency: 2, presentToWindow: true })
+        this.context = made
+        return made
+    }
+
+    private function open(): webgpu.Device || null {
+        const known = this.device
+        if (known != null) { return known }
+        if (this.failed != "") { return null }
+        try {
+            const adapter = webgpu.requestAdapter()
+            const d = adapter.requestDevice()
+            this.name = adapter.info.device
+            this.device = d
+            const corners: f32[] = []
+            for (const v of [0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0]) { corners.push(f32(v)) }
+            this.corners = d.bufferWithF32(corners, BufferUsage.VERTEX)
+            this.nearest = d.createSampler()
+            this.linear = d.createSampler(webgpu.SamplerDescriptor { magFilter: "linear", minFilter: "linear" })
+            return d
+        } catch (e) {
+            this.failed = e.message
+            this.device = null
+            return null
+        }
+    }
+
+    private function dev(): webgpu.Device => this.device!
+
+    private function offscreenFor(list: DrawList): Kept {
+        const d = this.open()
+        if (d == null) { throw new Error(`the GPU cannot draw the page: ${this.describe()}`) }
+        const known = this.offscreen
+        if (known != null && known.w == list.w && known.h == list.h) { return known }
+        if (known != null) { known.tex.destroy() }
+        const t = d.createTexture(webgpu.TextureDescriptor { width: Math.max(1, list.w), height: Math.max(1, list.h), format: "rgba8unorm", usage: TextureUsage.RENDER_ATTACHMENT | TextureUsage.COPY_SRC | TextureUsage.TEXTURE_BINDING })
+        const o = Kept { tex: t, bind: this.bindFor(t, false), key: "", img: null, used: 0, w: list.w, h: list.h }
+        this.offscreen = o
+        return o
+    }
+
+    private function pipeline(pipe: integer, format: string): webgpu.RenderPipeline {
+        const known = if (pipe == 0) { this.shapePipes.get(format) } else { this.texPipes.get(format) }
+        if (known != null) { return known }
+        const d = this.dev()
+        const vectors = if (pipe == 0) { SHAPE_FLOATS / 4 } else { TEX_FLOATS / 4 }
+        const attrs: VertexAttribute[] = []
+        for (const i of 0..vectors) { attrs.push(VertexAttribute { format: "float32x4", offset: i * 16, shaderLocation: i + 1 }) }
+        const vs = if (pipe == 0) { shaderBinary(shapeVs, "spirv") } else { shaderBinary(texVs, "spirv") }
+        const fs = if (pipe == 0) { shaderBinary(shapeFs, "spirv") } else { shaderBinary(texFs, "spirv") }
+        const p = d.createRenderPipeline(RenderPipelineDescriptor {
+            vertex: VertexState {
+                module: d.createShaderModule(ShaderModuleDescriptor { spirv: vs, label: if (pipe == 0) { "shapeVs" } else { "texVs" } }),
+                buffers: [
+                    VertexBufferLayout { arrayStride: 8, attributes: [VertexAttribute { format: "float32x2", offset: 0, shaderLocation: 0 }] },
+                    VertexBufferLayout { arrayStride: vectors * 16, stepMode: "instance", attributes: attrs },
+                ],
+            },
+            fragment: FragmentState { module: d.createShaderModule(ShaderModuleDescriptor { spirv: fs, label: if (pipe == 0) { "shapeFs" } else { "texFs" } }), targets: [ColorTargetState { format: format, blend: premultiplied() }] },
+        })
+        if (pipe == 0) { this.shapePipes.set(format, p) } else { this.texPipes.set(format, p) }
+        return p
+    }
+
+    /** Bind group 0 of a pipeline: the size of the texture drawn into. */
+    private function sizeGroup(pipe: integer, format: string, w: integer, h: integer): webgpu.BindGroup {
+        const key = `${pipe} ${format} ${w}x${h}`
+        const known = this.sizeGroups.get(key)
+        if (known != null) { return known }
+        const d = this.dev()
+        const g = d.createBindGroup(BindGroupDescriptor { layout: this.pipeline(pipe, format).getBindGroupLayout(0), entries: [BindGroupEntry { binding: 0, resource: d.uniformBuffer(UniformData {}.vec4(vec4(number(w), number(h), 0.0, 0.0))) }] })
+        this.sizeGroups.set(key, g)
+        return g
+    }
+
+    /** Bind group 1 (a texture and a sampler) of pipeline `pipe` for texture `t`. */
+    private function textureGroup(pipe: integer, t: webgpu.Texture, smooth: boolean): webgpu.BindGroup {
+        const d = this.dev()
+        return d.createBindGroup(BindGroupDescriptor { layout: this.pipeline(pipe, "rgba8unorm").getBindGroupLayout(1), entries: [
+            BindGroupEntry { binding: 0, resource: t.createView() },
+            BindGroupEntry { binding: 1, resource: if (smooth) { this.linear! } else { this.nearest! } },
+        ] })
+    }
+
+    private function bindFor(t: webgpu.Texture, smooth: boolean): webgpu.BindGroup => this.textureGroup(1, t, smooth)
+
+    /** Draws `list` into `target` (of `format`) on the page's color `background`. */
+    private function drawFrame(asked: DrawList, background: integer, target: webgpu.Texture, format: string) {
+        // What mixes with the pixels under it is painted by the CPU
+        const list = if (readsUnder(asked)) { asPicture(asked, background) } else { asked }
+        const t0 = time.clock()
+        const d = this.dev()
+        this.frameNo += 1
+        for (const k of this.retired) { k.tex.destroy() }
+        this.retired = []
+        this.prepare()
+        let tries = 0
+        while (true) {
+            this.shapes = this.shapeRoom.next(this.shapes)
+            this.texs = this.texRoom.next(this.texs)
+            this.passes = []
+            this.uploads = []
+            this.layerNext = 0
+            this.layerPixels = 0
+            this.rampCount = 0
+            this.rampRows = new Map()
+            this.atlasFull = false
+            const main = Pass { target: null, clear: [number((background >> 16) & 255) / 255.0, number((background >> 8) & 255) / 255.0, number(background & 255) / 255.0, 1.0], draws: [], load: false, base: 0, basePixels: 0 }
+            this.encode(list, 0, 0, main, list.dirty)
+            this.passes.push(main)
+            // The atlas ran out of room: emptied, and the frame made again once
+            if (!this.atlasFull || tries > 0) { break }
+            this.resetAtlas()
+            // The filter pictures this try put in uploads are gone with them: made again
+            for (const k of this.filterPool) { if (k.used == this.frameNo) { k.key = "" } }
+            tries += 1
+        }
+        // The pictures of filtered elements this frame no longer has: their textures kept a frame for others,
+        // then let go
+        const keep: Kept[] = []
+        for (const k of this.filterPool) {
+            if (k.used == this.frameNo) {
+                keep.push(k)
+            } else if (k.key != "") {
+                k.key = ""
+                keep.push(k)
+            } else {
+                k.tex.destroy()
+            }
+        }
+        this.filterPool = keep
+        this.trim(this.pictures)
+        this.trim(this.bitmaps)
+        this.trim(this.bigPieces)
+        while (this.layerPool.length > 0 && this.layerPool[this.layerPool.length - 1].used < this.frameNo - LAYER_FRAMES) { this.layerPool.pop().tex.destroy() }
+        // The instances; writing a buffer waits for the frames still on the GPU, so the textures they read
+        // are written after it
+        this.shapeRoom.send(d, this.shapes)
+        this.texRoom.send(d, this.texs)
+        const t1 = time.clock()
+        this.writeTextures()
+        const t2 = time.clock()
+        const e = d.createCommandEncoder()
+        for (const p of this.passes) {
+            const into = p.target ?? target
+            const fmt = if (p.target == null) { format } else { "rgba8unorm" }
+            const pass = e.beginRenderPass(webgpu.RenderPassDescriptor { colorAttachments: [webgpu.RenderPassColorAttachment { view: into.createView(), clearValue: webgpu.Color { r: p.clear[0], g: p.clear[1], b: p.clear[2], a: p.clear[3] }, loadOp: if (p.load) { "load" } else { "clear" } }] })
+            let current = -1
+            for (const dr of p.draws) {
+                if (dr.pipe != current) {
+                    current = dr.pipe
+                    pass.setPipeline(this.pipeline(dr.pipe, fmt))
+                    pass.setBindGroup(0, this.sizeGroup(dr.pipe, fmt, into.width, into.height))
+                    pass.setVertexBuffer(0, this.corners!)
+                    if (dr.pipe == 0) {
+                        pass.setBindGroup(1, this.ramp!.bind)
+                        pass.setVertexBuffer(1, this.shapeRoom.buf!)
+                    } else {
+                        pass.setVertexBuffer(1, this.texRoom.buf!)
+                    }
+                }
+                if (dr.pipe == 1) { pass.setBindGroup(1, dr.bind!) }
+                pass.draw(6, dr.count, 0, dr.first)
+            }
+            pass.end()
+        }
+        d.queue.submit([e.finish()])
+        const t3 = time.clock()
+        this.times = `encode ${ms(t1 - t0)}, upload ${ms(t2 - t1)}, submit ${ms(t3 - t2)}`
+    }
+
+    /**
+     * Lets go of the textures of `pool` drawn the longest time ago while they are over the limits; those of this frame stay.
+     */
+    private function trim(pool: Kept[]) {
+        let pixels = 0
+        for (const k of pool) { pixels += k.w * k.h }
+        while (pixels > KEPT_PIXELS || pool.length > KEPT_COUNT) {
+            let oldest = 0
+            for (const i of 0..pool.length) {
+                if (pool[i].used < pool[oldest].used) { oldest = i }
+            }
+            if (pool[oldest].used == this.frameNo) { return }
+            pixels -= pool[oldest].w * pool[oldest].h
+            pool[oldest].tex.destroy()
+            pool.remove(oldest)
+        }
+    }
+
+    /** The textures every frame has: the atlas (and the CPU's copy of it) and the ramps. */
+    private function prepare() {
+        if (this.ramp != null) { return }
+        const d = this.dev()
+        const r = d.createTexture(webgpu.TextureDescriptor { width: 256, height: RAMP_ROWS, format: "rgba8unorm", usage: TextureUsage.TEXTURE_BINDING | TextureUsage.COPY_DST })
+        this.ramp = Kept { tex: r, bind: this.textureGroup(0, r, true), key: "ramp", img: null, used: 0, w: 256, h: RAMP_ROWS }
+        this.rampBytes = []
+        this.rampBytes.reserve(256 * RAMP_ROWS * 4)
+        for (const i of 0..256 * RAMP_ROWS * 4) { this.rampBytes.push(u8(0)) }
+        const a = d.createTexture(webgpu.TextureDescriptor { width: ATLAS_W, height: ATLAS_H, format: "r8unorm", usage: TextureUsage.TEXTURE_BINDING | TextureUsage.COPY_DST })
+        this.atlas = Kept { tex: a, bind: this.bindFor(a, false), key: "atlas", img: null, used: 0, w: ATLAS_W, h: ATLAS_H }
+        this.atlasBytes = []
+        this.atlasBytes.reserve(ATLAS_W * ATLAS_H)
+        for (const i of 0..ATLAS_W * ATLAS_H) { this.atlasBytes.push(u8(0)) }
+    }
+
+    /**
+     * What this frame changed of the textures: the atlas's new rows, the ramps it uses, the `<canvas>` pixels
+     * and filtered layers.
+     */
+    private function writeTextures() {
+        const d = this.dev()
+        if (this.atlasDirty1 > this.atlasDirty0) {
+            const y0 = this.atlasDirty0
+            d.backend.writeTexture(this.atlas!.tex.id, 0, 0, y0, ATLAS_W, this.atlasDirty1 - y0, this.atlasBytes, y0 * ATLAS_W, ATLAS_W)
+            this.atlasDirty0 = ATLAS_H
+            this.atlasDirty1 = 0
+        }
+        if (this.colorDirty1 > this.colorDirty0) {
+            const y0 = this.colorDirty0
+            d.backend.writeTexture(this.colorAtlas!.tex.id, 0, 0, y0, COLOR_W, this.colorDirty1 - y0, this.colorBytes, y0 * COLOR_W * 4, COLOR_W * 4)
+            this.colorDirty0 = COLOR_H
+            this.colorDirty1 = 0
+        }
+        if (this.rampCount > 0) { d.backend.writeTexture(this.ramp!.tex.id, 0, 0, 0, 256, this.rampCount, this.rampBytes, 0, 256 * 4) }
+        for (const u of this.uploads) { d.backend.writeTexture(u.tex.id, 0, u.x, u.y, u.w, u.h, u.bytes, u.offset, u.row) }
+        this.uploads = []
+    }
+
+    /**
+     * Adds instance `index` to the last draw of `p` when it has the same pipeline and texture and comes right
+     * before it, else a draw of its own.
+     */
+    private function addDraw(p: Pass, pipe: integer, bind: webgpu.BindGroup || null, bindId: integer, index: integer) {
+        if (p.draws.length > 0) {
+            const last = p.draws[p.draws.length - 1]
+            if (last.pipe == pipe && last.bindId == bindId && last.first + last.count == index) {
+                last.count += 1
+                return
+            }
+        }
+        p.draws.push(Draw { pipe: pipe, bind: bind, bindId: bindId, first: index, count: 1 })
+    }
+
+    /**
+     * Starts a shape over the quad `q` (texture pixels): false when it covers nothing; else the caller pushes
+     * its 13 other vectors onto `shapes`.
+     */
+    private function shapeAt(p: Pass, q: number[]): boolean {
+        if (empty(q)) { return false }
+        const index = this.shapes.length / SHAPE_FLOATS
+        push4(this.shapes, q[0], q[1], q[2], q[3])
+        this.addDraw(p, 0, null, -1, index)
+        return true
+    }
+
+    /**
+     * Starts a textured piece of texture `k` over the quad `q`: false when it covers nothing; else the caller
+     * pushes its 8 other vectors onto `texs`.
+     */
+    private function texAt(p: Pass, k: Kept, q: number[]): boolean {
+        if (empty(q)) { return false }
+        const index = this.texs.length / TEX_FLOATS
+        push4(this.texs, q[0], q[1], q[2], q[3])
+        this.addDraw(p, 1, k.bind, k.tex.id, index)
+        return true
+    }
+
+    /** Replays `list` into pass `p`: device pixel (x, y) of the list is pixel (x - dx, y - dy) of the pass. */
+    private function encode(list: DrawList, dx: integer, dy: integer, p: Pass, dirty: integer[] || null) {
+        const st = new Canvas(0, 0, 0)
+        st.w = list.w
+        st.h = list.h
+        st.ox = list.ox
+        st.k = list.k
+        for (const o of list.ops) {
+            st.oy = o.oy
+            st.unclip(o.clip)
+            if (st.cx1 <= st.cx0 || st.cy1 <= st.cy0) { continue }
+            const kind = o.kind
+            const n = o.n
+            if (kind == OP_FILL) {
+                this.fillAt(p, st, n[0], n[1], n[2], n[3], o.i[0], dx, dy)
+            } else if (kind == OP_PIECE) {
+                this.piece(p, st, o, dx, dy)
+            } else if (kind == OP_SHAPED) {
+                this.shaped(p, st, o.node!, n, dx, dy)
+            } else if (kind == OP_RING) {
+                this.ring(p, st, o, dx, dy)
+            } else if (kind == OP_ROUND) {
+                this.sdf(p, st, MODE_ROUND, n[0], n[1], n[2], n[3], [n[4], n[4], n[4], n[4]], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], o.i[0], 0.0, 0.0, dx, dy)
+            } else if (kind == OP_SHADOW) {
+                this.shadow(p, st, o.node!, n, o.i[0], dx, dy)
+            } else if (kind == OP_LINE) {
+                this.line(p, st, o, dx, dy)
+            } else if (kind == OP_BLIT) {
+                this.picture(p, st, o, dx, dy)
+            } else if (kind == OP_BITMAP) {
+                this.bitmap(p, st, o.node!, dx, dy)
+            } else if (kind == OP_GROUP) {
+                this.group(p, st, o, dx, dy, dirty)
+            } else if (kind == OP_ROUNDED) {
+                this.roundCut(p, st, o, dx, dy, dirty)
+            } else if (kind == OP_TRANSFORM) {
+                this.transformed(p, st, o, dx, dy)
+            } else if (kind == OP_FILTER) {
+                this.filtered(p, st, o, dx, dy, dirty)
+            }
+        }
+    }
+
+    /** `Canvas.fill` of the page rectangle (x, y, w, h) in color `c`. */
+    private function fillAt(p: Pass, st: Canvas, x: number, y: number, w: number, h: number, c: integer, dx: integer, dy: integer) {
+        if (c < 0) { return }
+        const k = st.k
+        const q = cut(number(snap(st.col(x))), number(snap((y - st.oy) * k)), number(snap(st.col(x + w))), number(snap((y - st.oy + h) * k)), clipOf(st), dx, dy)
+        if (!this.shapeAt(p, q)) { return }
+        zeros(this.shapes, 4)
+        pushColor(this.shapes, c)
+        zeros(this.shapes, 5)
+        push4(this.shapes, 0.0, 0.0, 0.0, MODE_FILL)
+        zeros(this.shapes, 2)
+    }
+
+    /**
+     * A rounded shape of kind `mode`: the page box (x, y, w, h) with radii `r`, the box `ib` inside with
+     * radii `ir`, color `c`, the mode's numbers `g0`, `g1` (device pixels).
+     */
+    private function sdf(p: Pass, st: Canvas, mode: number, x: number, y: number, w: number, h: number, r: number[], ib: number[], ir: number[], c: integer, g0: number, g1: number, dx: integer, dy: integer) {
+        if (c < 0) { return }
+        const k = st.k
+        const q = cut(Math.floor(st.col(x)), Math.floor((y - st.oy) * k), Math.ceil(st.col(x + w)), Math.ceil((y + h - st.oy) * k), clipOf(st), dx, dy)
+        if (!this.shapeAt(p, q)) { return }
+        const out = this.shapes
+        push4(out, st.col(x) - number(dx), (y - st.oy) * k - number(dy), w * k, h * k)
+        pushRadii(out, r, k)
+        push4(out, st.col(ib[0]) - number(dx), (ib[1] - st.oy) * k - number(dy), ib[2] * k, ib[3] * k)
+        pushRadii(out, ir, k)
+        pushColor(out, c)
+        zeros(out, 2)
+        pushDown(out, r, k)
+        pushDown(out, ir, k)
+        zeros(out, 1)
+        push4(out, 0.0, 0.0, 0.0, mode)
+        zeros(out, 1)
+        push4(out, g0, g1, 0.0, 0.0)
+    }
+
+    /** `paintShaped`: the background and borders of `n` (radii `r`). */
+    private function shaped(p: Pass, st: Canvas, n: Node, r: number[], dx: integer, dy: integer) {
+        const s = n.style
+        const k = st.k
+        const ir = innerRadii(r, n)
+        const shaded = s.gradientColors.length > 0
+        const bordered = n.bt > 0.0 || n.bb > 0.0 || n.bl > 0.0 || n.br > 0.0
+        const iw = n.w - n.bl - n.br
+        const ih = n.h - n.bt - n.bb
+        const q = cut(Math.floor(st.col(n.x)), Math.floor((n.y - st.oy) * k), Math.ceil(st.col(n.x + n.w)), Math.ceil((n.y + n.h - st.oy) * k), clipOf(st), dx, dy)
+        if (!this.shapeAt(p, q)) { return }
+        const out = this.shapes
+        const topBand = n.y + Math.max(Math.max(downOf(r, 0), downOf(r, 1)), n.bt) + 1.0
+        const bottomBand = n.y + n.h - Math.max(Math.max(downOf(r, 2), downOf(r, 3)), n.bb) - 1.0
+        push4(out, st.col(n.x) - number(dx), (n.y - st.oy) * k - number(dy), n.w * k, n.h * k)
+        pushRadii(out, r, k)
+        push4(out, st.col(n.x + n.bl) - number(dx), (n.y + n.bt - st.oy) * k - number(dy), iw * k, ih * k)
+        pushRadii(out, ir, k)
+        pushColor(out, s.background)
+        pushTwo(out, sideColor(s, 0), sideColor(s, 1))
+        pushTwo(out, sideColor(s, 2), sideColor(s, 3))
+        pushDown(out, r, k)
+        pushDown(out, ir, k)
+        push4(out, Math.max(0.001, n.bt) * k, Math.max(0.001, n.br) * k, Math.max(0.001, n.bb) * k, Math.max(0.001, n.bl) * k)
+        let flags = 0.0
+        if (bordered) { flags += 1.0 }
+        if (shaded) { flags += 2.0 }
+        if (iw > 0.0 && ih > 0.0) { flags += 4.0 }
+        // A straight row: its middle between the bands, as `paintShaped` asks
+        push4(out, (topBand - st.oy) * k - number(dy), (bottomBand - st.oy) * k - number(dy), flags, MODE_SHAPED)
+        const sx0 = snap(st.col(n.x))
+        const sx1 = snap(st.col(n.x + n.w))
+        const left = if (n.bl > 0.0) { snap(st.col(n.x + n.bl)) } else { sx0 }
+        const right = if (n.br > 0.0) { snap(st.col(n.x + n.w - n.br)) } else { sx1 }
+        if (shaded && s.gradientColors.length > 1) {
+            // A gradient: no straight rows; `snaps` has its kind, a radial one's second radius
+            const g = shadeOf(s, iw, ih)
+            push4(out, number(g.kind), g.ry * k, g.s0, g.s1)
+            if (g.kind == 0) {
+                push4(out, g.gx, g.gy, g.len * k, this.rampRow(s.gradientColors, g.stops))
+            } else {
+                push4(out, g.cx * k, g.cy * k, if (g.kind == 1) { g.rx * k } else { g.from }, this.rampRow(s.gradientColors, g.stops))
+            }
+        } else if (shaded) {
+            // One color: the ramp is that color
+            push4(out, number(sx0 - dx), number(sx1 - dx), number(left - dx), number(right - dx))
+            push4(out, 0.0, 0.0, 0.0, this.rampRow(s.gradientColors, [0.0]))
+        } else {
+            push4(out, number(sx0 - dx), number(sx1 - dx), number(left - dx), number(right - dx))
+            zeros(out, 1)
+        }
+    }
+
+    /** `paintRing`: square corners as the CPU's four rectangles, else a ring of coverage. */
+    private function ring(p: Pass, st: Canvas, o: DrawOp, dx: integer, dy: integer) {
+        const n = o.n
+        const r = n.slice(6, n.length)
+        const width = n[4]
+        const gap = n[5]
+        const c = o.i[0]
+        const ox = n[0] - gap - width
+        const oy = n[1] - gap - width
+        const ow = n[2] + 2.0 * (gap + width)
+        const oh = n[3] + 2.0 * (gap + width)
+        if (!isRounded(r)) {
+            this.fillAt(p, st, ox, oy, ow, width, c, dx, dy)
+            this.fillAt(p, st, ox, oy + oh - width, ow, width, c, dx, dy)
+            this.fillAt(p, st, ox, oy + width, width, oh - 2.0 * width, c, dx, dy)
+            this.fillAt(p, st, ox + ow - width, oy + width, width, oh - 2.0 * width, c, dx, dy)
+            return
+        }
+        const outerR = grown(r, gap + width)
+        const innerR = grown(r, gap)
+        this.sdf(p, st, MODE_RING, ox, oy, ow, oh, outerR, [ox + width, oy + width, ow - 2.0 * width, oh - 2.0 * width], innerR, c, 0.0, 0.0, dx, dy)
+    }
+
+    /** `paintShadow`. */
+    private function shadow(p: Pass, st: Canvas, n: Node, q: number[], c: integer, dx: integer, dy: integer) {
+        const r = q.slice(5, q.length)
+        const blur = Math.max(0.0, q[2])
+        const spread = q[3]
+        if (q[4] > 0.5) {
+            this.insetShadow(p, st, n, r, q[0], q[1], blur, spread, c, dx, dy)
+            return
+        }
+        const sx = n.x + q[0] - spread
+        const sy = n.y + q[1] - spread
+        const sw = n.w + 2.0 * spread
+        const sh = n.h + 2.0 * spread
+        if (sw <= 0.0 || sh <= 0.0 || c < 0) { return }
+        const sr = grown(r, spread)
+        const k = st.k
+        const q = cut(Math.floor(st.col(sx - blur)), Math.floor((sy - blur - st.oy) * k), Math.ceil(st.col(sx + sw + blur)), Math.ceil((sy + sh + blur - st.oy) * k), clipOf(st), dx, dy)
+        if (!this.shapeAt(p, q)) { return }
+        const out = this.shapes
+        push4(out, st.col(sx) - number(dx), (sy - st.oy) * k - number(dy), sw * k, sh * k)
+        pushRadii(out, sr, k)
+        push4(out, st.col(n.x) - number(dx), (n.y - st.oy) * k - number(dy), n.w * k, n.h * k)
+        pushRadii(out, r, k)
+        pushColor(out, c)
+        zeros(out, 2)
+        pushDown(out, sr, k)
+        pushDown(out, r, k)
+        zeros(out, 1)
+        push4(out, 0.0, 0.0, 0.0, MODE_SHADOW)
+        zeros(out, 1)
+        push4(out, blur, blur * k, 0.0, 0.0)
+    }
+
+    /** `paintInsetShadow`: the padding box (`ibox`) but the hole (`box`, `insetHole`). */
+    private function insetShadow(p: Pass, st: Canvas, n: Node, r: number[], ox: number, oy: number, blur: number, spread: number, c: integer, dx: integer, dy: integer) {
+        const px0 = n.x + n.bl
+        const py0 = n.y + n.bt
+        const pw = n.w - n.bl - n.br
+        const ph = n.h - n.bt - n.bb
+        if (pw <= 0.0 || ph <= 0.0 || c < 0) { return }
+        const ir = innerRadii(r, n)
+        const hole = insetHole(n, r, ox, oy, spread)
+        const k = st.k
+        const q = cut(Math.floor(st.col(px0)), Math.floor((py0 - st.oy) * k), Math.ceil(st.col(px0 + pw)), Math.ceil((py0 + ph - st.oy) * k), clipOf(st), dx, dy)
+        if (!this.shapeAt(p, q)) { return }
+        const out = this.shapes
+        push4(out, st.col(hole[0]) - number(dx), (hole[1] - st.oy) * k - number(dy), hole[2] * k, hole[3] * k)
+        const hr = hole.slice(4, hole.length)
+        pushRadii(out, hr, k)
+        push4(out, st.col(px0) - number(dx), (py0 - st.oy) * k - number(dy), pw * k, ph * k)
+        pushRadii(out, ir, k)
+        pushColor(out, c)
+        zeros(out, 2)
+        pushDown(out, hr, k)
+        pushDown(out, ir, k)
+        zeros(out, 1)
+        push4(out, 0.0, 0.0, 0.0, MODE_INSET)
+        zeros(out, 1)
+        push4(out, blur, blur * k, 0.0, 0.0)
+    }
+
+    /** `lineSeg`. */
+    private function line(p: Pass, st: Canvas, o: DrawOp, dx: integer, dy: integer) {
+        const n = o.n
+        const ax = n[0]
+        const ay = n[1]
+        const bx = n[2]
+        const by = n[3]
+        const half = n[4] / 2.0
+        const c = o.i[0]
+        if (c < 0) { return }
+        const k = st.k
+        const q = cut(Math.floor(st.col(Math.min(ax, bx) - half - 1.0)), Math.floor((Math.min(ay, by) - half - 1.0 - st.oy) * k), Math.ceil(st.col(Math.max(ax, bx) + half + 1.0)), Math.ceil((Math.max(ay, by) + half + 1.0 - st.oy) * k), clipOf(st), dx, dy)
+        if (!this.shapeAt(p, q)) { return }
+        const out = this.shapes
+        push4(out, st.col(ax) - number(dx), (ay - st.oy) * k - number(dy), st.col(bx) - number(dx), (by - st.oy) * k - number(dy))
+        zeros(out, 3)
+        pushColor(out, c)
+        zeros(out, 5)
+        push4(out, 0.0, 0.0, 0.0, MODE_LINE)
+        zeros(out, 1)
+        push4(out, half * k, 0.0, 0.0, 0.0)
+    }
+
+    /**
+     * A row of the ramps for a gradient: `stopColor` at 256 places from 0 to 1 (the shader mixes between
+     * them); gives the row's texture coordinate.
+     */
+    private function rampRow(cs: integer[], stops: number[]): number {
+        const key = `${cs.join(",")}/${stops.join(",")}`
+        const known = this.rampRows.get(key)
+        if (known != null) { return (number(known!) + 0.5) / number(RAMP_ROWS) }
+        const row = Math.min(this.rampCount, RAMP_ROWS - 1)
+        if (this.rampCount < RAMP_ROWS) {
+            this.rampCount += 1
+            this.rampRows.set(key, row)
+            const at = row * 256 * 4
+            for (const i of 0..256) {
+                const c = if (cs.length == 1) { cs[0] } else { stopColor(cs, stops, number(i) / 255.0) }
+                const a = if (c < 0) { 0 } else { 255 - ((c >> 24) & 255) }
+                this.rampBytes[at + i * 4] = u8(if (c < 0) { 0 } else { (c >> 16) & 255 })
+                this.rampBytes[at + i * 4 + 1] = u8(if (c < 0) { 0 } else { (c >> 8) & 255 })
+                this.rampBytes[at + i * 4 + 2] = u8(if (c < 0) { 0 } else { c & 255 })
+                this.rampBytes[at + i * 4 + 3] = u8(a)
+            }
+        }
+        return (number(row) + 0.5) / number(RAMP_ROWS)
+    }
+
+    private function resetAtlas() {
+        this.spots = new Map()
+        this.shelfX = 0
+        this.shelfY = 0
+        this.shelfH = 0
+        this.colorX = 0
+        this.colorY = 0
+        this.colorH = 0
+    }
+
+    /**
+     * Room in the atlas for `w` x `h` coverage `cov` (row after row), offset (ax, ay); null when the atlas is
+     * full (`atlasFull`, the frame is made again with it emptied).
+     */
+    private function place(key: string, cov: u8[], w: integer, h: integer, ax: integer, ay: integer): Spot || null {
+        if (w <= 0 || h <= 0 || cov.length < w * h) {
+            const none = Spot { x: 0, y: 0, w: 0, h: 0, ax: 0, ay: 0 }
+            this.spots.set(key, none)
+            return none
+        }
+        if (w > ATLAS_W || h > ATLAS_H) { return null }
+        if (this.shelfX + w > ATLAS_W) {
+            this.shelfX = 0
+            this.shelfY += this.shelfH + 1
+            this.shelfH = 0
+        }
+        if (this.shelfY + h > ATLAS_H) {
+            this.atlasFull = true
+            return null
+        }
+        const s = Spot { x: this.shelfX, y: this.shelfY, w: w, h: h, ax: ax, ay: ay }
+        this.shelfX += w + 1
+        this.shelfH = Math.max(this.shelfH, h)
+        for (const j of 0..h) {
+            const to = (s.y + j) * ATLAS_W + s.x
+            const from = j * w
+            for (const i of 0..w) { this.atlasBytes[to + i] = cov[from + i] }
+        }
+        this.atlasDirty0 = Math.min(this.atlasDirty0, s.y)
+        this.atlasDirty1 = Math.max(this.atlasDirty1, s.y + h)
+        this.spots.set(key, s)
+        return s
+    }
+
+    /** The texture of a big piece of text (`BIG_PIECE`) kept under `key`; null when there is none yet. */
+    private function bigKept(key: string): Kept || null {
+        for (const k of this.bigPieces) {
+            if (k.key == key) {
+                k.used = this.frameNo
+                return k
+            }
+        }
+        return null
+    }
+
+    /** Makes that texture from coverage (one byte a pixel), or from pixels (`colored`). */
+    private function bigPiece(key: string, bytes: u8[], w: integer, h: integer, colored: boolean): Kept || null {
+        const size = if (colored) { 4 } else { 1 }
+        if (bytes.length < w * h * size) { return null }
+        const d = this.dev()
+        const t = d.createTexture(webgpu.TextureDescriptor { width: w, height: h, format: if (colored) { "rgba8unorm" } else { "r8unorm" }, usage: TextureUsage.TEXTURE_BINDING | TextureUsage.COPY_DST })
+        d.queue.writeTexture(webgpu.TexelCopyTextureInfo { texture: t }, bytes, w * size, w, h)
+        const k = Kept { tex: t, bind: this.bindFor(t, false), key: key, img: null, used: this.frameNo, w: w, h: h }
+        this.bigPieces.push(k)
+        return k
+    }
+
+    /** A piece of text (`drawPiece`): its coverage from the atlas in its color, then its underline. */
+    private function piece(p: Pass, st: Canvas, o: DrawOp, dx: integer, dy: integer) {
+        const n = o.n
+        const x = n[0]
+        const y = n[1]
+        const size = n[4]
+        const spacing = n[5]
+        const color = o.i[0]
+        const font = o.i[1]
+        const bold = o.i[2] == 1
+        const underline = o.i[3] == 1
+        const rtl = o.i[4] == 1
+        if (color < 0) { return }
+        const k = st.k
+        if (font < 0) {
+            // The built-in font: its squares snapped as `Canvas.fill` snaps them, which depends only on where
+            // in its pixel the text starts
+            const cx = st.col(x)
+            const cy = (y - st.oy) * k
+            const ix = integer(Math.floor(cx))
+            const iy = integer(Math.floor(cy))
+            const key = `b ${o.text}|${size}|${o.i[2]}|${o.i[3]}|${o.i[4]}|${spacing}|${k}|${Math.round((cx - number(ix)) * 1000000.0)}|${Math.round((cy - number(iy)) * 1000000.0)}`
+            let spot = this.spots.get(key)
+            if (spot == null) { spot = this.bitmapSpot(key, st, x, y, o.text, size, bold, underline, spacing, rtl, ix, iy) }
+            if (spot == null || spot.w == 0) { return }
+            const x0 = ix + spot.ax
+            const y0 = iy + spot.ay
+            const q = cut(number(x0), number(y0), number(x0 + spot.w), number(y0 + spot.h), clipOf(st), dx, dy)
+            this.glyphs(p, q, this.atlas!, spot, x0 - dx, y0 - dy, color)
+            return
+        }
+        const face = fontAt(font, k)
+        const b = pieceBox(st, x, y, n[2], n[3], inkRoom(face))
+        const soft = softPad(Math.max(0.0, n[7]) * k)
+        const x0 = integer(b[0]) - soft
+        const y0 = integer(b[1]) - soft
+        const w = integer(b[2]) + 2 * soft
+        const h = integer(b[3]) + 2 * soft
+        if (y0 + h < st.cy0 || y0 >= st.cy1 || x0 + w < st.cx0 || x0 >= st.cx1) { return }
+        // The rows the CPU draws are inside its canvas too
+        const q = cut(number(x0), number(y0), number(x0 + w), number(y0 + h), [st.cx0, Math.max(st.cy0, 0), st.cx1, Math.min(st.cy1, st.h)], dx, dy)
+        const big = w * h > BIG_PIECE
+        const whole = Spot { x: 0, y: 0, w: w, h: h, ax: 0, ay: 0 }
+        if (!empty(q) && soft == 0 && n[7] == 0.0 && hasColorText(face, o.text, spacing * k, rtl)) {
+            // An emoji of a colour font: the piece's pixels in the colour atlas, keyed by the text color too,
+            // which its other glyphs are drawn in
+            const key = `c ${face}|${w}x${h}|${spacing * k}|${b[4]}|${o.i[4]}|${color}|${o.text}`
+            if (big) {
+                const kept = this.bigKept(key) ?? this.bigPiece(key, colorPiece(face, o.text, spacing * k, w, h, rtl, b[4], color), w, h, true)
+                if (kept != null) { this.colorGlyphs(p, q, kept, whole, x0 - dx, y0 - dy) }
+            } else {
+                let spot = this.spots.get(key)
+                if (spot == null) { spot = this.placeColor(key, colorPiece(face, o.text, spacing * k, w, h, rtl, b[4], color), w, h) }
+                if (spot != null && spot.w > 0) { this.colorGlyphs(p, q, this.colorAtlas!, spot, x0 - dx, y0 - dy) }
+            }
+        } else if (!empty(q)) {
+            const sp = spacing * k
+            const tone = toneOf(color)
+            const key = `t ${tone} ${face}|${w}x${h}|${sp}|${b[4]}|${o.i[4]}|${n[7] * k}|${o.text}`
+            if (big) {
+                const kept = this.bigKept(key) ?? this.bigPiece(key, softPiece(face, o.text, sp, w, h, rtl, b[4], n[7] * k, tone), w, h, false)
+                if (kept != null) { this.glyphs(p, q, kept, whole, x0 - dx, y0 - dy, color) }
+            } else {
+                let spot = this.spots.get(key)
+                if (spot == null) { spot = this.place(key, softPiece(face, o.text, sp, w, h, rtl, b[4], n[7] * k, tone), w, h, 0, 0) }
+                if (spot != null && spot.w > 0) { this.glyphs(p, q, this.atlas!, spot, x0 - dx, y0 - dy, color) }
+            }
+        }
+        if (underline) { this.fillAt(p, st, x, Math.round(y + n[6]) + 1.0, n[2], Math.max(1.0, Math.round(size / 14.0)), color, dx, dy) }
+    }
+
+    /**
+     * Room in the colour atlas for `w` x `h` pixels `px` (4 bytes each, `uiPaint.colorPiece`); null when it
+     * is full (the frame is made again with both atlases emptied).
+     */
+    private function placeColor(key: string, px: u8[], w: integer, h: integer): Spot || null {
+        if (w <= 0 || h <= 0 || px.length < 4 * w * h) {
+            const none = Spot { x: 0, y: 0, w: 0, h: 0, ax: 0, ay: 0 }
+            this.spots.set(key, none)
+            return none
+        }
+        if (w > COLOR_W || h > COLOR_H) { return null }
+        if (this.colorAtlas == null) {
+            const d = this.dev()
+            const t = d.createTexture(webgpu.TextureDescriptor { width: COLOR_W, height: COLOR_H, format: "rgba8unorm", usage: TextureUsage.TEXTURE_BINDING | TextureUsage.COPY_DST })
+            this.colorAtlas = Kept { tex: t, bind: this.bindFor(t, false), key: "colors", img: null, used: 0, w: COLOR_W, h: COLOR_H }
+            this.colorBytes = []
+            this.colorBytes.reserve(COLOR_W * COLOR_H * 4)
+            for (const i of 0..COLOR_W * COLOR_H * 4) { this.colorBytes.push(u8(0)) }
+        }
+        if (this.colorX + w > COLOR_W) {
+            this.colorX = 0
+            this.colorY += this.colorH + 1
+            this.colorH = 0
+        }
+        if (this.colorY + h > COLOR_H) {
+            this.atlasFull = true
+            return null
+        }
+        const s = Spot { x: this.colorX, y: this.colorY, w: w, h: h, ax: 0, ay: 0 }
+        this.colorX += w + 1
+        this.colorH = Math.max(this.colorH, h)
+        for (const j of 0..h) {
+            const to = ((s.y + j) * COLOR_W + s.x) * 4
+            const from = j * w * 4
+            for (const i of 0..w * 4) { this.colorBytes[to + i] = px[from + i] }
+        }
+        this.colorDirty0 = Math.min(this.colorDirty0, s.y)
+        this.colorDirty1 = Math.max(this.colorDirty1, s.y + h)
+        this.spots.set(key, s)
+        return s
+    }
+
+    /**
+     * The colour pixels at `spot` of texture `from` with their top left at texture pixel (x0, y0), over the
+     * quad `q`: as a picture, one pixel for one.
+     */
+    private function colorGlyphs(p: Pass, q: number[], from: Kept, spot: Spot, x0: integer, y0: integer) {
+        if (!this.texAt(p, from, q)) { return }
+        const out = this.texs
+        push4(out, 1.0, 0.0, 0.0, 1.0)
+        push4(out, number(spot.x - x0), number(spot.y - y0), number(from.w), number(from.h))
+        push4(out, 1.0, 1.0, 1.0, 1.0)
+        zeros(out, 2)
+        push4(out, TEX_PICTURE, 0.0, 0.0, 0.0)
+        zeros(out, 2)
+    }
+
+    /** The built-in font's coverage of a piece of text that starts in device pixel (ix, iy). */
+    private function bitmapSpot(key: string, st: Canvas, x: number, y: number, text: string, size: number, bold: boolean, underline: boolean, spacing: number, rtl: boolean, ix: integer, iy: integer): Spot || null {
+        const sq = bitmapSquares(x, y, if (rtl) { shownBackwards(text) } else { text }, size, bold, underline, spacing)
+        const k = st.k
+        const rects: integer[] = []
+        let x0 = 1000000000
+        let y0 = 1000000000
+        let x1 = -1000000000
+        let y1 = -1000000000
+        for (const i of 0..sq.length / 4) {
+            const a = snap(st.col(sq[i * 4])) - ix
+            const b = snap((sq[i * 4 + 1] - st.oy) * k) - iy
+            const c = snap(st.col(sq[i * 4] + sq[i * 4 + 2])) - ix
+            const d = snap((sq[i * 4 + 1] - st.oy + sq[i * 4 + 3]) * k) - iy
+            if (c <= a || d <= b) { continue }
+            for (const v of [a, b, c, d]) { rects.push(v) }
+            x0 = Math.min(x0, a)
+            y0 = Math.min(y0, b)
+            x1 = Math.max(x1, c)
+            y1 = Math.max(y1, d)
+        }
+        if (x1 <= x0 || y1 <= y0) { return this.place(key, [], 0, 0, 0, 0) }
+        const w = x1 - x0
+        const h = y1 - y0
+        const cov: u8[] = []
+        cov.reserve(w * h)
+        for (const i of 0..w * h) { cov.push(u8(0)) }
+        for (const i of 0..rects.length / 4) {
+            for (const yy of rects[i * 4 + 1] - y0..rects[i * 4 + 3] - y0) {
+                for (const xx of rects[i * 4] - x0..rects[i * 4 + 2] - x0) { cov[yy * w + xx] = u8(255) }
+            }
+        }
+        return this.place(key, cov, w, h, x0, y0)
+    }
+
+    /**
+     * The coverage at `spot` of texture `from` drawn with its top left at texture pixel (x0, y0), over the quad `q`.
+     */
+    private function glyphs(p: Pass, q: number[], from: Kept, spot: Spot, x0: integer, y0: integer, color: integer) {
+        if (!this.texAt(p, from, q)) { return }
+        const out = this.texs
+        push4(out, 1.0, 0.0, 0.0, 1.0)
+        push4(out, number(spot.x - x0), number(spot.y - y0), number(from.w), number(from.h))
+        pushColor(out, color)
+        zeros(out, 2)
+        push4(out, TEX_TEXT, 0.0, 0.0, 0.0)
+        zeros(out, 2)
+    }
+
+    /**
+     * The texture of a picture (the one `uiPaint.pictureAt` gives, at the size it is drawn), made at its
+     * first frame; those not drawn for a while make room.
+     */
+    private function pictureKept(img: image.Image): Kept {
+        for (const k of this.pictures) {
+            if (k.img == img) {
+                k.used = this.frameNo
+                return k
+            }
+        }
+
+        const d = this.dev()
+        const t = d.createTexture(webgpu.TextureDescriptor { width: img.width, height: img.height, format: "rgba8unorm", usage: TextureUsage.TEXTURE_BINDING | TextureUsage.COPY_DST })
+        d.queue.writeTexture(webgpu.TexelCopyTextureInfo { texture: t }, img.pixels, img.width * 4, img.width, img.height)
+        const k = Kept { tex: t, bind: this.bindFor(t, false), key: "", img: img, used: this.frameNo, w: img.width, h: img.height }
+        this.pictures.push(k)
+        return k
+    }
+
+    /**
+     * `blit`: a picture with its top left at device pixel (tx, ty), inside the page box, repeated, cut to
+     * rounded corners.
+     */
+    private function picture(p: Pass, st: Canvas, o: DrawOp, dx: integer, dy: integer) {
+        const img = o.img!
+        const n = o.n
+        const k = st.k
+        const r = n.slice(4, n.length)
+        const q = cut(number(snap(st.col(n[0]))), number(snap((n[1] - st.oy) * k)), number(snap(st.col(n[0] + n[2]))), number(snap((n[1] + n[3] - st.oy) * k)), clipOf(st), dx, dy)
+        if (empty(q) || img.width <= 0 || img.height <= 0) { return }
+        const kept = this.pictureKept(img)
+        if (!this.texAt(p, kept, q)) { return }
+        const out = this.texs
+        push4(out, 1.0, 0.0, 0.0, 1.0)
+        push4(out, number(dx - o.i[0]), number(dy - o.i[1]), number(img.width), number(img.height))
+        push4(out, 1.0, 1.0, 1.0, 1.0)
+        push4(out, st.col(n[0]) - number(dx), (n[1] - st.oy) * k - number(dy), n[2] * k, n[3] * k)
+        pushRadii(out, r, k)
+        push4(out, TEX_PICTURE, number(o.i[2]), number(o.i[3]), if (isRounded(r)) { 1.0 } else { 0.0 })
+        zeros(out, 1)
+        pushDown(out, r, k)
+    }
+
+    /**
+     * `paintBitmap`: a `<canvas>`'s pixels stretched over its content box, nearest pixel (written each frame
+     * into a texture kept for the element).
+     */
+    private function bitmap(p: Pass, st: Canvas, n: Node, dx: integer, dy: integer) {
+        const k = st.k
+        const cx = n.x + n.bl + n.pl
+        const cy = n.y + n.bt + n.pt
+        const cw = n.w - n.bl - n.br - n.pl - n.pr
+        const ch = n.h - n.bt - n.bb - n.pt - n.pb
+        if (cw <= 0.0 || ch <= 0.0) { return }
+        const sw = n.bitmapW
+        const sh = n.bitmapH
+        if (sw <= 0 || sh <= 0 || n.bitmap.length < sw * sh) { return }
+        const (at, clip) = pictureBox(n, number(sw), number(sh), k)
+        const bx0 = snap(st.col(cx) + at[0])
+        const by0 = snap((cy - st.oy) * k + at[1])
+        const bw = Math.max(1, snap(st.col(cx) + at[0] + at[2]) - bx0)
+        const bh = Math.max(1, snap((cy - st.oy) * k + at[1] + at[3]) - by0)
+        const x0 = Math.max(bx0, snap(st.col(clip[0])))
+        const y0 = Math.max(by0, snap((clip[1] - st.oy) * k))
+        const x1 = Math.min(bx0 + bw, snap(st.col(clip[0] + clip[2])))
+        const y1 = Math.min(by0 + bh, snap((clip[1] - st.oy + clip[3]) * k))
+        const q = cut(number(x0), number(y0), number(Math.max(x0, x1)), number(Math.max(y0, y1)), clipOf(st), dx, dy)
+        if (empty(q)) { return }
+        const id = `${n.id}`
+        let kept: Kept || null = null
+        for (const b of this.bitmaps) {
+            if (b.key == id && b.w == sw && b.h == sh) { kept = b }
+        }
+        if (kept != null) { kept!.used = this.frameNo }
+        const d = this.dev()
+        if (kept == null) {
+            const t = d.createTexture(webgpu.TextureDescriptor { width: sw, height: sh, format: "rgba8unorm", usage: TextureUsage.TEXTURE_BINDING | TextureUsage.COPY_DST })
+            const made = Kept { tex: t, bind: this.bindFor(t, false), key: id, img: null, used: this.frameNo, w: sw, h: sh }
+            this.bitmaps.push(made)
+            kept = made
+        }
+        const bytes: u8[] = []
+        bytes.reserve(sw * sh * 4)
+        for (const i of 0..sw * sh) {
+            const c = straight(integer(n.bitmap[i]))
+            bytes.push(u8((c >> 16) & 255))
+            bytes.push(u8((c >> 8) & 255))
+            bytes.push(u8(c & 255))
+            bytes.push(u8((c >> 24) & 255))
+        }
+        this.uploads.push(Upload { tex: kept!.tex, x: 0, y: 0, w: sw, h: sh, bytes: bytes, offset: 0, row: sw * 4 })
+        if (!this.texAt(p, kept!, q)) { return }
+        const out = this.texs
+        push4(out, 1.0, 0.0, 0.0, 1.0)
+        push4(out, 0.0, 0.0, number(sw), number(sh))
+        push4(out, 1.0, 1.0, 1.0, 1.0)
+        zeros(out, 2)
+        push4(out, TEX_BITMAP, 0.0, 0.0, 0.0)
+        push4(out, number(bx0 - dx), number(by0 - dy), number(bw), number(bh))
+        zeros(out, 1)
+    }
+
+    /**
+     * Layer texture `next` of `pool` for this frame, at least `w` x `h` (kept for the next frames; a larger
+     * one takes the place of one too small).
+     */
+    private function layerTexture(pool: Kept[], next: integer, w: integer, h: integer): Kept {
+        if (next < pool.length && pool[next].w >= w && pool[next].h >= h) { return pool[next] }
+        const d = this.dev()
+        let tw = (w + 255) / 256 * 256
+        let th = (h + 255) / 256 * 256
+        if (next < pool.length) {
+            tw = Math.max(tw, pool[next].w)
+            th = Math.max(th, pool[next].h)
+        }
+        const t = d.createTexture(webgpu.TextureDescriptor { width: tw, height: th, format: "rgba8unorm", usage: TextureUsage.RENDER_ATTACHMENT | TextureUsage.TEXTURE_BINDING | TextureUsage.COPY_DST })
+        const k = Kept { tex: t, bind: this.bindFor(t, true), key: "", img: null, used: 0, w: tw, h: th }
+        if (next < pool.length) {
+            // A pass of this frame may draw from the old one
+            if (pool[next].used == this.frameNo) { this.retired.push(pool[next]) } else { pool[next].tex.destroy() }
+            pool[next] = k
+        } else {
+            pool.push(k)
+        }
+        return k
+    }
+
+    /**
+     * `sub` drawn alone into a layer (a pass before `p`, which it is mixed into): the layer's pixel (0, 0) is
+     * device pixel (ox, oy) of `sub`.
+     */
+    private function layerOf(p: Pass, sub: DrawList, ox: integer, oy: integer, w: integer, h: integer, dirty: integer[] || null): Kept {
+        if (this.layerPixels + w * h > LAYER_PIXELS && this.layerNext > p.base) {
+            // What `p` has so far is drawn now: the layers in it are free
+            this.passes.push(Pass { target: p.target, clear: p.clear, draws: p.draws, load: p.load, base: p.base, basePixels: p.basePixels })
+            p.draws = []
+            p.load = true
+            this.layerNext = p.base
+            this.layerPixels = p.basePixels
+        }
+        const at = this.layerNext
+        this.layerNext += 1
+        const kept = this.layerTexture(this.layerPool, at, w, h)
+        kept.used = this.frameNo
+        this.layerPixels += kept.w * kept.h
+        const layer = Pass { target: kept.tex, clear: [0.0, 0.0, 0.0, 0.0], draws: [], load: false, base: this.layerNext, basePixels: this.layerPixels }
+        this.encode(sub, ox, oy, layer, dirty)
+        this.passes.push(layer)
+        return kept
+    }
+
+    /**
+     * A layer mixed in over the quad `q`: its texture pixel is `m` (a b c d e f) of the device pixel, inside
+     * `bounds` (texture pixels), times `alpha`.
+     */
+    private function mixLayer(p: Pass, kept: Kept, q: number[], m: number[], bounds: number[], alpha: number, round: number[] = []) {
+        if (!this.texAt(p, kept, q)) { return }
+        const out = this.texs
+        push4(out, m[0], m[1], m[2], m[3])
+        push4(out, m[4], m[5], number(kept.w), number(kept.h))
+        push4(out, 1.0, 1.0, 1.0, alpha)
+        if (round.length > 0) {
+            push4(out, round[0], round[1], round[2], round[3])
+            push4(out, round[4], round[5], round[6], round[7])
+        } else {
+            zeros(out, 2)
+        }
+        if (m.length > 6) { push4(out, TEX_LAYER, m[6], m[7], m[8]) } else { push4(out, TEX_LAYER, 0.0, 0.0, 1.0) }
+        push4(out, bounds[0], bounds[1], bounds[2], bounds[3])
+        if (round.length > 0) { push4(out, round[8], round[9], round[10], round[11]) } else { zeros(out, 1) }
+    }
+
+    /** `drawGroup`: what is inside drawn alone, then mixed in with the element's opacity. */
+    private function group(p: Pass, st: Canvas, o: DrawOp, dx: integer, dy: integer, dirty: integer[] || null) {
+        const x0 = o.i[0]
+        const y0 = o.i[1]
+        const x1 = o.i[2]
+        const y1 = o.i[3]
+        if (x1 <= x0 || y1 <= y0) { return }
+        const q = cut(number(x0), number(y0), number(x1), number(y1), clipOf(st), dx, dy)
+        if (empty(q)) { return }
+        const kept = this.layerOf(p, o.sub!, x0, y0, x1 - x0, y1 - y0, dirty)
+        this.mixLayer(p, kept, q, [1.0, 0.0, 0.0, 1.0, number(dx - x0), number(dy - y0)], [0.0, 0.0, number(x1 - x0), number(y1 - y0)], number(snap(o.n[0] * 255.0)) / 255.0)
+    }
+
+    /** `drawRounded`: what is inside drawn alone, then mixed in cut to the round box. */
+    private function roundCut(p: Pass, st: Canvas, o: DrawOp, dx: integer, dy: integer, dirty: integer[] || null) {
+        const k = st.k
+        const n = o.n
+        const x0 = Math.max(st.cx0, integer(Math.floor(st.col(n[0]))))
+        const x1 = Math.min(st.cx1, integer(Math.ceil(st.col(n[0] + n[2]))))
+        const y0 = Math.max(st.cy0, integer(Math.floor((n[1] - st.oy) * k)))
+        const y1 = Math.min(st.cy1, integer(Math.ceil((n[1] + n[3] - st.oy) * k)))
+        if (x1 <= x0 || y1 <= y0) { return }
+        const q = cut(number(x0), number(y0), number(x1), number(y1), clipOf(st), dx, dy)
+        if (empty(q)) { return }
+        const kept = this.layerOf(p, o.sub!, x0, y0, x1 - x0, y1 - y0, dirty)
+        const r = n.slice(4, n.length)
+        const round = [st.col(n[0]) - number(dx), (n[1] - st.oy) * k - number(dy), n[2] * k, n[3] * k, n[4] * k, n[5] * k, n[6] * k, n[7] * k, downOf(r, 0) * k, downOf(r, 1) * k, downOf(r, 2) * k, downOf(r, 3) * k]
+        this.mixLayer(p, kept, q, [1.0, 0.0, 0.0, 1.0, number(dx - x0), number(dy - y0)], [0.0, 0.0, number(x1 - x0), number(y1 - y0)], 1.0, round)
+    }
+
+    /** `drawTransformed`: the element drawn alone into a layer, sampled back through its matrix. */
+    private function transformed(p: Pass, st: Canvas, o: DrawOp, dx: integer, dy: integer) {
+        const sub = o.sub!
+        const m = o.n
+        const way = planeBack(o)
+        if (way.length == 0) { return }
+        const area = transformedArea(st, o)
+        const q = cut(number(area[0]), number(area[1]), number(area[2]), number(area[3]), clipOf(st), dx, dy)
+        if (empty(q)) { return }
+        const kept = this.layerOf(p, sub, 0, 0, sub.w, sub.h, null)
+        const k = st.k
+        const lk = sub.k
+        // This pass's pixel (X, Y) is the page point (X + tx, Y + ty) / k.
+        const tx = number(dx) + number(st.ox)
+        const ty = number(dy) + st.oy * k
+        const g = way[6] / k
+        const h = way[7] / k
+        const i = way[8] + (way[6] * tx + way[7] * ty) / k
+        const row = (a: number, c: number, e: number, from: number): number[] => [a * lk / k - from * g, c * lk / k - from * h, (e + (a * tx + c * ty) / k) * lk - from * i]
+        const rx = row(way[0], way[2], way[4], number(sub.ox))
+        const ry = row(way[1], way[3], way[5], sub.oy * lk)
+        const by = if (Math.abs(i) > 1e-9) { Math.abs(i) } else { 1.0 }
+        const map = [rx[0] / by, ry[0] / by, rx[1] / by, ry[1] / by, rx[2] / by, ry[2] / by, g / by, h / by, i / by]
+        const bounds = [Math.max(0.0, m[6] * lk - number(sub.ox)), Math.max(0.0, (m[7] - sub.oy) * lk), Math.min(number(sub.w), m[8] * lk - number(sub.ox)), Math.min(number(sub.h), (m[9] - sub.oy) * lk)]
+        this.mixLayer(p, kept, q, map, bounds, m[10])
+    }
+
+    /**
+     * The filtered element `o`: its picture made on the CPU (`layerPicture`, the same pixels the CPU canvas
+     * gets) and mixed in.
+     */
+    private function filtered(p: Pass, st: Canvas, o: DrawOp, dx: integer, dy: integer, dirty: integer[] || null) {
+        const x0 = o.i[0]
+        const y0 = o.i[1]
+        const sub = o.sub!
+        const w = sub.w
+        const h = sub.h
+        if (w <= 0 || h <= 0) { return }
+        const q = cut(number(x0), number(y0), number(x0 + w), number(y0 + h), clipOf(st), dx, dy)
+        if (empty(q)) { return }
+        const key = `${o.node!.id} ${x0} ${y0} ${w} ${h} ${sub.k}`
+        let at = -1
+        for (const i of 0..this.filterPool.length) {
+            if (this.filterPool[i].key == key && this.filterPool[i].used != this.frameNo) { at = i; break }
+        }
+        let same = at >= 0 && dirty != null
+        if (same) {
+            const ds = dirty!
+            let i = 0
+            while (i + 3 < ds.length) {
+                if (ds[i] < x0 + w && x0 < ds[i] + ds[i + 2] && ds[i + 1] < y0 + h && y0 < ds[i + 1] + ds[i + 3]) { same = false }
+                i += 4
+            }
+        }
+        // Else a texture no element took last frame, else a new one
+        if (at < 0) {
+            for (const i of 0..this.filterPool.length) {
+                if (this.filterPool[i].key == "" && this.filterPool[i].used != this.frameNo) { at = i; break }
+            }
+        }
+        if (at < 0) { at = this.filterPool.length }
+        // A new texture, or a bigger one, has none of the old picture: its key is empty
+        const kept = this.layerTexture(this.filterPool, at, w, h)
+        if (kept.key != key) { same = false }
+        kept.used = this.frameNo
+        kept.key = key
+        if (!same) {
+            const bytes: u8[] = []
+            bytes.reserve(w * h * 4)
+            for (const p of layerPicture(o)) {
+                const c = integer(p)
+                bytes.push(u8((c >> 16) & 255))
+                bytes.push(u8((c >> 8) & 255))
+                bytes.push(u8(c & 255))
+                bytes.push(u8(c >> 24))
+            }
+            this.uploads.push(Upload { tex: kept.tex, x: 0, y: 0, w: w, h: h, bytes: bytes, offset: 0, row: w * 4 })
+        }
+        this.mixLayer(p, kept, q, [1.0, 0.0, 0.0, 1.0, number(dx - x0), number(dy - y0)], [0.0, 0.0, number(w), number(h)], o.n[0])
+    }
+}
+
+function ms(t: number): number => Math.round(t * 100.0) / 100.0

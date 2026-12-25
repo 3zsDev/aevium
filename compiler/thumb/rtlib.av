@@ -1,0 +1,740 @@
+// The thumb target's runtime, written in Aevium and in assembly. A program gets the parts it reaches, so one
+// that never allocates has no heap and no collector.
+
+import * as fs from internal.fs
+import * as process from internal.process
+import { toBytes, fromBytes } from internal.text
+import { Gen, Options, RtUnit, Place, Var, LValue, Loc, Piece, ThumbFail, TOOL_FAILED, FW_STACKS, norm, normParams, replaceFirst, rustLines } from "../thumb.av"
+import { Program, Item, Expr, ExprKind, Stmt, StmtKind, Block, InterpPart, Pattern, Ident, Arm, Arg, FnDecl, BinOp, UnOp, NodeId, Param } from "../ast.av"
+import { Info, Ty, NumKind, FnSig, check } from "../check.av"
+import { Diagnostic, Level } from "../diag.av"
+import { Sources, Span } from "../source.av"
+import * as modules from "../modules.av"
+import * as modes from "../modes.av"
+import * as pathbuf from "../pathbuf.av"
+import * as fw from "../firmware.av"
+import { Request } from "./enums.av"
+import * as heap from "./heap.av"
+import { TryCtx } from "./heap.av"
+
+// The runtime written in Aevium: core.av, then float.av (one program).
+const SOURCES: string[] = ["core.av", "float.av"]
+
+function runtimeFile(name: string): string {
+    switch (name) {
+        case "core.av": return fromBytes(embedBytes("../../runtime/thumb/core.av"))
+        case "float.av": return fromBytes(embedBytes("../../runtime/thumb/float.av"))
+        case "libm.av": return fromBytes(embedBytes("../../runtime/thumb/libm.av"))
+        case "ffi.av": return fromBytes(embedBytes("../../runtime/thumb/ffi.av"))
+        case "any.av": return fromBytes(embedBytes("../../runtime/thumb/any.av"))
+        case "stacks.av": return fromBytes(embedBytes("../../runtime/thumb/stacks.av"))
+        default: return fromBytes(embedBytes("../../runtime/thumb/maps.av"))
+    }
+}
+
+function heapCheckHook(core: string, name: string): string {
+    const HEAD = "function alloc(n: usize, flags: usize): usize {\n"
+    if (process.env(name) == "1") {
+        return replaceFirst(core, HEAD, HEAD + "    heap_check()\n")
+    }
+    return core
+}
+
+// The runtime's source (`AEVIUM_THUMB_RT=dir` reads the files from that folder instead, for work on them
+// without building `av` again).
+function source(): string {
+    let out = ""
+    for (const name of SOURCES) {
+        let one = runtimeFile(name)
+        const d = process.env("AEVIUM_THUMB_RT")
+        if (d != null) {
+            try {
+                one = fs.readFile(pathbuf.join(d!, name))
+            } catch (e) {
+            }
+        }
+        out += one
+        out += "\n"
+    }
+    // The functions no instruction does, and random, bits: libm.av
+    out += runtimeFile("libm.av")
+    // Text across the boundary to C libraries: ffi.av
+    out += "\n"
+    out += runtimeFile("ffi.av")
+    // `any` values: any.av, anys.av
+    out += "\n"
+    out += runtimeFile("any.av")
+    // `mem.stackSwitch`: the collector also looks at the other stacks
+    if (FW_STACKS) {
+        out = out.replaceAll("roots(sp, av_stack_top())", "stk_roots(sp)")
+        out += "\n"
+        out += runtimeFile("stacks.av")
+    }
+    // last: a Map's deletes, maps.av
+    out = heapCheckHook(out, "AEVIUM_THUMB_GC_CHECK")
+    out += "\n"
+    out += runtimeFile("maps.av")
+    return out
+}
+
+function hasError(diags: Diagnostic[]): boolean {
+    for (const d of diags) {
+        if (d.level == Level.Error) { return true }
+    }
+    return false
+}
+
+function bug(diags: Diagnostic[], sources: Sources): ThumbFail {
+    let msg = ""
+    for (const d of diags) {
+        if (d.level != Level.Error) { continue }
+        let at = ""
+        const s = d.primarySpan()
+        if (s != null) {
+            const f = sources.get(s!.file)
+            const (l, c) = f.lineCol(s!.lo)
+            at = ` at core.av:${l}:${c}`
+        }
+        msg += `\n  ${d.msg}${at}`
+    }
+    return new ThumbFail([Diagnostic.error(TOOL_FAILED, `the thumb target's runtime (runtime/thumb/core.av) did not compile:${msg}`).help("this is a bug in Aevium: please report it")])
+}
+
+// Each entry with the label it defines.
+function named(entries: string[]): (string, string)[] {
+    const out: (string, string)[] = []
+    for (const e of entries) {
+        let name = ""
+        for (const l of rustLines(e)) {
+            if (l.endsWith(":") && !l.includes(" ")) {
+                name = l
+                while (name.endsWith(":")) { name = name.slice(0, name.length - 1) }
+                break
+            }
+        }
+        out.push((name, e))
+    }
+    return out
+}
+
+// Checks and compiles the runtime written in Aevium: every function a paragraph of its own.
+export function compile(opts: Options, labels: integer): RtUnit || ThumbFail {
+    const path = "<thumb>/core.av"
+    const loaded = modules.loadWith(path, source())
+    const sources = loaded.sources
+    const prog = loaded.prog
+    const diags = loaded.diags
+    if (hasError(diags)) {
+        return bug(diags, sources)
+    }
+    modes.take(sources, prog, loaded.ctx)
+    const (info, cdiags) = check(prog, false, loaded.ctx)
+    for (const d of cdiags) { diags.push(d) }
+    if (hasError(diags)) {
+        return bug(diags, sources)
+    }
+    const g = Gen.make(info, sources, opts, true, labels)
+    g.h.captured = heap.capturedVariables(prog, info)
+    g.declareGlobals(prog)
+    const paras: (string, string)[] = []
+    for (const it of prog.items) {
+        if (!(it is Item.Fn)) { continue }
+        if (it is Item.Fn(f)) {
+            if (f.external) {
+                continue
+            }
+            const sig = info.fns.get(f.name.name)
+            if (sig == null) { continue }
+            const params = normParams(sig!.params)
+            const label = g.flabel(f.name.name)
+            const body = g.function(label, f, params, norm(sig!.ret), null)
+            paras.push((label, body))
+        }
+    }
+    for (const (label, body) of g.takeExtra()) {
+        paras.push((label, body))
+    }
+    if (g.diags.length > 0) {
+        const d = g.diags
+        g.diags = []
+        return bug(d, sources)
+    }
+    const bss: string[] = []
+    for (const b of g.globalsBss) { bss.push(b) }
+    for (const b of g.bss) { bss.push(b) }
+    return RtUnit { paras: paras, rodata: named(g.rodata), bss: named(bss) }
+}
+
+// Texts of the heap's runtime: (label, text).
+export const TEXTS: (string, string)[] = [
+    ("av_msg_oom", "out of memory (the heap under `[firmware]` is full)"),
+    ("av_msg_pop", "cannot pop from an empty array"),
+    ("av_msg_error", "error: "),
+    ("av_msg_uncaught", "uncaught value: "),
+]
+
+// ASM, ERRORS_ASM, PANICS_WITH_ERRORS, FW_ASM: at the end, from texts/rtlib.av
+
+// A program with `try`: panics become errors that a `try` can catch.
+export function errorsOn(paras: (string, string)[]) {
+    const replaced = paragraphs(PANICS_WITH_ERRORS)
+    for (let i = 0; i < paras.length; i++) {
+        const (name, p0) = paras[i]
+        let p = p0
+        if (name == "av_panic") {
+            p = replaceFirst(p, "av_panic:\n", "av_panic:\n    movw r12, #:lower16:av_handler\n    movt r12, #:upper16:av_handler\n    ldr r12, [r12]\n    cmp r12, #0\n    bne av_panic_throw\n")
+        }
+        for (const (n, nw) of replaced) {
+            if (n == name) {
+                p = nw
+                break
+            }
+        }
+        paras[i] = (name, p)
+    }
+}
+
+// The paragraphs of a runtime text: (label, text).
+export function paragraphs(text: string): (string, string)[] {
+    const out: (string, string)[] = []
+    for (const p of text.split("\n\n")) {
+        if (p.trim() == "") { continue }
+        let name = ""
+        for (const l of rustLines(p)) {
+            if (l.endsWith(":") && !l.includes(" ")) {
+                name = l
+                while (name.endsWith(":")) { name = name.slice(0, name.length - 1) }
+                break
+            }
+        }
+        out.push((name, p))
+    }
+    return out
+}
+
+// The labels a text uses (words that could be labels).
+export function words(text: string): Set<string> {
+    const out: Set<string> = new Set()
+    const b = toBytes(text)
+    let start = -1
+    for (let i = 0; i <= b.length; i++) {
+        const c = if (i < b.length) { integer(b[i]) } else { 32 }
+        const w = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+        if (w) {
+            if (start < 0) { start = i }
+        } else if (start >= 0) {
+            out.add(fromBytes(b.slice(start, i)))
+            start = -1
+        }
+    }
+    return out
+}
+
+// The assembly part of the heap's runtime, in paragraphs.
+export const ASM: string = [
+    `\n`,
+    `/* av_alloc(r0 = bytes, r1 = flags: 4 = holds no addresses): a zeroed block of the heap, with\n`,
+    `   interrupts off while the heap's lists change (an interrupt handler may allocate too) */\n`,
+    `.type av_alloc, %function\n`,
+    `av_alloc:\n`,
+    `    push {r4, lr}\n`,
+    `    mrs r4, primask\n`,
+    `    cpsid i\n`,
+    `    bl rt_alloc\n`,
+    `    msr primask, r4\n`,
+    `    pop {r4, pc}\n`,
+    `\n`,
+    `/* av_alloc_aligned(r0 = bytes, r1 = flags, r2 = alignment): av_alloc with the contents at a multiple of r2 */\n`,
+    `.type av_alloc_aligned, %function\n`,
+    `av_alloc_aligned:\n`,
+    `    push {r4, lr}\n`,
+    `    mrs r4, primask\n`,
+    `    cpsid i\n`,
+    `    bl rt_alloc_aligned\n`,
+    `    msr primask, r4\n`,
+    `    pop {r4, pc}\n`,
+    `\n`,
+    `/* av_cat_block(r0 = the string's address, r1 = its length, r2 = the bytes added): maps.av \`cat_place\`\n`,
+    `   with interrupts off (an interrupt handler's \`+\` takes and changes the same entries) */\n`,
+    `.type av_cat_block, %function\n`,
+    `av_cat_block:\n`,
+    `    push {r4, lr}\n`,
+    `    mrs r4, primask\n`,
+    `    cpsid i\n`,
+    `    bl rt_cat_place\n`,
+    `    msr primask, r4\n`,
+    `    pop {r4, pc}\n`,
+    `\n`,
+    `/* av_collect: every register onto the stack, where the collector looks for addresses */\n`,
+    `.type av_collect, %function\n`,
+    `av_collect:\n`,
+    `    push {r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, lr}\n`,
+    `    mov r0, sp\n`,
+    `    bl rt_collect\n`,
+    `    pop {r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, pc}\n`,
+    `\n`,
+    `/* a string's parts, and a string from them (the registers are the same) */\n`,
+    `.type av_str_ptr, %function\n`,
+    `av_str_ptr:\n`,
+    `    bx lr\n`,
+    `\n`,
+    `.type av_str_len, %function\n`,
+    `av_str_len:\n`,
+    `    mov r0, r1\n`,
+    `    bx lr\n`,
+    `\n`,
+    `.type av_mkstr, %function\n`,
+    `av_mkstr:\n`,
+    `    bx lr\n`,
+    `\n`,
+    `.type av_heap_start, %function\n`,
+    `av_heap_start:\n`,
+    `    movw r0, #:lower16:av_heap\n`,
+    `    movt r0, #:upper16:av_heap\n`,
+    `    bx lr\n`,
+    `\n`,
+    `.type av_heap_end, %function\n`,
+    `av_heap_end:\n`,
+    `    movw r0, #:lower16:av_heap_stop\n`,
+    `    movt r0, #:upper16:av_heap_stop\n`,
+    `    bx lr\n`,
+    `\n`,
+    `.type av_stack_top, %function\n`,
+    `av_stack_top:\n`,
+    `    movw r0, #:lower16:__stack_top\n`,
+    `    movt r0, #:upper16:__stack_top\n`,
+    `    bx lr\n`,
+    `\n`,
+    `.type av_globals_start, %function\n`,
+    `av_globals_start:\n`,
+    `    movw r0, #:lower16:av_globals\n`,
+    `    movt r0, #:upper16:av_globals\n`,
+    `    bx lr\n`,
+    `\n`,
+    `.type av_globals_end, %function\n`,
+    `av_globals_end:\n`,
+    `    movw r0, #:lower16:av_globals_stop\n`,
+    `    movt r0, #:upper16:av_globals_stop\n`,
+    `    bx lr\n`,
+    `\n`,
+    `/* the variable that holds the list of \`mem.alloc\` blocks (in the program's variables, so the collector\n`,
+    `   keeps them) */\n`,
+    `.type av_manual_root, %function\n`,
+    `av_manual_root:\n`,
+    `    movw r0, #:lower16:av_manual_head\n`,
+    `    movt r0, #:upper16:av_manual_head\n`,
+    `    bx lr\n`,
+    `\n`,
+    `/* av_hash_seed: the secret of the Map / Set hashes (maps.av \`map_seed\`): a constant mixed with\n`,
+    `   SysTick's current value (SYST_CVR) at the first use; the firmware has no entropy */\n`,
+    `.type av_hash_seed, %function\n`,
+    `av_hash_seed:\n`,
+    `    movw r1, #0xE018\n`,
+    `    movt r1, #0xE000\n`,
+    `    ldr r1, [r1]\n`,
+    `    movw r0, #0x77B5\n`,
+    `    movt r0, #0x9E37\n`,
+    `    eor r0, r0, r1\n`,
+    `    bx lr\n`,
+    `\n`,
+    `.type av_ascii, %function\n`,
+    `av_ascii:\n`,
+    `    movw r0, #:lower16:av_ascii_table\n`,
+    `    movt r0, #:upper16:av_ascii_table\n`,
+    `    bx lr\n`,
+    `av_ascii_table:\n`,
+    `    .byte 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15\n`,
+    `    .byte 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31\n`,
+    `    .byte 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47\n`,
+    `    .byte 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63\n`,
+    `    .byte 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79\n`,
+    `    .byte 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95\n`,
+    `    .byte 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111\n`,
+    `    .byte 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127\n`,
+    `    .align 1\n`,
+    `\n`,
+    `.type av_fmt_area, %function\n`,
+    `av_fmt_area:\n`,
+    `    movw r0, #:lower16:av_fm_area\n`,
+    `    movt r0, #:upper16:av_fm_area\n`,
+    `    bx lr\n`,
+    `\n`,
+    `.type av_mark_stack, %function\n`,
+    `av_mark_stack:\n`,
+    `    movw r0, #:lower16:av_mark_room\n`,
+    `    movt r0, #:upper16:av_mark_room\n`,
+    `    bx lr\n`,
+    `\n`,
+    `/* memory for the runtime written in Aevium: ld(at), st(at, value), ld8, st8, mcopy(to, from, n),\n`,
+    `   mzero(to, n) */\n`,
+    `.type av_ld, %function\n`,
+    `av_ld:\n`,
+    `    ldr r0, [r0]\n`,
+    `    bx lr\n`,
+    `\n`,
+    `.type av_st, %function\n`,
+    `av_st:\n`,
+    `    str r1, [r0]\n`,
+    `    bx lr\n`,
+    `\n`,
+    `.type av_ld8, %function\n`,
+    `av_ld8:\n`,
+    `    ldrb r0, [r0]\n`,
+    `    bx lr\n`,
+    `\n`,
+    `.type av_st8, %function\n`,
+    `av_st8:\n`,
+    `    strb r1, [r0]\n`,
+    `    bx lr\n`,
+    `\n`,
+    `.type av_mcopy, %function\n`,
+    `av_mcopy:\n`,
+    `    b av_memmove\n`,
+    `\n`,
+    `.type av_mzero, %function\n`,
+    `av_mzero:\n`,
+    `    mov r2, r1\n`,
+    `    movs r1, #0\n`,
+    `    b av_memset\n`,
+    `\n`,
+    `/* \`any\`: 0 (null), an object of a class (its record first), or a block [record, value] for a string, a\n`,
+    `   whole number or a boolean */\n`,
+    `.type av_any_text, %function\n`,
+    `av_any_text:\n`,
+    `    cbz r0, 1f\n`,
+    `    b av_text_object\n`,
+    `1:  movw r0, #:lower16:av_text_null\n`,
+    `    movt r0, #:upper16:av_text_null\n`,
+    `    movs r1, #4\n`,
+    `    bx lr\n`,
+    `av_text_null:\n`,
+    `    .ascii "null"\n`,
+    `    .align 2\n`,
+    `\n`,
+    `/* av_panic_at(r0:r1 = message, r2 = the place as text or 0): a panic of the runtime */\n`,
+    `/* av_mem_eq(r0 = a, r2 = b, r3 = bytes): 1 when the bytes are the same */\n`,
+    `.type av_mem_eq, %function\n`,
+    `av_mem_eq:\n`,
+    `    cmp r0, r2\n`,
+    `    beq 3f\n`,
+    `1:  cbz r3, 3f\n`,
+    `    ldrb r1, [r0], #1\n`,
+    `    ldrb r12, [r2], #1\n`,
+    `    cmp r1, r12\n`,
+    `    bne 2f\n`,
+    `    subs r3, #1\n`,
+    `    b 1b\n`,
+    `2:  movs r0, #0\n`,
+    `    bx lr\n`,
+    `3:  movs r0, #1\n`,
+    `    bx lr\n`,
+    `\n`,
+    `.type av_panic_at, %function\n`,
+    `av_panic_at:\n`,
+    `    b av_panic\n`,
+    `\n`,
+    `/* av_text_object(r0 = object): its text, made by the routine in its class's record */\n`,
+    `.type av_text_object, %function\n`,
+    `av_text_object:\n`,
+    `    ldr r12, [r0]\n`,
+    `    ldr r12, [r12, #8]\n`,
+    `    bx r12\n`,
+    `\n`,
+    `/* av_is_class(r0 = object or 0, r1 = a class's record): 1 when the object's class is that class or\n`,
+    `   extends it */\n`,
+    `.type av_is_class, %function\n`,
+    `av_is_class:\n`,
+    `    cbz r0, 2f\n`,
+    `    ldr r0, [r0]\n`,
+    `1:  cmp r0, r1\n`,
+    `    beq 3f\n`,
+    `    ldr r0, [r0]\n`,
+    `    cmp r0, #0\n`,
+    `    bne 1b\n`,
+    `2:  movs r0, #0\n`,
+    `    bx lr\n`,
+    `3:  movs r0, #1\n`,
+    `    bx lr\n`,
+    `\n`,
+    `/* always fatal, also inside a \`try\`: making the \`Error\` would need memory too; and it is called with\n`,
+    `   interrupts off */\n`,
+    `.type av_oom, %function\n`,
+    `av_oom:\n`,
+    `    bl av_panic_begin\n`,
+    `    movw r0, #:lower16:av_msg_oom\n`,
+    `    movt r0, #:upper16:av_msg_oom\n`,
+    `    movs r1, #av_msg_oom_len\n`,
+    `    bl av_write\n`,
+    `    movs r0, #0\n`,
+    `    b av_panic_end\n`,
+].join("")
+// Errors: `try` keeps a record of 12 words in its frame and puts it first on the list av_handler: (0) the
+// record before it, (4) sp, (8) r7, (12) where to go on, (16 ...) r4-r6, r8-r11.
+export const ERRORS_ASM: string = [
+    `\n`,
+    `.type av_try, %function\n`,
+    `av_try:\n`,
+    `    movw r1, #:lower16:av_handler\n`,
+    `    movt r1, #:upper16:av_handler\n`,
+    `    ldr r2, [r1]\n`,
+    `    str r2, [r0]\n`,
+    `    str r0, [r1]\n`,
+    `    mov r2, sp\n`,
+    `    str r2, [r0, #4]\n`,
+    `    str r7, [r0, #8]\n`,
+    `    str lr, [r0, #12]\n`,
+    `    add r2, r0, #16\n`,
+    `    stm r2, {r4, r5, r6, r8, r9, r10, r11}\n`,
+    `    movs r0, #0\n`,
+    `    bx lr\n`,
+    `\n`,
+    `/* av_throw(r0 = the object, r2 = the place as text) */\n`,
+    `.type av_throw, %function\n`,
+    `av_throw:\n`,
+    `    movw r1, #:lower16:av_thrown\n`,
+    `    movt r1, #:upper16:av_thrown\n`,
+    `    str r0, [r1]\n`,
+    `    movw r1, #:lower16:av_thrown_at\n`,
+    `    movt r1, #:upper16:av_thrown_at\n`,
+    `    str r2, [r1]\n`,
+    `    b av_rethrow\n`,
+    `\n`,
+    `.type av_rethrow, %function\n`,
+    `av_rethrow:\n`,
+    `    movw r1, #:lower16:av_handler\n`,
+    `    movt r1, #:upper16:av_handler\n`,
+    `    ldr r0, [r1]\n`,
+    `    cmp r0, #0\n`,
+    `    beq av_uncaught\n`,
+    `    ldr r2, [r0]\n`,
+    `    str r2, [r1]\n`,
+    `    ldr r2, [r0, #4]\n`,
+    `    mov sp, r2\n`,
+    `    ldr r7, [r0, #8]\n`,
+    `    ldr lr, [r0, #12]\n`,
+    `    add r2, r0, #16\n`,
+    `    ldm r2, {r4, r5, r6, r8, r9, r10, r11}\n`,
+    `    movs r0, #1\n`,
+    `    bx lr\n`,
+    `\n`,
+    `av_uncaught:\n`,
+    `    movw r0, #:lower16:av_msg_error\n`,
+    `    movt r0, #:upper16:av_msg_error\n`,
+    `    movs r1, #av_msg_error_len\n`,
+    `    bl av_write\n`,
+    `    movw r2, #:lower16:av_thrown\n`,
+    `    movt r2, #:upper16:av_thrown\n`,
+    `    ldr r2, [r2]\n`,
+    `    ldr r0, [r2, #4]\n`,
+    `    ldr r1, [r2, #8]\n`,
+    `    bl av_write\n`,
+    `    movw r0, #:lower16:av_thrown_at\n`,
+    `    movt r0, #:upper16:av_thrown_at\n`,
+    `    ldr r0, [r0]\n`,
+    `    b av_panic_end\n`,
+    `\n`,
+    `/* a panic while a \`try\` is around: an \`Error\` with the message, thrown (r0:r1 = the message, r2 = the\n`,
+    `   place) */\n`,
+    `av_panic_throw:\n`,
+    `    push {r0, r1, r2, lr}\n`,
+    `    movs r0, #16\n`,
+    `    movs r1, #0\n`,
+    `    bl av_alloc\n`,
+    `    movw r3, #:lower16:cls_Error\n`,
+    `    movt r3, #:upper16:cls_Error\n`,
+    `    str r3, [r0]\n`,
+    `    pop {r1, r2, r3, r12}\n`,
+    `    str r1, [r0, #4]\n`,
+    `    str r2, [r0, #8]\n`,
+    `    mov r2, r3\n`,
+    `    b av_throw\n`,
+].join("")
+// The panics of the runtime as they are in a program that has `try`: each makes its message as a string and
+// goes through av_panic, which throws it as an `Error` when a `try` is around.
+const PANICS_WITH_ERRORS: string = [
+    `\n`,
+    `.type av_panic_index, %function\n`,
+    `av_panic_index:\n`,
+    `    push {r3, lr}\n`,
+    `    bl rt_index_error\n`,
+    `    pop {r2, lr}\n`,
+    `    b av_panic\n`,
+    `\n`,
+    `av_panic_div0:\n`,
+    `    mov r2, r12\n`,
+    `    movw r0, #:lower16:av_msg_div0\n`,
+    `    movt r0, #:upper16:av_msg_div0\n`,
+    `    movs r1, #av_msg_div0_len\n`,
+    `    b av_panic\n`,
+    `\n`,
+    `av_panic_rem0:\n`,
+    `    mov r2, r12\n`,
+    `    movw r0, #:lower16:av_msg_rem0\n`,
+    `    movt r0, #:upper16:av_msg_rem0\n`,
+    `    movs r1, #av_msg_rem0_len\n`,
+    `    b av_panic\n`,
+    `\n`,
+    `av_panic_negpow:\n`,
+    `    push {r12, lr}\n`,
+    `    mov r0, r2\n`,
+    `    mov r1, r3\n`,
+    `    bl rt_negpow_error\n`,
+    `    pop {r2, lr}\n`,
+    `    b av_panic\n`,
+].join("")
+// What the library of runtime/x86/*.av and libm.av call: a `number` / `u64` are the same two registers
+// (r0:r1), so av_f2u / av_u2f only return.
+export const FW_ASM: string = [
+    `\n`,
+    `.type av_f2u, %function\n`,
+    `av_f2u:\n`,
+    `    bx lr\n`,
+    `\n`,
+    `.type av_u2f, %function\n`,
+    `av_u2f:\n`,
+    `    bx lr\n`,
+    `\n`,
+    `.type av_str_size, %function\n`,
+    `av_str_size:\n`,
+    `    mov r0, r1\n`,
+    `    bx lr\n`,
+    `\n`,
+    `.type av_get_sp, %function\n`,
+    `av_get_sp:\n`,
+    `    mov r0, sp\n`,
+    `    bx lr\n`,
+    `\n`,
+    `.type av_handler_ptr, %function\n`,
+    `av_handler_ptr:\n`,
+    `    movw r0, #:lower16:av_handler\n`,
+    `    movt r0, #:upper16:av_handler\n`,
+    `    bx lr\n`,
+    `\n`,
+    `.type av_stk_table, %function\n`,
+    `av_stk_table:\n`,
+    `    movw r0, #:lower16:av_stk_table_area\n`,
+    `    movt r0, #:upper16:av_stk_table_area\n`,
+    `    bx lr\n`,
+    `\n`,
+    `.type av_fw_alloc, %function\n`,
+    `av_fw_alloc:\n`,
+    `    movs r1, #4\n`,
+    `    b av_alloc\n`,
+    `\n`,
+    `.type av_at_load_u32, %function\n`,
+    `av_at_load_u32:\n`,
+    `    ldr r0, [r0]\n`,
+    `    bx lr\n`,
+    `\n`,
+    `.type av_at_store_u32, %function\n`,
+    `av_at_store_u32:\n`,
+    `    str r1, [r0]\n`,
+    `    bx lr\n`,
+    `\n`,
+    `.type av_at_add_u32, %function\n`,
+    `av_at_add_u32:\n`,
+    `    mrs r3, primask\n`,
+    `    cpsid i\n`,
+    `    ldr r2, [r0]\n`,
+    `    adds r1, r2, r1\n`,
+    `    str r1, [r0]\n`,
+    `    msr primask, r3\n`,
+    `    mov r0, r2\n`,
+    `    bx lr\n`,
+    `\n`,
+    `.type av_at_xchg_u32, %function\n`,
+    `av_at_xchg_u32:\n`,
+    `    mrs r3, primask\n`,
+    `    cpsid i\n`,
+    `    ldr r2, [r0]\n`,
+    `    str r1, [r0]\n`,
+    `    msr primask, r3\n`,
+    `    mov r0, r2\n`,
+    `    bx lr\n`,
+    `\n`,
+    `.type av_at_cas_u32, %function\n`,
+    `av_at_cas_u32:\n`,
+    `    push {r4, lr}\n`,
+    `    mrs r4, primask\n`,
+    `    cpsid i\n`,
+    `    ldr r3, [r0]\n`,
+    `    cmp r3, r1\n`,
+    `    bne 1f\n`,
+    `    str r2, [r0]\n`,
+    `    msr primask, r4\n`,
+    `    movs r0, #1\n`,
+    `    pop {r4, pc}\n`,
+    `1:  msr primask, r4\n`,
+    `    movs r0, #0\n`,
+    `    pop {r4, pc}\n`,
+    `\n`,
+    `.type av_at_load_u64, %function\n`,
+    `av_at_load_u64:\n`,
+    `    mrs r3, primask\n`,
+    `    cpsid i\n`,
+    `    ldr r1, [r0, #4]\n`,
+    `    ldr r0, [r0]\n`,
+    `    msr primask, r3\n`,
+    `    bx lr\n`,
+    `\n`,
+    `.type av_at_store_u64, %function\n`,
+    `av_at_store_u64:\n`,
+    `    mrs r1, primask\n`,
+    `    cpsid i\n`,
+    `    str r2, [r0]\n`,
+    `    str r3, [r0, #4]\n`,
+    `    msr primask, r1\n`,
+    `    bx lr\n`,
+    `\n`,
+    `.type av_at_add_u64, %function\n`,
+    `av_at_add_u64:\n`,
+    `    push {r4, r5, r6, lr}\n`,
+    `    mrs r6, primask\n`,
+    `    cpsid i\n`,
+    `    ldr r4, [r0]\n`,
+    `    ldr r5, [r0, #4]\n`,
+    `    adds r2, r2, r4\n`,
+    `    adcs r3, r3, r5\n`,
+    `    str r2, [r0]\n`,
+    `    str r3, [r0, #4]\n`,
+    `    msr primask, r6\n`,
+    `    mov r0, r4\n`,
+    `    mov r1, r5\n`,
+    `    pop {r4, r5, r6, pc}\n`,
+    `\n`,
+    `.type av_at_xchg_u64, %function\n`,
+    `av_at_xchg_u64:\n`,
+    `    push {r4, r5, r6, lr}\n`,
+    `    mrs r6, primask\n`,
+    `    cpsid i\n`,
+    `    ldr r4, [r0]\n`,
+    `    ldr r5, [r0, #4]\n`,
+    `    str r2, [r0]\n`,
+    `    str r3, [r0, #4]\n`,
+    `    msr primask, r6\n`,
+    `    mov r0, r4\n`,
+    `    mov r1, r5\n`,
+    `    pop {r4, r5, r6, pc}\n`,
+    `\n`,
+    `.type av_at_cas_u64, %function\n`,
+    `av_at_cas_u64:\n`,
+    `    push {r4, r5, r6, lr}\n`,
+    `    mrs r6, primask\n`,
+    `    cpsid i\n`,
+    `    ldr r4, [r0]\n`,
+    `    ldr r5, [r0, #4]\n`,
+    `    cmp r4, r2\n`,
+    `    bne 1f\n`,
+    `    cmp r5, r3\n`,
+    `    bne 1f\n`,
+    `    ldr r4, [sp, #16]\n`,
+    `    ldr r5, [sp, #20]\n`,
+    `    str r4, [r0]\n`,
+    `    str r5, [r0, #4]\n`,
+    `    msr primask, r6\n`,
+    `    movs r0, #1\n`,
+    `    pop {r4, r5, r6, pc}\n`,
+    `1:  msr primask, r6\n`,
+    `    movs r0, #0\n`,
+    `    pop {r4, r5, r6, pc}\n`,
+].join("")

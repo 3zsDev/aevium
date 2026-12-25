@@ -1,0 +1,1104 @@
+// Tasks and channels in the interpreter (`docs/reference/concurrency.md`).
+
+import { Interp, Value, Frame, Caught, Tables, Obj, Arr, Table, Closure, Scope, Flow, FlowKind } from "./interp.av"
+import { EnumVal, copyFrames, intOf, uidOf, throwFlow, panicFlow, flowOfB } from "./interp.av"
+import { Expr } from "./ast.av"
+import { Span } from "./source.av"
+import { Ty } from "./check.av"
+import { CANCELLED, CANCELLED_MESSAGE, SELECT, SELECTED, lambdaKey, hasCancelledClass } from "./check_tasks.av"
+import * as dbg from "./interp_debug.av"
+import * as fib from "./interp_fiber.av"
+import * as fiber from internal.fiber
+import * as process from internal.process
+import * as time from internal.time
+
+// What a `Channel<T>` value points to.
+export class Chan {
+    declare {
+        queue: Value[] = []
+        // `null`: no limit.
+        cap: integer || null = null
+        closed: boolean = false
+        receivers: integer[] = []
+        senders: integer[] = []
+        // Tasks in a `select` that waits for this channel among others: a value or `close` wakes all of them.
+        selectors: integer[] = []
+    }
+}
+
+// How a task ended with an error: the thrown value (`null` for a panic), the message, and the stack trace of
+// where it happened.
+class Failure {
+    declare {
+        thrown: Value || null
+        msg: string
+        trace: Frame[]
+    }
+    function copy(): Failure => Failure { thrown: self.thrown, msg: self.msg, trace: copyFrames(self.trace) }
+}
+
+// How a task ended: `failure` null means it gave `value`.
+class Ended {
+    declare {
+        value: Value
+        failure: Failure || null
+    }
+}
+
+// What a `Task<T>` value points to.
+export class TaskCell {
+    declare {
+        // The task's number in `Sched.tasks` (for `task.cancel()`).
+        id: integer
+        // Where the task is in the tree of tasks: the order in which errors nobody waited for are reported.
+        path: integer[]
+        result: Ended || null = null
+        waiters: integer[] = []
+        // The error was handed to a `wait()`.
+        observed: boolean = false
+    }
+}
+
+enum State {
+    Ready
+    Running
+    Waiting
+}
+
+// The interpreter's per-task state while the task is not running.
+class Saved {
+    declare {
+        stack: Frame[]
+        trace: Frame[]
+        caught: Caught[]
+        t: Tables
+    }
+}
+
+// The function and its arguments, until the task starts.
+class Start {
+    declare {
+        f: Value
+        args: Value[]
+    }
+}
+
+class TaskRec {
+    declare {
+        cell: TaskCell || null
+        start: Start || null
+        // The runner it runs on, once it has started.
+        runner: integer || null
+        saved: Saved || null = null
+        state: State
+        path: integer[]
+        children: integer = 0
+        // `task.cancel()` asked it to stop.
+        cancel: boolean = false
+        cancelRaised: boolean = false
+        cancellable: boolean = false
+    }
+}
+
+// A sleeping task: (when, order of arrival, task).
+class Timer {
+    declare {
+        when: number
+        seq: integer
+        id: integer
+    }
+}
+
+export class Sched {
+    declare {
+        // The baton: which runner may run.
+        turn: integer = 0
+        stopping: boolean = false
+        // The runners' fibers, by runner (runner 0 has none).
+        fibers: Map<integer, integer> = new Map()
+        tasks: Map<integer, TaskRec> = new Map()
+        nextId: integer = 1
+        current: integer = 0
+        ready: integer[] = []
+        timers: Timer[] = []
+        timerSeq: integer = 0
+        idle: integer[] = []
+        runners: integer = 1
+        // Tasks other than main that have not ended.
+        live: integer = 0
+        mainWaitsForEnd: boolean = false
+        failed: TaskCell[] = []
+        color: boolean = false
+        // `av test`: when no task can go on, the test that runs fails instead of the program ending.
+        testing: boolean = false
+        stuck: boolean = false
+        // The value `__select` took, until the arm's `__selected()` reads it (nothing runs in between).
+        selected: Value || null = null
+        // `AEVIUM_TASK_TURNS=eager` (tests only): a task that `spawn`, `send`, `receive`, `close` or `cancel`
+        // made ready runs before the task that did it (`eagerTurn`)
+        eager: boolean = false
+    }
+}
+
+export function newSched(): Sched {
+    const s = Sched { eager: process.env("AEVIUM_TASK_TURNS") == "eager" }
+    s.tasks.set(0, TaskRec { cell: null, start: null, runner: 0, state: State.Running, path: [] })
+    return s
+}
+
+export function isTaskBuiltin(b: string): boolean {
+    return b == "__spawn" || b == "Channel" || b == "parallel" || b == "sleep" || b == "cancelled" || b == SELECT
+}
+
+const RUNNER_STACK = 1 << 30
+
+// The body of every runner but the main one: runs one task after another, each time it is handed the baton.
+function runnerMain(it: Interp, rid: integer) {
+    while (true) {
+        while (it.sched.turn != rid && !it.sched.stopping) {
+            fiber.suspend()
+        }
+        if (it.sched.stopping) {
+            return
+        }
+        runTask(it, rid)
+    }
+}
+
+function me(it: Interp): integer => it.sched.current
+
+function rec(it: Interp, id: integer): TaskRec => it.sched.tasks.get(id)!
+
+// `__main_task()` (library modules, `check_tasks.av`).
+export function inMainTask(it: Interp): boolean => it.sched.current == 0
+
+// For `av debug` (`interp_debug.av`): the task that runs now.
+export function currentTask(it: Interp): integer => it.sched.current
+
+export function taskRunner(it: Interp, id: integer): integer => rec(it, id).runner!
+
+// One task as `av debug` sees it.
+export class TaskView {
+    declare {
+        id: integer
+        state: string
+        started: boolean
+        // Its call stack while it is not the one running.
+        frames: Frame[] || null
+    }
+}
+
+// For `av debug`: every task (main is 0), in order, with what it does and its call stack.
+export function taskViews(it: Interp): TaskView[] {
+    const ids: integer[] = []
+    for (const (id, _) of it.sched.tasks) { ids.push(id) }
+    ids.sort()
+    const out: TaskView[] = []
+    for (const id of ids) {
+        const t = rec(it, id)
+        let state = "waiting"
+        switch (t.state) {
+            case State.Running:
+                state = "running"
+                break
+            case State.Ready:
+                state = if (t.start != null) { "not started" } else { "ready" }
+                break
+            case State.Waiting:
+                state = "waiting"
+                break
+        }
+        const s = t.saved
+        out.push(TaskView { id: id, state: state, started: t.start == null, frames: if (s != null) { s.stack } else { null } })
+    }
+    return out
+}
+
+function makeReady(it: Interp, id: integer) {
+    const t = it.sched.tasks.get(id)
+    if (t != null && t.state == State.Waiting) {
+        t.state = State.Ready
+        it.sched.ready.push(id)
+    }
+}
+
+// Tasks whose `sleep` or time limit is over become ready, earliest first.
+function fireTimers(it: Interp) {
+    if (it.sched.timers.length == 0) {
+        return
+    }
+    const now = time.clock()
+    const due: Timer[] = []
+    const kept: Timer[] = []
+    for (const t of it.sched.timers) {
+        if (t.when <= now) { due.push(t) } else { kept.push(t) }
+    }
+    if (due.length == 0) {
+        return
+    }
+    it.sched.timers = kept
+    due.sort((a, b) => if (a.when < b.when) { -1 } else if (a.when > b.when) { 1 } else { a.seq - b.seq })
+    for (const t of due) {
+        makeReady(it, t.id)
+    }
+}
+
+// Hands the baton to the task that has been ready the longest. The caller's task must already be saved
+// (`park`) or over.
+function dispatch(it: Interp) {
+    while (true) {
+        fireTimers(it)
+        if (it.sched.ready.length > 0) {
+            const next = it.sched.ready[0]
+            it.sched.ready.remove(0)
+            it.sched.current = next
+            const r0 = rec(it, next)
+            r0.state = State.Running
+            let runner = 0
+            const have = r0.runner
+            if (have != null) {
+                runner = have
+            } else {
+                if (it.sched.idle.length > 0) {
+                    runner = it.sched.idle.pop()
+                } else {
+                    runner = it.sched.runners
+                    it.sched.runners += 1
+                    runnerFiber(it, runner)
+                }
+                r0.runner = runner
+            }
+            it.sched.turn = runner
+            return
+        }
+        if (it.sched.timers.length > 0) {
+            let first = it.sched.timers[0].when
+            for (const t of it.sched.timers) {
+                if (t.when < first) { first = t.when }
+            }
+            it.out.flush()
+            const now = time.clock()
+            if (first > now) {
+                time.sleep(integer(Math.ceil(first - now)))
+            }
+            continue
+        }
+        const main = it.sched.tasks.get(0)
+        if (it.sched.testing && main != null && main.state == State.Waiting) {
+            // `av test`: the main task, which runs the test, goes on with an error that no `catch` takes
+            it.sched.stuck = true
+            makeReady(it, 0)
+            continue
+        }
+        deadlock(it)
+    }
+}
+
+// Until the turn is `rid`'s: a runner's fiber suspends back to runner 0; runner 0 resumes the fiber of the
+// runner whose turn it is.
+export function awaitTurn(it: Interp, rid: integer) {
+    if (fib.waitTurnInFiber(it, rid)) {
+        return
+    }
+    if (rid != 0) {
+        while (it.sched.turn != rid) {
+            fiber.suspend()
+        }
+        return
+    }
+    while (it.sched.turn != 0) {
+        fiber.resume(runnerFiber(it, it.sched.turn))
+    }
+}
+
+// The fiber of runner `r` (made the first time; again after `stopRunners` ended it).
+function runnerFiber(it: Interp, r: integer): integer {
+    const have = it.sched.fibers.get(r)
+    if (have != null) {
+        return have
+    }
+    const f = fiber.make(() => runnerMain(it, r), RUNNER_STACK)
+    it.sched.fibers.set(r, f)
+    return f
+}
+
+// The running task waits: it has put itself on a list (a channel's, a task's, the timers'), and gets back
+// here when `makeReady` and the scheduler pick it again.
+function park(it: Interp): boolean || Flow {
+    parkOnce(it)
+    if (it.sched.stuck && me(it) == 0) {
+        return panicFlow("all tasks are waiting")
+    }
+    return true
+}
+
+function parkOnce(it: Interp) {
+    const id = me(it)
+    const saved = Saved { stack: it.stack, trace: it.trace, caught: it.caught, t: it.t }
+    it.stack = []
+    it.trace = []
+    it.caught = []
+    const r0 = rec(it, id)
+    r0.saved = saved
+    if (r0.state == State.Running) {
+        r0.state = State.Waiting
+    }
+    const rid = r0.runner!
+    dispatch(it)
+    awaitTurn(it, rid)
+    const back = rec(it, id)
+    const s = back.saved!
+    back.saved = null
+    it.stack = s.stack
+    it.trace = s.trace
+    it.caught = s.caught
+    it.swapTables(s.t)
+}
+
+// `Sched.eager`: the tasks this one has just made ready run first.
+function eagerTurn(it: Interp): boolean || Flow {
+    if (it.sched.eager && it.sched.ready.length > 0) {
+        yieldNow(it)?
+    }
+    return true
+}
+
+// Lets every other ready task run once before this one goes on.
+function yieldNow(it: Interp): boolean || Flow {
+    const id = me(it)
+    rec(it, id).state = State.Ready
+    it.sched.ready.push(id)
+    return park(it)
+}
+
+// Waits until `when` (milliseconds of `time.clock()`), letting the other tasks run.
+export function parkUntil(it: Interp, when: number): boolean || Flow {
+    const id = me(it)
+    it.sched.timerSeq += 1
+    const seq = it.sched.timerSeq
+    it.sched.timers.push(Timer { when: when, seq: seq, id: id })
+    const r = park(it)
+    it.sched.timers = it.sched.timers.filter((t) => !(t.seq == seq && t.id == id))
+    return r
+}
+
+// `av test`: the tests run in the main task, and a test that waits for a task (or a channel) that can never
+// go on fails instead of ending the run.
+export function startTesting(it: Interp) {
+    it.sched.testing = true
+}
+
+// Whether the main task was stopped because no task could go on (`av test`; no `catch` takes that error).
+export function tasksStuck(it: Interp): boolean => it.sched.stuck
+
+// `av test`, after each test: waits for the tasks the test left running, and gives the report that fails the
+// test, if any: no task could go on, or a task failed and nobody waited for it.
+export function testTasksEnd(it: Interp, color: boolean): string || null {
+    it.sched.color = color
+    while (it.sched.live > 0 && !it.sched.stuck) {
+        it.sched.mainWaitsForEnd = true
+        if (flowOfB(park(it)) != null) {
+            break
+        }
+    }
+    it.sched.mainWaitsForEnd = false
+    const failure = unobservedFailure(it)
+    let report: string || null = null
+    if (failure != null) {
+        report = failureReport(it, failure)
+    } else if (it.sched.stuck) {
+        report = deadlockText(color)
+    }
+    it.sched.stuck = false
+    const main = rec(it, 0)
+    it.sched.tasks = new Map()
+    it.sched.tasks.set(0, main)
+    it.sched.ready = []
+    it.sched.timers = []
+    it.sched.live = 0
+    it.sched.failed = []
+    main.state = State.Running
+    return report
+}
+
+// A runner got the baton for a task that has not started: runs it to its end, then passes the baton on.
+function runTask(it: Interp, rid: integer) {
+    const id = me(it)
+    const r0 = rec(it, id)
+    const st = r0.start!
+    r0.start = null
+    const cell = r0.cell!
+    it.stack = []
+    it.trace = []
+    it.caught = []
+    const r = it.callValue(st.f, st.args)
+    let result = Ended { value: Value.Void, failure: null }
+    switch (r) {
+        case v: Value:
+            result = Ended { value: v, failure: null }
+            break
+        case fl: Flow:
+            switch (fl.kind) {
+                case FlowKind.Ret:
+                    result = Ended { value: fl.v, failure: null }
+                    break
+                case FlowKind.Panic:
+                    result = Ended { value: Value.Void, failure: Failure { thrown: null, msg: fl.message, trace: it.trace } }
+                    it.trace = []
+                    break
+                case FlowKind.Throw:
+                    result = Ended { value: Value.Void, failure: Failure { thrown: fl.v, msg: "", trace: it.trace } }
+                    it.trace = []
+                    break
+                default:
+                    break
+            }
+            break
+    }
+    // Everything the task held is let go while this runner still has the baton
+    it.stack = []
+    it.caught = []
+    const f = result.failure
+    if (f != null) {
+        // A task that ended with the `Cancelled` error of its own `cancel()` did what it was asked: that is
+        // not an error to report at the end
+        const t = it.sched.tasks.get(id)
+        const asked = t != null && t.cancel
+        let cancelled = false
+        const thrown = f.thrown
+        if (thrown != null) {
+            if (thrown is Value.Struct(o)) { cancelled = o.name == CANCELLED }
+        } else {
+            cancelled = f.msg == CANCELLED_MESSAGE
+        }
+        if (asked && cancelled) {
+            cell.observed = true
+        }
+        it.sched.failed.push(cell)
+    }
+    cell.result = result
+    const waiters = cell.waiters
+    cell.waiters = []
+    for (const w of waiters) {
+        makeReady(it, w)
+    }
+    it.sched.tasks.delete(id)
+    it.sched.live -= 1
+    if (it.sched.live == 0 && it.sched.mainWaitsForEnd) {
+        makeReady(it, 0)
+    }
+    it.sched.idle.push(rid)
+    dispatch(it)
+}
+
+function comparePaths(a: integer[], b: integer[]): integer {
+    let i = 0
+    while (i < a.length && i < b.length) {
+        if (a[i] != b[i]) { return if (a[i] < b[i]) { -1 } else { 1 } }
+        i += 1
+    }
+    return a.length - b.length
+}
+
+// The error of a task that nobody waited for, if there is one: the first in the order of the tasks' places in
+// the program (`TaskCell.path`), so the choice does not depend on timing.
+function unobservedFailure(it: Interp): Failure || null {
+    let best: TaskCell || null = null
+    for (const c of it.sched.failed) {
+        if (c.observed) { continue }
+        const b = best
+        if (b == null || comparePaths(c.path, b.path) < 0) { best = c }
+    }
+    const cell = best
+    if (cell == null) { return null }
+    const r = cell.result
+    if (r == null) { return null }
+    const f = r.failure
+    if (f == null) { return null }
+    return f.copy()
+}
+
+function failureReport(it: Interp, f: Failure): string {
+    const color = it.sched.color
+    it.trace = f.trace
+    const thrown = f.thrown
+    if (thrown != null) {
+        return it.flowReport(throwFlow(thrown), color)
+    }
+    return it.flowReport(panicFlow(f.msg), color)
+}
+
+// No task can go on. Ends the program with exit code 101: with the error of a task that failed without
+// anybody noticing if there is one (the usual reason), otherwise with `all tasks are waiting`.
+function deadlock(it: Interp): never {
+    it.out.flush()
+    const f = unobservedFailure(it)
+    if (f != null) {
+        process.writeErr(failureReport(it, f))
+    } else {
+        process.writeErr(deadlockText(it.sched.color))
+    }
+    if (it.dbg != null) {
+        dbg.debugExit(it, 101)
+    }
+    process.exit(101)
+}
+
+// The end of the program: waits for the tasks that still run, then reports an error that nobody waited for.
+export function finishProgram(it: Interp, color: boolean): integer {
+    it.sched.color = color
+    while (it.sched.live > 0) {
+        it.sched.mainWaitsForEnd = true
+        park(it)
+    }
+    it.sched.mainWaitsForEnd = false
+    stopRunners(it)
+    it.out.flush()
+    const f = unobservedFailure(it)
+    if (f != null) {
+        process.writeErr(failureReport(it, f))
+        return 101
+    }
+    return 0
+}
+
+// Ends the runners that wait for a task to run (the ones inside a task stay as they are): each idle runner's
+// fiber is resumed once more, sees `stopping` and returns.
+export function stopRunners(it: Interp) {
+    it.sched.stopping = true
+    for (const r of it.sched.idle) {
+        const f = it.sched.fibers.get(r)
+        if (f != null) {
+            fiber.resume(f)
+            it.sched.fibers.delete(r)
+        }
+    }
+    it.sched.stopping = false
+}
+
+export function setTaskColor(it: Interp, color: boolean) {
+    it.sched.color = color
+}
+
+// For `internal.fiber` (`interp_fiber.av`): whether error reports are in color.
+export function taskColor(it: Interp): boolean => it.sched.color
+
+// What `taskCopy` has copied already.
+class Memo {
+    declare {
+        byUid: Map<integer, Value> = new Map()
+        closures: Closure[] = []
+        closureCopies: Value[] = []
+    }
+    function closureCopy(c: Closure): Value || null {
+        for (let i = 0; i < self.closures.length; i++) {
+            if (self.closures[i] == c) { return self.closureCopies[i] }
+        }
+        return null
+    }
+}
+
+// A failed `taskCopy`: why the value cannot go to another task.
+class Unsendable extends Error {
+}
+
+// A copy of `v` for another task: nothing in the copy is shared with the original, except channels (and
+// strings, which never change).
+function taskCopy(it: Interp, v: Value, memo: Memo): Value || Unsendable {
+    switch (v) {
+        case Value.Array(a):
+            const key = uidOf(v)!
+            const c = memo.byUid.get(key)
+            if (c != null) { return c }
+            const fresh = Arr { items: [] }
+            memo.byUid.set(key, Value.Array(fresh))
+            const items: Value[] = []
+            for (const x of a.items) { items.push(taskCopy(it, x, memo)?) }
+            fresh.items = items
+            return Value.Array(fresh)
+        case Value.Struct(o):
+            const key = uidOf(v)!
+            const c = memo.byUid.get(key)
+            if (c != null) { return c }
+            const fresh = Obj { name: o.name, fields: [] }
+            memo.byUid.set(key, Value.Struct(fresh))
+            const fields: Value[] = []
+            for (const x of o.fields) { fields.push(taskCopy(it, x, memo)?) }
+            fresh.fields = fields
+            return Value.Struct(fresh)
+        case Value.Enum(ev):
+            const fields: Value[] = []
+            for (const x of ev.fields) { fields.push(taskCopy(it, x, memo)?) }
+            return Value.Enum(EnumVal { name: ev.name, tag: ev.tag, fields: fields })
+        case Value.Map(t):
+            return copyTable(it, v, t, true, memo)
+        case Value.Set(t):
+            return copyTable(it, v, t, false, memo)
+        // A function value that uses nothing of the task it was made in is sent as it is: `check_tasks.av`
+        // rule 4 says which ones do
+        case Value.Closure(c):
+            const key = lambdaKey(c.body.id)
+            const why = it.info.fnNosend.get(key)
+            if (why != null) {
+                return new Unsendable(`this function cannot be sent to another task: ${why}`)
+            }
+            // A lambda that uses `const`s or parameters of the code around it
+            const caps = it.info.lambdaCaps.get(key)
+            if (caps == null) {
+                return v
+            }
+            const done = memo.closureCopy(c)
+            if (done != null) { return done }
+            let root = c.env
+            while (true) {
+                const p = root.parent
+                if (p == null) { break }
+                root = p
+            }
+            // The copy is in `memo` before what it uses is copied: a lambda that calls itself through a
+            // `const` of the code around it reaches the copy
+            const env = Scope { parent: root }
+            // The new scope is kept by the copy
+            let s: Scope || null = env
+            while (s != null && !s.captured) {
+                s.captured = true
+                s = s.parent
+            }
+            const out = Value.Closure(Closure { params: c.params, body: c.body, id: c.id, env: env, tables: c.tables })
+            memo.closures.push(c)
+            memo.closureCopies.push(out)
+            const names: string[] = []
+            const vals: Value[] = []
+            for (const (name, _) of caps) {
+                const x = it.lookup(c.env, name)
+                if (x != null) {
+                    names.push(name)
+                    vals.push(taskCopy(it, x, memo)?)
+                }
+            }
+            env.names = names
+            env.vals = vals
+            return out
+        case Value.FnRef(f):
+            const why = it.info.fnNosend.get(f.name.name)
+            if (why != null) {
+                return new Unsendable(`this function cannot be sent to another task: ${why}`)
+            }
+            return v
+        case Value.Py(_): return new Unsendable("a Python object cannot be sent to another task")
+        case Value.Ref(_): return new Unsendable("a reference cannot be sent to another task")
+        case Value.Task(_): return new Unsendable("a `Task` cannot be sent to another task")
+        default: return v
+    }
+}
+
+function copyTable(it: Interp, v: Value, t: Table, isMap: boolean, memo: Memo): Value || Unsendable {
+    const key = uidOf(v)!
+    const c = memo.byUid.get(key)
+    if (c != null) { return c }
+    const fresh = Table {}
+    fresh.anyKeys = t.anyKeys
+    const out = if (isMap) { Value.Map(fresh) } else { Value.Set(fresh) }
+    memo.byUid.set(key, out)
+    for (const e of t.iter()) {
+        const k = taskCopy(it, e.k, memo)?
+        const x = taskCopy(it, e.v, memo)?
+        fresh.set(k, x)
+    }
+    return out
+}
+
+function copyForTask(it: Interp, v: Value, at: Span): Value || Flow {
+    const r = taskCopy(it, v, Memo {})
+    switch (r) {
+        case u: Unsendable: return it.panic(u.message, at)
+        case c: Value: return c
+    }
+}
+
+// A new task that will call `f` with `args` (already copies).
+function startTask(it: Interp, f: Value, args: Value[]): TaskCell {
+    const parent = rec(it, me(it))
+    const path: integer[] = []
+    for (const p of parent.path) { path.push(p) }
+    path.push(parent.children)
+    parent.children += 1
+    const id = it.sched.nextId
+    it.sched.nextId += 1
+    const cell = TaskCell { id: id, path: path }
+    const own: integer[] = []
+    for (const p of path) { own.push(p) }
+    it.sched.tasks.set(id, TaskRec { cell: cell, start: Start { f: f, args: args }, runner: null, state: State.Ready, path: own })
+    it.sched.ready.push(id)
+    it.sched.live += 1
+    return cell
+}
+
+// Waits until the task has ended; gives how.
+function taskResult(it: Interp, cell: TaskCell, cancellable: boolean, at: Span): Ended || Flow {
+    while (true) {
+        const done = cell.result
+        if (done != null) {
+            return Ended { value: done.value, failure: if (done.failure != null) { done.failure!.copy() } else { null } }
+        }
+        const id = me(it)
+        cell.waiters.push(id)
+        const r = if (cancellable) { parkCancellable(it, null, at) } else { park(it) }
+        cell.waiters = cell.waiters.filter((w) => w != id)
+        r?
+    }
+}
+
+// At every wait (`send`, `receive...`, `wait...`, `select`, `sleep`): the `Cancelled` error, once, when
+// `task.cancel()` has asked this task to stop.
+function cancelPoint(it: Interp, at: Span): boolean || Flow {
+    const t = it.sched.tasks.get(me(it))
+    let due = false
+    if (t != null && t.cancel && !t.cancelRaised) {
+        t.cancelRaised = true
+        due = true
+    }
+    if (!due) {
+        return true
+    }
+    if (hasCancelledClass(it.info)) {
+        const v = Value.Struct(Obj { name: CANCELLED, fields: [Value.Str(CANCELLED_MESSAGE), Value.Null] })
+        return it.throwAt(v, at)
+    }
+    return it.panic(CANCELLED_MESSAGE, at)
+}
+
+function setCancellable(it: Interp, id: integer, on: boolean) {
+    const t = it.sched.tasks.get(id)
+    if (t != null) {
+        t.cancellable = on
+    }
+}
+
+// Parks in a wait that `task.cancel()` ends early (then the `Cancelled` error).
+function parkCancellable(it: Interp, until: number || null, at: Span): boolean || Flow {
+    const id = me(it)
+    setCancellable(it, id, true)
+    const r = if (until != null) { parkUntil(it, until) } else { park(it) }
+    setCancellable(it, id, false)
+    r?
+    return cancelPoint(it, at)
+}
+
+function failAs(it: Interp, f: Failure): Flow {
+    it.trace = f.trace
+    const thrown = f.thrown
+    if (thrown != null) {
+        return throwFlow(thrown)
+    }
+    return panicFlow(f.msg)
+}
+
+// Milliseconds from now.
+function after(ms: integer): number => time.clock() + number(if (ms < 0) { 0 } else { ms })
+
+// `__spawn(f, captured...)`, `Channel(capacity?)`, `parallel(xs, f, captured...)`, `sleep(ms)`.
+export function taskBuiltin(it: Interp, b: string, a: Value[], e: Expr): Value || Flow {
+    const span = e.span
+    switch (b) {
+        case "__spawn":
+            const f = a[0]
+            a.remove(0)
+            const memo = Memo {}
+            const args: Value[] = []
+            for (const v of a) {
+                const c = taskCopy(it, v, memo)
+                switch (c) {
+                    case u: Unsendable: return it.panic(u.message, span)
+                    case x: Value:
+                        args.push(x)
+                        break
+                }
+            }
+            const task = startTask(it, f, args)
+            eagerTurn(it)?
+            return Value.Task(task)
+        case "Channel":
+            let cap: integer || null = null
+            if (a.length > 0) {
+                const n = intOf(a[0])
+                if (n < 1) {
+                    return it.panic(`a channel's capacity must be at least 1, not ${n}`, span)
+                }
+                cap = n
+            }
+            return Value.Chan(Chan { cap: cap })
+        case "sleep":
+            cancelPoint(it, span)?
+            const ms = intOf(a[0])
+            if (ms <= 0) {
+                yieldNow(it)?
+                cancelPoint(it, span)?
+            } else {
+                parkCancellable(it, after(ms), span)?
+            }
+            return Value.Void
+        case "cancelled":
+            const t = it.sched.tasks.get(me(it))
+            return Value.Bool(t != null && t.cancel)
+        case SELECT:
+            return select(it, a, span)
+        case "parallel":
+            return parallel(it, a, e)
+        default:
+            return Value.Void
+    }
+}
+
+// `taskBuiltin`'s `SELECT` case; see `check_tasks.av` `SELECT`.
+function select(it: Interp, a: Value[], span: Span): Value || Flow {
+    const ms = intOf(a[0])
+    const which = intOf(a[1])
+    const chans: Chan[] = []
+    for (let i = 2; i < a.length; i++) {
+        if (a[i] is Value.Chan(c)) { chans.push(c) }
+    }
+    cancelPoint(it, span)?
+    const deadline: number || null = if ((which & 1) != 0) { after(ms) } else { null }
+    const id = me(it)
+    while (true) {
+        let open = false
+        for (let i = 0; i < chans.length; i++) {
+            const ch = chans[i]
+            if (ch.queue.length > 0) {
+                const v = ch.queue[0]
+                ch.queue.remove(0)
+                if (ch.senders.length > 0) {
+                    const w = ch.senders[0]
+                    ch.senders.remove(0)
+                    makeReady(it, w)
+                    // Before `selected` is set: the other tasks may select too
+                    eagerTurn(it)?
+                }
+                it.sched.selected = v
+                return Value.Int(2 + i)
+            }
+            open = open || !ch.closed
+        }
+        if (!open) {
+            if (which == 0) {
+                return it.panic("select on closed channels", span)
+            }
+            return Value.Int(1)
+        }
+        if (deadline != null && time.clock() >= deadline) {
+            return Value.Int(0)
+        }
+        for (const ch of chans) {
+            ch.selectors.push(id)
+        }
+        const r = parkCancellable(it, deadline, span)
+        for (const ch of chans) {
+            ch.selectors = ch.selectors.filter((s) => s != id)
+        }
+        r?
+    }
+}
+
+// `taskBuiltin`'s `parallel` case.
+function parallel(it: Interp, a: Value[], e: Expr): Value || Flow {
+    const span = e.span
+    const items: Value[] = []
+    if (a[0] is Value.Array(xs)) {
+        for (const x of xs.items) { items.push(x) }
+    }
+    const f = a[1]
+    const cells: TaskCell[] = []
+    for (const item of items) {
+        // Every call gets copies of its own: of the item, and of what the function uses
+        const memo = Memo {}
+        const args: Value[] = []
+        const given: Value[] = [item]
+        for (let i = 2; i < a.length; i++) { given.push(a[i]) }
+        for (const v of given) {
+            const c = taskCopy(it, v, memo)
+            switch (c) {
+                case u: Unsendable: return it.panic(u.message, span)
+                case x: Value:
+                    args.push(x)
+                    break
+            }
+        }
+        cells.push(startTask(it, f, args))
+    }
+    // Every call runs to its end; the error of the first item that failed is passed on.
+    const out: Value[] = []
+    let first: Failure || null = null
+    for (const cell of cells) {
+        // Not a place where a cancel stops the task: every item runs to its end
+        const r = taskResult(it, cell, false, span)?
+        cell.observed = true
+        const fl = r.failure
+        if (fl == null) {
+            out.push(copyForTask(it, r.value, span)?)
+        } else if (first == null) {
+            first = fl
+        }
+    }
+    const failed = first
+    if (failed != null) {
+        return failAs(it, failed)
+    }
+    const ty = it.info.types.get(e.id)
+    if (ty != null && ty is Ty.Void) {
+        return Value.Void
+    }
+    return Value.Array(Arr { items: out })
+}
+
+export function taskMethod(it: Interp, m: string, cell: TaskCell, a: Value[], e: Expr, at: Span): Value || Flow {
+    switch (m) {
+        case "wait":
+            cancelPoint(it, at)?
+            const r = taskResult(it, cell, true, at)?
+            cell.observed = true
+            const f = r.failure
+            if (f != null) {
+                return failAs(it, f)
+            }
+            return copyForTask(it, r.value, at)
+        case "waitWithin":
+            // A `Task<void>` gives whether it ended in time
+            const ty = it.info.types.get(e.id)
+            const isVoid = ty != null && ty is Ty.Bool
+            const deadline = after(intOf(a[0]))
+            cancelPoint(it, at)?
+            const id = me(it)
+            while (true) {
+                const done = cell.result
+                if (done != null) {
+                    cell.observed = true
+                    const f = done.failure
+                    if (f != null) {
+                        return failAs(it, f.copy())
+                    }
+                    if (isVoid) {
+                        return Value.Bool(true)
+                    }
+                    return copyForTask(it, done.value, at)
+                }
+                if (time.clock() >= deadline) {
+                    return if (isVoid) { Value.Bool(false) } else { Value.Null }
+                }
+                cell.waiters.push(id)
+                const r = parkCancellable(it, deadline, at)
+                cell.waiters = cell.waiters.filter((w) => w != id)
+                r?
+            }
+        case "cancel":
+            // A task that has ended: nothing to do
+            if (cell.result == null) {
+                const t = it.sched.tasks.get(cell.id)
+                if (t != null) {
+                    t.cancel = true
+                    if (t.cancellable) {
+                        makeReady(it, cell.id)
+                    }
+                }
+                eagerTurn(it)?
+            }
+            return Value.Void
+        default:
+            return Value.Void
+    }
+}
+
+export function chanMethod(it: Interp, m: string, ch: Chan, a: Value[], at: Span): Value || Flow {
+    switch (m) {
+        case SELECTED:
+            const v = it.sched.selected
+            it.sched.selected = null
+            if (v != null) { return v }
+            return Value.Null
+        case "send":
+            cancelPoint(it, at)?
+            const v = copyForTask(it, a[0], at)?
+            while (true) {
+                if (ch.closed) {
+                    return it.panic("send on a closed channel", at)
+                }
+                const cap = ch.cap
+                if (cap == null || ch.queue.length < cap) {
+                    ch.queue.push(v)
+                    let wake: integer || null = null
+                    if (ch.receivers.length > 0) {
+                        wake = ch.receivers[0]
+                        ch.receivers.remove(0)
+                    }
+                    const selectors = ch.selectors
+                    ch.selectors = []
+                    if (wake != null) {
+                        makeReady(it, wake)
+                    }
+                    for (const w of selectors) {
+                        makeReady(it, w)
+                    }
+                    eagerTurn(it)?
+                    return Value.Void
+                }
+                const id = me(it)
+                ch.senders.push(id)
+                const r = flowOfB(parkCancellable(it, null, at))
+                if (r != null) {
+                    ch.senders = ch.senders.filter((s) => s != id)
+                    return r
+                }
+            }
+        case "receive": case "tryReceive": case "receiveWithin":
+            const deadline: number || null = if (m == "receiveWithin") { after(intOf(a[0])) } else { null }
+            cancelPoint(it, at)?
+            while (true) {
+                if (ch.queue.length > 0) {
+                    const v = ch.queue[0]
+                    ch.queue.remove(0)
+                    if (ch.senders.length > 0) {
+                        const w = ch.senders[0]
+                        ch.senders.remove(0)
+                        makeReady(it, w)
+                        eagerTurn(it)?
+                    }
+                    return v
+                }
+                if (ch.closed) {
+                    if (m == "receive") {
+                        return it.panic("receive on a closed channel", at)
+                    }
+                    return Value.Null
+                }
+                const id = me(it)
+                if (deadline != null && time.clock() >= deadline) {
+                    return Value.Null
+                }
+                ch.receivers.push(id)
+                const r = parkCancellable(it, deadline, at)
+                ch.receivers = ch.receivers.filter((x) => x != id)
+                r?
+            }
+        case "close":
+            ch.closed = true
+            const rs: integer[] = []
+            for (const w of ch.receivers) { rs.push(w) }
+            for (const w of ch.selectors) { rs.push(w) }
+            const ss = ch.senders
+            ch.receivers = []
+            ch.selectors = []
+            ch.senders = []
+            for (const w of rs) { makeReady(it, w) }
+            for (const w of ss) { makeReady(it, w) }
+            eagerTurn(it)?
+            return Value.Void
+        default:
+            return Value.Void
+    }
+}
+
+// The report when no task can go on (the same text on every target).
+export function deadlockText(color: boolean): string {
+    const c = (code: string, s: string) => if (color) { `\u{1b}[${code}m${s}\u{1b}[0m` } else { s }
+    return `\n${c("1;31", "error")}${c("1", ": all tasks are waiting")}\n ${c("1;34", "=")} ${c("1;36", "note")}: every task waits for a channel or for another task, so none of them can go on\n`
+}

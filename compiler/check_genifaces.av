@@ -1,0 +1,1550 @@
+// Generic interfaces and several limits: `interface Comparable<T>`,
+// `class Money implements Comparable<Money>`, `function maxOf<T extends Comparable<T>>(xs: T[])`,
+// `T extends A & B`.
+
+import { Span, span, demangle } from "./source.av"
+import { Diagnostic, Level } from "./diag.av"
+import {
+    Expr, ExprKind, Stmt, StmtKind, Block, Ident, Arg, TypeExpr, TypeKind, FnDecl, InterfaceDecl, Program, Item, NodeId, VisitMut,
+    walkType, walkBody, walkExpr, copyTypes, IFACE_REF, AND_TYPE,
+} from "./ast.av"
+import { typeText } from "./parser.av"
+import { hiddenName, REFUSED } from "./check_reflect.av"
+import { numericRefuses } from "./check_genops.av"
+import { numberFits } from "./check_v06.av"
+import {
+    Checker, Ty, FnSig, Info, IfaceInfo, StructInfo, CallKind, MethodKind, sameTy as plainSameTy, sameTys, compat, unify, nullable, fits,
+    pairKey, unpair, spanKey, NO_SPAN,
+} from "./check.av"
+import { typeExpr } from "./check_decided.av"
+
+// Every copy made: hidden name -> (generic interface, its types as written, for an open copy the type
+// parameters around it with their limits, outermost first).
+let MADE: Map<string, (string, TypeExpr[], (string, string || null)[])> = new Map()
+// Every copy with its types as pass 2b resolved them: hidden name -> (generic interface, types).
+let ARGS: Map<string, (string, Ty[])> = new Map()
+// `A & B`: hidden name -> the interfaces joined.
+let ANDS: Map<string, string[]> = new Map()
+// `A & B` whose parts are open copies: the type parameters around it (their members name them).
+let AND_SCOPES: Map<string, (string, string || null)[]> = new Map()
+// The copies the current run of the checker made (`ARGS` keeps those of earlier programs).
+let LIVE: Set<string> = new Set()
+// Copies no source text writes that the program needs: `Container<string>` for
+// `first(Box<string> { .. })` when `first` takes a `Container<T>`.
+let REQUESTS: (string, TypeExpr, (string, string || null)[])[] = []
+// A request was added since the run began / an open copy is the type of a value.
+let NEW_REQUEST = false
+let OPEN_VALUES = false
+
+// How many times the checker runs at most to make the copies a program needs.
+const MAX_ROUNDS = 5
+
+// A new program is checked: the copies asked for by the last one are forgotten.
+export function forgetRequests() {
+    REQUESTS = []
+}
+
+// Did the last check need copies of generic interfaces that no source text writes (`request`)?
+export function copiesAsked(): boolean => REQUESTS.length > 0
+
+// The copies of generic interfaces the last check made (hidden names; one name per generic interface and
+// types, `hiddenName`).
+export function liveCopies(): Set<string> {
+    const out: Set<string> = new Set()
+    for (const n of LIVE.values()) { out.add(n) }
+    return out
+}
+
+// An open copy is the type of a value somewhere (`c: Container<T>`): the closure runs.
+export function noteOpenValue() {
+    OPEN_VALUES = true
+}
+
+// `*prog = given.clone()`: the program's fields from `from`.
+export function restoreProgram(prog: Program, from: Program) {
+    prog.items = from.items
+    prog.exports = from.exports
+    prog.nextId = from.nextId
+    prog.nsRefs = from.nsRefs
+    prog.aliases = from.aliases
+    prog.typeArgs = from.typeArgs
+    prog.strictEqs = from.strictEqs
+    prog.switches = from.switches
+    prog.ifaceRefs = from.ifaceRefs
+}
+
+function isGenericIface(it: Item): boolean {
+    if (it is Item.Interface(i)) { return i.tparams.length > 0 }
+    return false
+}
+
+// `checkOnce`: runs the checker until every copy of a generic interface the program needs exists.
+export function untilCopiesMade(prog: Program, run: (Program) => (Info, Diagnostic[])): (Info, Diagnostic[]) {
+    const generic = prog.items.some((it) => isGenericIface(it))
+    if (!generic) { return run(prog) }
+    const given = prog.copy()
+    let round = 0
+    while (true) {
+        NEW_REQUEST = false
+        OPEN_VALUES = false
+        const (info, diags) = run(prog)
+        round += 1
+        if (round >= MAX_ROUNDS) {
+            // Copies that keep asking for bigger copies: a backstop, E0355 says it first
+            if (NEW_REQUEST && !diags.some((d) => d.level == Level.Error)) {
+                let at: Span || null = null
+                for (const it of prog.items) {
+                    if (it is Item.Interface(i)) {
+                        if (i.tparams.length > 0) {
+                            at = i.name.span
+                            break
+                        }
+                    }
+                }
+                diags.push(
+                    Diagnostic.error("E0355", "the generic interfaces of this program are used with types that grow each time")
+                        .primary(at ?? NO_SPAN, "a copy of this interface needs a copy with bigger types, without end")
+                        .help("pass the values another way: an array of `T` instead of a deeper type, or a class that holds the nested values"),
+                )
+            }
+            return (info, diags)
+        }
+        if (OPEN_VALUES) { neededCopies(prog, info) }
+        if (!NEW_REQUEST) { return (info, diags) }
+        restoreProgram(prog, given.copy())
+    }
+}
+
+// Is `t` (or a type inside it) a type parameter, or a copy that names one?
+function isOpenTy(t: Ty): boolean {
+    switch (t) {
+        case Ty.Param(_, _): return true
+        case Ty.Interface(m):
+            const c = copyOf(m)
+            return c != null && c.1.some((x) => isOpenTy(x))
+        case Ty.Array(x): return isOpenTy(x)
+        case Ty.Nullable(x): return isOpenTy(x)
+        case Ty.Ptr(x): return isOpenTy(x)
+        case Ty.Fn(ps, r): return ps.some((p) => isOpenTy(p)) || isOpenTy(r)
+        case Ty.FnPtr(ps, r): return ps.some((p) => isOpenTy(p)) || isOpenTy(r)
+        case Ty.App(_, xs): return xs.some((x) => isOpenTy(x))
+        case Ty.Union(xs): return xs.some((x) => isOpenTy(x))
+        default: return false
+    }
+}
+
+function unknownIn(t: Ty): boolean {
+    switch (t) {
+        case Ty.Infer: return true
+        case Ty.Err: return true
+        case Ty.Array(x): return unknownIn(x)
+        case Ty.Nullable(x): return unknownIn(x)
+        case Ty.Ptr(x): return unknownIn(x)
+        case Ty.Fn(ps, r): return ps.some((p) => unknownIn(p)) || unknownIn(r)
+        case Ty.FnPtr(ps, r): return ps.some((p) => unknownIn(p)) || unknownIn(r)
+        case Ty.App(_, xs): return xs.some((x) => unknownIn(x))
+        case Ty.Union(xs): return xs.some((x) => unknownIn(x))
+        default: return false
+    }
+}
+
+function minName(names: string[]): string || null {
+    let best: string || null = null
+    for (const n of names) {
+        if (best == null || n < best) { best = n }
+    }
+    return best
+}
+
+// The copy of generic interface `base` with exactly these types, among those of this run.
+function findCopy(base: string, args: Ty[]): string || null {
+    const fitting = (n: string, b: string, xs: Ty[]): boolean => LIVE.has(n) && b == base && xs.length == args.length
+    // The same types first; else types that are copies with the same types
+    const same: string[] = []
+    for (const (n, (b, xs)) of ARGS) {
+        if (fitting(n, b, xs) && sameTys(xs, args)) { same.push(n) }
+    }
+    const first = minName(same)
+    if (first != null) { return first }
+    const close: string[] = []
+    for (const (n, (b, xs)) of ARGS) {
+        if (!fitting(n, b, xs)) { continue }
+        let all = true
+        for (let k = 0; k < xs.length; k++) {
+            if (!sameTy(xs[k], args[k])) { all = false }
+        }
+        if (all) { close.push(n) }
+    }
+    return minName(close)
+}
+
+// Two copies of one generic interface with the same types (written in two declarations).
+export function sameCopy(a: string, b: string): boolean {
+    if (a == b) { return true }
+    const ca = copyOf(a)
+    const cb = copyOf(b)
+    if (ca == null || cb == null) { return false }
+    const (x, xs) = ca
+    const (y, ys) = cb
+    if (x != y || xs.length != ys.length) { return false }
+    for (let k = 0; k < xs.length; k++) {
+        if (!sameTy(xs[k], ys[k])) { return false }
+    }
+    return true
+}
+
+function copyTexprs(xs: Ty[], sp: Span): TypeExpr[] {
+    const out: TypeExpr[] = []
+    for (const x of xs) { out.push(copyTexpr(x, sp)) }
+    return out
+}
+
+// `t` as it would be written, copies of generic interfaces by their generic interface and types.
+function copyTexpr(t: Ty, sp: Span): TypeExpr {
+    switch (t) {
+        case Ty.Interface(n):
+            const c = copyOf(n)
+            if (c != null) { return TypeExpr { kind: TypeKind.Applied(Ident { name: c.0, span: sp }, copyTexprs(c.1, sp), sp) } }
+            return typeExpr(t, sp)
+        case Ty.App(n, xs): return TypeExpr { kind: TypeKind.Applied(Ident { name: n, span: sp }, copyTexprs(xs, sp), sp) }
+        case Ty.Array(x): return TypeExpr { kind: TypeKind.Array(copyTexpr(x, sp), sp) }
+        case Ty.Nullable(x): return TypeExpr { kind: TypeKind.Nullable(copyTexpr(x, sp), sp) }
+        case Ty.Fn(ps, r): return TypeExpr { kind: TypeKind.Fn(copyTexprs(ps, sp), copyTexpr(r, sp), sp) }
+        default: return typeExpr(t, sp)
+    }
+}
+
+// The type parameters `t` names, with their limits (in order, once each).
+function paramsNamed(t: Ty, out: (string, string || null)[]) {
+    switch (t) {
+        case Ty.Param(n, b):
+            if (!out.some((x) => x.0 == n)) { out.push((n, b)) }
+            break
+        case Ty.Interface(m):
+            const c = copyOf(m)
+            if (c != null) {
+                for (const x of c.1) { paramsNamed(x, out) }
+            }
+            break
+        case Ty.Array(x):
+            paramsNamed(x, out)
+            break
+        case Ty.Nullable(x):
+            paramsNamed(x, out)
+            break
+        case Ty.Ptr(x):
+            paramsNamed(x, out)
+            break
+        case Ty.Fn(ps, r):
+            for (const p of ps) { paramsNamed(p, out) }
+            paramsNamed(r, out)
+            break
+        case Ty.FnPtr(ps, r):
+            for (const p of ps) { paramsNamed(p, out) }
+            paramsNamed(r, out)
+            break
+        case Ty.App(_, xs):
+            for (const x of xs) { paramsNamed(x, out) }
+            break
+        case Ty.Union(xs):
+            for (const x of xs) { paramsNamed(x, out) }
+            break
+        default:
+            break
+    }
+}
+
+// Asks the next run of the checker for the copy `base<args>`.
+function request(base: string, args: Ty[]) {
+    const te = TypeExpr { kind: TypeKind.Applied(Ident { name: base, span: NO_SPAN }, copyTexprs(args, NO_SPAN), NO_SPAN) }
+    const scope: (string, string || null)[] = []
+    for (const a of args) { paramsNamed(a, scope) }
+    const key = `${typeText(te)}${scope}`
+    if (!REQUESTS.some((r) => r.0 == key)) {
+        REQUESTS.push((key, te, scope))
+        NEW_REQUEST = true
+    }
+}
+
+enum Swap {
+    Same
+    To(name: string)
+    // Not made yet (asked for): the generic interface and its types, as an `App` of it, so a copy around it
+    // can be asked for in the same run.
+    Missing(t: Ty)
+    // Some types are not known yet (a call before its type parameters are worked out).
+    Unknown
+}
+
+class Missing {
+    declare {
+        found: boolean = false
+    }
+}
+
+// Copy `n` with the type parameters of `map` replaced (`keep`: those not in it stay).
+function swap(n: string, map: Map<string, Ty>, keep: boolean): Swap {
+    if ((map.size == 0 && keep) || !n.startsWith("__refl")) { return Swap.Same }
+    const c = copyOf(n)
+    if (c == null) { return Swap.Same }
+    const (base, args) = c
+    if (!args.some((a) => isOpenTy(a))) { return Swap.Same }
+    const missing = Missing {}
+    const fresh: Ty[] = []
+    for (const a of args) { fresh.push(putTy(a, map, keep, missing)) }
+    if (fresh.some((x) => unknownIn(x))) { return Swap.Unknown }
+    if (!missing.found && sameTys(fresh, args)) { return Swap.Same }
+    const found = if (missing.found) { null } else { findCopy(base, fresh) }
+    if (found != null) { return Swap.To(found) }
+    request(base, fresh)
+    return Swap.Missing(Ty.App(base, fresh))
+}
+
+function putTys(xs: Ty[], map: Map<string, Ty>, keep: boolean, missing: Missing): Ty[] {
+    const out: Ty[] = []
+    for (const x of xs) { out.push(putTy(x, map, keep, missing)) }
+    return out
+}
+
+function putTy(t: Ty, map: Map<string, Ty>, keep: boolean, missing: Missing): Ty {
+    switch (t) {
+        case Ty.Param(p, _): return map.get(p) ?? (if (keep) { t } else { Ty.Infer })
+        case Ty.Interface(m):
+            switch (swap(m, map, keep)) {
+                case Swap.Same: return t
+                case Swap.To(c): return Ty.Interface(c)
+                case Swap.Unknown: return Ty.Infer
+                case Swap.Missing(p):
+                    missing.found = true
+                    return p
+            }
+        case Ty.Array(x): return Ty.Array(putTy(x, map, keep, missing))
+        case Ty.Nullable(x): return nullable(putTy(x, map, keep, missing))
+        case Ty.Fn(ps, r):
+            const ps2 = putTys(ps, map, keep, missing)
+            return Ty.Fn(ps2, putTy(r, map, keep, missing))
+        case Ty.App(n, xs): return Ty.App(n, putTys(xs, map, keep, missing))
+        case Ty.Union(xs): return Ty.Union(putTys(xs, map, keep, missing))
+        default: return t
+    }
+}
+
+// The interface a call through interface `i` dispatches on when the receiver has type `Ty.Interface(recv)`:
+// in a copy of generic code, `i` written `Container<T>` is the receiver's `Container<integer>`.
+export function dispatchIface(i: string, recv: string): string {
+    const c = copyOf(i)
+    if (i != recv && c != null && c.1.some((x) => isOpenTy(x))) { return recv }
+    return i
+}
+
+// The type substitution of every target for a copy of a generic interface: `n` is `Container<T>` and
+// `map` says `T` is `integer`: the copy `Container<integer>`.
+export function substIface(n: string, map: Map<string, Ty>, keep: boolean): string || null {
+    const s = swap(n, map, keep)
+    if (s is Swap.To(c)) { return c }
+    return null
+}
+
+// `check.subst` of the copy `n`: as `substIface`, and unknown (`Infer`, as a type parameter not in `map`)
+// when some of its types are not known.
+export function substIfaceTy(n: string, map: Map<string, Ty>): Ty || null {
+    switch (swap(n, map, false)) {
+        case Swap.To(c): return Ty.Interface(c)
+        case Swap.Unknown: return Ty.Infer
+        default: return null
+    }
+}
+
+function zipMap(names: string[], tys: Ty[]): Map<string, Ty> {
+    const m: Map<string, Ty> = new Map()
+    for (let k = 0; k < names.length && k < tys.length; k++) { m.set(names[k], tys[k]) }
+    return m
+}
+
+function substKeepAll(xs: Ty[], m: Map<string, Ty>): Ty[] {
+    const out: Ty[] = []
+    for (const x of xs) { out.push(substKeep(x, m)) }
+    return out
+}
+
+// The types of copy `c` when it is a copy of `base`.
+function ofBase(c: string, base: string): Ty[] || null {
+    const x = copyOf(c)
+    if (x != null && x.0 == base) { return x.1 }
+    return null
+}
+
+// `unify` with a copy written with type parameters as the pattern: `Container<T>` and a `Container<integer>`,
+// a `Box<integer>`, a class that implements one copy of `Container`, a type parameter limited by one: `T` is
+// `integer`.
+export function unifyCopy(n: string, actual: Ty, map: Map<string, Ty>) {
+    const c = copyOf(n)
+    if (c == null) { return }
+    const (base, xs) = c
+    if (!xs.some((x) => isOpenTy(x))) { return }
+    let ys: Ty[] || null = null
+    switch (actual) {
+        case Ty.Interface(m):
+            ys = ofBase(m, base)
+            break
+        case Ty.Param(_, b):
+            if (b != null) {
+                for (const q of andParts(b) ?? [b]) {
+                    const got = ofBase(q, base)
+                    if (got != null) {
+                        ys = got
+                        break
+                    }
+                }
+            }
+            break
+        case Ty.App(k, args):
+            for (const (b, rxs, rk, ps) of INSTANCE_FITS) {
+                if (b == base && rk == k) {
+                    ys = substKeepAll(rxs, zipMap(ps, args))
+                    break
+                }
+            }
+            break
+        case Ty.Struct(s):
+            ys = onlyCopyOf(base, s)
+            break
+        case Ty.Enum(s):
+            ys = onlyCopyOf(base, s)
+            break
+        default:
+            break
+    }
+    if (ys != null) {
+        for (let k = 0; k < xs.length && k < ys.length; k++) { unify(xs[k], ys[k], map) }
+    }
+}
+
+// The types of the one copy of `base` without type parameters that type `s` fits, among the copies of this
+// run (`null`: none, or several).
+function onlyCopyOf(base: string, s: string): Ty[] || null {
+    const found: (string, Ty[])[] = []
+    for (const c of LIVE.values()) {
+        if (!fits(c, s)) { continue }
+        const ys = ofBase(c, base)
+        if (ys == null || ys.some((y) => isOpenTy(y))) { continue }
+        found.push((`${ys}`, ys))
+    }
+    found.sort((a, b) => if (a.0 < b.0) { -1 } else if (a.0 > b.0) { 1 } else { 0 })
+    const kept: (string, Ty[])[] = []
+    for (const f of found) {
+        if (kept.length > 0 && kept[kept.length - 1].0 == f.0) { continue }
+        kept.push(f)
+    }
+    return if (kept.length == 1) { kept[0].1 } else { null }
+}
+
+// The interfaces `A & B` joins (`null` for another interface).
+export function andParts(name: string): string[] || null {
+    const a = ANDS.get(name)
+    return if (a != null) { a.copy() } else { null }
+}
+
+// A copy of a generic interface: (the generic interface, its types) once pass 2b resolved them.
+export function copyOf(name: string): (string, Ty[]) || null {
+    const a = ARGS.get(name)
+    return if (a != null) { (a.0, a.1.copy()) } else { null }
+}
+
+// The type parameters an open copy's members name, with their limits (empty for others).
+export function openScope(name: string): (string, string || null)[] {
+    const m = MADE.get(name)
+    if (m != null) { return m.2.copy() }
+    const a = AND_SCOPES.get(name)
+    if (a != null) { return a.copy() }
+    return []
+}
+
+// The types of copy `name` as written (pass 2b resolves them, `noteArgs`).
+export function writtenArgs(name: string): TypeExpr[] || null {
+    const m = MADE.get(name)
+    return if (m != null) { copyTypes(m.1) } else { null }
+}
+
+// Pass 2b: copy `name` holds these types.
+export function noteArgs(name: string, args: Ty[]) {
+    const m = MADE.get(name)
+    if (m != null) { ARGS.set(name, (m.0, args)) }
+}
+
+// Does `t` name one of `names` (a type parameter)?
+function mentions(t: TypeExpr, names: string[]): boolean {
+    switch (t.kind) {
+        case TypeKind.Named(i): return names.includes(i.name)
+        case TypeKind.Array(x, _): return mentions(x, names)
+        case TypeKind.Nullable(x, _): return mentions(x, names)
+        case TypeKind.Fixed(x, _, _): return mentions(x, names)
+        case TypeKind.Applied(i, xs, _): return names.includes(i.name) || xs.some((x) => mentions(x, names))
+        case TypeKind.Fn(ps, r, _): return ps.some((p) => mentions(p, names)) || (r != null && mentions(r, names))
+    }
+}
+
+// `t` with the type parameters of `map` replaced by the types written for them.
+function put(t: TypeExpr, map: Map<string, TypeExpr>) {
+    switch (t.kind) {
+        case TypeKind.Named(i):
+            const x = map.get(i.name)
+            if (x != null) { t.kind = x.copy().kind }
+            break
+        case TypeKind.Array(x, _):
+            put(x, map)
+            break
+        case TypeKind.Nullable(x, _):
+            put(x, map)
+            break
+        case TypeKind.Fixed(x, _, _):
+            put(x, map)
+            break
+        case TypeKind.Applied(_, xs, _):
+            for (const x of xs) { put(x, map) }
+            break
+        case TypeKind.Fn(ps, r, _):
+            for (const p of ps) { put(p, map) }
+            if (r != null) { put(r, map) }
+            break
+    }
+}
+
+// A key for a declaration with type parameters (where its name is written).
+function key(sp: Span): string => `${sp.file}:${sp.lo}`
+
+// The declarations with type parameters around a type: (key, their names), outermost first.
+type Frames = (string, string[])[]
+
+function identNames(xs: Ident[]): string[] {
+    const out: string[] = []
+    for (const x of xs) { out.push(x.name) }
+    return out
+}
+
+class NamesOpen implements VisitMut {
+    declare {
+        open: Map<string, string>
+        k: string
+        found: boolean = false
+    }
+    function ty(t: TypeExpr) {
+        if (t.kind is TypeKind.Named(i)) {
+            const o = self.open.get(i.name)
+            if (o != null && o == self.k) { self.found = true }
+        }
+    }
+}
+
+class Prep {
+    declare {
+        templates: Map<string, InterfaceDecl>
+        refs: Map<string, TypeExpr>
+        // Copies asked for and not made yet.
+        todo: (string, string, TypeExpr[], Frames)[] = []
+        seen: Set<string> = new Set()
+        // `A & B` interfaces to make: (hidden name, the interfaces, where written).
+        ands: (string, Ident[], Span, Frames)[] = []
+        // The ids of calls with written type arguments (`Program.typeArgs`), and the frames there.
+        callIds: Set<integer>
+        calls: (NodeId, Frames)[] = []
+        diags: Diagnostic[] = []
+        // Open copies made: hidden name -> the key of the declaration that owns it.
+        open: Map<string, string> = new Map()
+    }
+
+    // Every use of a generic interface in `t` becomes its copy.
+    function ty(t: TypeExpr, frames: Frames) {
+        switch (t.kind) {
+            case TypeKind.Named(id):
+                const tpl = self.templates.get(id.name)
+                if (tpl != null) {
+                    if (!frames.some((f) => f.1.includes(id.name))) {
+                        self.needsTypes(id, tpl)
+                        t.kind = TypeKind.Named(Ident { name: REFUSED, span: id.span })
+                    }
+                }
+                break
+            case TypeKind.Array(x, _):
+                self.ty(x, frames)
+                break
+            case TypeKind.Nullable(x, _):
+                self.ty(x, frames)
+                break
+            case TypeKind.Fixed(x, _, _):
+                self.ty(x, frames)
+                break
+            case TypeKind.Fn(ps, r, _):
+                for (const p of ps) { self.ty(p, frames) }
+                if (r != null) { self.ty(r, frames) }
+                break
+            case TypeKind.Applied(id, args, sp):
+                for (const a of args) { self.ty(a, frames) }
+                if (self.templates.has(id.name) && !frames.some((f) => f.1.includes(id.name))) {
+                    const name = self.copy(id.copy(), copyTypes(args), sp, frames)
+                    t.kind = TypeKind.Named(Ident { name: name, span: sp })
+                }
+                break
+        }
+    }
+
+    function needsTypes(id: Ident, tpl: InterfaceDecl) {
+        const ps: string[] = []
+        const ints: string[] = []
+        for (const t of tpl.tparams) {
+            ps.push(`\`${t.name}\``)
+            ints.push("integer")
+        }
+        const shown = demangle(id.name)
+        self.diags.push(
+            Diagnostic.error("E0369", `\`${shown}\` needs a type for ${ps.join(", ")}`)
+                .primary(id.span, "missing type arguments")
+                .help(`for example: \`${shown}<${ints.join(", ")}>\``),
+        )
+    }
+
+    // The hidden name of `base<args>`; the copy is asked for when it is new.
+    function copy(base: Ident, args: TypeExpr[], sp: Span, frames: Frames): string {
+        const n = self.templates.get(base.name)!.tparams.length
+        if (args.length != n) {
+            self.diags.push(
+                Diagnostic.error("E0369", `\`${demangle(base.name)}\` takes ${n} type argument(s), but ${args.length} were given`)
+                    .primary(sp, "wrong number of type arguments"),
+            )
+            while (args.length > n) { args.pop() }
+            while (args.length < n) { args.push(TypeExpr { kind: TypeKind.Named(Ident { name: REFUSED, span: sp }) }) }
+        }
+        // The innermost declaration whose type parameters the types name owns an open copy
+        const namesOpen = (t: TypeExpr, k: string): boolean => {
+            const v = NamesOpen { open: self.open, k: k }
+            walkType(t.copy(), v)
+            return v.found
+        }
+        let owner: integer || null = null
+        for (let o = frames.length - 1; o >= 0; o--) {
+            const (k, names) = frames[o]
+            if (args.some((a) => mentions(a, names) || namesOpen(a, k))) {
+                owner = o
+                break
+            }
+        }
+        const texts: string[] = []
+        for (const a of args) { texts.push(typeText(a)) }
+        const shown = `${base.name}<${texts.join(", ")}>`
+        const k = if (owner != null) { `gi:${shown}@${frames[owner].0}` } else { `gi:${shown}` }
+        const name = hiddenName(k, shown)
+        if (owner != null) { self.open.set(name, frames[owner].0) }
+        if (!self.seen.has(name)) {
+            self.seen.add(name)
+            const fr: Frames = if (owner != null) { frames.slice(0, owner + 1) } else { [] }
+            self.todo.push((name, base.name, args, fr))
+        }
+        return name
+    }
+
+    // One interface written in an `implements`, an `extends` or a limit: its name (a copy for a generic one).
+    function one(t: TypeExpr, frames: Frames): Ident {
+        switch (t.kind) {
+            case TypeKind.Applied(b, args, sp):
+                if (self.templates.has(b.name)) {
+                    for (const a of args) { self.ty(a, frames) }
+                    const name = self.copy(b.copy(), copyTypes(args), sp, frames)
+                    return Ident { name: name, span: sp }
+                }
+                self.diags.push(
+                    Diagnostic.error("E0369", `\`${demangle(b.name)}\` does not take type arguments`)
+                        .primary(sp, `write just \`${demangle(b.name)}\``),
+                )
+                return b.copy()
+            case TypeKind.Named(i):
+                const tpl = self.templates.get(i.name)
+                if (tpl != null) { self.needsTypes(i.copy(), tpl) }
+                return i.copy()
+            default:
+                const sp = t.span()
+                self.diags.push(Diagnostic.error("E0202", "expected an interface").primary(sp, "not an interface"))
+                return Ident { name: REFUSED, span: sp }
+        }
+    }
+
+    // A name the parser wrote for an interface that is more than a name (`IFACE_REF`).
+    function place(id: Ident, frames: Frames) {
+        if (!id.name.startsWith(IFACE_REF)) {
+            const tpl = self.templates.get(id.name)
+            if (tpl != null) { self.needsTypes(id.copy(), tpl) }
+            return
+        }
+        const written = self.refs.get(id.name)
+        if (written == null) { return }
+        const t = written.copy()
+        if (t.kind is TypeKind.Applied(andId, parts, sp)) {
+            if (andId.name == AND_TYPE) {
+                const shown: string[] = []
+                for (const p of parts) { shown.push(typeText(p)) }
+                const names: Ident[] = []
+                for (const p of parts) { names.push(self.one(p, frames)) }
+                const k = `and:${identNames(names).join(" & ")}`
+                const name = hiddenName(k, shown.join(" & "))
+                if (!self.seen.has(name)) {
+                    self.seen.add(name)
+                    self.ands.push((name, names, sp, frames.copy()))
+                }
+                id.name = name
+                return
+            }
+        }
+        const one = self.one(t, frames)
+        id.name = one.name
+    }
+
+    function function(f: FnDecl, outer: Frames) {
+        const fr: Frames = outer.copy()
+        if (f.tparams.length > 0) {
+            const names: string[] = []
+            for (const (t, _) of f.tparams) { names.push(t.name) }
+            fr.push((key(f.name.span), names))
+        }
+        for (const (_, b) of f.tparams) {
+            if (b != null) { self.place(b, fr) }
+        }
+        for (const p of f.params) {
+            if (p.ty != null) { self.ty(p.ty, fr) }
+            if (p.default != null) { walkExpr(p.default, Inner { prep: self, frames: fr }) }
+        }
+        if (f.ret != null) { self.ty(f.ret, fr) }
+        walkBody(f.body, Inner { prep: self, frames: fr })
+    }
+}
+
+// The types written inside bodies (`let`, lambdas, `is`), and the calls with type arguments.
+class Inner implements VisitMut {
+    declare {
+        prep: Prep
+        frames: Frames
+    }
+    function ty(t: TypeExpr) {
+        self.prep.ty(t, self.frames)
+    }
+    function expr(e: Expr) {
+        if (self.prep.callIds.has(e.id)) { self.prep.calls.push((e.id, self.frames.copy())) }
+    }
+}
+
+class At implements VisitMut {
+    declare {
+        here: Span
+    }
+    function ty(t: TypeExpr) {
+        switch (t.kind) {
+            case TypeKind.Named(i):
+                i.span = self.here
+                break
+            case TypeKind.Applied(i, _, _):
+                i.span = self.here
+                break
+            default:
+                break
+        }
+    }
+}
+
+class Put implements VisitMut {
+    declare {
+        map: Map<string, TypeExpr>
+    }
+    function ty(t: TypeExpr) {
+        put(t, self.map)
+    }
+}
+
+// An item that is a statement, walked as a block of one statement.
+function walkStmtItem(prog: Program, k: integer, v: VisitMut) {
+    const it = prog.items[k]
+    if (it is Item.Stmt(s)) {
+        const one = Block { stmts: [s], tail: null, span: NO_SPAN }
+        walkBody(one, v)
+        prog.items[k] = Item.Stmt(one.stmts.pop()!)
+    }
+}
+
+function framesOf(sp: Span, names: Ident[]): Frames => [(key(sp), identNames(names))]
+
+// Generic interfaces, `A & B` limits: the rewrite described at the top of this file.
+export function genericInterfaces(c: Checker, prog: Program) {
+    LIVE = new Set()
+    if (prog.ifaceRefs.size == 0 && !prog.items.some((it) => isGenericIface(it))) { return }
+    const templates: Map<string, InterfaceDecl> = new Map()
+    const kept: Item[] = []
+    for (const it of prog.items) {
+        if (it is Item.Interface(i)) {
+            if (i.tparams.length > 0) {
+                templates.set(i.name.name, i.copy())
+                continue
+            }
+        }
+        kept.push(it)
+    }
+    prog.items = kept
+    const refs = prog.ifaceRefs
+    prog.ifaceRefs = new Map()
+    const callIds: Set<integer> = new Set()
+    for (const id of prog.typeArgs.keys()) { callIds.add(id) }
+    // The type parameters of each class and enum, for the methods written in it
+    const classFrames: Map<string, Frames> = new Map()
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Struct(s):
+                if (s.tparams.length > 0) { classFrames.set(s.name.name, framesOf(s.name.span, s.tparams)) }
+                break
+            case Item.Enum(e):
+                if (e.tparams.length > 0) { classFrames.set(e.name.name, framesOf(e.name.span, e.tparams)) }
+                break
+            default:
+                break
+        }
+    }
+    const p = Prep { templates: templates, refs: refs, callIds: callIds }
+    const none: Frames = []
+    for (let ik = 0; ik < prog.items.length; ik++) {
+        const it = prog.items[ik]
+        switch (it) {
+            case Item.Fn(f):
+                p.function(f, none)
+                break
+            case Item.Struct(s):
+                const fr = classFrames.get(s.name.name) ?? []
+                for (const b of s.bounds) {
+                    if (b != null) { p.place(b, fr) }
+                }
+                for (const (_, t) of s.fields) { p.ty(t, fr) }
+                for (const t of s.parentArgs) { p.ty(t, fr) }
+                for (const x of s.extras) {
+                    if (x.default != null) { walkExpr(x.default, Inner { prep: p, frames: fr }) }
+                }
+                break
+            case Item.Enum(e):
+                const fr2 = classFrames.get(e.name.name) ?? []
+                for (const v of e.variants) {
+                    for (const (_, t) of v.fields) { p.ty(t, fr2) }
+                }
+                break
+            case Item.Impl(im):
+                const fr3 = classFrames.get(im.target.name) ?? []
+                for (const i of im.ifaces) { p.place(i, fr3) }
+                for (const m of im.methods) { p.function(m, fr3) }
+                break
+            case Item.Interface(i):
+                for (const q of i.parents) { p.place(q, none) }
+                for (const (_, ps, r) of i.methods) {
+                    for (const x of ps) {
+                        if (x.ty != null) { p.ty(x.ty, none) }
+                    }
+                    if (r != null) { p.ty(r, none) }
+                }
+                for (const (_, t) of i.fields) { p.ty(t, none) }
+                for (const d of i.defaults) { p.function(d, none) }
+                break
+            case Item.Stmt(_):
+                walkStmtItem(prog, ik, Inner { prep: p, frames: none })
+                break
+            default:
+                break
+        }
+    }
+    for (const a of prog.aliases) {
+        const fr: Frames = if (a.tparams.length == 0) { [] } else { framesOf(a.name.span, a.tparams) }
+        const before = p.todo.length
+        p.ty(a.ty, fr)
+        let open = false
+        for (let k = before; k < p.todo.length; k++) {
+            if (p.todo[k].3.length > 0) { open = true }
+        }
+        if (open) {
+            p.diags.push(
+                Diagnostic.error("E0369", "a generic `type` cannot name a generic interface with its own type parameters")
+                    .primary(a.ty.span(), "write the interface where the type is used")
+                    .note("an interface with a type parameter of the alias would be a different interface at each use"),
+            )
+        }
+    }
+    // The types written at calls, with the type parameters around each call
+    const calls = p.calls
+    p.calls = []
+    for (const (id, fr) of calls) {
+        const ts = prog.typeArgs.get(id)
+        if (ts != null) {
+            for (const t of ts) { p.ty(t, fr) }
+        }
+    }
+    for (const ts of prog.typeArgs.values()) {
+        for (const t of ts) { p.ty(t, none) }
+    }
+    // The copies asked for by an earlier run
+    const asked: Map<string, (string, string || null)[]> = new Map()
+    let here = NO_SPAN
+    for (const t of templates.values()) {
+        here = span(t.name.span.file, t.name.span.lo, t.name.span.lo)
+        break
+    }
+    c.refl.putSpans.add(spanKey(here))
+    for (const (k, t0, scope) of REQUESTS.copy()) {
+        const t = t0.copy()
+        if (t.kind is TypeKind.Applied(b, _, _)) {
+            if (!templates.has(b.name)) { continue }
+        } else {
+            continue
+        }
+        walkType(t, At { here: here })
+        const names: string[] = []
+        for (const (n, _) of scope) { names.push(n) }
+        const fr: Frames = if (scope.length == 0) { [] } else { [(`req:${k}`, names)] }
+        if (scope.length > 0) { asked.set(`req:${k}`, scope) }
+        p.ty(t, fr)
+    }
+    // The copies (a copy's members may ask for more copies; the types written at calls in a copied default
+    // method are not rewritten)
+    const made: (string, string, TypeExpr[], Frames)[] = []
+    while (p.todo.length > 0) {
+        const (name, base, args, fr) = p.todo.pop()
+        const tpl = templates.get(base)!.copy()
+        const map: Map<string, TypeExpr> = new Map()
+        for (let k = 0; k < tpl.tparams.length && k < args.length; k++) { map.set(tpl.tparams[k].name, args[k].copy()) }
+        const d = tpl
+        d.tparams = []
+        d.name = Ident { name: name, span: d.name.span }
+        for (let k = 0; k < d.parents.length; k++) {
+            const q = d.parents[k]
+            const written = refs.get(q.name)
+            if (written != null) {
+                const t = written.copy()
+                put(t, map)
+                d.parents[k] = p.one(t, fr)
+            }
+        }
+        for (const (_, ps, r) of d.methods) {
+            for (const x of ps) {
+                if (x.ty != null) {
+                    put(x.ty, map)
+                    p.ty(x.ty, fr)
+                }
+            }
+            if (r != null) {
+                put(r, map)
+                p.ty(r, fr)
+            }
+        }
+        for (const (_, t) of d.fields) {
+            put(t, map)
+            p.ty(t, fr)
+        }
+        for (const f of d.defaults) {
+            for (const x of f.params) {
+                if (x.ty != null) { put(x.ty, map) }
+            }
+            if (f.ret != null) { put(f.ret, map) }
+            walkBody(f.body, Put { map: map })
+            p.function(f, fr)
+        }
+        prog.items.push(Item.Interface(d))
+        made.push((name, base, args, fr))
+    }
+    // The type parameters around each declaration, with their limits (rewritten above)
+    const limits: Map<string, (string, string || null)[]> = new Map()
+    const of = (ps: (Ident, Ident || null)[]): (string, string || null)[] => {
+        const out: (string, string || null)[] = []
+        for (const (t, b) of ps) { out.push((t.name, if (b != null) { b.name } else { null })) }
+        return out
+    }
+    const unlimited = (ps: Ident[]): (string, string || null)[] => {
+        const out: (string, string || null)[] = []
+        for (const t of ps) { out.push((t.name, null)) }
+        return out
+    }
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Fn(f):
+                limits.set(key(f.name.span), of(f.tparams))
+                break
+            case Item.Struct(s):
+                const ps: (string, string || null)[] = []
+                for (let k = 0; k < s.tparams.length; k++) {
+                    const b = if (k < s.bounds.length) { s.bounds[k] } else { null }
+                    ps.push((s.tparams[k].name, if (b != null) { b.name } else { null }))
+                }
+                limits.set(key(s.name.span), ps)
+                break
+            case Item.Enum(e):
+                limits.set(key(e.name.span), unlimited(e.tparams))
+                break
+            case Item.Impl(im):
+                for (const m of im.methods) { limits.set(key(m.name.span), of(m.tparams)) }
+                break
+            default:
+                break
+        }
+    }
+    for (const a of prog.aliases) { limits.set(key(a.name.span), unlimited(a.tparams)) }
+    for (const (k, v) of asked) { limits.set(k, v) }
+    const scopeOf = (fr: Frames): (string, string || null)[] => {
+        const out: (string, string || null)[] = []
+        for (const (k, names) of fr) {
+            const l = limits.get(k)
+            if (l != null) {
+                for (const x of l) { out.push(x) }
+            } else {
+                for (const n of names) { out.push((n, null)) }
+            }
+        }
+        return out
+    }
+    for (const (name, base, args, fr) of made) {
+        const scope = scopeOf(fr)
+        LIVE.add(name)
+        MADE.set(name, (base, args, scope))
+    }
+    const ands = p.ands
+    p.ands = []
+    for (const (name, parts, sp, fr) of ands) {
+        ANDS.set(name, identNames(parts))
+        // The members `flattenInterfaces` copies in from open parts name the type parameters
+        if (parts.some((q) => openScope(q.name).length > 0)) { AND_SCOPES.set(name, scopeOf(fr)) }
+        prog.items.push(Item.Interface(InterfaceDecl {
+            defaults: [],
+            name: Ident { name: name, span: sp },
+            tparams: [],
+            methods: [],
+            fields: [],
+            span: sp,
+            parents: parts,
+        }))
+    }
+    for (const d of p.diags) { c.diags.push(d) }
+    const targs: Map<integer, TypeExpr[]> = new Map()
+    for (const (k, v) of prog.typeArgs) { targs.set(k, copyTypes(v)) }
+    c.typeArgs = targs
+}
+
+// `t` with the type parameters of `map` replaced (others are kept, unlike `check.subst`).
+export function substKeep(t: Ty, map: Map<string, Ty>): Ty {
+    switch (t) {
+        case Ty.Param(n, _): return map.get(n) ?? t
+        case Ty.Array(x): return Ty.Array(substKeep(x, map))
+        case Ty.Nullable(x): return nullable(substKeep(x, map))
+        case Ty.Fn(ps, r):
+            const ps2 = substKeepAll(ps, map)
+            return Ty.Fn(ps2, substKeep(r, map))
+        case Ty.App(n, xs): return Ty.App(n, substKeepAll(xs, map))
+        case Ty.Union(xs): return Ty.Union(substKeepAll(xs, map))
+        case Ty.Interface(n):
+            const s = substIface(n, map, true)
+            return if (s != null) { Ty.Interface(s) } else { t }
+        default: return t
+    }
+}
+
+// Does `actual` fit `b`, the limit of a type parameter, the type parameters of the call (or of the class)
+// standing for `map`?
+export function limitFits(c: Checker, b: string, actual: Ty, map: Map<string, Ty>): boolean {
+    const parts = andParts(b)
+    if (parts != null) { return parts.every((p) => limitFits(c, p, actual, map)) }
+    if (openScope(b).length == 0 || actual == Ty.Err || actual == Ty.Infer || actual == Ty.Never) {
+        return (compat(Ty.Interface(b), actual) || numberFits(c, b, actual)) && !numericRefuses(c, b, actual)
+    }
+    const ii0 = c.info.interfaces.get(b)
+    if (ii0 == null) { return true }
+    // A type parameter limited the same way: its limit is a copy of the same interface with the same types,
+    // or holds one
+    if (actual is Ty.Param(_, b2)) {
+        if (b2 != null) {
+            const cb = copyOf(b)
+            const want: (string, Ty[]) || null = if (cb != null) { (cb.0, substKeepAll(cb.1, map)) } else { null }
+            const same = (x: string): boolean => {
+                if (x == b) { return true }
+                if (want == null) { return false }
+                const cx = copyOf(x)
+                return cx != null && cx.0 == want.0 && sameTys(cx.1, want.1)
+            }
+            const ps = andParts(b2)
+            return same(b2) || (ps != null && ps.some((q) => same(q)))
+        }
+    }
+    const methods: (string, FnSig)[] = []
+    for (const (m, s) of ii0.methods) {
+        const sig = s.copy()
+        const params: (string, Ty)[] = []
+        for (const (n, t) of s.params) { params.push((n, substKeep(t, map))) }
+        sig.params = params
+        sig.ret = substKeep(s.ret, map)
+        methods.push((m, sig))
+    }
+    const fields: (string, Ty)[] = []
+    for (const (f, t) of ii0.fields) { fields.push((f, substKeep(t, map))) }
+    const ii = IfaceInfo { methods: methods, fields: fields, span: ii0.span }
+    switch (actual) {
+        case Ty.Struct(n): return c.missingMembers(ii, n).length == 0
+        case Ty.Enum(n): return c.missingMembers(ii, n).length == 0
+        case Ty.App(n, xs): return c.missingMembersAt(ii, n, xs).length == 0
+        default: return false
+    }
+}
+
+// Generic types that fit an open copy of a generic interface written with their own type parameters.
+let INSTANCE_FITS: (string, Ty[], string, string[])[] = []
+
+// Does the instance `base<args>` of a generic type fit interface `i`?
+export function fitsInstance(i: string, base: string, args: Ty[]): boolean {
+    const plain = fits(i, base)
+    const ci = copyOf(i)
+    if (ci == null) { return plain }
+    const (ib, want) = ci
+    // A copy written with the type parameters of other code, `Container<T>` in `Holder<T>`, takes the
+    // instances whose types are those
+    const open = want.some((w) => isOpenTy(w))
+    if (!plain && !open) { return false }
+    const rules: (string, Ty[], string, string[])[] = []
+    for (const r of INSTANCE_FITS) {
+        if (r.0 == ib && r.2 == base) { rules.push(r) }
+    }
+    if (rules.length == 0) { return plain }
+    for (const (_, xs, _, ps) of rules) {
+        const map = zipMap(ps, args)
+        if (xs.length != want.length) { continue }
+        let all = true
+        for (let k = 0; k < xs.length; k++) {
+            if (!sameTy(substKeep(xs[k], map), want[k])) { all = false }
+        }
+        if (all) { return true }
+    }
+    return false
+}
+
+// Equal types, a copy of a generic interface being equal to another with the same types.
+function sameTy(a: Ty, b: Ty): boolean {
+    if (a is Ty.Interface(x) && b is Ty.Interface(y)) { return sameCopy(x, y) }
+    if (a is Ty.Array(x) && b is Ty.Array(y)) { return sameTy(x, y) }
+    if (a is Ty.Nullable(x) && b is Ty.Nullable(y)) { return sameTy(x, y) }
+    if (a is Ty.App(n, xs) && b is Ty.App(m, ys)) {
+        if (n != m || xs.length != ys.length) { return false }
+        for (let k = 0; k < xs.length; k++) {
+            if (!sameTy(xs[k], ys[k])) { return false }
+        }
+        return true
+    }
+    return plainSameTy(a, b)
+}
+
+function namesAny(t: Ty, ps: string[]): boolean {
+    switch (t) {
+        case Ty.Param(n, _): return ps.includes(n)
+        case Ty.Array(x): return namesAny(x, ps)
+        case Ty.Nullable(x): return namesAny(x, ps)
+        case Ty.Fn(a, r): return a.some((x) => namesAny(x, ps)) || namesAny(r, ps)
+        case Ty.App(_, a): return a.some((x) => namesAny(x, ps))
+        case Ty.Union(a): return a.some((x) => namesAny(x, ps))
+        default: return false
+    }
+}
+
+// `computeFits`: the generic types that fit open copies written with their own type parameters also fit each
+// copy of the same interface with types: `fitsInstance` tells which.
+export function instanceFits(pairs: Set<string>, structs: Map<string, StructInfo>, ifaces: Map<string, IfaceInfo>) {
+    const rules: (string, Ty[], string, string[])[] = []
+    for (const pk of pairs.values()) {
+        const (j, s) = unpair(pk)
+        const cj = copyOf(j)
+        const si = structs.get(s)
+        if (cj == null || si == null) { continue }
+        if (si.tparams.length == 0) { continue }
+        const (base, xs) = cj
+        if (xs.some((x) => namesAny(x, si.tparams))) { rules.push((base, xs, s, si.tparams.copy())) }
+    }
+    // The copies with types only: an open copy is the class's own, or another declaration's
+    const copies: (string, string)[] = []
+    for (const (n, (b, _)) of ARGS) {
+        if (ifaces.has(n) && openScope(n).length == 0) { copies.push((n, b)) }
+    }
+    for (const (n, b) of copies) {
+        for (const (base, _, s, _) of rules) {
+            if (base == b) { pairs.add(pairKey(n, s)) }
+        }
+    }
+    INSTANCE_FITS = rules
+}
+
+// `<T, C extends Container<T>>`: once the call shows what `C` is, its interface tells `T` (a limit that is a
+// copy written with other type parameters of the call).
+export function learnFromLimits(c: Checker, tparams: (string, string || null)[], map: Map<string, Ty>) {
+    for (const (t, b) of tparams) {
+        const actual = map.get(t)
+        if (b == null || actual == null) { continue }
+        for (const p of andParts(b) ?? [b]) {
+            if (openScope(p).length == 0) { continue }
+            const cp = copyOf(p)
+            if (cp == null) { continue }
+            const (base, xs) = cp
+            const ys = copyTypes2(c, base, actual)
+            if (ys != null) {
+                for (let k = 0; k < xs.length && k < ys.length; k++) { unify(xs[k], ys[k], map) }
+            }
+        }
+    }
+}
+
+// The types `t` has as the generic interface `base` (`Money` implements `Comparable<Money>`: `[Money]`), when
+// it fits one copy of it.
+function copyTypes2(c: Checker, base: string, t: Ty): Ty[] || null {
+    const concrete = (x: string): Ty[] || null => {
+        const cx = copyOf(x)
+        if (cx != null && cx.0 == base && openScope(x).length == 0) { return cx.1 }
+        return null
+    }
+    let n = ""
+    switch (t) {
+        case Ty.Struct(s):
+            n = s
+            break
+        case Ty.Enum(s):
+            n = s
+            break
+        case Ty.App(k, args):
+            for (const (b, xs, rk, ps) of INSTANCE_FITS) {
+                if (b == base && rk == k) { return substKeepAll(xs, zipMap(ps, args)) }
+            }
+            return null
+        case Ty.Interface(x): return concrete(x)
+        case Ty.Param(_, b2):
+            if (b2 == null) { return null }
+            for (const q of andParts(b2) ?? [b2]) {
+                const got = ofBase(q, base)
+                if (got != null) { return got }
+            }
+            return null
+        default: return null
+    }
+    // `dedup` keeps one of equal neighbours only; one result in the end means all were equal
+    const found: Ty[][] = []
+    for (const x of c.info.interfaces.keys()) {
+        if (!fits(x, n)) { continue }
+        const ys = concrete(x)
+        if (ys == null) { continue }
+        if (found.length > 0 && sameTys(found[found.length - 1], ys)) { continue }
+        found.push(ys)
+    }
+    return if (found.length == 1) { found[0] } else { null }
+}
+
+// A limit as a message shows it, the call's types put in (`Comparable<Tag>` for the copy `Comparable<T>`
+// where `T` is `Tag`).
+export function limitText(b: string, map: Map<string, Ty>): string {
+    const parts = andParts(b)
+    if (parts != null) {
+        const texts: string[] = []
+        for (const p of parts) { texts.push(limitText(p, map)) }
+        return texts.join(" & ")
+    }
+    const cb = copyOf(b)
+    if (cb != null && openScope(b).length > 0) {
+        const xs: string[] = []
+        for (const x of cb.1) { xs.push(substKeep(x, map).show()) }
+        return demangle(`${cb.0}<${xs.join(", ")}>`)
+    }
+    return demangle(b)
+}
+
+// Does generic type `base` fit the copy `i` (of a generic interface) through a copy written with its own type
+// parameters?
+export function fitsByInstances(i: string, base: string): boolean {
+    const ci = copyOf(i)
+    if (ci == null) { return false }
+    return INSTANCE_FITS.some((r) => r.0 == ci.0 && r.2 == base)
+}
+
+// What one piece of code names, for `neededCopies`: the types of its values that hold generic types or
+// copies, and its calls of generic code.
+class Facts {
+    declare {
+        tys: Ty[] = []
+        calls: (string, Map<string, Ty>)[] = []
+    }
+}
+
+// Does `t` hold an instance of a generic type or a copy of a generic interface?
+function worth(t: Ty): boolean {
+    switch (t) {
+        case Ty.App(_, _): return true
+        case Ty.Interface(n): return copyOf(n) != null
+        case Ty.Array(x): return worth(x)
+        case Ty.Nullable(x): return worth(x)
+        case Ty.Ptr(x): return worth(x)
+        case Ty.Fn(ps, r): return ps.some((p) => worth(p)) || worth(r)
+        case Ty.FnPtr(ps, r): return ps.some((p) => worth(p)) || worth(r)
+        case Ty.Union(xs): return xs.some((x) => worth(x))
+        default: return false
+    }
+}
+
+class Collect implements VisitMut {
+    declare {
+        info: Info
+        facts: Facts = Facts {}
+    }
+
+    function note(t: Ty) {
+        if (worth(t)) { self.facts.tys.push(t) }
+    }
+
+    // The type parameters of `sig` as the backends work them out at a call.
+    function callMap(sig: FnSig, args: Arg[], call: Expr, map: Map<string, Ty>): Map<string, Ty> {
+        for (let i = 0; i < sig.params.length; i++) {
+            if (i >= args.length) { continue }
+            const t = self.info.types.get(args[i].value.id)
+            if (t != null) { unify(sig.params[i].1, t, map) }
+        }
+        const ret = self.info.optRet.get(call.id) ?? self.info.types.get(call.id)
+        if (ret != null) { unify(sig.ret, ret, map) }
+        return map
+    }
+
+    function methodCall(e: Expr, recv: Expr, method: Ident, args: Arg[]) {
+        const mk = self.info.methods.get(e.id)
+        let c = ""
+        if (mk is MethodKind.Struct(x)) {
+            c = x
+        } else if (mk is MethodKind.Static(x)) {
+            c = x
+        } else {
+            return
+        }
+        const si = self.info.structs.get(c)
+        if (si == null) { return }
+        const ms = si.methods.get(method.name)
+        if (ms == null || ms.0.tparams.length == 0) { return }
+        const sig = ms.0
+        const map: Map<string, Ty> = new Map()
+        const rt = self.info.types.get(recv.id)
+        if (rt is Ty.App(k, xs)) {
+            if (k == c) {
+                for (let j = 0; j < si.tparams.length && j < xs.length; j++) { map.set(si.tparams[j], xs[j]) }
+            }
+        }
+        const m2 = self.callMap(sig, args, e, map)
+        self.facts.calls.push((`m:${c}.${method.name}`, m2))
+    }
+
+    function expr(e: Expr) {
+        const t = self.info.types.get(e.id)
+        if (t != null) { self.note(t) }
+        switch (e.kind) {
+            case ExprKind.Call(_, args):
+                const ck = self.info.calls.get(e.id)
+                if (ck is CallKind.Fn(name)) {
+                    const sig = self.info.fns.get(name)
+                    if (sig != null && sig.tparams.length > 0) {
+                        const map = self.callMap(sig, args, e, new Map())
+                        self.facts.calls.push((`f:${name}`, map))
+                    }
+                }
+                break
+            case ExprKind.MethodCall(recv, method, args):
+                self.methodCall(e, recv, method, args)
+                break
+            case ExprKind.OptMethodCall(recv, method, args):
+                self.methodCall(e, recv, method, args)
+                break
+            default:
+                break
+        }
+    }
+
+    function stmt(s: Stmt) {
+        let id: NodeId || null = null
+        if (s.kind is StmtKind.Let(x, _, _, _, _, _)) {
+            id = x
+        } else if (s.kind is StmtKind.For(x, _, _, _, _, _)) {
+            id = x
+        }
+        if (id == null) { return }
+        const t = self.info.locals.get(id)
+        if (t != null) { self.note(t) }
+    }
+}
+
+function collect(info: Info, body: Block, sig: FnSig || null): Facts {
+    const c = Collect { info: info }
+    if (sig != null) {
+        for (const (_, t) of sig.params) { c.note(t) }
+        c.note(sig.ret)
+    }
+    walkBody(body, c)
+    return c.facts
+}
+
+// After a run of the checker: every copy of generic code the targets that copy will make, and in each
+// the copies of generic interfaces written with type parameters.
+function neededCopies(prog: Program, info: Info) {
+    // Each piece of code: its type parameters, what it names; roots have no type parameters
+    const facts: Map<string, Facts> = new Map()
+    const roots: string[] = []
+    const classMethods: Map<string, string[]> = new Map()
+    const top = Facts {}
+    for (let ik = 0; ik < prog.items.length; ik++) {
+        const it = prog.items[ik]
+        switch (it) {
+            case Item.Fn(f):
+                const k = `f:${f.name.name}`
+                const generic = f.tparams.length > 0
+                facts.set(k, collect(info, f.body, info.fns.get(f.name.name)))
+                if (!generic) { roots.push(k) }
+                break
+            case Item.Impl(im):
+                const c = im.target.name
+                const si = info.structs.get(c)
+                const genericClass = si != null && si.tparams.length > 0
+                for (const m of im.methods) {
+                    const mk = `m:${c}.${m.name.name}`
+                    let sig: FnSig || null = null
+                    if (si != null) {
+                        const ms = si.methods.get(m.name.name)
+                        if (ms != null) { sig = ms.0.copy() }
+                    }
+                    facts.set(mk, collect(info, m.body, sig))
+                    if (m.tparams.length == 0) {
+                        if (genericClass) {
+                            const list = classMethods.get(c)
+                            if (list != null) {
+                                list.push(mk)
+                            } else {
+                                classMethods.set(c, [mk])
+                            }
+                        } else {
+                            roots.push(mk)
+                        }
+                    }
+                }
+                break
+            case Item.Stmt(_):
+                const col = Collect { info: info }
+                walkStmtItem(prog, ik, col)
+                for (const t of col.facts.tys) { top.tys.push(t) }
+                for (const x of col.facts.calls) { top.calls.push(x) }
+                break
+            default:
+                break
+        }
+    }
+    facts.set("top", top)
+    roots.push("top")
+    // A class's fields, cases and parent, per instance
+    for (const (c, si) of info.structs) {
+        if (si.tparams.length == 0) { continue }
+        const fs = Facts {}
+        for (const (_, t) of si.fields) { fs.tys.push(t) }
+        if (si.variants != null) {
+            for (const (_, vs) of si.variants) {
+                for (const (_, t) of vs) { fs.tys.push(t) }
+            }
+        }
+        const p = info.parents.get(c)
+        const xs = info.parentArgs.get(c)
+        if (p != null && xs != null) { fs.tys.push(Ty.App(p, xs.copy())) }
+        fs.tys = fs.tys.filter((t) => worth(t))
+        facts.set(`c:${c}`, fs)
+    }
+    // The copies of the code, from the roots
+    const seen: Set<string> = new Set()
+    const todo: (string, Map<string, Ty>)[] = []
+    for (const r of roots) { todo.push((r, new Map())) }
+    while (todo.length > 0) {
+        const (k, map) = todo.pop()
+        const parts: string[] = []
+        for (const (p, t) of map) { parts.push(`${p}=${t}`) }
+        parts.sort()
+        const sk = `${k}|${parts.join(",")}`
+        const isNew = !seen.has(sk)
+        seen.add(sk)
+        if (!isNew || seen.size > 20000) { continue }
+        const fs = facts.get(k)
+        if (fs == null) { continue }
+        const found: Ty[] = []
+        for (const t of fs.tys) { found.push(substKeep(t, map)) }
+        for (const (callee, m0) of fs.calls) {
+            const m: Map<string, Ty> = new Map()
+            for (const (p, t) of m0) { m.set(p, substKeep(t, map)) }
+            let ok = true
+            for (const t of m.values()) {
+                if (isOpenTy(t) || unknownIn(t)) { ok = false }
+            }
+            if (ok) { todo.push((callee, m)) }
+        }
+        // Instances of generic classes named: their fields and methods with those types
+        while (found.length > 0) {
+            const t = found.pop()
+            switch (t) {
+                case Ty.App(c, xs):
+                    const si = info.structs.get(c)
+                    if (si != null && si.tparams.length == xs.length && si.tparams.length > 0) {
+                        if (!xs.some((x) => isOpenTy(x) || unknownIn(x))) {
+                            const m = zipMap(si.tparams, xs)
+                            todo.push((`c:${c}`, copyTyMap(m)))
+                            const cms = classMethods.get(c)
+                            if (cms != null) {
+                                for (const mk of cms) { todo.push((mk, copyTyMap(m))) }
+                            }
+                        }
+                    }
+                    for (const x of xs) { found.push(x) }
+                    break
+                case Ty.Array(x):
+                    found.push(x)
+                    break
+                case Ty.Nullable(x):
+                    found.push(x)
+                    break
+                case Ty.Ptr(x):
+                    found.push(x)
+                    break
+                case Ty.Fn(ps, r):
+                    for (const x of ps) { found.push(x) }
+                    found.push(r)
+                    break
+                case Ty.FnPtr(ps, r):
+                    for (const x of ps) { found.push(x) }
+                    found.push(r)
+                    break
+                case Ty.Union(xs):
+                    for (const x of xs) { found.push(x) }
+                    break
+                case Ty.Interface(n):
+                    // A copy still naming type parameters here: its types are not known yet in this run
+                    const cn = copyOf(n)
+                    if (cn != null) {
+                        for (const x of cn.1) { found.push(x) }
+                    }
+                    break
+                default:
+                    break
+            }
+        }
+    }
+}
+
+function copyTyMap(m: Map<string, Ty>): Map<string, Ty> {
+    const out: Map<string, Ty> = new Map()
+    for (const (k, v) of m) { out.set(k, v) }
+    return out
+}
+
+// Does `t` name the type parameter `p`?
+export function namesParam(t: Ty, p: string): boolean {
+    switch (t) {
+        case Ty.Param(n, _): return n == p
+        case Ty.Array(x): return namesParam(x, p)
+        case Ty.Nullable(x): return namesParam(x, p)
+        case Ty.Ptr(x): return namesParam(x, p)
+        case Ty.Fn(ps, r): return ps.some((x) => namesParam(x, p)) || namesParam(r, p)
+        case Ty.FnPtr(ps, r): return ps.some((x) => namesParam(x, p)) || namesParam(r, p)
+        case Ty.App(_, xs): return xs.some((x) => namesParam(x, p))
+        case Ty.Union(xs): return xs.some((x) => namesParam(x, p))
+        default: return false
+    }
+}

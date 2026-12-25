@@ -1,0 +1,4156 @@
+// JavaScript backend: emits an ES module plus a v3 source map so that runtime stack traces point back into
+// the `.av` source.
+
+import { Program, Item, Expr, ExprKind, Stmt, StmtKind, Block, InterpPart, Pattern, Ident, Arg, Arm, Param, FnDecl, StructDecl, EnumDecl, UseKind, BinOp, UnOp, NodeId, VisitMut, walkProgramExprs, exprAny, exprPure, refPlace, REF, SPAWN, CHANNEL_TYPE, TASK_TYPE, ANY_OP_EQ } from "./ast.av"
+import { CallKind, IdentRes, Info, MethodKind, NumKind, Ty, FnSig, StructInfo, nonNull, rememberedInAny, hasParams, hasInfer, subst as tySubst, sameTy, isNumKind, copyMap, copySet, pairKey, TO_FNPTR, FNPTR_AT, BYTES, HOST_FETCH } from "./check.av"
+import { jsonStr } from "./diag.av"
+import { Sources, Span, demangle } from "./source.av"
+import { isTuple } from "./modules.av"
+import { prune, Roots } from "./check_reach.av"
+import { Waits, analyze as analyzeWaits } from "./task_waits.av"
+import { hasCancelledClass, CANCELLED, CANCELLED_MESSAGE, lambdaKey, SELECT, SELECTED, TASK_BUILTINS, MAIN_TASK } from "./check_tasks.av"
+import { isHiddenField } from "./check_genops.av"
+import { dynHint } from "./names07.av"
+import { avModuleOf } from "./stdlib.av"
+import { floatDebug } from "./dump.av"
+
+enum Piece {
+    T(text: string)
+    // Source position marker for the source map.
+    M(sp: Span)
+    // What follows has no source position (generated helper code).
+    U
+}
+function unmapped(): Code => Code { ps: [Piece.U] }
+
+class Code {
+    declare {
+        ps: Piece[] = []
+    }
+}
+
+function t(s: string): Code => Code { ps: [Piece.T(s)] }
+function mark(sp: Span): Code => Code { ps: [Piece.M(sp)] }
+// `truth`: an `any`'s code compared with `true`; other types unchanged.
+function dynTrue(ty: Ty, c: Code): Code {
+    return if (ty is Ty.Dyn) { cat([t("("), c, t(" === true)")]) } else { c }
+}
+
+function cat(parts: Code[]): Code {
+    const v: Piece[] = []
+    for (const p of parts) {
+        for (const x of p.ps) { v.push(x) }
+    }
+    return Code { ps: v }
+}
+function join(parts: Code[], sep: string): Code {
+    const v: Piece[] = []
+    for (let i = 0; i < parts.length; i++) {
+        if (i > 0) {
+            v.push(Piece.T(sep))
+        }
+        for (const x of parts[i].ps) { v.push(x) }
+    }
+    return Code { ps: v }
+}
+
+const JS_RESERVED: string[] = [
+    "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum",
+    "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "new", "null",
+    "return", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield",
+    "let", "static", "implements", "interface", "package", "private", "protected", "public", "await", "arguments",
+    "eval", "undefined", "NaN", "Infinity", "Object", "Array", "String", "Number", "Math", "Symbol", "Error",
+    "Promise", "globalThis", "console", "process",
+]
+
+// Brings a JS number into the range of a sized type (JS numbers are 64-bit floats).
+function wrapNum(k: NumKind, c: Code): Code {
+    let pre = "("
+    let post = ""
+    switch (k) {
+        case NumKind.I8: post = " << 24 >> 24)"; break
+        case NumKind.I16: post = " << 16 >> 16)"; break
+        case NumKind.I32: post = " | 0)"; break
+        case NumKind.U8: post = " & 255)"; break
+        case NumKind.U16: post = " & 65535)"; break
+        case NumKind.U32: post = " >>> 0)"; break
+        case NumKind.F32:
+            pre = "Math.fround("
+            post = ")"
+            break
+        // `u64` values are BigInts: a JS number cannot hold 64 bits exactly
+        default:
+            pre = "BigInt.asUintN(64, "
+            post = ")"
+            break
+    }
+    return cat([t(pre), c, t(post)])
+}
+
+function mangle(name: string): string {
+    if (JS_RESERVED.includes(name)) {
+        return `${name}$`
+    }
+    return name
+}
+
+enum Sink {
+    Discard
+    Return
+    Assign(v: string)
+}
+
+export class JsOutput {
+    declare {
+        code: string
+        map: string
+    }
+}
+
+// The classes / enums whose objects keep their instance (`Gen.tdClasses`), for the interpreter, which
+// remembers the same ones (`interp_held.av` `rememberInstance`).
+export function objectClasses(prog: Program, info: Info): Set<string> {
+    return tdClasses(info, taFunctions(prog, info))
+}
+
+// `tdClasses` (see `Gen.tdClasses`) of `taFns`.
+function tdClasses(info: Info, taFns: Set<string>): Set<string> {
+    const out: Set<string> = new Set()
+    for (const k of taFns.values()) {
+        const dot = k.indexOf(".")
+        if (dot < 0) { continue }
+        const c = k.slice(0, dot)
+        const si = info.structs.get(c)
+        if (si != null && si.tparams.length > 0) { out.add(c) }
+    }
+    while (true) {
+        const more: string[] = []
+        for (const (c, p) of info.parents) {
+            if (out.has(p) && !out.has(c)) { more.push(c) }
+        }
+        if (more.length == 0) {
+            return out
+        }
+        for (const c of more) { out.add(c) }
+    }
+}
+
+// The generic classes whose objects keep formatters: `slotClasses`; generic enums too, never a tuple.
+function genericNamed(info: Info, n: string): boolean {
+    const si = info.structs.get(n)
+    return si != null && si.tparams.length > 0 && !isTuple(n)
+}
+
+// The generic classes whose objects keep formatters (`Gen.slots`): one printed as its parent or a parent, one
+// put into an `any`, and, until nothing changes, one whose methods' code reads them.
+function slotClasses(prog: Program, info: Info, sources: Sources): Set<string> {
+    // Generic enums too: their values made with fields keep them, never a shared case without fields
+    const classes: Ident[] = []
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Struct(s):
+                if (genericNamed(info, s.name.name)) { classes.push(s.name) }
+                break
+            case Item.Enum(en):
+                if (genericNamed(info, en.name.name)) { classes.push(en.name) }
+                break
+            default:
+                break
+        }
+    }
+    if (classes.length == 0) {
+        const none: Set<string> = new Set()
+        return none
+    }
+    const need: Set<string> = new Set()
+    for (const s of classes) {
+        const n = s.name
+        if (info.parents.has(n) || info.parents.values().some((p) => p == n)) {
+            need.add(n)
+        }
+    }
+    // Also one inside what goes in: `Map<string, Box<number>>`
+    for (const ty of info.heldInAny.values()) {
+        const names: string[] = []
+        appsIn(ty, names)
+        for (const n of names) {
+            if (genericNamed(info, n)) { need.add(n) }
+        }
+    }
+    // A generic enum that fits an interface: its methods may be called through it, without the hidden
+    // formatters, so its values keep theirs
+    for (const s of classes) {
+        const si = info.structs.get(s.name)
+        const isEnum = si != null && si.variants != null
+        if (isEnum) {
+            let fits = false
+            for (const (i, ii) of info.interfaces) {
+                if (ii.methods.length > 0 && info.fitsByNames(i, s.name)) {
+                    fits = true
+                    break
+                }
+            }
+            if (fits) { need.add(s.name) }
+        }
+    }
+    const impls: Map<string, FnDecl[]> = new Map()
+    for (const it of prog.items) {
+        if (it is Item.Impl(im)) {
+            const have = impls.get(im.target.name)
+            const list: FnDecl[] = if (have != null) { have } else { [] }
+            for (const m of im.methods) { list.push(m) }
+            impls.set(im.target.name, list)
+        }
+    }
+    const g = newGen(prog, info, sources, null)
+    while (true) {
+        let changed = false
+        for (const s of classes) {
+            if (need.has(s.name)) {
+                continue
+            }
+            g.slots = copySet(need)
+            const fresh: Code[] = []
+            g.lines.push(fresh)
+            const ms = impls.get(s.name)
+            if (ms != null) {
+                for (const m of ms) {
+                    g.function(m, s.name)
+                }
+            }
+            const done = g.lines.pop()
+            const parts: string[] = []
+            if (done != null) {
+                for (const c of done) { parts.push(flat(c)) }
+            }
+            const text = parts.join("")
+            if (text.includes("__av.tf(this")) {
+                need.add(s.name)
+                changed = true
+            }
+        }
+        if (!changed) {
+            return need
+        }
+    }
+}
+
+// The classes, enums and tuples type `t` is made of, nested ones too (`Box<(number, T)>[]`: `Box`, `Tuple2`).
+function appsIn(ty: Ty, out: string[]) {
+    switch (ty) {
+        case Ty.App(n, xs):
+            out.push(n)
+            for (const x of xs) {
+                appsIn(x, out)
+            }
+            break
+        case Ty.Array(x): appsIn(x, out); break
+        case Ty.Nullable(x): appsIn(x, out); break
+        default: break
+    }
+}
+
+// Does the program put a tuple into an `any`, also inside an array / Map / object (`Gen.tupleAny`)?
+function tupleInAny(info: Info): boolean {
+    for (const ty of info.heldInAny.values()) {
+        const names: string[] = []
+        appsIn(ty, names)
+        if (names.some((n) => isTuple(n))) { return true }
+    }
+    return false
+}
+
+// The text of some lines of code with their source places, to compare two methods.
+function codeKey(lines: Code[]): string {
+    const s: string[] = []
+    for (const c of lines) {
+        for (const p of c.ps) {
+            switch (p) {
+                case Piece.T(x): s.push(x); break
+                case Piece.M(sp): s.push(`\u{1}${sp.file}:${sp.lo}:${sp.hi}`); break
+                case Piece.U: s.push("\u{2}"); break
+            }
+        }
+    }
+    return s.join("")
+}
+
+// What the WebAssembly target adds to the JS module: which functions live in the `.wasm` file, and the code
+// that loads it.
+export class Glue {
+    declare {
+        // Function key (`name` or `Type.method`) -> parameter and result kinds.
+        fns: Map<string, (string[], string)> = new Map()
+        // Statements that load the `.wasm` file into `__w`.
+        prelude: string = ""
+    }
+}
+
+function flat(c: Code): string {
+    const s: string[] = []
+    for (const p of c.ps) {
+        if (p is Piece.T(x)) {
+            s.push(x)
+        }
+    }
+    return s.join("")
+}
+
+// Prints single expressions and statements as JavaScript, with chosen sub-expressions replaced by parameter
+// names.
+export class Thunker {
+    declare {
+        g: Gen
+    }
+    function render(subst: Map<integer, string>, f: (Gen) => Code || null): (string, string) {
+        self.g.subst = subst
+        // The same code must print the same way every time (helpers are shared by their text).
+        self.g.tmp = 0
+        const fresh: Code[] = []
+        self.g.lines.push(fresh)
+        const c = f(self.g)
+        const lines = self.g.lines.pop()!
+        self.g.subst = new Map()
+        const parts: string[] = []
+        for (const l of lines) { parts.push(flat(l)) }
+        return (parts.join(""), if (c != null) { flat(c) } else { "" })
+    }
+    // Statements to run first, the expression.
+    function expr(e: Expr, subst: Map<integer, string>): (string, string) {
+        return self.render(subst, (g) => g.expr(e))
+    }
+    function stmt(s: Stmt, subst: Map<integer, string>): string {
+        return self.render(subst, (g) => {
+            g.stmt(s)
+            return null
+        }).0
+    }
+    // `$0 <op> $1` for operands of the given types.
+    function binop(op: BinOp, ta: Ty, tb: Ty): string {
+        return flat(self.g.binop(op, ta, tb, t("$0"), t("$1")))
+    }
+    function patCond(p: Pattern, m: string): string {
+        return self.g.patCond(p, m)
+    }
+    // `$0` (an `any`) checked and used as type `to` (see `Info.casts`).
+    function castJs(to: Ty): string {
+        let inner = to
+        let f = "cast"
+        if (to is Ty.Nullable(x)) {
+            inner = x
+            f = "castOrNull"
+        }
+        // An `any` narrowed by `x is Named`: read as the interface
+        let test = ""
+        if (inner is Ty.Interface(i)) {
+            test = self.g.ifaceTest(i)
+        } else {
+            test = self.g.typeTest(inner)
+        }
+        return `__av.${f}($0, ${test}, ${jsonStr(typeArticle(inner))})`
+    }
+    // `$0` (an `any`) checked as a value of interface type `to` (`Gen.ifaceCast`), or null.
+    function ifaceCastJs(to: Ty): string || null {
+        const oc = self.g.ifaceCast(to)
+        if (oc == null) { return null }
+        const (open, close) = oc!
+        return `${open}$0${close}`
+    }
+    // `$0` (an array or Map) going into an `any` (`f` = "hold") or an `any` read as an array or Map type (`f`
+    // = "readHeld"): see `Info.heldInAny`.
+    function heldJs(f: string, ty: Ty): string {
+        return `__av.${f}($0, ${self.g.heldDesc(ty)})`
+    }
+    // `Gen.intoAny` for the WebAssembly target's JS host.
+    function intoAnyJs(ty: Ty): (string, string) {
+        return self.g.intoAny(ty)
+    }
+}
+
+export function newThunker(prog: Program, info: Info, sources: Sources): Thunker {
+    const g = newGen(prog, info, sources, null)
+    g.slots = slotClasses(prog, info, sources)
+    g.taFns = taFunctions(prog, info)
+    g.tdClasses = tdClasses(info, g.taFns)
+    return Thunker { g: g }
+}
+
+// The array expressions going into an `any` / `any`s read as an array type (the JS runtime's `hold` /
+// `readArr`): `Info.heldInAny`, `Info.anyContainerReads`.
+export function heldMark(info: Info, id: NodeId): (string, Ty) || null {
+    const h = info.heldInAny.get(id)
+    if (h != null && rememberedInAny(h)) {
+        return ("hold", h)
+    }
+    const r = info.anyContainerReads.get(id)
+    if (r != null && rememberedInAny(r)) {
+        return ("readHeld", r)
+    }
+    return null
+}
+
+class Ids implements VisitMut {
+    declare {
+        out: (NodeId, string || null, boolean)[] = []
+    }
+    function expr(e: Expr) {
+        let m: string || null = null
+        let made = false
+        switch (e.kind) {
+            case ExprKind.MethodCall(_, method, _):
+                m = method.name
+                made = true
+                break
+            case ExprKind.OptMethodCall(_, method, _):
+                m = method.name
+                break
+            case ExprKind.StructLit(_, _):
+                made = true
+                break
+            default:
+                break
+        }
+        self.out.push((e.id, m, made))
+    }
+}
+
+function namesParams(ty: Ty): boolean => rememberedInAny(ty) && hasParams(ty)
+
+// The generic functions and methods (`Class.method`) that get the descriptions (`heldDesc`) of their type
+// arguments as hidden parameters `$td_T`.
+function taFunctions(prog: Program, info: Info): Set<string> {
+    const out: Set<string> = new Set()
+    if (!info.heldInAny.values().some((ty) => namesParams(ty))) {
+        return out
+    }
+    // Function -> the generic functions it calls with type arguments that name its own
+    const calls: (string, string)[] = []
+    // Function -> the generic classes / enums whose objects it makes with type arguments that name its own
+    const makes: (string, string)[] = []
+    // Generic functions, and the methods of generic classes / enums and methods with type parameters of their
+    // own, keyed `Class.method`
+    const units: (string, FnDecl)[] = []
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Fn(f):
+                const sig = info.fns.get(f.name.name)
+                if (sig != null && sig.tparams.length > 0) { units.push((f.name.name, f)) }
+                break
+            case Item.Impl(im):
+                const si = info.structs.get(im.target.name)
+                if (si == null) { break }
+                for (const m of im.methods) {
+                    let own = false
+                    const ms = si.methods.get(m.name.name)
+                    if (ms != null) {
+                        own = ms.0.tparams.some((x) => !si.tparams.includes(x.0))
+                    }
+                    if (si.tparams.length > 0 || own) {
+                        units.push((`${im.target.name}.${m.name.name}`, m))
+                    }
+                }
+                break
+            default:
+                break
+        }
+    }
+    for (const (key, f) of units) {
+        const p = Program {}
+        p.items.push(Item.Fn(f))
+        const ids = Ids {}
+        walkProgramExprs(p, ids)
+        for (const (id, mname, made) of ids.out) {
+            const held = info.heldInAny.get(id)
+            if (held != null && namesParams(held)) {
+                out.add(key)
+            }
+            if (made && (mname == null || info.variants.has(id))) {
+                const ty = info.types.get(id)
+                if (ty != null) {
+                    if (ty! is Ty.App(n, xs) && xs.some((x) => hasParams(x))) {
+                        makes.push((key, n))
+                    }
+                }
+            }
+            const targs = info.callTargs.get(id)
+            if (targs == null || !targs.values().some((x) => hasParams(x))) {
+                continue
+            }
+            let callee = ""
+            const ck = info.calls.get(id)
+            const mk = info.methods.get(id)
+            if (ck != null && ck! is CallKind.Fn(n)) {
+                callee = n
+            } else if (mk != null && mname != null && mk! is MethodKind.Struct(s)) {
+                callee = `${s}.${mname!}`
+            } else if (mk != null && mname != null && mk! is MethodKind.Static(s)) {
+                callee = `${s}.${mname!}`
+            } else {
+                continue
+            }
+            calls.push((key, callee))
+        }
+    }
+    while (true) {
+        const td = tdClasses(info, out)
+        const more: string[] = []
+        for (const (f, n) of calls) {
+            if (out.has(n) && !out.has(f)) { more.push(f) }
+        }
+        for (const (f, c) of makes) {
+            if (td.has(c) && !out.has(f)) { more.push(f) }
+        }
+        if (more.length == 0) {
+            return out
+        }
+        for (const f of more) { out.add(f) }
+    }
+}
+
+// The type parameters `t` names, each once, in order.
+function tyParams(ty: Ty): string[] {
+    const out: string[] = []
+    tyParamsWalk(ty, out)
+    return out
+}
+function tyParamsWalk(ty: Ty, out: string[]) {
+    switch (ty) {
+        case Ty.Param(n, _):
+            if (!out.includes(n)) { out.push(n) }
+            break
+        case Ty.Array(x): tyParamsWalk(x, out); break
+        case Ty.Nullable(x): tyParamsWalk(x, out); break
+        case Ty.Ptr(x): tyParamsWalk(x, out); break
+        case Ty.App(_, xs):
+            for (const x of xs) { tyParamsWalk(x, out) }
+            break
+        case Ty.Union(xs):
+            for (const x of xs) { tyParamsWalk(x, out) }
+            break
+        case Ty.Fn(xs, r):
+            for (const x of xs) { tyParamsWalk(x, out) }
+            tyParamsWalk(r, out)
+            break
+        case Ty.FnPtr(xs, r):
+            for (const x of xs) { tyParamsWalk(x, out) }
+            tyParamsWalk(r, out)
+            break
+        default:
+            break
+    }
+}
+
+export function generate(prog0: Program, info0: Info, sources: Sources, outName: string, rtPath: string, glue: Glue || null): JsOutput {
+    // Only what the program reaches: `check_reach`
+    let prog = prog0
+    let info = info0
+    const pruned = prune(prog0, info0, sources, Roots {})
+    if (pruned != null) {
+        const (p, i) = pruned!
+        prog = p
+        info = i
+    }
+    const g = newGen(prog, info, sources, glue)
+    g.slots = slotClasses(prog, info, sources)
+    g.taFns = taFunctions(prog, info)
+    g.tdClasses = tdClasses(info, g.taFns)
+    g.module(prog, rtPath)
+    const body = g.lines.pop()!
+    const w = Writer {}
+    for (const l of body) {
+        w.write(l, sources)
+    }
+    w.out.push(`//# sourceMappingURL=${outName}.map\n`)
+    const map = w.sourceMap(sources, outName)
+    return JsOutput { code: w.out.join(""), map: map }
+}
+
+function genericApp(info: Info, ty: Ty): boolean {
+    if (ty is Ty.App(n, _)) {
+        const si = info.structs.get(n)
+        return si != null && si.tparams.length > 0
+    }
+    return false
+}
+
+function newGen(prog: Program, info: Info, sources: Sources, glue: Glue || null): Gen {
+    const moduleNames: Set<string> = new Set()
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Fn(f):
+                moduleNames.add(mangle(f.name.name))
+                break
+            case Item.Struct(s):
+                moduleNames.add(mangle(s.name.name))
+                break
+            case Item.Enum(e):
+                moduleNames.add(mangle(e.name.name))
+                break
+            case Item.Use(u):
+                if (u.kind == UseKind.Js || u.kind == UseKind.Py) {
+                    const a = u.alias
+                    if (a != null) {
+                        moduleNames.add(mangle(a.name))
+                    }
+                    for (const (_, l) of u.names) {
+                        moduleNames.add(mangle(l.name))
+                    }
+                }
+                break
+            default:
+                break
+        }
+    }
+    moduleNames.add("__av")
+    const dynCall = info.calls.values().some((c) => c is CallKind.Dyn)
+    const dynMethod = info.methods.values().some((m) => m is MethodKind.Dyn)
+    const firstLines: Code[] = []
+    const firstScope: Map<string, string> = new Map()
+    return Gen {
+        info: info,
+        sources: sources,
+        lines: [firstLines],
+        scopes: [firstScope],
+        used: copySet(moduleNames),
+        moduleNames: moduleNames,
+        glue: glue,
+        waits: analyzeWaits(prog, info),
+        // Only where something is called through an `any`: the library has `any`s of its own
+        anys: dynCall || dynMethod,
+        fnAnys: dynCall || dynMethod || info.floatsIntoAny.values().some((id) => nonNull(info.ty(id)) is Ty.Fn),
+        tupleAny: tupleInAny(info),
+        ifaceAny: info.ifaceCasts.size > 0 || dynCall || dynMethod,
+        // Or converts an `any` to an interface a generic class may serve: `ifit` must tell an object generic
+        // code put in, `g`
+        genericReads: info.anyContainerReads.values().some((x) => genericApp(info, nonNull(x)))
+            || (info.ifaceCasts.size > 0 && info.structs.values().some((si) => si.tparams.length > 0)),
+    }
+}
+class Gen {
+    declare {
+        // Data types that `json.parse` builds somewhere in the program.
+        jsonTypes: string[] = []
+        info: Info
+        sources: Sources
+        lines: Code[][] = []
+        indent: integer = 0
+        scopes: Map<string, string>[] = []
+        used: Set<string> = new Set()
+        moduleNames: Set<string> = new Set()
+        tmp: integer = 0
+        // Enclosing loops; a label for three-part `for` loops, where `continue` must still run the update
+        // step.
+        loops: (string || null)[] = []
+        // Expressions to print as a fixed name instead (used for the WebAssembly target's helpers).
+        subst: Map<integer, string> = new Map()
+        glue: Glue || null = null
+        // Printing the target of an assignment.
+        lvalue: boolean = false
+        // Expressions being printed without their check (see `Info.casts`).
+        raw: Set<integer> = new Set()
+        // The JS names of the exceptions of the enclosing `catch` blocks, innermost last.
+        catches: string[] = []
+        // The lambdas that wait for a channel or a task (`task_waits.av`): printed as `async`.
+        waits: Waits
+        // Each class printed so far -> its methods' code (as `codeKey` gives it)
+        classMethods: Map<string, Map<string, string>> = new Map()
+        // The type parameters in scope -> the JS expression of their formatter (`fmtFn`).
+        tfmt: Map<string, string> = new Map()
+        // The generic classes whose objects keep the formatters of their type arguments (`__av.TF`).
+        slots: Set<string> = new Set()
+        // The program calls something through an `any` (`heldDesc` describes function types).
+        anys: boolean = false
+        // A function of the program may be described (`avFn`).
+        fnAnys: boolean = false
+        tupleAny: boolean = false
+        // `anys`, or an `any` is used as an interface value (`Info.ifaceCasts`).
+        ifaceAny: boolean = false
+        // An object of a generic class is read out of an `any` somewhere (`Info.anyContainerReads`).
+        genericReads: boolean = false
+        // The generic functions and methods that get the descriptions of their type arguments (`taFunctions`).
+        taFns: Set<string> = new Set()
+        // In one of them: type parameter -> the JS name of its text.
+        ta: Map<string, string> = new Map()
+        // `heldDesc` writes the instance a generic function made.
+        inst: boolean = false
+        // The generic classes / enums one of whose methods is in `taFns`, and the classes that extend them.
+        tdClasses: Set<string> = new Set()
+    }
+
+    function line(c: Code) {
+        const ind = "  ".repeat(self.indent)
+        self.lines[self.lines.length - 1].push(cat([t(ind), c, t("\n")]))
+    }
+    function ty(e: Expr): Ty {
+        // An `any` that is checked and used as a known type has that type from outside
+        const c = self.info.casts.get(e.id)
+        if (c != null) {
+            return if (self.raw.has(e.id)) { Ty.Dyn } else { c }
+        }
+        return self.info.ty(e.id)
+    }
+
+    // Is the class `name` the built-in `Error` or a class that extends it?
+    function isErrorClass(name: string): boolean {
+        return self.info.isErrorClass(name)
+    }
+
+    // The texts of the instances of generic classes an object of type `t` is seen as through the classes it
+    // extends, as a JS array; "" when there are none.
+    function genericUps(ty: Ty): string {
+        let n = ""
+        if (ty is Ty.Struct(x)) {
+            n = x
+        } else if (ty is Ty.App(x, _)) {
+            n = x
+        } else {
+            return ""
+        }
+        const out: string[] = []
+        let cur = n
+        while (true) {
+            const p = self.info.parents.get(cur)
+            if (p == null) { break }
+            const psi = self.info.structs.get(p)
+            if (psi != null && psi.tparams.length > 0) {
+                const v = self.info.ancestorView(p, ty)
+                if (v != null) {
+                    // `holdDesc`'s instance: from the `$td_T` descriptions
+                    let inst: string || null = null
+                    if (self.inst && hasParams(v)) {
+                        inst = self.taText(v)
+                    }
+                    out.push(if (inst != null) { inst } else { jsonStr(v.show()) })
+                }
+            }
+            cur = p
+        }
+        if (out.length == 0) { return "" }
+        return `[${out.join(", ")}]`
+    }
+
+    // A JS function that says whether its argument is a value of type `t` (the types `is` can test: classes,
+    // enums, `integer`, `number`, `boolean`, `string`).
+    function typeTest(ty: Ty): string {
+        switch (ty) {
+            case Ty.Int: return "__av.isInt"
+            case Ty.Float: return "__av.isNum"
+            case Ty.Bool: return "__av.isBool"
+            case Ty.Str: return "__av.isStr"
+            // A class that extends this one is a JS class that extends it too
+            case Ty.Struct(n): return `((v) => v instanceof ${mangle(n)})`
+            case Ty.Enum(n): return `((v) => v instanceof ${mangle(n)})`
+            // `c is Pair` with `c: Cell<string>`: only the class is tested, the type arguments follow from `c`'s type
+            case Ty.App(n, _):
+                const si = self.info.structs.get(n)
+                if (si != null && si.variants == null) {
+                    return `((v) => v instanceof ${mangle(n)})`
+                }
+                return "(() => false)"
+            default: return "(() => false)"
+        }
+    }
+
+    // The test of an `any` used as a value of interface `i`: an object of a class or enum that fits
+    // (`Info.fitsByNames`), as in the interpreter.
+    function ifaceTest(i: string): string {
+        const fit: string[] = []
+        for (const n of self.info.structOrder) {
+            if (!isTuple(n) && !self.info.rawTypes.has(n) && self.info.fitsByNames(i, n)) { fit.push(mangle(n)) }
+        }
+        for (const n of self.info.enumOrder) {
+            if (!isTuple(n) && !self.info.rawTypes.has(n) && self.info.fitsByNames(i, n)) { fit.push(mangle(n)) }
+        }
+        // A generic class or enum among them: the text of its one instance whose methods have the interface's
+        // types, "" when none has
+        const gs = self.servingInstances(i)
+        if (gs.length == 0) {
+            return `((v) => __av.ifit(v, [${fit.join(", ")}]))`
+        }
+        return `((v) => __av.ifit(v, [${fit.join(", ")}], [${gs.join(", ")}]))`
+    }
+
+    // For interface `i`, each generic class or enum that fits it by names whose type parameters the
+    // interface's method types decide: `[Class, "Box<number>"]`, or `[Class, ""]` when no instance can.
+    function servingInstances(i: string): string[] {
+        const out: string[] = []
+        const ii = self.info.interfaces.get(i)
+        if (ii == null) { return out }
+        const names: string[] = []
+        for (const n of self.info.structOrder) { names.push(n) }
+        for (const n of self.info.enumOrder) { names.push(n) }
+        for (const n of names) {
+            const si = self.info.structs.get(n)
+            if (si == null) { continue }
+            if (si.tparams.length == 0 || isTuple(n) || self.info.rawTypes.has(n) || !self.info.fitsByNames(i, n)) {
+                continue
+            }
+            const map: Map<string, Ty> = new Map()
+            let ok = true
+            for (const (m, want) of ii.methods) {
+                const have = si.methods.get(m)
+                if (have == null) { continue }
+                const sig = have.0
+                let one = sig.params.length == want.params.length && bindTy(sig.ret, want.ret, si.tparams, map)
+                if (one) {
+                    for (let k = 0; k < sig.params.length; k++) {
+                        if (!bindTy(sig.params[k].1, want.params[k].1, si.tparams, map)) {
+                            one = false
+                            break
+                        }
+                    }
+                }
+                if (!one) {
+                    ok = false
+                    break
+                }
+            }
+            if (!ok) {
+                out.push(`[${mangle(n)}, ""]`)
+            } else if (si.tparams.every((p) => map.has(p))) {
+                const args: Ty[] = []
+                for (const p of si.tparams) { args.push(map.get(p)!) }
+                out.push(`[${mangle(n)}, ${jsonStr(Ty.App(n, args).show())}]`)
+            }
+        }
+        return out
+    }
+    // `$0` checked as a value of interface type `to` (`Named` or `Named | null`): `ifaceTest`.
+    function ifaceCast(to: Ty): (string, string) || null {
+        let inner = to
+        let f = "cast"
+        if (to is Ty.Nullable(x)) {
+            inner = x
+            f = "castOrNull"
+        }
+        // A function type, `Info.fnCasts`: a function, or null as on native and x86
+        if (inner is Ty.Fn) {
+            const s = if (hasParams(inner)) { "null" } else { jsonStr(inner.show()) }
+            return ("__av.fnCast(", `, ${s}, ${jsonStr(typeArticle(inner))})`)
+        }
+        if (inner is Ty.Interface(i)) {
+            return (`__av.${f}(`, `, ${self.ifaceTest(i)}, ${jsonStr(typeArticle(inner))})`)
+        }
+        return null
+    }
+
+    // `heldDesc` of a value of type `ty` going into an `any`: in a function of `taFunctions`, the instance
+    // the call made, when the caller gave the descriptions (`$td_T`), else as before.
+    function holdDesc(ty: Ty): string {
+        const d = self.heldDesc(ty)
+        const ps = tyParams(ty)
+        if (self.ta.size == 0 || ps.length == 0 || !ps.every((p) => self.ta.has(p)) || ty is Ty.Param) {
+            return d
+        }
+        self.inst = true
+        const i = self.heldDesc(ty)
+        self.inst = false
+        const none: string[] = []
+        for (const p of ps) { none.push(`${self.ta.get(p)!} === undefined`) }
+        return `(${none.join(" || ")} ? ${d} : ${i})`
+    }
+
+    // How the JS runtime's `hold` / `readHeld` see type `t`: `{k, s, ...}` with `k` "arr" (and `e`, the
+    // elements), "map" (`key`, `e`: the values), "opt", "any", or "v".
+    function heldDesc(ty: Ty): string {
+        // The instance a generic function made: its text from the `$td_T`s, `holdDesc`; a bare `T` there is
+        // `$td_T`
+        if (ty is Ty.Param(n, _)) {
+            if (self.inst && self.ta.has(n)) {
+                return self.ta.get(n)!
+            }
+        }
+        const inst = self.inst && hasParams(ty) && !(ty is Ty.Param)
+        let s = ""
+        const it: string || null = if (inst) { self.taText(ty) } else { null }
+        if (it != null) {
+            s = it
+        } else {
+            s = jsonStr(ty.show())
+        }
+        if (ty is Ty.Array(e)) {
+            return `{k: "arr", s: ${s}, w: ${jsonStr(typeArticle(ty))}, e: ${self.heldDesc(e)}}`
+        }
+        if (ty is Ty.App(n, xs) && n == "Map" && xs.length == 2) {
+            return `{k: "map", s: ${s}, w: ${jsonStr(typeArticle(ty))}, key: ${self.heldDesc(xs[0])}, e: ${self.heldDesc(xs[1])}}`
+        }
+        // An object of a generic class or enum: refused when put in as another instance
+        if (ty is Ty.App(n, xs) && genericApp(self.info, ty)) {
+            return self.heldObj(ty, n, xs, s, inst)
+        }
+        switch (ty) {
+            case Ty.Nullable(x): return `{k: "opt", s: ${s}, x: ${self.heldDesc(x)}}`
+            case Ty.Dyn: return "{k: \"any\", s: \"any\"}"
+            default: break
+        }
+        // A function: called through an `any`, its arguments are converted, `fnDesc`
+        if (ty is Ty.Fn(ps, ret) && self.anys) {
+            return self.fnDesc(ps, ret)
+        }
+        // A `T` of generic code: what its formatter says it is, `aevium_rt.mjs` `tpd`
+        if (ty is Ty.Param(n, _) && self.tfmt.has(n)) {
+            return `__av.tpd(${self.tfmt.get(n)!}, ${s})`
+        }
+        // An interface value: an object of a class that fits
+        if (ty is Ty.Interface(i) && self.ifaceAny) {
+            return `{k: "v", s: ${s}, t: ${self.ifaceTest(i)}, w: ${jsonStr(typeArticle(ty))}}`
+        }
+        let test = self.typeTest(ty)
+        if (test == "(() => false)") { test = "(() => true)" }
+        return `{k: "v", s: ${s}, t: ${test}, w: ${jsonStr(typeArticle(ty))}}`
+    }
+
+    function heldObj(ty: Ty, n: string, xs: Ty[], s: string, inst: boolean): string {
+        // `ups`: the instances of generic classes it extends that it is
+        let ups = self.genericUps(ty)
+        ups = if (ups.length == 0) { "" } else { `, ups: ${ups}` }
+        // A tuple of numbers inside an array / Map: shown by its formatter, `heldFmt`
+        let f = ""
+        if (self.tupleAny && isTuple(n) && xs.some((x) => self.needsFmt(x))) {
+            f = `, f: ${self.fmtFn(ty, true)}`
+        }
+        // Generic code put it in, `Box<T>`: `g`
+        let g = ""
+        if (!self.genericReads) {
+            g = ""
+        } else if (inst) {
+            g = ""
+        } else if (xs.some((x) => hasParams(x))) {
+            g = ", g: 1"
+        } else {
+            const si = self.info.structs.get(n)!
+            const vs = si.variants
+            if (vs != null) {
+                // An enum: per variant, its fields by their place in `$v`
+                const each: string[] = []
+                for (const (_, fs) of vs) { each.push(self.paramTests(si, xs, fs, false)) }
+                g = `, vs: [${each.join(", ")}]`
+            } else {
+                g = `, fs: ${self.paramTests(si, xs, si.fields, true)}`
+            }
+        }
+        // An enum: its class, `c`; read when it is used
+        const c = if (self.info.structs.get(n)!.variants != null) { `, c: () => ${mangle(n)}` } else { "" }
+        return `{k: "obj", s: ${s}, w: ${jsonStr(typeArticle(ty))}${ups}${f}${g}${c}}`
+    }
+
+    // Each field of a type parameter as [key, test, index]; the key is
+    // the field's place (`byName` false) or its JS name.
+    function paramTests(si: StructInfo, xs: Ty[], fields: (string, Ty)[], byName: boolean): string {
+        const fs: string[] = []
+        for (let k = 0; k < fields.length; k++) {
+            const (f, ft) = fields[k]
+            if (ft is Ty.Param(p, _)) {
+                const i = si.tparams.indexOf(p)
+                if (i < 0 || i >= xs.length) { continue }
+                const test = self.typeTest(xs[i])
+                if (test == "(() => false)") { continue }
+                const key = if (byName) { jsonStr(mangle(f)) } else { `${k}` }
+                fs.push(`[${key}, ${test}, ${i}]`)
+            }
+        }
+        return `[${fs.join(", ")}]`
+    }
+
+    // How the runtime sees a function of type `(ps) => ret` that goes into an `any` (`avFn`, `call`): `p` =
+    // each parameter's `heldDesc`, `r` = 0 (the result as it is), 2 (no result) or what the result is held as
+    // (A2).
+    function fnDesc(ps: Ty[], ret: Ty): string {
+        const p: string[] = []
+        for (const x of ps) {
+            const nn = nonNull(x)
+            if (nn is Ty.Dyn || nn is Ty.Param) {
+                p.push("{k: \"any\", s: \"any\"}")
+            } else if (x is Ty.Num(k)) {
+                const d = numDesc(k)
+                p.push(if (d != null) { d } else { "{k: \"any\", s: \"any\"}" })
+            } else if (x is Ty.Nullable(_) && nn is Ty.Num(k)) {
+                const d = numDesc(k)
+                if (d != null) {
+                    p.push(`{k: "opt", s: ${jsonStr(x.show())}, x: ${d}}`)
+                } else {
+                    p.push("{k: \"any\", s: \"any\"}")
+                }
+            } else {
+                p.push(self.heldDesc(x))
+            }
+        }
+        const r0 = nonNull(ret)
+        let r = "0"
+        if (r0 is Ty.Void) {
+            r = "2"
+        } else if (r0 is Ty.Float || r0 is Ty.Fn) {
+            r = self.heldDesc(r0)
+        } else if (rememberedInAny(r0) && !hasParams(r0)) {
+            r = self.heldDesc(r0)
+        }
+        const whole = Ty.Fn(ps, ret)
+        const s = jsonStr(whole.show())
+        // `tp`: its type names type parameters, so it is not compared when read as a function type
+        const tp = if (hasParams(whole)) { ", tp: 1" } else { "" }
+        return `{k: "fn", s: ${s}, r: ${r}, p: [${p.join(", ")}]${tp}}`
+    }
+
+    // What wraps an expression of `Info.floatsIntoAny` (of type `t`) going into an `any`: `__av.fbox(x)` for
+    // a number, `__av.avFn(f, <fnDesc>)` for a function F1).
+    function intoAny(ty: Ty): (string, string) {
+        const nn = nonNull(ty)
+        if (nn is Ty.Fn(ps, ret)) {
+            return ("__av.avFn(", `, ${self.fnDesc(ps, ret)})`)
+        }
+        // A `T`: only generic code, where its formatter says, `Gen.exprAsIs`
+        if (nn is Ty.Param) {
+            return ("", "")
+        }
+        return ("__av.fbox(", ")")
+    }
+
+    function fresh(base: string): string {
+        self.tmp += 1
+        return `$${base}${self.tmp}`
+    }
+    function bind(name: string): string {
+        const base = mangle(name)
+        let js = base
+        let i = 1
+        while (self.used.has(js)) {
+            js = `${base}$_${i}`
+            i += 1
+        }
+        self.used.add(js)
+        self.scopes[self.scopes.length - 1].set(name, js)
+        return js
+    }
+    function nameOf(name: string): string {
+        for (let k = self.scopes.length - 1; k >= 0; k--) {
+            const n = self.scopes[k].get(name)
+            if (n != null) {
+                return n
+            }
+        }
+        return mangle(name)
+    }
+    function pushScope() {
+        const s: Map<string, string> = new Map()
+        self.scopes.push(s)
+    }
+    function popScope() {
+        self.scopes.pop()
+    }
+
+    function module(prog: Program, rtPath: string) {
+        self.line(t(`import * as __av from ${jsonStr(rtPath)};`))
+        // `==` through `any` on a class with `operator ==`: the checker's dispatcher, which names the class
+        // each operator takes
+        if (self.info.fns.has(ANY_OP_EQ)) {
+            self.line(t(`__av.setAnyOpEq(${mangle(ANY_OP_EQ)});`))
+        }
+        let n = 0
+        for (const it of prog.items) {
+            if (it is Item.Use(u)) {
+                switch (u.kind) {
+                    case UseKind.Js:
+                        n += 1
+                        const m = `__m${n}`
+                        self.line(t(`import * as ${m} from ${jsonStr(u.module)};`))
+                        const a = u.alias
+                        if (a != null) {
+                            const f = if (u.namespace) { m } else { `__av.mod(${m})` }
+                            self.line(t(`const ${mangle(a.name)} = ${f};`))
+                        }
+                        for (const (imp, local) of u.names) {
+                            self.line(t(`const ${mangle(local.name)} = __av.pick(${m}, ${jsonStr(imp.name)});`))
+                        }
+                        break
+                    case UseKind.Py:
+                        const pa = u.alias
+                        if (pa != null) {
+                            self.line(cat([
+                                t(`const ${mangle(pa.name)} = `),
+                                mark(u.span),
+                                t(`__av.py.import(${jsonStr(u.module)});`),
+                            ]))
+                        }
+                        for (const (imp, local) of u.names) {
+                            self.line(cat([
+                                t(`const ${mangle(local.name)} = `),
+                                mark(imp.span),
+                                t(`__av.py.from(${jsonStr(u.module)}, ${jsonStr(imp.name)});`),
+                            ]))
+                        }
+                        break
+                    default:
+                        break
+                }
+            }
+        }
+        // Types as classes, with their methods.
+        const impls: Map<string, FnDecl[]> = new Map()
+        for (const it of prog.items) {
+            if (it is Item.Impl(im)) {
+                const have = impls.get(im.target.name)
+                const list: FnDecl[] = if (have != null) { have } else { [] }
+                for (const m of im.methods) { list.push(m) }
+                impls.set(im.target.name, list)
+            }
+        }
+        // A class after the class it extends: `class B extends A` needs `A` first
+        const decls: Map<string, StructDecl> = new Map()
+        for (const it of prog.items) {
+            if (it is Item.Struct(s)) { decls.set(s.name.name, s) }
+        }
+        for (const it of prog.items) {
+            if (it is Item.Struct(s)) {
+                const chain: StructDecl[] = [s]
+                while (true) {
+                    const pn = self.info.parents.get(chain[chain.length - 1].name.name)
+                    if (pn == null) { break }
+                    const p = decls.get(pn)
+                    if (p == null) { break }
+                    if (chain.some((c) => c.name.name == p.name.name)) {
+                        break
+                    }
+                    chain.push(p)
+                }
+                for (let k = chain.length - 1; k >= 0; k--) {
+                    const c = chain[k]
+                    if (!self.classMethods.has(c.name.name)) {
+                        self.classDecl(c, methodsOf(impls, c.name.name))
+                    }
+                }
+            }
+            if (it is Item.Enum(en)) {
+                self.enumClass(en, methodsOf(impls, en.name.name))
+            }
+        }
+        for (const it of prog.items) {
+            if (it is Item.Fn(f)) {
+                self.function(f, null)
+            }
+        }
+        const gl = self.glue
+        if (gl != null) {
+            for (const l of rustLines(gl.prelude)) {
+                self.line(cat([unmapped(), t(l)]))
+            }
+        }
+        // The error a task gets at its next wait after `task.cancel()`: `check_tasks.av`
+        if (self.info.usesTasks && hasCancelledClass(self.info)) {
+            const make = `__av.setCancelError(() => ${mangle(CANCELLED)}.__new(${jsonStr(CANCELLED_MESSAGE)}, null));`
+            self.line(cat([unmapped(), t(make)]))
+        }
+        // Top-level statements.
+        self.used = copySet(self.moduleNames)
+        for (const it of prog.items) {
+            if (it is Item.Stmt(s)) {
+                self.stmt(s)
+            }
+        }
+        // With WebAssembly, the code before these lines is glue or the built-in tuple classes
+        const callAt = self.wasmGlue()
+        const doneAt = self.wasmGlue()
+        const endAt = self.wasmGlue()
+        if (self.info.fns.has("main")) {
+            const aw = if (self.info.asyncFns.has("main")) { "await " } else { "" }
+            self.line(cat([callAt, t(`${aw}main();`)]))
+        }
+        // The program waits for its tasks, and reports an error nobody waited for.
+        if (self.info.usesTasks) {
+            self.line(cat([endAt, t("await __av.tasksEnd();")]))
+        }
+        self.line(cat([doneAt, t("__av.done();")]))
+        // Shapes of the data types that `json.parse` builds (hoisted function, so order doesn't matter).
+        if (self.info.jsonTargets.size > 0) {
+            // Every type a `json.parse` builds, also where that call's code was printed by another `Gen`: the
+            // wasm target's helpers
+            const targets: (string, Ty)[] = []
+            for (const x of self.info.jsonTargets.values()) { targets.push((x.show(), x)) }
+            targets.sort((a, b) => cmpText(a.0, b.0))
+            for (const (_, x) of targets) {
+                self.jsonDesc(x)
+            }
+            const done: string[] = []
+            const entries: string[] = []
+            while (true) {
+                let next: string || null = null
+                for (const x of self.jsonTypes) {
+                    if (!done.includes(x)) {
+                        next = x
+                        break
+                    }
+                }
+                if (next == null) { break }
+                const n = next!
+                done.push(n)
+                // An enum: its cases with their fields, `"enum"` in the runtime's `jsonTyped`
+                const nsi = self.info.structs.get(n)
+                if (nsi != null && nsi.variants != null) {
+                    const cases: string[] = []
+                    for (const (v, fs) of nsi.variants!) {
+                        const fparts: string[] = []
+                        for (const (f, ft) of fs) { fparts.push(`[${jsonStr(f)}, ${self.jsonDesc(ft)}]`) }
+                        cases.push(`[${jsonStr(v)}, [${fparts.join(", ")}]]`)
+                    }
+                    entries.push(`${jsonStr(n)}: [${mangle(n)}, "enum", [${cases.join(", ")}]]`)
+                    continue
+                }
+                const fields: (string, Ty)[] = if (nsi != null) { nsi.fields } else { [] }
+                // A field with a default value: the function that makes it, for a missing field
+                const fs: string[] = []
+                for (const (f, ft) of fields) {
+                    const d = self.info.fieldDefaults.get(pairKey(n, f))
+                    if (d != null) {
+                        fs.push(`[${jsonStr(f)}, ${self.jsonDesc(ft)}, ${mangle(d)}]`)
+                    } else {
+                        fs.push(`[${jsonStr(f)}, ${self.jsonDesc(ft)}]`)
+                    }
+                }
+                entries.push(`${jsonStr(n)}: [${mangle(n)}, [${fs.join(", ")}]]`)
+            }
+            self.line(t(`function __jd() { return { ${entries.join(", ")} }; }`))
+        }
+        // The types of the fields of each class, for a field set through an `any`.
+        if (self.info.types.values().some((x) => x is Ty.Dyn)) {
+            const entries: string[] = []
+            for (const it of prog.items) {
+                if (!(it is Item.Struct)) { continue }
+                const s = structOf(it)
+                const si = self.info.structs.get(s.name.name)
+                if (si == null) { continue }
+                if (si.tparams.length > 0 || si.variants != null) {
+                    continue
+                }
+                const fs: string[] = []
+                for (const (f, ft) of si.fields) {
+                    const inner = nonNull(ft)
+                    let test: string || null = null
+                    if (inner is Ty.Int || inner is Ty.Float || inner is Ty.Bool || inner is Ty.Str || inner is Ty.Struct || inner is Ty.Enum) {
+                        test = self.typeTest(inner)
+                    } else if (inner is Ty.Interface(i) && self.ifaceAny) {
+                        test = self.ifaceTest(i)
+                    }
+                    if (test != null) {
+                        fs.push(`${jsonStr(mangle(f))}: [${test}, ${jsonStr(typeArticle(inner))}, ${ft is Ty.Nullable}]`)
+                    }
+                }
+                if (fs.length > 0) {
+                    entries.push(`[${mangle(s.name.name)}, { ${fs.join(", ")} }]`)
+                }
+            }
+            self.line(t(`var __ftc; function __ft() { return __ftc ??= new Map([${entries.join(", ")}]); }`))
+            // ... and of the parameters of each class's methods, for a method called through an `any`
+            // (`__av.mcall`).
+            const mentries: string[] = []
+            for (const it of prog.items) {
+                // Enums too: their methods' parameters, and how many there are
+                let tname = ""
+                if (it is Item.Struct(s)) {
+                    tname = s.name.name
+                } else if (it is Item.Enum(en)) {
+                    tname = en.name.name
+                } else {
+                    continue
+                }
+                const si = self.info.structs.get(tname)
+                if (si == null) { continue }
+                if (si.tparams.length > 0 || (si.variants != null && si.methods.size == 0)) {
+                    continue
+                }
+                const mnames: string[] = []
+                for (const (m, ms) of si.methods) {
+                    if (ms.1 && ms.0.tparams.length == 0) { mnames.push(m) }
+                }
+                mnames.sort()
+                const msOut: string[] = []
+                for (const m of mnames) {
+                    const sig = si.methods.get(m)!.0
+                    // A `ref` parameter: a fourth element, 1; it gets a place of its own
+                    const ps: string[] = []
+                    for (let k = 0; k < sig.params.length; k++) {
+                        const pt = sig.params[k].1
+                        const inner = nonNull(pt)
+                        const isRef = k < sig.refs.length && sig.refs[k]
+                        const refMark = if (isRef) { ", 1" } else { "" }
+                        if (inner is Ty.Int || inner is Ty.Float || inner is Ty.Bool || inner is Ty.Str || inner is Ty.Struct || inner is Ty.Enum) {
+                            ps.push(`[${self.typeTest(inner)}, ${jsonStr(typeArticle(inner))}, ${pt is Ty.Nullable}${refMark}]`)
+                        } else if (inner is Ty.Interface(i) && self.ifaceAny) {
+                            ps.push(`[${self.ifaceTest(i)}, ${jsonStr(typeArticle(inner))}, ${pt is Ty.Nullable}${refMark}]`)
+                        } else if (isRef) {
+                            ps.push("[null, \"\", false, 1]")
+                        } else {
+                            ps.push("null")
+                        }
+                    }
+                    // Also when none is checked: the number of parameters is
+                    msOut.push(`${jsonStr(mangle(m))}: [${ps.join(", ")}]`)
+                }
+                if (msOut.length > 0) {
+                    mentries.push(`[${mangle(tname)}, { ${msOut.join(", ")} }]`)
+                }
+            }
+            self.line(t(`var __mtc; function __mt() { return __mtc ??= new Map([${mentries.join(", ")}]); }`))
+        }
+    }
+
+    function wasmGlue(): Code => if (self.glue != null) { unmapped() } else { t("") }
+
+    // Runtime description of a type for `json.parse` (see `decode` in the runtime).
+    function jsonDesc(ty: Ty): string {
+        switch (ty) {
+            case Ty.Int: return "\"i\""
+            case Ty.Float: return "\"f\""
+            case Ty.Bool: return "\"b\""
+            case Ty.Str: return "\"s\""
+            case Ty.Array(x): return `["arr", ${self.jsonDesc(x)}]`
+            case Ty.Nullable(x): return `["null", ${self.jsonDesc(x)}]`
+            case Ty.App(_, xs):
+                if (xs.length == 2) { return `["map", ${self.jsonDesc(xs[1])}]` }
+                return "\"a\""
+            case Ty.Struct(n): return self.jsonNamed(n, "obj")
+            case Ty.Enum(n): return self.jsonNamed(n, "enum")
+            default: return "\"a\""
+        }
+    }
+    // The `Struct` / `Enum` case of `jsonDesc`.
+    function jsonNamed(n: string, kind: string): string {
+        if (!self.jsonTypes.includes(n)) {
+            self.jsonTypes.push(n)
+        }
+        return `["${kind}", ${jsonStr(n)}]`
+    }
+
+    // Enum values are instances of one class: `$tag` is the variant index, `$v` its values.
+    function enumClass(en: EnumDecl, methods: FnDecl[]) {
+        const name = mangle(en.name.name)
+        const esi = self.info.structs.get(en.name.name)
+        if (esi == null || esi.variants == null) { return }
+        const variants = esi.variants!
+        self.line(cat([t("class "), mark(en.name.span), t(`${name} {`)]))
+        self.indent += 1
+        self.line(t("constructor(tag, v) { this.$tag = tag; this.$v = v; }"))
+        for (let i = 0; i < variants.length; i++) {
+            const (vname, fields) = variants[i]
+            if (fields.length == 0) {
+                self.line(t(`static ${mangle(vname)} = new ${name}(${i}, []);`))
+            } else {
+                const ps: string[] = []
+                for (let k = 0; k < fields.length; k++) { ps.push(`a${k}`) }
+                self.line(t(`static ${mangle(vname)}(${ps.join(", ")}) { return new ${name}(${i}, [${ps.join(", ")}]); }`))
+            }
+        }
+        for (const m of methods) {
+            self.function(m, en.name.name)
+        }
+        // A generic enum: its type parameters by the formatters `fs` its `__fmt` is given, `tfmt`
+        const tparams: string[] = esi.tparams.copy()
+        const savedTfmt = copyMap(self.tfmt)
+        for (let i = 0; i < tparams.length; i++) {
+            self.tfmt.set(tparams[i], `(fs[${i}] ?? __av.ddbg)`)
+        }
+        const cases: string[] = []
+        for (let i = 0; i < variants.length; i++) {
+            const (vname, fields) = variants[i]
+            if (fields.length == 0) {
+                cases.push(`case ${i}: return "${demangle(en.name.name)}.${vname}";`)
+            } else {
+                const parts: string[] = []
+                for (let k = 0; k < fields.length; k++) {
+                    const (f, fty) = fields[k]
+                    const sep = if (k == 0) { "" } else { ", " }
+                    parts.push(`"${sep}${f}: " + (${self.fmtFn(fty, true)})(v.$v[${k}])`)
+                }
+                cases.push(`case ${i}: return "${demangle(en.name.name)}.${vname}(" + ${parts.join(" + ")} + ")";`)
+            }
+        }
+        self.line(t(`static __type = ${jsonStr(demangle(en.name.name))};`))
+        // For `json.stringify`: each case's name and fields, see `toJson` in the runtime
+        const jsonCases: string[] = []
+        for (const (v, fs) of variants) {
+            const names: string[] = []
+            for (const (f, _) of fs) { names.push(jsonStr(f)) }
+            jsonCases.push(`[${jsonStr(v)}, [${names.join(", ")}]]`)
+        }
+        self.line(t(`static __json = [${jsonCases.join(", ")}];`))
+        self.tfmt = savedTfmt
+        if (tparams.length == 0) {
+            self.line(t(`static __fmt(v) { switch (v.$tag) { ${cases.join(" ")} } }`))
+        } else {
+            self.line(t(`static __fmt(v, fs) { fs = __av.tfs(v, fs); switch (v.$tag) { ${cases.join(" ")} } }`))
+        }
+        self.indent -= 1
+        self.line(t("}"))
+    }
+
+    function classDecl(s: StructDecl, methods: FnDecl[]) {
+        const name = mangle(s.name.name)
+        // `class Dog extends Animal`: a JS class that extends the parent's (printed before it).
+        let parent: string || null = null
+        const pp = self.info.parents.get(s.name.name)
+        if (pp != null && self.classMethods.has(pp)) { parent = pp }
+        const extends = if (parent != null) { ` extends ${mangle(parent!)}` } else { "" }
+        self.line(cat([t("class "), mark(s.name.span), t(`${name}${extends} {`)]))
+        self.indent += 1
+        const fields: string[] = []
+        for (const (f, _) of s.fields) { fields.push(mangle(f.name)) }
+        // The parent's fields come first in the child's: `inherit`
+        let inherited = 0
+        if (parent != null) {
+            const psi = self.info.structs.get(parent!)
+            if (psi != null) { inherited = psi.fields.length }
+        }
+        if (inherited > fields.length) { inherited = fields.length }
+        const assigns: string[] = []
+        for (let k = inherited; k < fields.length; k++) { assigns.push(`this.${fields[k]} = ${fields[k]};`) }
+        const sup = if (parent != null) { `super(${fields.slice(0, inherited).join(", ")}); ` } else { "" }
+        self.line(t(`constructor(${fields.join(", ")}) { ${sup}${assigns.join(" ")} }`))
+        const hasCtor = methods.some((m) => m.name.name == "constructor")
+        const own: Map<string, string> = new Map()
+        for (const m of methods) {
+            const fresh: Code[] = []
+            self.lines.push(fresh)
+            self.function(m, s.name.name)
+            const code = self.lines.pop()!
+            const key = codeKey(code)
+            let same = false
+            if (parent != null) {
+                const pms = self.classMethods.get(parent!)
+                if (pms != null) {
+                    const pk = pms.get(m.name.name)
+                    same = pk != null && pk == key
+                }
+            }
+            own.set(m.name.name, key)
+            if (!same) {
+                const last = self.lines[self.lines.length - 1]
+                for (const c of code) { last.push(c) }
+            }
+        }
+        self.classMethods.set(s.name.name, own)
+        if (parent != null && self.info.valueTypes.has(parent!) && !self.info.valueTypes.has(s.name.name)) {
+            self.line(t("static __value = false;"))
+        }
+        if (hasCtor) {
+            // `new Name(...)`: build with default field values, then run the constructor.
+            const defaults: string[] = []
+            for (const (_, fty) of self.info.structs.get(s.name.name)!.fields) {
+                switch (fty) {
+                    case Ty.Int: defaults.push("0"); break
+                    case Ty.Float: defaults.push("0"); break
+                    case Ty.Bool: defaults.push("false"); break
+                    case Ty.Str: defaults.push("\"\""); break
+                    case Ty.Array(_): defaults.push("[]"); break
+                    default: defaults.push("undefined"); break
+                }
+            }
+            const aw = if (self.info.asyncFns.has(`${s.name.name}.constructor`)) { "await " } else { "" }
+            const asy = if (aw.length == 0) { "" } else { "async " }
+            self.line(t(`static ${asy}__new(...a) { const o = new ${name}(${defaults.join(", ")}); ${aw}o.constructor$(...a); return o; }`))
+            // A generic class: `new Box<number>(...)` gives the object the formatters of its type arguments
+            // before its constructor runs, `tfmt`
+            if (s.tparams.length > 0) {
+                self.line(t(`static ${asy}__newT(fs, ...a) { const o = new ${name}(${defaults.join(", ")}); o[__av.TF] = fs; ${aw}o.constructor$(...a); return o; }`))
+            }
+        }
+        // Debug formatter: `Point { x: 1.0, y: 2.0 }`
+        const si = self.info.structs.get(s.name.name)!
+        if (isTuple(s.name.name)) {
+            // Tuples print as `(1, "a")`; elements are formatted by their runtime type.
+            if (self.tupleAny) {
+                const fs: string[] = []
+                for (let i = 0; i < si.fields.length; i++) { fs.push(`(fs[${i}] ?? __av.ddbg)(v.${mangle(si.fields[i].0)})`) }
+                self.line(t(`static __fmt(v, fs) { fs = __av.tfs(v, fs); return "(" + [${fs.join(", ")}].join(", ") + ")"; }`))
+            } else {
+                const fs: string[] = []
+                for (const (f, _) of si.fields) { fs.push(`__av.ddbg(v.${mangle(f)})`) }
+                self.line(t(`static __fmt(v) { return "(" + [${fs.join(", ")}].join(", ") + ")"; }`))
+            }
+            // See `copyDeep` in the runtime
+            self.line(t("static __tuple = true;"))
+            self.indent -= 1
+            self.line(t("}"))
+            return
+        }
+        // What the value is called in messages ("expected a Point, found a Circle").
+        self.line(t(`static __type = ${jsonStr(demangle(s.name.name))};`))
+        // `class IntBox extends Box<integer>`: read from an `any` as a `Box<integer>`, it is one
+        if (s.tparams.length == 0) {
+            const ups = self.genericUps(Ty.Struct(s.name.name))
+            if (ups.length > 0) {
+                self.line(t(`static __ups = ${ups};`))
+            }
+        }
+        // The arrays, Maps and generic objects its fields and method results hold, as `hold` sees them
+        const anys = self.info.types.values().some((x) => x is Ty.Dyn)
+        if (s.tparams.length == 0 || anys) {
+            const held: string[] = []
+            const plain = s.tparams.length == 0
+            // And functions: called through an `any`, their arguments are converted, `fnDesc`
+            const fns = self.anys
+            // A `T` of an object that keeps its formatters, `slots`
+            const slot = anys && self.slots.has(s.name.name)
+            for (const (f, ft) of si.fields) {
+                const d = self.tpDesc(s, slot, ft)
+                if ((plain && rememberedInAny(ft) && !hasParams(ft)) || floatLike(anys, fns, plain, ft)) {
+                    held.push(`${jsonStr(f)}: ${self.heldDesc(nonNull(ft))}`)
+                } else if (d != null) {
+                    held.push(`${jsonStr(f)}: ${d}`)
+                }
+            }
+            const mnames: string[] = []
+            for (const (m, _) of si.methods) { mnames.push(m) }
+            mnames.sort()
+            for (const m of mnames) {
+                const (sig, hasSelf) = si.methods.get(m)!
+                if (hasSelf && sig.tparams.length == 0 && ((plain && rememberedInAny(sig.ret) && !hasParams(sig.ret)) || floatLike(anys, fns, plain, sig.ret))) {
+                    held.push(`${jsonStr(`${m}()`)}: ${self.heldDesc(nonNull(sig.ret))}`)
+                } else if (hasSelf && sig.tparams.every((p) => s.tparams.some((x) => x.name == p.0))) {
+                    const d = self.tpDesc(s, slot, sig.ret)
+                    if (d != null) {
+                        held.push(`${jsonStr(`${m}()`)}: ${d}`)
+                    }
+                }
+            }
+            // A child of a class with `tp` entries has its own, also an empty one
+            let child = false
+            if (slot) {
+                const p = self.info.parents.get(s.name.name)
+                child = p != null && self.slots.has(p)
+            }
+            if (held.length > 0 || child) {
+                self.line(t(`static __held = { ${held.join(", ")} };`))
+            }
+        }
+        if (self.info.valueTypes.has(s.name.name)) {
+            // A `value define` type: its objects are copied where the checker says (`copy`).
+            self.line(t("static __value = true;"))
+            const fixed: string[] = []
+            for (const (f, _) of si.fields) {
+                if (self.info.fixedFields.has(pairKey(s.name.name, f))) { fixed.push(jsonStr(mangle(f))) }
+            }
+            if (fixed.length > 0) {
+                self.line(t(`static __fixed = [${fixed.join(", ")}];`))
+            }
+        }
+        const isError = self.isErrorClass(s.name.name)
+        if (isError) {
+            // An uncaught one is reported as "error: <message>".
+            self.line(t("static __error = true;"))
+        }
+        let parts: string[] = [`"${demangle(s.name.name)} { "`]
+        // A generic class: its type parameters by the formatters `fs` it is given where its type is known,
+        // else by those the object keeps, `tfmt`
+        const generic = si.tparams.length > 0
+        const savedTfmt = copyMap(self.tfmt)
+        for (let i = 0; i < si.tparams.length; i++) {
+            self.tfmt.set(si.tparams[i], `(fs[${i}] ?? __av.ddbg)`)
+        }
+        // The operators of a class's type parameters are never shown: `check_genops`
+        let i = 0
+        for (const (f, fty) of si.fields) {
+            if (isHiddenField(f)) { continue }
+            const sep = if (i == 0) { "" } else { ", " }
+            const part = `"${sep}${f}: " + (${self.fmtFn(fty, true)})(v.${mangle(f)})`
+            if (isError && f == "cause" && i > 0) {
+                // An error without a cause prints as it did before errors had causes
+                parts.push(`(v.${mangle(f)} == null ? "" : ${part})`)
+            } else {
+                parts.push(part)
+            }
+            i += 1
+        }
+        parts.push("\" }\"")
+        if (si.fields.every((x) => isHiddenField(x.0))) {
+            parts = [`"${demangle(s.name.name)} {}"`]
+        }
+        self.tfmt = savedTfmt
+        if (generic) {
+            self.line(t(`static __fmt(v, fs) { fs = __av.tfs(v, fs); return ${parts.join(" + ")}; }`))
+        } else {
+            self.line(t(`static __fmt(v) { return ${parts.join(" + ")}; }`))
+        }
+        self.indent -= 1
+        self.line(t("}"))
+    }
+
+    // A `T` of an object that keeps its formatters, `slots`, and a `T[]`.
+    function tpDesc(s: StructDecl, slot: boolean, ty: Ty): string || null {
+        if (!slot) { return null }
+        if (ty is Ty.Param(p, _)) {
+            const i = tparamIndex(s, p)
+            if (i < 0) { return null }
+            return `{k: "tp", s: ${jsonStr(p)}, i: ${i}}`
+        }
+        if (ty is Ty.Array(x)) {
+            if (x is Ty.Param(p, _)) {
+                const i = tparamIndex(s, p)
+                if (i < 0) { return null }
+                return `{k: "arr", s: ${jsonStr(ty.show())}, w: ${jsonStr(typeArticle(ty))}, e: {k: "tp", s: ${jsonStr(p)}, i: ${i}}}`
+            }
+        }
+        return null
+    }
+
+    function function(f: FnDecl, owner: string || null) {
+        const key0 = if (owner != null) { `${owner!}.${f.name.name}` } else { f.name.name }
+        const isAsync = self.info.asyncFns.has(key0)
+        let ret: Ty = Ty.Void
+        if (owner != null) {
+            const osi = self.info.structs.get(owner!)
+            if (osi != null) {
+                const m = osi.methods.get(f.name.name)
+                if (m != null) { ret = m.0.ret }
+            }
+        } else {
+            const sig = self.info.fns.get(f.name.name)
+            if (sig != null) { ret = sig.ret }
+        }
+        const asy = if (isAsync) { "async " } else { "" }
+        const head = if (owner == null) { `${asy}function ` } else { `${if (f.isStatic) { "static " } else { "" }}${asy}` }
+        const jsName = if (owner != null && f.name.name == "constructor") { "constructor$" } else { mangle(f.name.name) }
+        if (f.external) {
+            // Code linked in from C or assembly: not something a JS engine can call.
+            self.line(t(`${head}${jsName}() { __av.nativeOnly(); }`))
+            return
+        }
+        // A function compiled to WebAssembly: the JS side only forwards the call.
+        const gl = self.glue
+        if (gl != null) {
+            const kr = gl.fns.get(key0)
+            if (kr != null) {
+                const (kinds, r) = kr!
+                const isMethod = owner != null && !f.isStatic
+                const names: string[] = []
+                for (let i = 0; i < f.params.length; i++) { names.push(`a${i}`) }
+                const args: string[] = if (isMethod) { ["this"] } else { [] }
+                for (let i = 0; i < names.length; i++) {
+                    const n = names[i]
+                    args.push(if (kinds[i + if (isMethod) { 1 } else { 0 }] == "i") { `BigInt(${n})` } else { n })
+                }
+                const call = `__w[${jsonStr(key0)}](${args.join(", ")})`
+                let body = ""
+                switch (r) {
+                    case "i": body = `return Number(${call});`; break
+                    case "b": body = `return !!${call};`; break
+                    case "v": body = `${call};`; break
+                    default: body = `return ${call};`; break
+                }
+                self.line(cat([unmapped(), t(`${head}${jsName}(${names.join(", ")}) { ${body} }`)]))
+                return
+            }
+        }
+        const fnUsed = copySet(self.moduleNames)
+        for (const g of self.info.globals.keys()) { fnUsed.add(mangle(g)) }
+        const savedUsed = self.used
+        self.used = fnUsed
+        self.pushScope()
+        const params: string[] = []
+        for (const p of f.params) { params.push(self.bind(p.name.name)) }
+        // Generic code: a formatter per type parameter, see `tfmt`
+        const savedTfmt = copyMap(self.tfmt)
+        if (owner != null) {
+            const osi = self.info.structs.get(owner!)
+            if (osi != null && osi.variants == null && !isTuple(owner!)) {
+                if (!f.isStatic) {
+                    for (let i = 0; i < osi.tparams.length; i++) {
+                        self.tfmt.set(osi.tparams[i], `__av.tf(this, ${i})`)
+                    }
+                }
+            }
+        }
+        // A generic enum whose values keep their formatters, `slotClasses`
+        let ownSlot: string[] = []
+        if (owner != null && !f.isStatic) {
+            const osi = self.info.structs.get(owner!)
+            if (osi != null && osi.variants != null && self.slots.has(owner!)) {
+                ownSlot = osi.tparams.copy()
+            }
+        }
+        for (const tp of self.hiddenParams(f.name.name, owner)) {
+            const js = `$tf_${tp}`
+            const i = ownSlot.indexOf(tp)
+            if (i >= 0) {
+                params.push(`${js} = __av.tf(this, ${i})`)
+            } else {
+                params.push(`${js} = __av.ddbg`)
+            }
+            self.tfmt.set(tp, js)
+        }
+        // The descriptions of its type arguments, after the formatters: `taFunctions`
+        const savedTa = self.ta
+        self.ta = new Map()
+        const key = if (owner != null) { `${owner!}.${f.name.name}` } else { f.name.name }
+        if (self.taFns.has(key)) {
+            // A method's class's, when the call does not pass them: those its object keeps, `tdClasses`
+            let klass: string[] = []
+            if (owner != null && !f.isStatic && self.tdClasses.has(owner!)) {
+                const osi = self.info.structs.get(owner!)
+                if (osi != null) { klass = osi.tparams.copy() }
+            }
+            for (const tp of self.taParams(f.name.name, owner)) {
+                const js = `$td_${tp}`
+                if (klass.includes(tp)) {
+                    params.push(`${js} = __av.td(this, ${jsonStr(tp)})`)
+                } else {
+                    params.push(js)
+                }
+                self.ta.set(tp, js)
+            }
+        }
+        // A `ref` parameter holds the caller's place: the name stands for what is in it
+        for (let k = 0; k < f.params.length && k < params.length; k++) {
+            const p = f.params[k]
+            if (p.isRef) {
+                self.scopes[self.scopes.length - 1].set(p.name.name, `${params[k]}.v`)
+            }
+        }
+        self.line(cat([t(head), mark(f.name.span), t(`${jsName}(${params.join(", ")}) {`)]))
+        self.indent += 1
+        if (owner != null && !f.isStatic) {
+            self.scopes[self.scopes.length - 1].set("this", "this")
+        }
+        const sink = if (ret is Ty.Void) { Sink.Discard } else { Sink.Return }
+        self.blockBody(f.body, sink)
+        self.indent -= 1
+        self.line(t("}"))
+        self.popScope()
+        self.used = savedUsed
+        self.tfmt = savedTfmt
+        self.ta = savedTa
+    }
+
+    // Emit a block's statements (and its tail into `sink`) in a new scope, without braces.
+    function blockBody(b: Block, sink: Sink) {
+        self.pushScope()
+        for (const s of b.stmts) {
+            self.stmt(s)
+        }
+        const tail = b.tail
+        if (tail != null) {
+            self.exprInto(tail, sink)
+        }
+        self.popScope()
+    }
+
+    function stmt(s: Stmt) {
+        switch (s.kind) {
+            case StmtKind.Let(_, _, name, _, value, span):
+                // `ref a = xs[0]`: `a` holds the place; every use of the name goes through it
+                if (refPlace(value) != null) {
+                    const v = self.expr(value)
+                    const js = self.bind(name.name)
+                    self.line(cat([mark(span), t(`const ${js} = `), v, t(";")]))
+                    self.scopes[self.scopes.length - 1].set(name.name, `${js}.v`)
+                    break
+                }
+                const v = self.expr(value)
+                const js = self.bind(name.name)
+                self.line(cat([mark(span), t(`let ${js} = `), v, t(";")]))
+                break
+            case StmtKind.Assign(op, target, value, span):
+                self.assign(op, target, value, span)
+                break
+            case StmtKind.Expr(e):
+                self.exprInto(e, Sink.Discard)
+                break
+            case StmtKind.Return(v, span):
+                if (v != null) {
+                    if (!self.simple(v)) {
+                        self.exprInto(v, Sink.Return)
+                    } else {
+                        const c = self.expr(v)
+                        self.line(cat([mark(span), t("return "), c, t(";")]))
+                    }
+                } else {
+                    self.line(t("return;"))
+                }
+                break
+            case StmtKind.Break(_):
+                self.line(t("break;"))
+                break
+            case StmtKind.Throw(v, _):
+                const c = self.expr(v)
+                self.line(cat([t("throw "), mark(v.span), t("__av.thrown("), c, t(");")]))
+                break
+            case StmtKind.Try(body, handler, finallyBlock, _):
+                self.tryStmt(body, handler, finallyBlock)
+                break
+            case StmtKind.Continue(_):
+                const l = if (self.loops.length > 0) { self.loops[self.loops.length - 1] } else { null }
+                if (l != null) {
+                    self.line(t(`break ${l};`))
+                } else {
+                    self.line(t("continue;"))
+                }
+                break
+            case StmtKind.CFor(init, cond, update, body, _):
+                self.cFor(init, cond, update, body)
+                break
+            case StmtKind.While(cond, body, _):
+                self.loops.push(null)
+                if (self.simple(cond)) {
+                    const c = self.truth(cond, self.expr(cond))
+                    self.line(cat([t("while ("), c, t(") {")]))
+                    self.indent += 1
+                } else {
+                    self.line(t("while (true) {"))
+                    self.indent += 1
+                    const c = self.truth(cond, self.expr(cond))
+                    self.line(cat([t("if (!("), c, t(")) break;")]))
+                }
+                self.blockBody(body, Sink.Discard)
+                self.loops.pop()
+                self.indent -= 1
+                self.line(t("}"))
+                break
+            case StmtKind.For(_, mutable, variable, iter, body, _):
+                self.forStmt(mutable, variable, iter, body)
+                break
+        }
+    }
+
+    function assign(op: BinOp || null, target: Expr, value: Expr, span: Span) {
+        // Source order (LANGUAGE.md section 4): the parts of the target (object, array, index) once each,
+        // then the value.
+        const parts: Expr[] = []
+        switch (target.kind) {
+            case ExprKind.Index(base, idx):
+                parts.push(base)
+                parts.push(idx)
+                break
+            case ExprKind.Field(obj, _):
+                parts.push(obj)
+                break
+            default:
+                break
+        }
+        const pinned: integer[] = []
+        for (const p of parts) {
+            const literal = isLiteral(p)
+            const plain = p.kind is ExprKind.Ident && exprPure(value)
+            // A part without calls gives the same value twice, unless the value changes it
+            if (literal || plain || (exprPure(p) && exprPure(value))) {
+                continue
+            }
+            const c = self.exprPlace(p)
+            const tmp = self.fresh("p")
+            self.line(cat([t(`const ${tmp} = `), c, t(";")]))
+            self.subst.set(p.id, tmp)
+            pinned.push(p.id)
+        }
+        let v = self.expr(value)
+        // `x += f()`: `f()` runs first, then `x` is read (as in the interpreter).
+        if (op != null && !exprPure(value)) {
+            const tmp = self.fresh("v")
+            self.line(cat([t(`const ${tmp} = `), v, t(";")]))
+            v = t(tmp)
+        }
+        if (op != null) {
+            const cur = self.expr(target)
+            v = self.binop(op!, self.ty(target), self.ty(value), cur, v)
+        }
+        // A whole fixed-size array field of a value: its elements copied in
+        if (op == null) {
+            const n = self.fixedLen(target)
+            if (n != null) {
+                v = cat([t("__av.fixed("), v, t(`, ${n})`)])
+            }
+        }
+        let done = false
+        switch (target.kind) {
+            case ExprKind.Index(base, idx):
+                const b = self.exprPlace(base)
+                const i = self.expr(idx)
+                const f = if (self.ty(base) is Ty.Array) { "__av.setidx" } else { "__av.set" }
+                self.line(cat([mark(span), t(`${f}(`), b, t(", "), i, t(", "), v, t(");")]))
+                done = true
+                break
+            // A field set through an `any`: the object must have it, and the value must fit its type (as in
+            // the interpreter).
+            case ExprKind.Field(base, f):
+                if (self.ty(base) is Ty.Dyn && !self.info.variants.has(target.id)) {
+                    const b = self.expr(base)
+                    const names = `, ${jsonStr(f.name)}, ${jsonStr(mangle(f.name))}, `
+                    self.line(cat([mark(f.span), t("__av.setField("), b, t(names), v, t(", __ft);")]))
+                    done = true
+                }
+                break
+            default:
+                break
+        }
+        if (!done) {
+            self.lvalue = true
+            const tc = self.expr(target)
+            self.lvalue = false
+            self.line(cat([mark(span), tc, t(" = "), v, t(";")]))
+        }
+        for (const id of pinned) {
+            self.subst.delete(id)
+        }
+    }
+
+    function tryStmt(body: Block, handler: (Ident || null, Block) || null, finallyBlock: Block || null) {
+        self.line(t("try {"))
+        self.indent += 1
+        self.blockBody(body, Sink.Discard)
+        self.indent -= 1
+        if (handler != null) {
+            const (variable, cb) = handler!
+            const ev = self.fresh("e")
+            self.line(t(`} catch (${ev}) {`))
+            self.indent += 1
+            self.pushScope()
+            if (variable != null) {
+                // A panic, or an exception from JS itself, is caught as an `Error` object
+                const js = self.bind(variable.name)
+                self.line(t(`const ${js} = __av.caught(${ev}, ${mangle("Error")});`))
+            }
+            self.catches.push(ev)
+            self.blockBody(cb, Sink.Discard)
+            self.catches.pop()
+            self.popScope()
+            self.indent -= 1
+        }
+        if (finallyBlock != null) {
+            self.line(t("} finally {"))
+            self.indent += 1
+            self.blockBody(finallyBlock, Sink.Discard)
+            self.indent -= 1
+        }
+        self.line(t("}"))
+    }
+
+    function cFor(init: Stmt || null, cond: Expr || null, update: Stmt || null, body: Block) {
+        // { init; for (;;) { if (!cond) break; $c: { body } update } }
+        self.line(t("{"))
+        self.indent += 1
+        self.pushScope()
+        if (init != null) {
+            self.stmt(init)
+        }
+        // `for (let i = ...)`: each iteration gets its own `i`, and the update runs on the next iteration's
+        // copy, as in JS.
+        let perIter: string || null = null
+        if (init != null && init.kind is StmtKind.Let(_, _, name, _, _, _)) {
+            perIter = self.nameOf(name.name)
+        }
+        const first = self.fresh("first")
+        if (perIter != null) {
+            const v = perIter!
+            self.line(t(`let ${v}$o = ${v}, ${first} = true;`))
+        }
+        self.line(t("for (;;) {"))
+        self.indent += 1
+        if (perIter != null) {
+            const v = perIter!
+            self.line(t(`let ${v} = ${v}$o;`))
+            if (update != null) {
+                self.line(t(`if (${first}) { ${first} = false; } else {`))
+                self.indent += 1
+                self.stmt(update)
+                self.indent -= 1
+                self.line(t("}"))
+            }
+        }
+        if (cond != null) {
+            const cc = self.truth(cond, self.expr(cond))
+            self.line(cat([t("if (!("), cc, t(")) break;")]))
+        }
+        const label = self.fresh("c")
+        self.line(t(`${label}: {`))
+        self.indent += 1
+        self.loops.push(label)
+        self.blockBody(body, Sink.Discard)
+        self.loops.pop()
+        self.indent -= 1
+        self.line(t("}"))
+        if (perIter != null) {
+            const v = perIter!
+            self.line(t(`${v}$o = ${v};`))
+        } else if (update != null) {
+            self.stmt(update)
+        }
+        self.indent -= 1
+        self.line(t("}"))
+        self.popScope()
+        self.indent -= 1
+        self.line(t("}"))
+    }
+
+    function forStmt(mutable: boolean, variable: Ident, iter: Expr, body: Block) {
+        self.loops.push(null)
+        if (iter.kind is ExprKind.Range(lo, hi, inclusive)) {
+            const l = self.expr(lo)
+            const h = self.expr(hi)
+            const end = self.fresh("end")
+            const k = self.fresh("k")
+            self.pushScope()
+            const v = self.bind(variable.name)
+            const cmp = if (inclusive) { "<=" } else { "<" }
+            // A hidden counter keeps `let i` changes in the body from affecting the iteration.
+            self.line(cat([
+                t(`for (let ${k} = `),
+                l,
+                t(`, ${end} = `),
+                h,
+                t(`; ${k} ${cmp} ${end}; ${k}++) {`),
+            ]))
+            self.indent += 1
+            self.line(t(`${if (mutable) { "let" } else { "const" }} ${v} = ${k};`))
+            self.blockBody(body, Sink.Discard)
+            self.indent -= 1
+            self.line(t("}"))
+            self.popScope()
+        } else {
+            let it = self.expr(iter)
+            if (self.ty(iter) is Ty.Dyn) { it = cat([t("__av.iter("), it, t(")")]) }
+            self.pushScope()
+            const v = self.bind(variable.name)
+            const kw = if (mutable) { "let" } else { "const" }
+            if (self.info.copyLoops.has(iter.id)) {
+                // Values of a value type: the variable is a copy of each element
+                const each = self.fresh("x")
+                self.line(cat([t(`for (const ${each} of `), it, t(") {")]))
+                self.line(t(`  ${kw} ${v} = __av.copy(${each});`))
+            } else {
+                self.line(cat([t(`for (${kw} ${v} of `), it, t(") {")]))
+            }
+            self.indent += 1
+            self.blockBody(body, Sink.Discard)
+            self.indent -= 1
+            self.line(t("}"))
+            self.popScope()
+        }
+        self.loops.pop()
+    }
+
+    // A sink's statement for the value `c`.
+    function sinkLine(c: Code, sink: Sink) {
+        switch (sink) {
+            case Sink.Discard: self.line(cat([c, t(";")])); break
+            case Sink.Return: self.line(cat([t("return "), c, t(";")])); break
+            case Sink.Assign(v): self.line(cat([t(`${v} = `), c, t(";")])); break
+        }
+    }
+
+    // Emit an expression whose value goes into `sink`, using statement forms for `if` / `match` / blocks.
+    function exprInto(e: Expr, sink: Sink) {
+        // An `any` checked and used as a known type: the check is in `expr`
+        const checked = (self.info.casts.has(e.id) || self.info.ifaceCasts.has(e.id) || self.info.fnCasts.has(e.id)) && !self.raw.has(e.id)
+        if (checked) {
+            const c = self.expr(e)
+            self.sinkLine(c, sink)
+            return
+        }
+        switch (e.kind) {
+            case ExprKind.If(cond, then, els):
+                const c = self.truth(cond, self.expr(cond))
+                self.line(cat([mark(e.span), t("if ("), c, t(") {")]))
+                self.indent += 1
+                self.blockBody(then, sink)
+                self.indent -= 1
+                if (els != null) {
+                    self.line(t("} else {"))
+                    self.indent += 1
+                    self.exprInto(els, sink)
+                    self.indent -= 1
+                }
+                self.line(t("}"))
+                break
+            case ExprKind.Block(b):
+                self.line(t("{"))
+                self.indent += 1
+                self.blockBody(b, sink)
+                self.indent -= 1
+                self.line(t("}"))
+                break
+            case ExprKind.Match(scrut, arms):
+                self.matchInto(scrut, arms, sink)
+                break
+            default:
+                const c = self.expr(e)
+                self.sinkLine(c, sink)
+                break
+        }
+    }
+
+    function matchInto(scrut: Expr, arms: Arm[], sink: Sink) {
+        const s = self.expr(scrut)
+        const label = self.fresh("match")
+        const m = self.fresh("m")
+        self.line(t(`${label}: {`))
+        self.indent += 1
+        self.line(cat([t(`const ${m} = `), s, t(";")]))
+        for (const arm of arms) {
+            const conds: string[] = []
+            for (const p of arm.pats) { conds.push(self.patCond(p, m)) }
+            const cond = if (conds.some((c) => c == "true")) { "true" } else { conds.join(" || ") }
+            self.line(cat([mark(arm.span), t(`if (${cond}) {`)]))
+            self.indent += 1
+            self.pushScope()
+            for (const p of arm.pats) {
+                if (p is Pattern.Bind(id)) {
+                    const js = self.bind(id.name)
+                    self.line(t(`const ${js} = ${m};`))
+                }
+                if (p is Pattern.Variant(_, _, binds, _)) {
+                    for (let k = 0; k < binds.length; k++) {
+                        const b = binds[k]
+                        if (b is Pattern.Bind(id)) {
+                            const js = self.bind(id.name)
+                            self.line(t(`const ${js} = ${m}.$v[${k}];`))
+                        }
+                    }
+                }
+            }
+            let closeGuard = false
+            const g = arm.guard
+            if (g != null) {
+                const gc = self.truth(g, self.expr(g))
+                self.line(cat([t("if ("), gc, t(") {")]))
+                self.indent += 1
+                closeGuard = true
+            }
+            self.exprInto(arm.body, sink)
+            self.line(t(`break ${label};`))
+            if (closeGuard) {
+                self.indent -= 1
+                self.line(t("}"))
+            }
+            self.popScope()
+            self.indent -= 1
+            self.line(t("}"))
+        }
+        self.indent -= 1
+        self.line(t("}"))
+    }
+
+    // Can this expression be emitted as a single JS expression (no statements)? An `any` used as a condition:
+    // true only when it holds `true` (as in the interpreter and on native code).
+    function truth(x: Expr, c: Code): Code {
+        return dynTrue(self.ty(x), c)
+    }
+
+    function simple(e: Expr): boolean {
+        return !exprAny(e, (x) => needsStatements(x))
+    }
+
+    function tempValue(e: Expr): Code {
+        const v = self.fresh("t")
+        self.line(t(`let ${v};`))
+        self.exprInto(e, Sink.Assign(v))
+        return t(v)
+    }
+
+    // The operands of `e` that are always evaluated, in source order.
+    function orderKids(e: Expr): Expr[] {
+        const out: Expr[] = []
+        switch (e.kind) {
+            case ExprKind.Binary(op, a, b):
+                if (!op.shortCircuit()) {
+                    out.push(a)
+                    out.push(b)
+                }
+                break
+            case ExprKind.Index(base, idx):
+                out.push(base)
+                out.push(idx)
+                break
+            case ExprKind.Array(items):
+                for (const x of items) { out.push(x) }
+                break
+            case ExprKind.StructLit(_, fields):
+                for (const (_, x) of fields) { out.push(x) }
+                break
+            case ExprKind.New(_, a):
+                for (const x of a) { out.push(x.value) }
+                break
+            case ExprKind.Interp(parts):
+                for (const p of parts) {
+                    if (p is InterpPart.Expr(x)) { out.push(x) }
+                }
+                break
+            case ExprKind.Call(callee, a):
+                const ck = self.info.calls.get(e.id)
+                if (ck != null && ck! is CallKind.Value) {
+                    out.push(callee)
+                }
+                for (const x of a) { out.push(x.value) }
+                break
+            case ExprKind.MethodCall(recv, _, a):
+                let valueRecv = true
+                if (recv.kind is ExprKind.Ident) {
+                    const r = self.info.idents.get(recv.id)
+                    valueRecv = r != null && (r! == IdentRes.Local || r! == IdentRes.Global)
+                }
+                const mk = self.info.methods.get(e.id)
+                const isStatic = mk != null && mk! is MethodKind.Static
+                if (valueRecv && !isStatic && !self.info.variants.has(e.id)) {
+                    out.push(recv)
+                }
+                for (const x of a) { out.push(x.value) }
+                break
+            default:
+                break
+        }
+        return out
+    }
+
+    function expr(e: Expr): Code {
+        const c = self.exprAsIs(e)
+        if (self.lvalue || self.info.valueTypes.size == 0) {
+            return c
+        }
+        if (self.info.copies.has(e.id)) {
+            return cat([t("__av.copy("), c, t(")")])
+        }
+        if (self.info.deepCopies.has(e.id)) {
+            return cat([t("__av.copyDeep("), c, t(")")])
+        }
+        return c
+    }
+
+    // If `e` is `x.f` with `f` a fixed-size array field (`f: u8[4]` in a `value define`): its number of
+    // elements.
+    function fixedLen(e: Expr): integer || null {
+        if (self.info.fixedFields.size == 0) {
+            return null
+        }
+        if (e.kind is ExprKind.Field(base, f)) {
+            const bt = self.ty(base)
+            if (bt is Ty.Struct(s)) {
+                return self.info.fixedFields.get(pairKey(s, f.name))
+            }
+        }
+        return null
+    }
+
+    // `e` as the place it is (a fixed-size array field itself, not a copy), for writing into it.
+    function exprPlace(e: Expr): Code {
+        if (self.fixedLen(e) == null) {
+            return self.expr(e)
+        }
+        const was = self.lvalue
+        self.lvalue = true
+        const c = self.expr(e)
+        self.lvalue = was
+        return c
+    }
+
+    function exprAsIs(e: Expr): Code {
+        if (self.subst.size > 0) {
+            const s = self.subst.get(e.id)
+            if (s != null) {
+                return t(s)
+            }
+        }
+        // Operands are evaluated left to right (LANGUAGE.md section 4).
+        if (!self.lvalue) {
+            const kids = self.orderKids(e)
+            let last = -1
+            for (let k = kids.length - 1; k >= 0; k--) {
+                if (!self.simple(kids[k])) {
+                    last = k
+                    break
+                }
+            }
+            if (last > 0) {
+                const pinned: integer[] = []
+                for (let j = 0; j < last; j++) {
+                    const k = kids[j]
+                    const kt = self.ty(k)
+                    const literal = isLiteral(k) || k.kind is ExprKind.Lambda
+                    if (literal || self.subst.has(k.id) || kt is Ty.Void || kt is Ty.Never || kt is Ty.Err || kt is Ty.Infer) {
+                        continue
+                    }
+                    const c = self.expr(k)
+                    const v = self.fresh("o")
+                    self.line(cat([t(`const ${v} = `), c, t(";")]))
+                    self.subst.set(k.id, v)
+                    pinned.push(k.id)
+                }
+                if (pinned.length > 0) {
+                    const c = self.exprAsIs(e)
+                    for (const id of pinned) {
+                        self.subst.delete(id)
+                    }
+                    return c
+                }
+            }
+        }
+        // An `any` used as a known type (`const p: Point = data`): checked here.
+        const to = self.info.casts.get(e.id)
+        if (to != null) {
+            if (!self.raw.has(e.id)) {
+                self.raw.add(e.id)
+                const c = self.expr(e)
+                self.raw.delete(e.id)
+                let inner = to
+                let f = "cast"
+                if (to is Ty.Nullable(x)) {
+                    inner = x
+                    f = "castOrNull"
+                }
+                // An `any` narrowed by `x is Named`: read as the interface
+                let test = ""
+                if (inner is Ty.Interface(i)) {
+                    test = self.ifaceTest(i)
+                } else {
+                    test = self.typeTest(inner)
+                }
+                const want = typeArticle(inner)
+                return cat([mark(e.span), t(`__av.${f}(`), c, t(`, ${test}, ${jsonStr(want)})`)])
+            }
+        }
+        // An `any` used as an interface value (`const q: Named = v`): checked here (X3).
+        let icast = self.info.ifaceCasts.get(e.id)
+        if (icast == null) { icast = self.info.fnCasts.get(e.id) }
+        if (icast != null) {
+            const oc = self.ifaceCast(icast)
+            if (oc != null) {
+                if (!self.raw.has(e.id)) {
+                    self.raw.add(e.id)
+                    const c = self.expr(e)
+                    self.raw.delete(e.id)
+                    const (open, close) = oc!
+                    return cat([mark(e.span), t(open), c, t(close)])
+                }
+            }
+        }
+        // An array going into an `any`, or an `any` read as an array.
+        const hm = heldMark(self.info, e.id)
+        if (hm != null) {
+            const (f, hty) = hm!
+            if (!self.raw.has(e.id)) {
+                self.raw.add(e.id)
+                const c = self.expr(e)
+                self.raw.delete(e.id)
+                const d = if (f == "hold") { self.holdDesc(hty) } else { self.heldDesc(hty) }
+                const held = cat([mark(e.span), t(`__av.${f}(`), c, t(`, ${d})`)])
+                // A tuple of numbers / `T`s: it keeps the formatters of its elements, which its `__fmt` reads
+                // there
+                const nn = nonNull(hty)
+                if (f == "hold" && nn is Ty.App(n, xs) && isTuple(n)) {
+                    const fs = self.fmtList(xs)
+                    if (fs != null) {
+                        return cat([t("__av.tfh("), held, t(`, ${fs})`)])
+                    }
+                }
+                return held
+            }
+        }
+        // A `number` going into an `any`: a whole one is boxed, so that it is still a float there
+        // (`aevium_rt.mjs` `fbox`)
+        if (self.info.floatsIntoAny.has(e.id) && !self.raw.has(e.id)) {
+            self.raw.add(e.id)
+            const c = self.expr(e)
+            self.raw.delete(e.id)
+            // A `T` of generic code: boxed when its formatter is a float's, `aevium_rt.mjs` `tany`
+            const nt = nonNull(self.ty(e))
+            if (nt is Ty.Param(n, _)) {
+                const f = self.tfmt.get(n)
+                if (f != null) {
+                    return cat([t("__av.tany("), c, t(`, ${f})`)])
+                }
+                return c
+            }
+            const (pre, post) = self.intoAny(self.ty(e))
+            return cat([t(pre), c, t(post)])
+        }
+        switch (e.kind) {
+            case ExprKind.Is(value, _, negated):
+                const v = self.expr(value)
+                // `x is Named`: as a conversion to the interface decides
+                let test = "(() => false)"
+                const it = self.info.isTests.get(e.id)
+                if (it != null) {
+                    if (it is Ty.Interface(i)) {
+                        test = self.ifaceTest(i)
+                    } else {
+                        test = self.typeTest(it)
+                    }
+                }
+                return cat([t(if (negated) { "!" } else { "" }), t(`${test}(`), v, t(")")])
+            case ExprKind.Int(v):
+                const et = self.ty(e)
+                if (et is Ty.Num(k) && k.wide()) {
+                    return t(`${u64(v)}n`)
+                }
+                if (v < 0) {
+                    return t(`(${v})`)
+                }
+                return t(`${v}`)
+            case ExprKind.Float(v0):
+                // An `f32` literal is the nearest 32-bit value.
+                const v = if (isNumKind(self.ty(e), NumKind.F32)) { number(f32(v0)) } else { v0 }
+                let s = ""
+                if (finiteNum(v)) {
+                    s = floatDebug(v)
+                } else if (v != v) {
+                    s = "NaN"
+                } else if (v > 0.0) {
+                    s = "Infinity"
+                } else {
+                    s = "(-Infinity)"
+                }
+                if (v < 0.0) {
+                    return t(`(${s})`)
+                }
+                return t(s)
+            case ExprKind.Bool(b): return t(if (b) { "true" } else { "false" })
+            case ExprKind.Null: return t("null")
+            case ExprKind.Str(s): return t(jsonStr(s))
+            case ExprKind.Interp(parts):
+                const cs: Code[] = []
+                for (const p of parts) {
+                    switch (p) {
+                        case InterpPart.Lit(s): cs.push(t(jsonStr(s))); break
+                        case InterpPart.Expr(x):
+                            const c = self.expr(x)
+                            cs.push(self.display(self.ty(x), c))
+                            break
+                    }
+                }
+                if (cs.length == 1) {
+                    return cat([t("("), join([t("\"\""), cs[0]], " + "), t(")")])
+                }
+                return cat([t("("), join(cs, " + "), t(")")])
+            case ExprKind.Ident(n): return self.ident(e, n)
+            case ExprKind.Array(items):
+                const cs: Code[] = []
+                for (const x of items) { cs.push(self.expr(x)) }
+                return cat([t("["), join(cs, ", "), t("]")])
+            case ExprKind.Unary(op, x):
+                const c = self.expr(x)
+                const xt = self.ty(x)
+                switch (op) {
+                    case UnOp.Neg:
+                        if (xt is Ty.Dyn) { return cat([t("__av.neg("), c, t(")")]) }
+                        if (xt is Ty.Num(k)) { return wrapNum(k, cat([t("(-"), c, t(")")])) }
+                        return cat([t("(-"), c, t(")")])
+                    case UnOp.Not:
+                        if (xt is Ty.Dyn) { return cat([t("__av.not("), c, t(")")]) }
+                        return cat([t("(!"), c, t(")")])
+                    case UnOp.BitNot:
+                        if (xt is Ty.Num(k)) { return wrapNum(k, cat([t("(~"), c, t(")")])) }
+                        return cat([t("__av.std.bits.bnot("), c, t(")")])
+                }
+            case ExprKind.Binary(op, a, b):
+                if (op.shortCircuit() && !self.simple(b)) {
+                    const v = self.fresh("t")
+                    const ac = if (op == BinOp.Coalesce) { self.expr(a) } else { self.truth(a, self.expr(a)) }
+                    self.line(cat([t(`let ${v} = `), ac, t(";")]))
+                    let test = ""
+                    if (op == BinOp.And) {
+                        test = v
+                    } else if (op == BinOp.Or) {
+                        test = `!${v}`
+                    } else {
+                        test = `${v} == null`
+                    }
+                    self.line(t(`if (${test}) {`))
+                    self.indent += 1
+                    self.exprInto(b, Sink.Assign(v))
+                    if (op != BinOp.Coalesce && self.ty(b) is Ty.Dyn) {
+                        self.line(t(`${v} = ${v} === true;`))
+                    }
+                    self.indent -= 1
+                    self.line(t("}"))
+                    return t(v)
+                }
+                const ac = self.expr(a)
+                const bc = self.expr(b)
+                const c = self.binop(op, self.ty(a), self.ty(b), ac, bc)
+                return cat([mark(e.span), c])
+            case ExprKind.Call(callee, args): return self.call(e, callee, args)
+            case ExprKind.MethodCall(recv, method, args):
+                const vr = self.info.variants.get(e.id)
+                if (vr != null) {
+                    const en = vr.0
+                    const a = self.args(args)
+                    // A value of a generic enum whose methods format a `T`: with its formatters, `slots`
+                    const made = cat([mark(e.span), t(`${mangle(en)}.${mangle(method.name)}(`), a, t(")")])
+                    return self.withFmts(e, en, made)
+                }
+                const r = self.expr(recv)
+                return self.method(e, r, self.ty(recv), method, args)
+            case ExprKind.OptMethodCall(recv, method, args):
+                // ($t = recv) == null ? null: $t.method(...)
+                const tmp = self.fresh("o")
+                self.line(t(`let ${tmp};`))
+                const r = self.expr(recv)
+                const inner = nonNull(self.ty(recv))
+                const call = self.method(e, t(tmp), inner, method, args)
+                return cat([t(`((${tmp} = `), r, t(`) == null ? null : `), call, t(")")])
+            case ExprKind.OptField(base, f):
+                // A field of an `any` behind `?.`: null stays null, else as `.` reads it
+                if (self.ty(base) is Ty.Dyn) {
+                    const bc = self.expr(base)
+                    return cat([mark(f.span), t("__av.ofield("), bc, t(`, ${jsonStr(f.name)}, ${jsonStr(mangle(f.name))})`)])
+                }
+                const bc = self.expr(base)
+                return cat([bc, t("?."), mark(f.span), t(if (self.ty(base) is Ty.Dyn) { f.name } else { mangle(f.name) })])
+            case ExprKind.Index(base, idx):
+                const bc = self.expr(base)
+                const ic = self.expr(idx)
+                let f = "__av.get"
+                const bt = self.ty(base)
+                if (bt is Ty.Array) {
+                    f = "__av.idx"
+                } else if (bt is Ty.Str) {
+                    f = "__av.sidx"
+                }
+                return cat([mark(e.span), t(`${f}(`), bc, t(", "), ic, t(")")])
+            case ExprKind.Field(base, f): return self.field(e, base, f)
+            case ExprKind.If(cond, then, els):
+                if (self.simple(e) && els != null) {
+                    const c = self.truth(cond, self.expr(cond))
+                    const a = self.expr(then.tail!)
+                    const b = self.expr(els!)
+                    return cat([t("("), c, t(" ? "), a, t(" : "), b, t(")")])
+                }
+                return self.tempValue(e)
+            case ExprKind.Block(b):
+                const tail = b.tail
+                if (b.stmts.length == 0 && tail != null && self.simple(tail)) {
+                    return self.expr(tail)
+                }
+                return self.tempValue(e)
+            case ExprKind.Match(_, _): return self.tempValue(e)
+            case ExprKind.Lambda(params, _, body): return self.lambda(e, params, body)
+            case ExprKind.StructLit(name, fields): return self.structLit(e, name, fields)
+            case ExprKind.Range(_, _, _): return t("undefined")
+            case ExprKind.New(name, args):
+                if (name.name == "Map" || name.name == "Set") {
+                    const a = self.args(args)
+                    // `Map<any, V>` / `Set<any>`: remembered as such, its keys checked and the first elements
+                    // made keys, `aevium_rt.mjs` `anyKeys` / `keyOf`
+                    if (firstArgDyn(self.ty(e))) {
+                        if (name.name == "Set" && args.length > 0) {
+                            return cat([mark(e.span), t("__av.anyKeys(new Set(), "), a, t(")")])
+                        }
+                        return cat([mark(e.span), t(`__av.anyKeys(new ${name.name}(`), a, t("))")])
+                    }
+                    return cat([mark(e.span), t(`new ${name.name}(`), a, t(")")])
+                }
+                const a = self.args(args)
+                // A generic class: the object gets the formatters of its type arguments first, `tfmt`
+                const fs = self.objFmts(e, name.name)
+                let call = cat([mark(e.span), t(`${mangle(name.name)}.__new(`), a, t(")")])
+                if (fs != null) {
+                    if (args.length == 0) {
+                        call = cat([mark(e.span), t(`${mangle(name.name)}.__newT(${fs!}`), a, t(")")])
+                    } else {
+                        call = cat([mark(e.span), t(`${mangle(name.name)}.__newT(${fs!}, `), a, t(")")])
+                    }
+                }
+                if (self.info.asyncFns.has(`${name.name}.constructor`)) {
+                    return cat([t("(await "), call, t(")")])
+                }
+                return call
+            case ExprKind.Await(x):
+                const c = self.expr(x)
+                if (self.info.usesTasks) {
+                    // The other tasks go on while this one waits for something outside
+                    return cat([t("(await __av.outside("), c, t("))")])
+                }
+                return cat([t("(await "), c, t(")")])
+        }
+    }
+
+    function ident(e: Expr, n: string): Code {
+        if (n == "this") {
+            return t(n)
+        }
+        const res = self.info.idents.get(e.id)
+        if (res != null && res! == IdentRes.Fn) {
+            // A function value that cannot go to another task carries why: check_tasks rule 4
+            const why = self.info.fnNosend.get(n)
+            if (why != null) {
+                return t(`__av.nosend(${mangle(n)}, ${jsonStr(`this function cannot be sent to another task: ${why}`)})`)
+            }
+            // A generic function as a value: no type arguments reach it, so it is described as one put into
+            // an `any` is, its `T`s as `any`s
+            const sig = self.info.fns.get(n)
+            if (sig != null && sig.tparams.length > 0) {
+                const ps: Ty[] = []
+                for (const p of sig.params) { ps.push(p.1) }
+                const d = self.fnDesc(ps, sig.ret)
+                // `tf`: per hidden formatter parameter, the first parameter of type `T[]` (or `T[][]`...) as
+                // [index, depth], `aevium_rt.mjs` `tfsOf`
+                const tf: string[] = []
+                for (const tp of self.hiddenParams(n, null)) {
+                    let found = "null"
+                    for (let i = 0; i < ps.length; i++) {
+                        const k = arrayDepth(ps[i], tp)
+                        if (k > 0) {
+                            found = `[${i}, ${k}]`
+                            break
+                        }
+                    }
+                    tf.push(found)
+                }
+                // `rt`: the result is that `T`: boxed when its formatter is the number's
+                const hidden = self.hiddenParams(n, null)
+                let rt = ""
+                for (let k = 0; k < hidden.length; k++) {
+                    if (sig.ret is Ty.Param(p, _) && p == hidden[k]) {
+                        rt = `, rt: ${k}`
+                        break
+                    }
+                }
+                // `ts`: the parameters that are such a `T` [index, its formatter's]
+                const ts: string[] = []
+                for (let i = 0; i < ps.length; i++) {
+                    for (let k = 0; k < hidden.length; k++) {
+                        if (ps[i] is Ty.Param(q, _) && q == hidden[k]) {
+                            ts.push(`[${i}, ${k}]`)
+                            break
+                        }
+                    }
+                }
+                const d2 = if (tf.every((x) => x == "null")) { d } else { `${d.slice(0, d.length - 1)}, tf: [${tf.join(", ")}], ts: [${ts.join(", ")}]${rt}}` }
+                return t(`__av.avFn(${mangle(n)}, ${d2})`)
+            }
+            return t(mangle(n))
+        }
+        if (res != null && res! == IdentRes.Std) {
+            return t(`__av.std.${n.replaceAll("::", ".")}`)
+        }
+        if (res != null && res! == IdentRes.Global) {
+            let outer = mangle(n)
+            for (const s of self.scopes) {
+                const x = s.get(n)
+                if (x != null) {
+                    outer = x
+                    break
+                }
+            }
+            return cat([mark(e.span), t(outer)])
+        }
+        return cat([mark(e.span), t(self.nameOf(n))])
+    }
+
+    function field(e: Expr, base: Expr, f: Ident): Code {
+        const vr = self.info.variants.get(e.id)
+        if (vr != null) {
+            const en = vr.0
+            return t(`${mangle(en)}.${mangle(f.name)}`)
+        }
+        if (f.name == "message" && self.ty(base) is Ty.Dyn && !self.lvalue) {
+            // `e.message` in `catch (e)`: thrown values that are not objects are their own message.
+            const bc = self.expr(base)
+            return cat([t("__av.msg("), bc, t(")")])
+        }
+        if (self.ty(base) is Ty.Dyn && !self.lvalue) {
+            // A field of an `any`: an object of one of the program's classes must have it.
+            const bc = self.expr(base)
+            return cat([mark(f.span), t("__av.field("), bc, t(`, ${jsonStr(f.name)}, ${jsonStr(mangle(f.name))})`)])
+        }
+        // A fixed-size array field of a value read as a value: a copy of its elements
+        const copy = !self.lvalue && self.fixedLen(e) != null
+        const bc = self.expr(base)
+        const out = cat([bc, t("."), mark(f.span), t(if (self.ty(base) is Ty.Dyn) { f.name } else { mangle(f.name) })])
+        if (copy) {
+            return cat([out, t(".slice()")])
+        }
+        return out
+    }
+
+    function lambda(e: Expr, params: Param[], body: Expr): Code {
+        const isAsync = exprAny(body, (x) => self.awaitsHere(x)) || self.waits.lambdas.has(e.id)
+        const et = self.ty(e)
+        let retVoid = false
+        if (et is Ty.Fn(_, r)) {
+            retVoid = r is Ty.Void
+        }
+        self.pushScope()
+        const ps: string[] = []
+        for (const p of params) { ps.push(self.bind(p.name.name)) }
+        const head = `${if (isAsync) { "async " } else { "" }}(${ps.join(", ")}) => `
+        let out = Code {}
+        if (self.simple(body) && !(body.kind is ExprKind.Block)) {
+            const c = self.expr(body)
+            if (retVoid) {
+                out = cat([t("("), t(head), t("{ "), c, t("; })")])
+            } else {
+                out = cat([t("("), t(head), c, t(")")])
+            }
+        } else {
+            const fresh: Code[] = []
+            self.lines.push(fresh)
+            self.indent += 1
+            const sink = if (retVoid) { Sink.Discard } else { Sink.Return }
+            if (body.kind is ExprKind.Block(b)) {
+                self.blockBody(b, sink)
+            } else {
+                self.exprInto(body, sink)
+            }
+            self.indent -= 1
+            const bodyLines = self.lines.pop()!
+            const parts: Code[] = [t("("), t(head), t("{\n")]
+            for (const l of bodyLines) { parts.push(l) }
+            parts.push(t(`${"  ".repeat(self.indent)}})`))
+            out = cat(parts)
+        }
+        self.popScope()
+        // A lambda that cannot go to another task carries why: check_tasks rule 4
+        const key = lambdaKey(body.id)
+        const why = self.info.fnNosend.get(key)
+        if (why != null) {
+            return cat([t("__av.nosend("), out, t(`, ${jsonStr(`this function cannot be sent to another task: ${why}`)})`)])
+        }
+        // One that uses `const`s or parameters of the code around it is made by a function of them
+        const caps = self.info.lambdaCaps.get(key)
+        if (caps == null) {
+            return out
+        }
+        const ns: string[] = []
+        for (const (n, _) of caps) { ns.push(self.nameOf(n)) }
+        const names = ns.join(", ")
+        // One that calls itself through the variable it is stored in, which holds nothing yet: written in
+        // place
+        if (self.info.selfLambdas.has(key)) {
+            const again = Code { ps: out.ps.copy() }
+            return cat([t("__av.capsSelf("), out, t(`, (${names}) => `), again, t(`, () => [${names}])`)])
+        }
+        return cat([t(`__av.caps((${names}) => `), out, t(`, [${names}])`)])
+    }
+
+    // A written `await`, or a call of an async function.
+    function awaitsHere(x: Expr): boolean {
+        switch (x.kind) {
+            case ExprKind.Await(_): return true
+            case ExprKind.Call(_, _):
+                const ck = self.info.calls.get(x.id)
+                if (ck != null && ck! is CallKind.Fn(n)) {
+                    return self.info.asyncFns.has(n)
+                }
+                return false
+            case ExprKind.MethodCall(_, method, _): return self.methodWaits(x, method.name)
+            case ExprKind.OptMethodCall(_, method, _): return self.methodWaits(x, method.name)
+            default: return false
+        }
+    }
+
+    // A method that waits: `file.bytes()`, `answer.text()`.
+    function methodWaits(x: Expr, name: string): boolean {
+        const mk = self.info.methods.get(x.id)
+        if (mk == null) { return false }
+        if (mk! is MethodKind.Static(s)) { return self.info.asyncFns.has(`${s}.${name}`) }
+        if (mk! is MethodKind.Struct(s)) { return self.info.asyncFns.has(`${s}.${name}`) }
+        return false
+    }
+
+    function structLit(e: Expr, name: Ident, fields: (Ident, Expr)[]): Code {
+        const si = self.info.structs.get(name.name)!
+        const order: string[] = []
+        for (const (n, _) of si.fields) { order.push(n) }
+        const vals: Map<string, Code> = new Map()
+        for (const (f, v) of fields) {
+            let c = self.expr(v)
+            // A fixed-size array field: its elements copied in
+            const n = self.info.fixedFields.get(pairKey(name.name, f.name))
+            if (n != null && !(v.kind is ExprKind.Array)) {
+                c = cat([t("__av.fixed("), c, t(`, ${n})`)])
+            }
+            vals.set(f.name, c)
+        }
+        // One left out: zeros
+        for (const (f, ft) of si.fields) {
+            const n = self.info.fixedFields.get(pairKey(name.name, f))
+            if (!vals.has(f) && n != null && ft is Ty.Array(et)) {
+                let zero = "0"
+                if (et is Ty.Bool) {
+                    zero = "false"
+                } else if (isNumKind(et, NumKind.U64) || isNumKind(et, NumKind.USize)) {
+                    zero = "0n"
+                }
+                vals.set(f, t(`new Array(${n}).fill(${zero})`))
+            }
+        }
+        // Fields are computed in the order they are written.
+        const runs = fields.some((x) => !exprPure(x.1))
+        const written: string[] = []
+        for (const (f, v) of fields) {
+            if (runs && !isLiteral(v)) { written.push(f.name) }
+        }
+        const declared: string[] = []
+        for (const n of order) {
+            if (written.includes(n)) { declared.push(n) }
+        }
+        const awaits = fields.some((x) => exprAny(x.1, (y) => y.kind is ExprKind.Await))
+        if (written.length > 1 && !sameStrings(written, declared) && !awaits) {
+            const params: string[] = []
+            for (const n of written) { params.push(`$${n}`) }
+            const srcs: Code[] = []
+            for (const n of written) {
+                srcs.push(vals.get(n)!)
+                vals.delete(n)
+            }
+            for (const n of written) {
+                vals.set(n, t(`$${n}`))
+            }
+            const args: Code[] = []
+            for (const n of order) {
+                const v = vals.get(n)
+                args.push(if (v != null) { v } else { t("undefined") })
+                vals.delete(n)
+            }
+            const made = cat([mark(e.span), t(`new ${mangle(name.name)}(`), join(args, ", "), t(")")])
+            return cat([t(`((${params.join(", ")}) => `), self.withFmts(e, name.name, made), t(")("), join(srcs, ", "), t(")")])
+        }
+        const args: Code[] = []
+        for (const n of order) {
+            const v = vals.get(n)
+            args.push(if (v != null) { v } else { t("undefined") })
+            vals.delete(n)
+        }
+        const made = cat([mark(e.span), t(`new ${mangle(name.name)}(`), join(args, ", "), t(")")])
+        return self.withFmts(e, name.name, made)
+    }
+
+    function binop(op: BinOp, ta: Ty, tb: Ty, a: Code, b: Code): Code {
+        if (op.isBit()) {
+            // Whole numbers are JS numbers (64-bit floats)
+            let name = "ushr"
+            switch (op) {
+                case BinOp.BitAnd: name = "band"; break
+                case BinOp.BitOr: name = "bor"; break
+                case BinOp.BitXor: name = "bxor"; break
+                case BinOp.Shl: name = "shl"; break
+                case BinOp.Shr: name = "shr"; break
+                default: break
+            }
+            // An `any` must hold a whole number: anything else stops, as in the interpreter,
+            if (ta is Ty.Dyn || tb is Ty.Dyn) {
+                return cat([t(`__av.dbits("${name}", `), a, t(", "), b, t(")")])
+            }
+            if (isNumKind(ta, NumKind.U64) || isNumKind(ta, NumKind.USize)) {
+                let sym = ">>"
+                switch (op) {
+                    case BinOp.BitAnd: sym = "&"; break
+                    case BinOp.BitOr: sym = "|"; break
+                    case BinOp.BitXor: sym = "^"; break
+                    case BinOp.Shl: sym = "<<"; break
+                    default: break
+                }
+                const rhs = if (op.isShift()) { cat([t("("), b, t(" & 63n)")]) } else { b }
+                return wrapNum(NumKind.U64, cat([t("("), a, t(` ${sym} `), rhs, t(")")]))
+            }
+            if (ta is Ty.Num(k)) {
+                const count = (x: Code): Code => cat([t("("), x, t(` & ${k.bits() - 1})`)])
+                let raw = Code {}
+                if (op == BinOp.BitAnd || op == BinOp.BitOr || op == BinOp.BitXor) {
+                    raw = cat([t("("), a, t(` ${op.symbol()} `), b, t(")")])
+                } else if (op == BinOp.Shl) {
+                    raw = cat([t("("), a, t(" << "), count(b), t(")")])
+                } else if (op == BinOp.Shr && k.signed()) {
+                    raw = cat([t("("), a, t(" >> "), count(b), t(")")])
+                } else if (k.bits() == 32) {
+                    // `>>>` first turns the value into its unsigned 32 bits; narrower types are masked to
+                    // their own width first
+                    raw = cat([t("("), a, t(" >>> "), count(b), t(")")])
+                } else {
+                    raw = cat([t("(("), a, t(` & ${(1 << k.bits()) - 1}) >>> `), count(b), t(")")])
+                }
+                return wrapNum(k, raw)
+            }
+            return cat([t(`__av.std.bits.${name}(`), a, t(", "), b, t(")")])
+        }
+        if (ta is Ty.Dyn || tb is Ty.Dyn) {
+            // A `number` beside an `any`: a whole one boxed, so that `1 + 2.0` is a float there,
+            // `aevium_rt.mjs` `fbox`
+            const ab = if (nonNull(ta) is Ty.Float) { cat([t("__av.fbox("), a, t(")")]) } else { a }
+            const bb = if (nonNull(tb) is Ty.Float) { cat([t("__av.fbox("), b, t(")")]) } else { b }
+            let f = ""
+            switch (op) {
+                case BinOp.Add: f = "add"; break
+                case BinOp.Sub: f = "sub"; break
+                case BinOp.Mul: f = "mul"; break
+                case BinOp.Div: f = "div"; break
+                case BinOp.Rem: f = "rem"; break
+                case BinOp.Eq: f = "eq"; break
+                case BinOp.Ne: f = "ne"; break
+                case BinOp.Lt: f = "lt"; break
+                case BinOp.Le: f = "le"; break
+                case BinOp.Gt: f = "gt"; break
+                case BinOp.Ge: f = "ge"; break
+                case BinOp.Pow: f = "pow"; break
+                // `&&` / `||` beside an `any`: a side is true only when it holds `true`, and the result is a
+                // boolean, as in the interpreter and on native code
+                case BinOp.And: return cat([t("("), dynTrue(ta, ab), t(" && "), dynTrue(tb, bb), t(")")])
+                case BinOp.Or: return cat([t("("), dynTrue(ta, ab), t(" || "), dynTrue(tb, bb), t(")")])
+                case BinOp.Coalesce: return cat([t("("), ab, t(" ?? "), bb, t(")")])
+                default: panic("bit operators are handled above")
+            }
+            return cat([t(`__av.${f}(`), ab, t(", "), bb, t(")")])
+        }
+        if (op == BinOp.Coalesce) {
+            return cat([t("("), a, t(" ?? "), b, t(")")])
+        }
+        if (op == BinOp.Pow) {
+            const f = if (ta is Ty.Int) { "__av.ipow(" } else { "Math.pow(" }
+            return cat([t(f), a, t(", "), b, t(")")])
+        }
+        // (enums compare by variant and payload, as in the interpreter: also generic ones, ones
+        // that may be null, and a type parameter: `veq` is `===` for anything but enums)
+        if ((op == BinOp.Eq || op == BinOp.Ne) && (self.enumLike(ta) || self.enumLike(tb))) {
+            const neg = if (op == BinOp.Ne) { "!" } else { "" }
+            return cat([t(`${neg}__av.veq(`), a, t(", "), b, t(")")])
+        }
+        if ((op == BinOp.Eq || op == BinOp.Ne) && (ta is Ty.Null || ta is Ty.Nullable || tb is Ty.Null || tb is Ty.Nullable)) {
+            // `==` also treats `undefined` (e.g. from `?.`) as null.
+            const sym = if (op == BinOp.Eq) { "==" } else { "!=" }
+            return cat([t("("), a, t(` ${sym} `), b, t(")")])
+        }
+        if (ta is Ty.Int && (op == BinOp.Div || op == BinOp.Rem)) {
+            const f = if (op == BinOp.Div) { "__av.idiv(" } else { "__av.irem(" }
+            return cat([t(f), a, t(", "), b, t(")")])
+        }
+        // Sized numbers: the usual arithmetic, then back into the type's range.
+        if (ta is Ty.Num(k) && op.isArith()) {
+            let raw = Code {}
+            if (k == NumKind.F32) {
+                raw = cat([t("("), a, t(` ${op.symbol()} `), b, t(")")])
+            } else if ((k == NumKind.U64 || k == NumKind.USize) && op == BinOp.Div) {
+                raw = cat([t("__av.udiv("), a, t(", "), b, t(")")])
+            } else if ((k == NumKind.U64 || k == NumKind.USize) && op == BinOp.Rem) {
+                raw = cat([t("__av.urem("), a, t(", "), b, t(")")])
+            } else if (op == BinOp.Div) {
+                raw = cat([t("__av.idiv("), a, t(", "), b, t(")")])
+            } else if (op == BinOp.Rem) {
+                raw = cat([t("__av.irem("), a, t(", "), b, t(")")])
+            } else if ((k == NumKind.I32 || k == NumKind.U32) && op == BinOp.Mul) {
+                // A 32-bit product can need more than the 53 bits a JS number keeps
+                raw = cat([t("Math.imul("), a, t(", "), b, t(")")])
+            } else {
+                raw = cat([t("("), a, t(` ${op.symbol()} `), b, t(")")])
+            }
+            return wrapNum(k, raw)
+        }
+        let sym = op.symbol()
+        if (ta is Ty.Str && (op == BinOp.Lt || op == BinOp.Le || op == BinOp.Gt || op == BinOp.Ge)) {
+            return cat([t("(__av.scmp("), a, t(", "), b, t(`) ${sym} 0)`)])
+        }
+        if (op == BinOp.Eq) {
+            sym = "==="
+        } else if (op == BinOp.Ne) {
+            sym = "!=="
+        }
+        return cat([t("("), a, t(` ${sym} `), b, t(")")])
+    }
+
+    function enumLike(ty0: Ty): boolean {
+        let ty = ty0
+        if (ty0 is Ty.Nullable(x)) { ty = x }
+        if (ty is Ty.Enum || ty is Ty.Param) { return true }
+        if (hasParams(ty)) { return true }
+        if (ty is Ty.App(n, _)) {
+            const si = self.info.structs.get(n)
+            return si != null && si.variants != null
+        }
+        return false
+    }
+
+    function args(args: Arg[]): Code {
+        return self.argsH(args, false).0
+    }
+
+    // Arguments; with `hint`, float-typed values are tagged so Python receives `float` rather than `int` for
+    // values like `1.0` (JS has one number type).
+    function argsH(args: Arg[], hint: boolean): (Code, boolean) {
+        const pos: Code[] = []
+        const named: Code[] = []
+        let hinted = false
+        for (const a of args) {
+            let c = self.expr(a.value)
+            const h = self.floatHintOf(a.value)
+            if (h != null && hint) {
+                hinted = true
+                c = cat([t("__av.fl("), c, t(`, ${jsonStr(h)})`)])
+            }
+            const an = a.name
+            if (an == null) {
+                pos.push(c)
+            } else {
+                named.push(cat([t(`${jsonStr(an.name)}: `), c]))
+            }
+        }
+        if (named.length > 0) {
+            pos.push(cat([t("__av.kw({"), join(named, ", "), t("})")]))
+        }
+        return (join(pos, ", "), hinted)
+    }
+
+    function call(e: Expr, callee: Expr, args: Arg[]): Code {
+        const ck = self.info.calls.get(e.id)
+        if (ck != null) {
+            switch (ck!) {
+                case CallKind.Builtin(b): return self.builtin(e, b, args)
+                case CallKind.Std(f):
+                    const a = self.args(args)
+                    const jt = self.info.jsonTargets.get(e.id)
+                    if (jt != null) {
+                        const d = self.jsonDesc(jt)
+                        return cat([mark(callee.span), t("__av.std.json.decode("), a, t(`, ${d}, __jd)`)])
+                    }
+                    if (f.module == "test" && (f.name == "assertEq" || f.name == "assertNe")) {
+                        // Assertions compare values by their printed form, which depends on the type.
+                        const ty = if (args.length > 0) { self.info.ty(args[0].value.id) } else { Ty.Dyn }
+                        const fmt = self.fmtFn(ty, true)
+                        return cat([mark(callee.span), t(`__av.std.${f.module}.${f.name}(`), a, t(`, ${fmt})`)])
+                    }
+                    return cat([mark(callee.span), t(`__av.std.${f.module}.${f.name}(`), a, t(")")])
+                case CallKind.Fn(name):
+                    let a = self.args(args)
+                    // A generic function: the formatters of the types it is called with, `tfmt`
+                    let hidden = self.hiddenArgs(e.id, self.hiddenParams(name, null))
+                    // And the texts of them, `taFunctions`; the formatters then all written
+                    if (self.taFns.has(name)) {
+                        const ps = self.hiddenParams(name, null)
+                        hidden = self.taArgs(e.id, ps.length, ps, hidden)
+                    }
+                    if (hidden.length > 0) {
+                        if (args.length == 0) {
+                            a = t(hidden.slice(2))
+                        } else {
+                            a = cat([a, t(hidden)])
+                        }
+                    }
+                    const call = cat([mark(callee.span), t(`${mangle(name)}(`), a, t(")")])
+                    if (self.info.asyncFns.has(name)) {
+                        return cat([t("(await "), call, t(")")])
+                    }
+                    return call
+                default:
+                    break
+            }
+        }
+        // A lambda that waits for a channel or a task, called here: `task_waits`
+        const waits = self.waits.callsWaiting(callee, self.info)
+        // A function in an `any` is called through the runtime
+        const dynCallee = self.ty(callee) is Ty.Dyn
+        // A typed call of a function that may be described, `avFn`: its result is not held as through an
+        // `any`, a `number` one stays plain
+        const typed = !dynCallee && (self.fnAnys || hasParams(self.ty(callee)))
+        const c = self.expr(callee)
+        const (a, h) = self.argsH(args, true)
+        let call = Code {}
+        if ((h || dynCallee) && typed) {
+            call = cat([mark(callee.span), t("__av.call("), c, t(", ["), a, t("], true)")])
+        } else if (h || dynCallee) {
+            call = cat([mark(callee.span), t("__av.call("), c, t(", ["), a, t("])")])
+        } else {
+            call = cat([mark(callee.span), c, t("("), a, t(")")])
+        }
+        if (waits) {
+            return cat([t("(await "), call, t(")")])
+        }
+        return call
+    }
+
+    // `spawn { ... }`, `Channel<T>()`, `parallel(xs, f)`, `sleep(ms)` (the "tasks" part of `aevium_rt.mjs`).
+    function taskBuiltin(e: Expr, b: string, args: Arg[]): Code {
+        const cs: Code[] = []
+        for (const a of args) { cs.push(self.expr(a.value)) }
+        if (b == "Channel") {
+            return cat([mark(e.span), t("__av.chan("), join(cs, ", "), t(")")])
+        }
+        if (b == "sleep") {
+            return cat([t("(await "), mark(e.span), t("__av.sleep("), join(cs, ", "), t("))")])
+        }
+        if (b == "cancelled") {
+            return t("__av.cancelled()")
+        }
+        // `select { ... }` (`check_tasks.SELECT`): the time, which arms, the channels
+        if (b == SELECT) {
+            return cat([t("(await "), mark(e.span), t("__av.select("), cs[0], t(", "), cs[1], t(", ["), join(cs.slice(2), ", "), t("]))")])
+        }
+        if (b == "parallel") {
+            const want = if (self.ty(e) is Ty.Void) { "false" } else { "true" }
+            return cat([t("(await "), mark(e.span), t("__av.parallel("), cs[0], t(", "), cs[1], t(", ["), join(cs.slice(2), ", "), t(`], ${want}))`)])
+        }
+        return cat([mark(e.span), t("__av.spawn("), cs[0], t(", ["), join(cs.slice(1), ", "), t("])")])
+    }
+
+    // `ref place`: an object whose `v` reads and writes the place (see "references" in `aevium_rt.mjs`).
+    function refExpr(p: Expr): Code {
+        const path: string[] = []
+        let cur = p
+        while (cur.kind is ExprKind.Field(b, f)) {
+            const bt = self.ty(b)
+            let through = false
+            if (bt is Ty.Struct(n)) {
+                through = self.info.valueTypes.has(n)
+            }
+            if (!through) {
+                break
+            }
+            path.push(jsonStr(mangle(f.name)))
+            cur = b
+        }
+        path.reverse()
+        const pathJs = if (path.length == 0) { "" } else { `, [${path.join(", ")}]` }
+        switch (cur.kind) {
+            case ExprKind.Ident(n):
+                // Another `ref`: the same place, or a field inside it
+                if (self.info.refIdents.has(cur.id)) {
+                    const name = self.nameOf(n)
+                    const holder = if (name.endsWith(".v")) { name.slice(0, name.length - 2) } else { name }
+                    return t(if (path.length == 0) { holder } else { `__av.refIn(${holder}${pathJs})` })
+                }
+                if (n == "this") {
+                    return t(`__av.refVar(() => ${n}, null${pathJs})`)
+                }
+                const get = self.expr(cur)
+                self.lvalue = true
+                const set = self.expr(cur)
+                self.lvalue = false
+                return cat([t("__av.refVar(() => "), get, t(", ($x) => { "), set, t(` = $x; }${pathJs})`)])
+            case ExprKind.Field(b, f):
+                const o = self.expr(b)
+                return cat([t("__av.refField("), o, t(`, ${jsonStr(mangle(f.name))}${pathJs})`)])
+            case ExprKind.Index(b, i):
+                const a = self.expr(b)
+                const ic = self.expr(i)
+                return cat([mark(p.span), t("__av.refIdx("), a, t(", "), ic, t(`${pathJs})`)])
+            default:
+                return t("undefined")
+        }
+    }
+
+    function builtin(e: Expr, b: string, args: Arg[]): Code {
+        if (b == REF) {
+            return self.refExpr(args[0].value)
+        }
+        if (b == SPAWN || b == SELECT || TASK_BUILTINS.includes(b)) {
+            return self.taskBuiltin(e, b, args)
+        }
+        const cs: Code[] = []
+        const tys: Ty[] = []
+        for (const a of args) {
+            cs.push(self.expr(a.value))
+            tys.push(self.ty(a.value))
+        }
+        const r = self.builtinCode(b, args, cs, tys)
+        return cat([mark(e.span), r])
+    }
+
+    // The `match b` of `builtin`; `one` is `cs[0]`.
+    function builtinCode(b: string, args: Arg[], cs: Code[], tys: Ty[]): Code {
+        if (b == "print" && cs.length > 1 && args.some((a) => !exprPure(a.value))) {
+            // Every argument is computed, in order, before any is shown: `print(xs, xs.pop())` shows `xs`
+            // after the `pop`, as the values are when `print` runs.
+            const names: string[] = []
+            for (let i = 0; i < cs.length; i++) { names.push(`$a${i}`) }
+            const parts: Code[] = []
+            for (let i = 0; i < names.length && i < tys.length; i++) { parts.push(self.display(tys[i], t(names[i]))) }
+            return cat([t(`((${names.join(", ")}) => __av.print(`), join(parts, ", "), t("))("), join(cs, ", "), t(")")])
+        }
+        if (b == "print") {
+            const parts: Code[] = []
+            for (let i = 0; i < cs.length && i < tys.length; i++) { parts.push(self.display(tys[i], cs[i])) }
+            return cat([t("__av.print("), join(parts, ", "), t(")")])
+        }
+        if (b == "str") {
+            return self.display(tys[0], cs[0])
+        }
+        if (b == "i8" || b == "i16" || b == "i32" || b == "u8" || b == "u16" || b == "u32" || b == "u64" || b == "f32" || b == "usize") {
+            return cat([t(`__av.conv("${if (b == "usize") { "u64" } else { b }}", `), cs[0], t(")")])
+        }
+        if (b == "int" && tys[0] is Ty.Num(k) && k.wide()) {
+            return cat([t("Number(BigInt.asIntN(64, "), cs[0], t("))")])
+        }
+        if (b == "float" && tys[0] is Ty.Num(k) && k.wide()) {
+            return cat([t("Number("), cs[0], t(")")])
+        }
+        if ((b == "int" || b == "float") && tys[0] is Ty.Num(k) && !(b == "int" && k.isFloat())) {
+            return cs[0]
+        }
+        if (b == "int" && tys[0] is Ty.Num) {
+            return cat([t("__av.ftoi("), cs[0], t(")")])
+        }
+        if (b == "int") {
+            switch (tys[0]) {
+                case Ty.Int: return cs[0]
+                case Ty.Float: return cat([t("__av.ftoi("), cs[0], t(")")])
+                case Ty.Str: return cat([t("__av.parseInt_("), cs[0], t(")")])
+                case Ty.Bool: return cat([t("("), cs[0], t(" ? 1 : 0)")])
+                default: return cat([t("__av.toInt("), cs[0], t(")")])
+            }
+        }
+        if (b == "float") {
+            switch (tys[0]) {
+                case Ty.Int: return cs[0]
+                case Ty.Float: return cs[0]
+                case Ty.Str: return cat([t("__av.parseFloat_("), cs[0], t(")")])
+                default: return cat([t("__av.toFloat("), cs[0], t(")")])
+            }
+        }
+        if (b == "sqrt" || b == "floor" || b == "ceil" || b == "abs" || b == "min" || b == "max" || b == "pow") {
+            return cat([t(`Math.${b}(`), join(cs, ", "), t(")")])
+        }
+        if (b == "round") { return cat([t("__av.round("), cs[0], t(")")]) }
+        // Exact division of two whole numbers (`check.EXACT_DIV`).
+        if (b == "__exact_div") { return cat([t("__av.exactDiv("), join(cs, ", "), t(")")]) }
+        // `fnptr(f)`: the function itself.
+        if (b == TO_FNPTR) { return cs[0] }
+        // `fnptr<...>(address)`: refused before the program is built, see `nativeOnly`
+        if (b == FNPTR_AT) { return t("__av.nativeOnly()") }
+        // What `embed_bytes` became (`check.BYTES`): one character per byte.
+        if (b == BYTES) { return cat([t("Array.from("), cs[0], t(", (c) => c.charCodeAt(0))")]) }
+        if (b == "asm") { return t("__av.nativeOnly()") }
+        if (b == "assert") { return cat([t("__av.assert("), join(cs, ", "), t(")")]) }
+        if (b == "panic") { return cat([t("__av.panic("), cs[0], t(")")]) }
+        // No `catch (e: Type)` clause fits: the exception carries on outward as it was.
+        if (b == "__rethrow") {
+            if (self.catches.length > 0) {
+                return t(`__av.rethrow(${self.catches[self.catches.length - 1]})`)
+            }
+            return t("__av.panic(\"there is no caught error to pass on\")")
+        }
+        if (b == "input") { return cat([t("__av.input("), join(cs, ", "), t(")")]) }
+        // Library modules: `check_tasks`
+        if (b == MAIN_TASK) { return t("__av.inMainTask()") }
+        if (b == HOST_FETCH) { return cat([t("__av.hostFetch("), join(cs, ", "), t(")")]) }
+        return t("undefined")
+    }
+
+    function withHidden(a: Code, hidden: string, args: Arg[]): Code {
+        if (hidden.length == 0) { return a }
+        if (args.length == 0) { return t(hidden.slice(2)) }
+        return cat([a, t(hidden)])
+    }
+
+    function method(e: Expr, r: Code, rty: Ty, method: Ident, args: Arg[]): Code {
+        const mk = self.info.methods.get(e.id)
+        const kind = if (mk != null) { mk! } else { MethodKind.Dyn }
+        if (kind is MethodKind.Static(s)) {
+            const a = self.args(args)
+            let hidden = self.hiddenArgs(e.id, self.hiddenParams(method.name, s))
+            const key = `${s}.${method.name}`
+            // And the texts of its type arguments, `taFunctions`
+            if (self.taFns.has(key)) {
+                hidden = self.taArgs(e.id, self.hiddenParams(method.name, s).length, self.taParams(method.name, s), hidden)
+            }
+            const a2 = self.withHidden(a, hidden, args)
+            const call = cat([t(`${mangle(s)}.`), mark(method.span), t(`${mangle(method.name)}(`), a2, t(")")])
+            return if (self.info.asyncFns.has(key)) { cat([t("(await "), call, t(")")]) } else { call }
+        }
+        const m = method.name
+        switch (kind) {
+            case MethodKind.Iface(_):
+                const a = self.args(args)
+                return cat([r, t("."), mark(method.span), t(`${mangle(m)}(`), a, t(")")])
+            case MethodKind.Struct(s):
+                const a = self.args(args)
+                let hidden = self.hiddenArgs(e.id, self.hiddenParams(m, s))
+                // And the texts of its type arguments, `taFunctions`
+                if (self.taFns.has(`${s}.${m}`) && !self.info.parents.values().some((p) => p == s)) {
+                    hidden = self.taArgs(e.id, self.hiddenParams(m, s).length, self.taParams(m, s), hidden)
+                }
+                const a2 = self.withHidden(a, hidden, args)
+                const call = cat([r, t("."), mark(method.span), t(`${mangle(m)}(`), a2, t(")")])
+                if (self.info.asyncFns.has(`${s}.${m}`)) {
+                    return cat([t("(await "), call, t(")")])
+                }
+                return call
+            case MethodKind.Array(_): return self.arrayMethod(e, r, rty, method, args)
+            case MethodKind.Channel(_): return self.taskMethod(e, r, method, args)
+            case MethodKind.Task(_): return self.taskMethod(e, r, method, args)
+            case MethodKind.Map(_): return self.mapMethod(kind, r, rty, method, args)
+            case MethodKind.Set(_): return self.mapMethod(kind, r, rty, method, args)
+            case MethodKind.Str(_): return self.strMethod(r, method, args)
+            default: return self.dynMethod(r, method, args)
+        }
+    }
+
+    function arrayMethod(e: Expr, r: Code, rty: Ty, method: Ident, args: Arg[]): Code {
+        const m = method.name
+        let elem: Ty = Ty.Dyn
+        if (rty is Ty.Array(x)) { elem = x }
+        const a: Code[] = []
+        for (const x of args) { a.push(self.expr(x.value)) }
+        let c = t("undefined")
+        if (m == "len") {
+            c = cat([r, t(".length")])
+        } else if (m == "push") {
+            c = cat([r, t(".push("), a[0], t(")")])
+        } else if (m == "pop") {
+            c = cat([t("__av.pop("), r, t(")")])
+        } else if (m == "map" || m == "filter" || m == "each") {
+            c = cat([t(`__av.${m}(`), r, t(", "), a[0], t(")")])
+        } else if (m == "contains" && elem is Ty.Dyn) {
+            // `any` elements: numbers by value, a float not an `integer`, as in the interpreter
+            c = cat([t("(__av.aindex("), r, t(", "), a[0], t(") >= 0)")])
+        } else if (m == "indexOf" && elem is Ty.Dyn) {
+            c = cat([t("__av.aindex("), r, t(", "), a[0], t(")")])
+        } else if ((m == "indexOf" || m == "contains" || m == "includes") && self.enumLike(elem)) {
+            // Enums, `T || E` and type parameters: by variant and payload, as typed `==` on them (`veq`), not
+            // by identity
+            const at = cat([r, t(".findIndex(((v) => (x) => __av.veq(x, v))("), a[0], t("))")])
+            c = if (m == "indexOf") { at } else { cat([t("("), at, t(" >= 0)")]) }
+        } else if (m == "contains") {
+            c = cat([r, t(".includes("), a[0], t(")")])
+        } else if (m == "indexOf") {
+            c = cat([r, t(".indexOf("), a[0], t(")")])
+        } else if (m == "join") {
+            c = cat([r, t(`.map(${self.fmtFn(elem, false)}).join(`), a[0], t(")")])
+        } else if (m == "reverse") {
+            c = cat([r, t(".reverse()")])
+        } else if (m == "sum") {
+            c = cat([t("__av.sum("), r, t(")")])
+        } else if (m == "sort" && a.length > 0) {
+            c = cat([t("__av.sortby("), r, t(", "), a[0], t(")")])
+        } else if (m == "sort") {
+            c = cat([t("__av.sort("), r, t(")")])
+        } else if (m == "isEmpty") {
+            c = cat([t("("), r, t(".length === 0)")])
+        } else if (m == "copy") {
+            c = cat([r, t(".slice()")])
+        } else if (m == "slice") {
+            if (a.length > 1) {
+                c = cat([r, t(".slice("), a[0], t(", "), a[a.length - 1], t(")")])
+            } else {
+                c = cat([r, t(".slice("), a[0], t(")")])
+            }
+        } else if (m == "concat") {
+            c = cat([r, t(".concat("), a[0], t(")")])
+        } else if (m == "first" || m == "last" || m == "clear" || m == "remove" || m == "find" || m == "findIndex" || m == "any" || m == "all" || m == "count" || m == "reserve") {
+            let name = m
+            if (m == "findIndex") {
+                name = "findidx"
+            } else if (m == "remove") {
+                name = "removeat"
+            }
+            const parts: Code[] = [t(`__av.${name}(`), r]
+            for (const x of a) {
+                parts.push(t(", "))
+                parts.push(x)
+            }
+            parts.push(t(")"))
+            c = cat(parts)
+        } else if (m == "min" || m == "max") {
+            c = cat([t(`__av.a${m}(`), r, t(")")])
+        } else if (m == "insert") {
+            c = cat([t("__av.insert("), r, t(", "), a[0], t(", "), a[1], t(")")])
+        } else if (m == "reduce") {
+            c = cat([t("__av.reduce("), r, t(", "), a[0], t(", "), a[1], t(")")])
+        }
+        return cat([mark(method.span), c])
+    }
+
+    // The `Channel` / `Task` case of `method`.
+    function taskMethod(e: Expr, r: Code, method: Ident, args: Arg[]): Code {
+        const m = method.name
+        const a: Code[] = []
+        for (const x of args) { a.push(self.expr(x.value)) }
+        let f = "wait"
+        if (m == "send" || m == "receive" || m == "tryReceive" || m == "receiveWithin" || m == "close" || m == "waitWithin" || m == "cancel") {
+            f = m
+        } else if (m == SELECTED) {
+            f = "selected"
+        }
+        const all: Code[] = if (m == SELECTED) { [] } else { [r] }
+        for (const x of a) { all.push(x) }
+        // A `Task<void>` gives whether it ended in time
+        if (m == "waitWithin") {
+            all.push(t(if (self.ty(e) is Ty.Bool) { "true" } else { "false" }))
+        }
+        const call = cat([mark(method.span), t(`__av.${f}(`), join(all, ", "), t(")")])
+        if (m == "close" || m == "cancel" || m == SELECTED) {
+            return call
+        }
+        return cat([t("(await "), call, t(")")])
+    }
+
+    // The `Map` / `Set` case of `method`.
+    function mapMethod(kind: MethodKind, r: Code, rty: Ty, method: Ident, args: Arg[]): Code {
+        const m = method.name
+        const a: Code[] = []
+        for (const x of args) { a.push(self.expr(x.value)) }
+        const isSet = kind is MethodKind.Set
+        // `any` keys: a whole float is boxed, and the same number must be the same key: `aevium_rt.mjs`
+        // `keyOf`
+        if (firstArgDyn(rty) && (m == "get" || m == "set" || m == "add" || m == "has" || m == "delete") && a.length > 0) {
+            a[0] = cat([t("__av.keyOf("), a[0], t(")")])
+        }
+        let c = t("undefined")
+        if (m == "len") {
+            c = cat([r, t(".size")])
+        } else if (m == "isEmpty") {
+            c = cat([t("("), r, t(".size === 0)")])
+        } else if (m == "get") {
+            c = cat([t("__av.mget("), r, t(", "), a[0], t(")")])
+        } else if (m == "set") {
+            c = cat([t("__av.mset("), r, t(", "), a[0], t(", "), a[1], t(")")])
+        } else if (m == "add") {
+            c = cat([t("__av.sadd("), r, t(", "), a[0], t(")")])
+        } else if (m == "has" || m == "delete") {
+            c = cat([r, t(`.${m}(`), a[0], t(")")])
+        } else if (m == "clear") {
+            c = cat([r, t(".clear()")])
+        } else if (m == "keys") {
+            c = cat([t("Array.from("), r, t(".keys())")])
+        } else if (m == "values" && isSet) {
+            c = cat([t("Array.from("), r, t(")")])
+        } else if (m == "values") {
+            c = cat([t("Array.from("), r, t(".values())")])
+        }
+        return cat([mark(method.span), c])
+    }
+
+    function strMethod(r: Code, method: Ident, args: Arg[]): Code {
+        const m = method.name
+        const a: Code[] = []
+        for (const x of args) { a.push(self.expr(x.value)) }
+        let c = t("undefined")
+        if (m == "len") {
+            c = cat([t("__av.slen("), r, t(")")])
+        } else if (m == "upper") {
+            c = cat([r, t(".toUpperCase()")])
+        } else if (m == "lower") {
+            c = cat([r, t(".toLowerCase()")])
+        } else if (m == "trim") {
+            c = cat([t("__av.strim("), r, t(")")])
+        } else if (m == "contains") {
+            c = cat([r, t(".includes("), a[0], t(")")])
+        } else if (m == "startsWith") {
+            c = cat([r, t(".startsWith("), a[0], t(")")])
+        } else if (m == "endsWith") {
+            c = cat([r, t(".endsWith("), a[0], t(")")])
+        } else if (m == "indexOf") {
+            c = cat([t("__av.sindex("), r, t(", "), a[0], t(")")])
+        } else if (m == "split") {
+            c = cat([t("__av.ssplit("), r, t(", "), a[0], t(")")])
+        } else if (m == "chars") {
+            c = cat([t("Array.from("), r, t(")")])
+        } else if (m == "replace") {
+            c = cat([t("__av.sreplace("), r, t(", "), a[0], t(", "), a[1], t(")")])
+        } else if (m == "repeat") {
+            c = cat([t("__av.repeat("), r, t(", "), a[0], t(")")])
+        } else if (m == "isEmpty") {
+            c = cat([t("("), r, t(".length === 0)")])
+        } else if (m == "slice") {
+            if (a.length > 1) {
+                c = cat([t("__av.sslice("), r, t(", "), a[0], t(", "), a[a.length - 1], t(")")])
+            } else {
+                c = cat([t("__av.sslice("), r, t(", "), a[0], t(")")])
+            }
+        } else if (m == "lastIndexOf") {
+            c = cat([t("__av.slastindex("), r, t(", "), a[0], t(")")])
+        } else if (m == "trimStart") {
+            c = cat([t("__av.strimStart("), r, t(")")])
+        } else if (m == "trimEnd") {
+            c = cat([t("__av.strimEnd("), r, t(")")])
+        } else if (m == "padStart" || m == "padEnd") {
+            const fill = if (a.length > 1) { a[1] } else { t("\" \"") }
+            c = cat([t("__av.pad("), r, t(", "), a[0], t(", "), fill, t(`, ${m == "padStart"})`)])
+        } else if (m == "lines") {
+            c = cat([t("__av.lines("), r, t(")")])
+        } else if (m == "codeAt") {
+            c = cat([t("__av.sidx("), r, t(", "), a[0], t(").codePointAt(0)")])
+        }
+        return cat([mark(method.span), c])
+    }
+
+    // Through the runtime, so Aevium's own methods (`len`, `get`, ...) also work on
+    // dynamic Maps, arrays and strings, e.g. parsed JSON.
+    function dynMethod(r: Code, method: Ident, args: Arg[]): Code {
+        const m = method.name
+        // A function with typed parameters gets its arguments checked, as in the interpreter:
+        // `["a"].map((x: integer) => x + 1)` through an `any` stops
+        const checked: (string || null)[] = []
+        for (const x of args) {
+            const xt = self.ty(x.value)
+            let one: string || null = null
+            if (xt is Ty.Fn(ps, ret) && x.name == null && (ps.some((p) => plainTestable(p)) || nonNull(ret) is Ty.Float)) {
+                const cs: string[] = []
+                for (const p of ps) {
+                    if (plainTestable(p)) {
+                        cs.push(`[${self.typeTest(p)}, ${jsonStr(typeArticle(p))}]`)
+                    } else {
+                        cs.push("null")
+                    }
+                }
+                const float = if (nonNull(ret) is Ty.Float) { ", true" } else { "" }
+                one = `[${cs.join(", ")}]${float}`
+            }
+            checked.push(one)
+        }
+        let a = Code {}
+        if (checked.some((c) => c != null) && args.every((x) => x.name == null)) {
+            const parts: Code[] = []
+            for (let i = 0; i < args.length; i++) {
+                const x = args[i]
+                const code = self.expr(x.value)
+                const cs = checked[i]
+                const h = floatHint(self.ty(x.value))
+                if (cs != null) {
+                    parts.push(cat([t("__av.typedFn("), code, t(`, ${cs})`)]))
+                } else if (h != null) {
+                    parts.push(cat([t("__av.fl("), code, t(`, ${jsonStr(h)})`)]))
+                } else {
+                    parts.push(code)
+                }
+            }
+            a = join(parts, ", ")
+        } else {
+            a = self.argsH(args, true).0
+        }
+        let types = if (self.info.types.values().some((x) => x is Ty.Dyn)) { ", __mt" } else { "" }
+        // An old library spelling: the panic of a missing method says the new one
+        const hint = dynHint(m)
+        if (hint.length > 0) {
+            types = `${if (types.length == 0) { ", undefined" } else { types }}, ${jsonStr(hint)}`
+        }
+        return cat([mark(method.span), t("__av.mcall("), r, t(`, ${jsonStr(m)}, [`), a, t(`]${types})`)])
+    }
+
+    // JS expression converting a value of type `ty` to its display string.
+    function display(ty: Ty, c: Code): Code {
+        switch (ty) {
+            case Ty.Str: return c
+            case Ty.Int: return cat([t("String("), c, t(")")])
+            case Ty.Bool: return cat([t("String("), c, t(")")])
+            case Ty.Num(k):
+                if (k == NumKind.F32) { return cat([t("__av.f32str("), c, t(")")]) }
+                return cat([t("String("), c, t(")")])
+            case Ty.Float: return cat([t("__av.fstr("), c, t(")")])
+            case Ty.Array(_): return cat([t(`(${self.fmtFn(ty, false)})(`), c, t(")")])
+            case Ty.Struct(_): return cat([t(`(${self.fmtFn(ty, false)})(`), c, t(")")])
+            case Ty.Enum(_): return cat([t(`(${self.fmtFn(ty, false)})(`), c, t(")")])
+            case Ty.App(_, _): return cat([t(`(${self.fmtFn(ty, false)})(`), c, t(")")])
+            case Ty.Nullable(_): return cat([t(`(${self.fmtFn(ty, false)})(`), c, t(")")])
+            case Ty.Null: return t("\"null\"")
+            case Ty.Fn(_, _): return t("\"<fn>\"")
+            // A type parameter: by the formatter generic code was given for it, see `tfmt`
+            case Ty.Param(n, _):
+                const f = self.tfmt.get(n)
+                if (f != null) { return cat([t("__av.tstr("), c, t(`, ${f})`)]) }
+                return cat([t("__av.dstr("), c, t(")")])
+            default: return cat([t("__av.dstr("), c, t(")")])
+        }
+    }
+
+    // Does formatting a value of type `ty` depend on what JS cannot see: a `number` or `f32` (a whole one
+    // prints `1.0`, a JS number `1`), or a type parameter with a formatter?
+    function needsFmt(ty: Ty): boolean {
+        switch (ty) {
+            case Ty.Float: return true
+            case Ty.Num(k): return k == NumKind.F32
+            case Ty.Param(n, _): return self.tfmt.has(n)
+            case Ty.Array(x): return self.needsFmt(x)
+            case Ty.Nullable(x): return self.needsFmt(x)
+            case Ty.App(_, xs): return xs.some((x) => self.needsFmt(x))
+            default: return false
+        }
+    }
+
+    // The formatters of the type arguments `xs` for generic code, as a JS array (null when no formatting
+    // depends on them: `needsFmt`).
+    function fmtList(xs: Ty[]): string || null {
+        if (!xs.some((x) => self.needsFmt(x))) {
+            return null
+        }
+        const fs: string[] = []
+        for (const x of xs) { fs.push(self.fmtFn(x, true)) }
+        return `[${fs.join(", ")}]`
+    }
+
+    // The formatters an object of the generic class `name` made by `e` keeps (`__av.TF`), for the methods of
+    // its class (null: not a generic class, or nothing depends on them).
+    function objFmts(e: Expr, name: string): string || null {
+        if (!self.slots.has(name)) {
+            return null
+        }
+        const et = self.ty(e)
+        if (et is Ty.App(_, xs)) {
+            return self.fmtList(xs)
+        }
+        return null
+    }
+
+    // `made` (an object of class `name` made by `e`) with the formatters it keeps: `objFmts`.
+    function withFmts(e: Expr, name: string, made0: Code): Code {
+        let made = made0
+        const fs = self.objFmts(e, name)
+        if (fs != null) {
+            made = cat([t("__av.tfo("), made, t(`, ${fs})`)])
+        }
+        // And the descriptions of its type arguments, `tdClasses`; the interpreter's `rememberInstance`
+        if (!self.tdClasses.has(name)) {
+            return made
+        }
+        const et = self.ty(e)
+        const si = self.info.structs.get(name)
+        if (si == null) { return made }
+        if (et is Ty.App(_, xs)) {
+            if (xs.length != si.tparams.length) {
+                return made
+            }
+            const ds: string[] = []
+            for (const x of xs) {
+                const d = self.taDesc(x)
+                if (d == null) { return made }
+                ds.push(d)
+            }
+            const entries: string[] = []
+            for (let i = 0; i < si.tparams.length; i++) { entries.push(`${jsonStr(si.tparams[i])}: ${ds[i]}`) }
+            return cat([t("__av.tdo("), made, t(`, {${entries.join(", ")}})`)])
+        }
+        return made
+    }
+
+    // The hidden formatter arguments of a call of a generic function or method whose hidden parameters are
+    // `names` (`hiddenParams`): ", f1, f2", or "" when none is needed.
+    function hiddenArgs(call: NodeId, names: string[]): string {
+        const map = self.info.callTargs.get(call)
+        if (map == null) { return "" }
+        const tys: Ty[] = []
+        for (const n of names) {
+            const x = map.get(n)
+            tys.push(if (x != null && !hasInfer(x) && !(x is Ty.Err)) { x } else { Ty.Dyn })
+        }
+        if (!tys.some((x) => self.needsFmt(x))) {
+            return ""
+        }
+        const out: string[] = []
+        for (const x of tys) { out.push(`, ${self.fmtFn(x, true)}`) }
+        return out.join("")
+    }
+
+    // The type parameters a function or method of `taFunctions` gets the descriptions of (`$td_T`): a
+    // function's own; a method's class's and its own.
+    function taParams(name: string, owner: string || null): string[] {
+        if (owner == null) { return self.hiddenParams(name, null) }
+        const out: string[] = []
+        const si = self.info.structs.get(owner!)
+        if (si == null) { return out }
+        for (const x of si.tparams) { out.push(x) }
+        const ms = si.methods.get(name)
+        if (ms != null) {
+            for (const (tp, _) of ms.0.tparams) {
+                if (!si.tparams.includes(tp)) { out.push(tp) }
+            }
+        }
+        return out
+    }
+
+    // `hidden` and the descriptions of the call's type arguments: ", f1, {k: ..}, ...".
+    function taArgs(call: NodeId, nfmt: integer, names: string[], hidden: string): string {
+        const fs = if (hidden.length == 0) { ", undefined".repeat(nfmt) } else { hidden }
+        const map = self.info.callTargs.get(call)
+        const texts: string[] = []
+        for (const n of names) {
+            let d: string || null = null
+            if (map != null) {
+                const x = map.get(n)
+                if (x != null) { d = self.taDesc(x) }
+            }
+            texts.push(`, ${if (d != null) { d } else { "undefined" }}`)
+        }
+        return fs + texts.join("")
+    }
+
+    // The JS expression of the description (`heldDesc`) of type `t` in the code being printed: one written
+    // out, or made of the `$td_T` descriptions of the generic function it is in (null: not known here).
+    function taDesc(ty: Ty): string || null {
+        if (hasInfer(ty) || ty is Ty.Err) {
+            return null
+        }
+        if (!hasParams(ty)) {
+            return self.heldDesc(ty)
+        }
+        const ps = tyParams(ty)
+        if (!ps.every((p) => self.ta.has(p))) {
+            return null
+        }
+        const was = self.inst
+        self.inst = true
+        const d = self.heldDesc(ty)
+        self.inst = was
+        if (ty is Ty.Param) {
+            return d
+        }
+        // Undefined when this function was not given them: called as a value
+        const none: string[] = []
+        for (const p of ps) { none.push(`${self.ta.get(p)!} === undefined`) }
+        return `(${none.join(" || ")} ? undefined : ${d})`
+    }
+
+    // The JS expression of the text of type `t` in the code being printed: a string, or a template of the
+    // texts (`.s`) of the `$td_T` descriptions of the generic function it is in (null: not known here).
+    function taText(ty: Ty): string || null {
+        if (hasInfer(ty) || ty is Ty.Err) {
+            return null
+        }
+        if (!hasParams(ty)) {
+            return jsonStr(ty.show())
+        }
+        const ps = tyParams(ty)
+        if (!ps.every((p) => self.ta.has(p))) {
+            return null
+        }
+        // Each type parameter written as a mark no type text has, then replaced
+        const map: Map<string, Ty> = new Map()
+        for (const p of ps) { map.set(p, Ty.Param(`\u{1}${p}\u{2}`, null)) }
+        let s = tySubst(ty, map).show().replaceAll("\\", "\\\\").replaceAll("`", "\\`").replaceAll("$" + "{", "\\$" + "{")
+        for (const p of ps) {
+            s = s.replaceAll(`\u{1}${p}\u{2}`, "$" + `{${self.ta.get(p)!}.s}`)
+        }
+        return `\`${s}\``
+    }
+
+    // The type parameters a generic function or method gets a formatter for, as hidden last parameters
+    // `$tf_T`.
+    function hiddenParams(name: string, owner: string || null): string[] {
+        const out: string[] = []
+        if (owner == null) {
+            const sig = self.info.fns.get(name)
+            if (sig != null) {
+                for (const (tp, _) of sig.tparams) { out.push(tp) }
+            }
+            return out
+        }
+        const si = self.info.structs.get(owner!)
+        if (si == null) { return out }
+        const ms = si.methods.get(name)
+        if (ms == null) { return out }
+        const (sig, hasSelf) = ms!
+        // A generic enum's methods get its type parameters' too: a slot per value cost +50% on a loop making
+        // `Opt.Some(x)`
+        if (!(hasSelf && si.variants == null)) {
+            for (const x of si.tparams) { out.push(x) }
+        }
+        for (const (tp, _) of sig.tparams) {
+            if (!si.tparams.includes(tp)) { out.push(tp) }
+        }
+        return out
+    }
+
+    // A JS function expression formatting values of type `ty` (`debug` quotes strings, as inside arrays).
+    function fmtFn(ty: Ty, debug: boolean): string {
+        if (ty is Ty.Param(n, _)) {
+            const f = self.tfmt.get(n)
+            if (f != null) {
+                if (debug) {
+                    return f
+                }
+                return `((v) => __av.tstr(v, ${f}))`
+            }
+        }
+        if (ty is Ty.App(s, xs)) {
+            // A tuple of numbers: element by element, as its type says; the class's own `__fmt` goes by what
+            // JS sees
+            if (isTuple(s) && xs.some((x) => self.needsFmt(x))) {
+                const fields: string[] = []
+                const si = self.info.structs.get(s)
+                if (si != null) {
+                    for (const (f, _) of si.fields) { fields.push(mangle(f)) }
+                }
+                const parts: string[] = []
+                for (let i = 0; i < fields.length && i < xs.length; i++) {
+                    parts.push(`(${self.fmtFn(xs[i], true)})(v.${fields[i]})`)
+                }
+                return `((v) => "(" + [${parts.join(", ")}].join(", ") + ")")`
+            }
+            // An object of a generic class or enum: its `__fmt` gets the formatters of its type arguments
+            if (!self.isParent(s) && genericApp(self.info, ty)) {
+                const fl = self.fmtList(xs)
+                if (fl != null) {
+                    return `((v) => ${mangle(s)}.__fmt(v, ${fl}))`
+                }
+            }
+        }
+        switch (ty) {
+            case Ty.Int: return "String"
+            case Ty.Bool: return "String"
+            case Ty.Num(k):
+                if (k == NumKind.F32) { return "__av.f32str" }
+                return "String"
+            case Ty.Float: return "__av.fstr"
+            case Ty.Str:
+                if (debug) { return "__av.qstr" }
+                return "((s) => s)"
+            case Ty.Array(inner): return `((a) => __av.arr(a, ${self.fmtFn(inner, true)}))`
+            case Ty.App(s, xs):
+                if (s == "Map" && xs.length == 2) {
+                    return `((m) => __av.mapfmt(m, ${self.fmtFn(xs[0], true)}, ${self.fmtFn(xs[1], true)}))`
+                }
+                if (s == "Set" && xs.length == 1) {
+                    return `((s) => __av.setfmt(s, ${self.fmtFn(xs[0], true)}))`
+                }
+                if (s == CHANNEL_TYPE) { return "(() => \"<channel>\")" }
+                if (s == TASK_TYPE) { return "(() => \"<task>\")" }
+                // An object of a class that others extend, generic ones too: as its own class
+                if (self.isParent(s)) { return "((v) => v.constructor.__fmt(v))" }
+                return `${mangle(s)}.__fmt`
+            case Ty.Struct(s):
+                if (self.isParent(s)) { return "((v) => v.constructor.__fmt(v))" }
+                return `${mangle(s)}.__fmt`
+            case Ty.Enum(s): return `${mangle(s)}.__fmt`
+            case Ty.Nullable(inner): return `((v) => v == null ? "null" : (${self.fmtFn(inner, debug)})(v))`
+            case Ty.Fn(_, _): return "(() => \"<fn>\")"
+            default:
+                if (debug) { return "__av.ddbg" }
+                return "__av.dstr"
+        }
+    }
+
+    // `self.info.parents.values().any(|p| p == s)`: a class others extend.
+    function isParent(s: string): boolean => self.info.parents.values().some((p) => p == s)
+
+    // `floatHint` of an argument; an array literal typed by what it is given to by its first element, so that
+    // `T` prints as a number there too.
+    function floatHintOf(e: Expr): string || null {
+        const h = floatHint(self.ty(e))
+        if (h != null) {
+            return h
+        }
+        const nt = nonNull(self.ty(e))
+        if (e.kind is ExprKind.Array(xs) && nt is Ty.Array) {
+            if (xs.length == 0) { return null }
+            const inner = self.floatHintOf(xs[0])
+            if (inner == null) { return null }
+            return `[${inner}`
+        }
+        if (e.kind is ExprKind.Float) {
+            return "f"
+        }
+        return null
+    }
+
+    function patCond(p: Pattern, m: string): string {
+        switch (p) {
+            case Pattern.Null(_): return `${m} == null`
+            case Pattern.Variant(enumName, variant, _, _):
+                let idx = "18446744073709551615"
+                const si = self.info.structs.get(enumName.name)
+                if (si != null && si.variants != null) {
+                    const vs = si.variants!
+                    for (let k = 0; k < vs.length; k++) {
+                        if (vs[k].0 == variant.name) {
+                            idx = `${k}`
+                            break
+                        }
+                    }
+                }
+                // The value may be an `any` holding something else entirely
+                return `(${m} instanceof ${mangle(enumName.name)} && ${m}.$tag === ${idx})`
+            default: return patCondPlain(p, m)
+        }
+    }
+}
+
+function floatHint(ty: Ty): string || null {
+    switch (ty) {
+        case Ty.Float: return "f"
+        case Ty.Array(inner):
+            const h = floatHint(inner)
+            if (h == null) { return null }
+            return `[${h}`
+        default: return null
+    }
+}
+
+function patCondPlain(p: Pattern, m: string): string {
+    switch (p) {
+        case Pattern.Wild(_): return "true"
+        case Pattern.Bind(_): return "true"
+        case Pattern.Null(_): return "false"
+        case Pattern.Variant(_, _, _, _): return "false"
+        case Pattern.Int(v, _): return `${m} === ${v}`
+        case Pattern.Str(s, _): return `${m} === ${jsonStr(s)}`
+        case Pattern.Bool(b, _): return `${m} === ${if (b) { "true" } else { "false" }}`
+        case Pattern.Range(lo, hi, inc, _): return `(${m} >= ${lo} && ${m} ${if (inc) { "<=" } else { "<" }} ${hi})`
+    }
+}
+
+const NO_FILE = 4294967295
+
+class Writer {
+    declare {
+        out: string[] = []
+        line: integer = 0
+        col: integer = 0
+        // Generated line, generated column, source file, source line, source column
+        maps: (integer, integer, integer, integer, integer)[] = []
+    }
+
+    function write(c: Code, sources: Sources) {
+        for (const p of c.ps) {
+            switch (p) {
+                case Piece.T(s):
+                    for (const ch of s.chars()) {
+                        if (ch == "\n") {
+                            self.line += 1
+                            self.col = 0
+                        } else {
+                            self.col += if (ch.codePointAt(0) > 0xFFFF) { 2 } else { 1 }
+                        }
+                    }
+                    self.out.push(s)
+                    break
+                case Piece.M(sp):
+                    const (l, cc) = sources.get(sp.file).lineCol(sp.lo)
+                    self.maps.push((self.line, self.col, sp.file, l - 1, cc - 1))
+                    break
+                case Piece.U:
+                    self.maps.push((self.line, self.col, NO_FILE, 0, 0))
+                    break
+            }
+        }
+    }
+
+    function sourceMap(sources: Sources, outName: string): string {
+        const sorted = self.maps.copy()
+        sorted.sort((a, b) => if (a.0 != b.0) { a.0 - b.0 } else { a.1 - b.1 })
+        const maps: (integer, integer, integer, integer, integer)[] = []
+        for (const m of sorted) {
+            if (maps.length > 0) {
+                const last = maps[maps.length - 1]
+                if (last.0 == m.0 && last.1 == m.1) { continue }
+            }
+            maps.push(m)
+        }
+        const s: string[] = []
+        let prevSrcLine = 0
+        let prevSrcCol = 0
+        let prevFile = 0
+        let curLine = 0
+        let prevGenCol = 0
+        let firstInLine = true
+        for (const (gl, gc, sf, sl, sc) of maps) {
+            while (curLine < gl) {
+                s.push(";")
+                curLine += 1
+                prevGenCol = 0
+                firstInLine = true
+            }
+            if (!firstInLine) {
+                s.push(",")
+            }
+            firstInLine = false
+            vlq(s, gc - prevGenCol)
+            if (sf == NO_FILE) {
+                prevGenCol = gc
+                continue
+            }
+            vlq(s, sf - prevFile)
+            prevFile = sf
+            vlq(s, sl - prevSrcLine)
+            vlq(s, sc - prevSrcCol)
+            prevGenCol = gc
+            prevSrcLine = sl
+            prevSrcCol = sc
+        }
+        const urls: string[] = []
+        const texts: string[] = []
+        for (const f of sources.files) {
+            urls.push(jsonStr(fileUrl(f.path)))
+            texts.push(jsonStr(f.text))
+        }
+        return `{"version":3,"file":${jsonStr(outName)},"sources":[${urls.join(",")}],"sourcesContent":[${texts.join(",")}],"names":[],"mappings":"${s.join("")}"}`
+    }
+}
+
+export function fileUrl(p: string): string {
+    // A library module written in Aevium has no file; the runtime shows it as `internal/csv.av`.
+    const m = avModuleOf(p)
+    if (m != null) {
+        return `aevium:internal/${m}.av`
+    }
+    let s = p.replaceAll("\\", "/")
+    if (s.startsWith("//?/")) { s = s.slice(4) }
+    const enc: string[] = []
+    for (const c of s.chars()) {
+        switch (c) {
+            case " ": enc.push("%20"); break
+            case "#": enc.push("%23"); break
+            case "?": enc.push("%3F"); break
+            case "%": enc.push("%25"); break
+            default: enc.push(c); break
+        }
+    }
+    const e = enc.join("")
+    if (e.startsWith("/")) {
+        return `file://${e}`
+    }
+    return `file:///${e}`
+}
+
+const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+function vlq(out: string[], v: integer) {
+    let n = if (v < 0) { (-v) * 2 + 1 } else { v * 2 }
+    while (true) {
+        let digit = n % 32
+        n = div(n, 32)
+        if (n > 0) {
+            digit += 32
+        }
+        out.push(B64.slice(digit, digit + 1))
+        if (n == 0) {
+            break
+        }
+    }
+}
+
+// "a Point", "an integer": the wanted type in "expected ..., found ...".
+function typeArticle(ty: Ty): string {
+    switch (ty) {
+        case Ty.Int: return "an integer"
+        case Ty.Float: return "a number"
+        case Ty.Bool: return "a boolean"
+        case Ty.Str: return "a string"
+        default:
+            const n = demangle(ty.show())
+            const first = n.slice(0, 1)
+            const vowel = first == "A" || first == "E" || first == "I" || first == "O" || first == "U" || first == "a" || first == "e" || first == "i" || first == "o" || first == "u"
+            return `${if (vowel) { "an" } else { "a" }} ${n}`
+    }
+}
+
+// A sized number, checked as a number, then cut down as `u8(x)` does.
+function numDesc(k: NumKind): string || null {
+    const n = if (k == NumKind.USize) { "u64" } else { k.typeName() }
+    if (n == "i8" || n == "i16" || n == "i32" || n == "u8" || n == "u16" || n == "u32" || n == "u64" || n == "f32") {
+        return `{k: "num", s: ${jsonStr(n)}, n: ${jsonStr(n)}}`
+    }
+    return null
+}
+
+// The `bind` function inside `servingInstances`.
+function bindTy(pat: Ty, want: Ty, ps: string[], map: Map<string, Ty>): boolean {
+    if (pat is Ty.Param(p, _) && ps.includes(p)) {
+        const have = map.get(p)
+        if (have != null) {
+            return sameTy(have, want)
+        }
+        map.set(p, want)
+        return true
+    }
+    if (pat is Ty.Array(a) && want is Ty.Array(b)) {
+        return bindTy(a, b, ps, map)
+    }
+    if (pat is Ty.Nullable(a) && want is Ty.Nullable(b)) {
+        return bindTy(a, b, ps, map)
+    }
+    if (pat is Ty.App(a, xs) && want is Ty.App(b, ys)) {
+        if (a != b || xs.length != ys.length) { return false }
+        for (let i = 0; i < xs.length; i++) {
+            if (!bindTy(xs[i], ys[i], ps, map)) { return false }
+        }
+        return true
+    }
+    if (pat is Ty.Fn(xs, r) && want is Ty.Fn(ys, s)) {
+        if (xs.length != ys.length) { return false }
+        for (let i = 0; i < xs.length; i++) {
+            if (!bindTy(xs[i], ys[i], ps, map)) { return false }
+        }
+        return bindTy(r, s, ps, map)
+    }
+    return sameTy(pat, want) || hasParams(want)
+}
+
+function methodsOf(impls: Map<string, FnDecl[]>, name: string): FnDecl[] {
+    const out: FnDecl[] = []
+    const have = impls.get(name)
+    if (have != null) {
+        for (const m of have) { out.push(m) }
+    }
+    return out
+}
+
+function rustLines(s: string): string[] {
+    const parts = s.split("\n")
+    if (parts.length > 0 && parts[parts.length - 1] == "") { parts.pop() }
+    const out: string[] = []
+    for (const p of parts) {
+        out.push(if (p.endsWith("\r")) { p.slice(0, p.length - 1) } else { p })
+    }
+    return out
+}
+
+function cmpText(a: string, b: string): integer {
+    const xs = a.chars()
+    const ys = b.chars()
+    const n = if (xs.length < ys.length) { xs.length } else { ys.length }
+    for (let i = 0; i < n; i++) {
+        const x = xs[i].codePointAt(0)
+        const y = ys[i].codePointAt(0)
+        if (x != y) { return x - y }
+    }
+    return xs.length - ys.length
+}
+
+function floatLike(anys: boolean, fns: boolean, plain: boolean, ty: Ty): boolean {
+    const nn = nonNull(ty)
+    return anys && (nn is Ty.Float || (fns && plain && nn is Ty.Fn && !hasParams(ty)))
+}
+
+// The place of type parameter `p`, -1 for none.
+function tparamIndex(s: StructDecl, p: string): integer {
+    for (let i = 0; i < s.tparams.length; i++) {
+        if (s.tparams[i].name == p) { return i }
+    }
+    return -1
+}
+
+function isLiteral(e: Expr): boolean {
+    return e.kind is ExprKind.Int || e.kind is ExprKind.Float || e.kind is ExprKind.Str || e.kind is ExprKind.Bool || e.kind is ExprKind.Null
+}
+
+// What cannot be one JS expression.
+function needsStatements(x: Expr): boolean {
+    switch (x.kind) {
+        case ExprKind.Match(_, _): return true
+        case ExprKind.Block(b): return b.stmts.length > 0
+        case ExprKind.If(_, then, els): return then.stmts.length > 0 || then.tail == null || els == null
+        default: return false
+    }
+}
+
+function firstArgDyn(ty: Ty): boolean {
+    if (ty is Ty.App(_, xs)) {
+        return xs.length > 0 && xs[0] is Ty.Dyn
+    }
+    return false
+}
+
+// The `depth` closure of the generic-function case of `Ident`: `T[]` = 1, `T[][]` = 2, else 0.
+function arrayDepth(ty: Ty, tp: string): integer {
+    let cur = ty
+    let k = 0
+    while (cur is Ty.Array(x)) {
+        cur = x
+        k += 1
+    }
+    if (k > 0 && cur is Ty.Param(p, _) && p == tp) {
+        return k
+    }
+    return 0
+}
+
+function sameStrings(a: string[], b: string[]): boolean {
+    if (a.length != b.length) { return false }
+    for (let i = 0; i < a.length; i++) {
+        if (a[i] != b[i]) { return false }
+    }
+    return true
+}
+
+function plainTestable(p: Ty): boolean {
+    return p is Ty.Int || p is Ty.Float || p is Ty.Bool || p is Ty.Str || p is Ty.Struct || p is Ty.Enum
+}
+
+function finiteNum(v: number): boolean => v == v && v - v == 0.0
+
+// The declaration of an `Item.Struct`; the caller has tested the kind.
+function structOf(it: Item): StructDecl {
+    switch (it) {
+        case Item.Struct(d): return d
+        default: panic("unreachable: js.structOf of a non-struct item")
+    }
+}

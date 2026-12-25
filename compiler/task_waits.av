@@ -1,0 +1,275 @@
+// Which lambdas wait (JS and WebAssembly targets; the Python target too, python.av).
+
+import { Program, Item, Block, Expr, ExprKind, Stmt, StmtKind, NodeId, SPAWN, exprAny } from "./ast.av"
+import { Visit, visitExprs, visitStmt } from "./cgen.av"
+import { CallKind, IdentRes, Info, MethodKind, spanKey } from "./check.av"
+import { SELECT, SELECTED } from "./check_tasks.av"
+import { Diagnostic } from "./diag.av"
+import { Span, demangle } from "./source.av"
+
+export class Waits {
+    declare {
+        // The lambdas that wait, by node id.
+        lambdas: Set<NodeId> = new Set()
+        // The `const` names that hold such a lambda, by declaration (`spanKey`).
+        locals: Set<string> = new Set()
+    }
+
+    // Does evaluating this one expression (not what is inside it) wait?
+    function opWaits(x: Expr, info: Info): boolean {
+        switch (x.kind) {
+            case ExprKind.Await(_): return true
+            case ExprKind.Call(callee, _):
+                const ck = info.calls.get(x.id)
+                if (ck != null) {
+                    switch (ck!) {
+                        case CallKind.Fn(n): return info.asyncFns.has(n)
+                        case CallKind.Builtin(b): return b == "sleep" || b == "parallel" || b == SELECT
+                        default: return self.callsWaiting(callee, info)
+                    }
+                }
+                return self.callsWaiting(callee, info)
+            case ExprKind.MethodCall(_, method, _): return self.methodWaits(x, method.name, info)
+            case ExprKind.OptMethodCall(_, method, _): return self.methodWaits(x, method.name, info)
+            case ExprKind.New(name, _): return info.asyncFns.has(`${name.name}.constructor`)
+            default: return false
+        }
+    }
+
+    // The `MethodCall` / `OptMethodCall` case of `opWaits`.
+    function methodWaits(x: Expr, method: string, info: Info): boolean {
+        const mk = info.methods.get(x.id)
+        if (mk == null) { return false }
+        switch (mk!) {
+            case MethodKind.Channel(m): return !(m == "close" || m == SELECTED)
+            case MethodKind.Task(m): return m != "cancel"
+            case MethodKind.Struct(s): return info.asyncFns.has(`${s}.${method}`)
+            case MethodKind.Static(s): return info.asyncFns.has(`${s}.${method}`)
+            default: return false
+        }
+    }
+
+    // Is `callee` a waiting lambda written here, or the name of a `const` that holds one?
+    function callsWaiting(callee: Expr, info: Info): boolean {
+        switch (callee.kind) {
+            case ExprKind.Lambda(_, _, _): return self.lambdas.has(callee.id)
+            // A `const` inside a function: the wait counts for that function, which is `async` then.
+            case ExprKind.Ident(_):
+                const r = info.idents.get(callee.id)
+                if (r == null || r! != IdentRes.Local) { return false }
+                const d = info.defs.get(callee.id)
+                return d != null && self.locals.has(spanKey(d!))
+            default: return false
+        }
+    }
+}
+
+function eachBlock(b: Block, v: Visit) {
+    for (const s of b.stmts) {
+        visitStmt(s, v)
+    }
+    if (b.tail != null) {
+        visitExprs(b.tail!, v)
+    }
+}
+
+function eachBody(prog: Program, v: Visit) {
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Fn(f):
+                eachBlock(f.body, v)
+                break
+            case Item.Impl(im):
+                for (const m of im.methods) {
+                    eachBlock(m.body, v)
+                }
+                break
+            case Item.Stmt(s):
+                visitStmt(s, v)
+                break
+            default:
+                break
+        }
+    }
+}
+
+// Lambda id, its body, the declaration of the `const` it is the value of.
+class Found {
+    declare {
+        id: NodeId
+        body: Expr
+        decl: Span || null
+    }
+}
+
+class Collect implements Visit {
+    declare {
+        lambdas: Found[] = []
+        named: Map<NodeId, Span> = new Map()
+    }
+    function expr(e: Expr) {
+        if (e.kind is ExprKind.Lambda(_, _, body)) {
+            self.lambdas.push(Found { id: e.id, body: body, decl: self.named.get(e.id) })
+        }
+    }
+    function stmt(s: Stmt) {
+        if (s.kind is StmtKind.Let(_, mutable, name, _, value, _) && !mutable) {
+            if (value.kind is ExprKind.Lambda(_, _, _)) {
+                self.named.set(value.id, name.span)
+            }
+        }
+    }
+}
+
+export function analyze(prog: Program, info: Info): Waits {
+    const w = Waits {}
+    // A program without tasks is compiled as it always was
+    if (!info.usesTasks) {
+        return w
+    }
+    const c = Collect {}
+    eachBody(prog, c)
+    while (true) {
+        const before = w.lambdas.size
+        for (const l of c.lambdas) {
+            if (!w.lambdas.has(l.id) && exprAny(l.body, (x) => w.opWaits(x, info))) {
+                w.lambdas.add(l.id)
+                if (l.decl != null) {
+                    w.locals.add(spanKey(l.decl!))
+                }
+            }
+        }
+        if (w.lambdas.size == before) {
+            break
+        }
+    }
+    return w
+}
+
+class Places implements Visit {
+    declare {
+        w: Waits
+        info: Info
+        // Lambdas and names in a place where a wait is awaited.
+        fine: Set<NodeId> = new Set()
+        out: Diagnostic[] = []
+        // For the Python target (python.av): a wait there is `yield from` a generator.
+        py: boolean = false
+    }
+
+    function refuse(span: Span, label: string) {
+        const d = if (self.py) {
+            Diagnostic.error("E0928", "on the Python target, a function that waits cannot be passed around as a value")
+                .primary(span, label)
+                .note("there, a function that waits for a channel, a task or `sleep` is a Python generator: only a call written out by name can wait for it to finish")
+        } else {
+            Diagnostic.error("E0928", "on the JS and WebAssembly targets, a function that waits cannot be passed around as a value")
+                .primary(span, label)
+                .note("there, waiting for a channel, a task or `sleep` is JavaScript's `await`: only a call written out by name can wait for the function to finish")
+        }
+        self.out.push(d.help("do the waiting in a `for` loop or in a function with a name; or run the program on the interpreter or as native code (`-t native`)"))
+    }
+
+    function stmt(s: Stmt) {
+        if (s.kind is StmtKind.Let(_, mutable, _, _, value, _) && !mutable) {
+            if (value.kind is ExprKind.Lambda(_, _, _)) {
+                self.fine.add(value.id)
+            }
+        }
+    }
+
+    function expr(e: Expr) {
+        switch (e.kind) {
+            case ExprKind.Call(callee, args):
+                self.fine.add(callee.id)
+                const ck = self.info.calls.get(e.id)
+                if (ck != null) {
+                    if (ck! is CallKind.Builtin(b)) {
+                        if (b == SPAWN) {
+                            if (args.length > 0) { self.fine.add(args[0].value.id) }
+                        } else if (b == "parallel") {
+                            if (args.length > 1) { self.fine.add(args[1].value.id) }
+                        }
+                    }
+                }
+                break
+            case ExprKind.Lambda(_, _, _):
+                if (self.w.lambdas.has(e.id) && !self.fine.has(e.id)) {
+                    self.refuse(e.span, "this function waits, and is handed to code that will not wait for it")
+                }
+                break
+            case ExprKind.Ident(n):
+                const res = self.info.idents.get(e.id)
+                const isFn = res != null && res! == IdentRes.Fn
+                const namedFn = isFn && self.info.asyncFns.has(n)
+                const d = self.info.defs.get(e.id)
+                const kept = !isFn && d != null && self.w.locals.has(spanKey(d!))
+                if (kept && res != null && res! == IdentRes.Global) {
+                    self.refuse(e.span, `\`${demangle(n)}\` waits, and is a lambda kept in a top-level \`const\`: declare it with \`function\` instead`)
+                } else if ((namedFn || kept) && !self.fine.has(e.id)) {
+                    self.refuse(e.span, `\`${demangle(n)}\` waits, and is used as a value here`)
+                }
+                break
+            case ExprKind.MethodCall(_, method, _):
+                self.methodCall(e, method.name, method.span)
+                break
+            case ExprKind.OptMethodCall(_, method, _):
+                self.methodCall(e, method.name, method.span)
+                break
+            default:
+                break
+        }
+    }
+
+    // The `MethodCall` / `OptMethodCall` case of `expr`.
+    function methodCall(e: Expr, m: string, mspan: Span) {
+        const info = self.info
+        const mk = info.methods.get(e.id)
+        if (mk == null) { return }
+        if (mk! is MethodKind.Iface(_)) {
+            let waits = false
+            for (const (s, si) of info.structs) {
+                if (si.methods.has(m) && info.asyncFns.has(`${s}.${m}`)) { waits = true }
+            }
+            if (waits) {
+                self.refuse(mspan, `a \`${m}\` method of some type waits, and this call through the interface cannot wait for it`)
+            }
+        }
+        // A method that does not wait, replaced in a child class by one that does: the call is printed for
+        // the parent's.
+        if (mk! is MethodKind.Struct(s)) {
+            const below = (child: string): boolean => {
+                let c = child
+                while (true) {
+                    const p = info.parents.get(c)
+                    if (p == null) { return false }
+                    if (p! == s) {
+                        return true
+                    }
+                    c = p!
+                }
+            }
+            let other = false
+            if (!info.asyncFns.has(`${s}.${m}`)) {
+                for (const c of info.parents.keys()) {
+                    if (below(c) && info.asyncFns.has(`${c}.${m}`)) { other = true }
+                }
+            }
+            if (other) {
+                self.refuse(mspan, `\`${m}\` of a class that extends \`${demangle(s)}\` waits, and \`${demangle(s)}.${m}\` does not: this call cannot wait for it`)
+            }
+        }
+    }
+}
+
+// The places where a program would need a wait that the JS and WebAssembly targets cannot do (`py`: the
+// Python target, which has the same rule).
+export function problems(prog: Program, info: Info, py: boolean = false): Diagnostic[] {
+    if (!info.usesTasks) {
+        return []
+    }
+    const w = analyze(prog, info)
+    const p = Places { w: w, info: info, py: py }
+    eachBody(prog, p)
+    return p.out
+}

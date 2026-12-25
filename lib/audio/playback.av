@@ -1,0 +1,634 @@
+//! Plays sound on the default sound output: `play(buffer)` plays an `internal.audio` buffer and waits until it
+//! has been heard, `playAsync(buffer)` gives a task, `stream(rate, channels, fill)` plays sound made piece by
+//! piece without having all of it in memory.
+"use manual memory"
+
+import * as mem from internal.mem
+import * as process from internal.process
+import { AudioBuffer, Mixer, Sound, SoundCommand, SOUND_STOP, SOUND_WHERE, SOUND_LOOP, SOUND_END } from internal.audio
+
+extern "winmm" function waveOutGetNumDevs(): u32
+extern "winmm" function waveOutOpen(handle: usize, device: u32, format: usize, callback: usize, instance: usize, flags: u32): u32
+extern "winmm" function waveOutPrepareHeader(handle: usize, header: usize, size: u32): u32
+extern "winmm" function waveOutWrite(handle: usize, header: usize, size: u32): u32
+extern "winmm" function waveOutUnprepareHeader(handle: usize, header: usize, size: u32): u32
+extern "winmm" function waveOutReset(handle: usize): u32
+extern "winmm" function waveOutClose(handle: usize): u32
+extern "kernel32" function Sleep(ms: u32)
+
+// Pointers and C's `long` are `usize`: 4 bytes in 32-bit code, 8 in 64-bit code
+extern "asound" function snd_pcm_open(pcmOut: usize, name: string, stream: i32, mode: i32): i32
+extern "asound" function snd_pcm_set_params(pcm: usize, format: i32, access: i32, channels: u32, rate: u32, softResample: i32, latencyUs: u32): i32
+extern "asound" function snd_pcm_writei(pcm: usize, data: usize, frames: usize): usize
+extern "asound" function snd_pcm_recover(pcm: usize, error: i32, silent: i32): i32
+extern "asound" function snd_pcm_drain(pcm: usize): i32
+extern "asound" function snd_pcm_close(pcm: usize): i32
+extern "asound" function snd_strerror(error: i32): usize
+extern "asound" function snd_lib_error_set_handler(handler: usize): i32
+
+// macOS: AudioToolbox's AudioQueue.
+extern "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox" function AudioQueueNewOutput(format: usize, callback: usize, user: usize, runLoop: usize, runLoopMode: usize, flags: u32, queueOut: usize): i32
+extern "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox" function AudioQueueAllocateBuffer(queue: usize, bytes: u32, bufferOut: usize): i32
+extern "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox" function AudioQueueEnqueueBuffer(queue: usize, buffer: usize, descriptions: u32, descriptionList: usize): i32
+extern "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox" function AudioQueueStart(queue: usize, startTime: usize): i32
+extern "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox" function AudioQueueStop(queue: usize, immediate: u8): i32
+extern "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox" function AudioQueueDispose(queue: usize, immediate: u8): i32
+extern "c" function usleep(microseconds: u32): i32
+
+/** Playing failed: no sound device, the device is busy, or this system is not supported yet. */
+export class PlaybackError extends Error {
+    constructor(message: string) {
+        super(`playback: ${message}`)
+    }
+}
+
+/**
+ * Plays `buffer` on the default output and returns when it has been played (at most its length plus 2
+ * seconds). The samples are sent as 16-bit PCM at the buffer's own rate, a piece at a time.
+ */
+export function play(buffer: AudioBuffer) {
+    // Nothing to play is nothing to do, on every system
+    if (buffer.frames() == 0) {
+        return
+    }
+    const samples = buffer.samples
+    const channels = buffer.channels
+    let at = 0
+    stream(buffer.sampleRate, channels, (frames: integer) => {
+        const end = Math.min(samples.length, at + frames * channels)
+        const part = samples.slice(at, end)
+        at = end
+        return part
+    })
+}
+
+/**
+ * Starts playing `buffer` in a task of its own and gives the task at once: `wait()` on it waits for the end
+ * (and throws what `play` would have thrown).
+ */
+export function playAsync(buffer: AudioBuffer): Task<void> => spawn { play(buffer) }
+
+/**
+ * What `start` hands to the task that feeds the device. Tasks share nothing but channels, so the mixer lives
+ * in that task alone: `start`, `setMasterVolume` and a `Sound`'s `stop` and `setVolume` only send it
+ * messages, and it takes them before it makes each piece (about 50 ms) of sound.
+ */
+class Request {
+    declare {
+        buffer: AudioBuffer
+        volume: number
+        loop: boolean
+        offset: number
+        control: Channel<SoundCommand>
+        news: Channel<integer>
+    }
+
+    constructor(buffer: AudioBuffer, volume: number, loop: boolean, offset: number, control: Channel<SoundCommand>, news: Channel<integer>) {
+        this.buffer = buffer
+        this.volume = volume
+        this.loop = loop
+        this.offset = offset
+        this.control = control
+        this.news = news
+    }
+}
+
+/** A sound in the mixer of the feeding task, with the channels of its handle. */
+class Live {
+    declare {
+        sound: Sound
+        control: Channel<SoundCommand>
+        news: Channel<integer>
+    }
+
+    constructor(sound: Sound, control: Channel<SoundCommand>, news: Channel<integer>) {
+        this.sound = sound
+        this.control = control
+        this.news = news
+    }
+}
+
+// The channels are all that is shared: sounds to start, master volume changes, errors of the feeding task,
+// and the token of the feeding task: it is in `idle` while no feeder runs.
+const MIX_RATE = 48000
+const plays = Channel<Request>()
+const masters = Channel<number>()
+const errors = Channel<string>()
+const idle = Channel<boolean>(1)
+idle.send(true)
+
+/**
+ * Starts `buffer` on the default output mixed with every other sound started this way, and returns at once
+ * with a handle: `stop()` ends it (a looping one too), `setVolume(level)` changes its volume while it plays,
+ * `isPlaying()` tells whether it still does.
+ */
+export function start(buffer: AudioBuffer, volume: number = 1.0, loop: boolean = false, offset: number = 0.0): Sound {
+    const why = errors.tryReceive()
+    if (why != null) {
+        throw new PlaybackError(why)
+    }
+    const control = Channel<SoundCommand>()
+    const news = Channel<integer>()
+    const level = Math.max(0.0, Math.min(1.0, volume))
+    const sound = new Sound([], 0, level, loop, MIX_RATE)
+    sound.connect(control, news)
+    plays.send(new Request(buffer, level, loop, offset, control, news))
+    if (idle.tryReceive() != null) {
+        spawn { feedMixer() }
+    }
+    return sound
+}
+
+/**
+ * The master volume of the sounds started with `start`: 0.0 to 1.0 (linear, clipped to that), on top of each
+ * sound's own.
+ */
+export function setMasterVolume(level: number) {
+    masters.send(Math.max(0.0, Math.min(1.0, level)))
+}
+
+/**
+ * Takes what was sent to the feeder since the last piece: new sounds, master volume changes, and the `stop`
+ * and `setVolume` of the sounds it plays.
+ */
+function take(mixer: Mixer, live: Live[]) {
+    while (true) {
+        const level = masters.tryReceive()
+        if (level == null) { break }
+        mixer.setMasterVolume(level)
+    }
+    while (true) {
+        const r = plays.tryReceive()
+        if (r == null) { break }
+        add(mixer, live, r)
+    }
+    for (const l of live) {
+        while (true) {
+            const c = l.control.tryReceive()
+            if (c == null) { break }
+            if (c.kind == SOUND_STOP) {
+                l.sound.stop()
+            } else if (c.kind == SOUND_LOOP) {
+                l.sound.setLoop(c.level > 0.5)
+            } else if (c.kind == SOUND_WHERE) {
+                l.news.send(l.sound.position)
+            } else {
+                l.sound.setVolume(c.level)
+            }
+        }
+    }
+}
+
+function add(mixer: Mixer, live: Live[], r: Request) {
+    live.push(new Live(mixer.play(r.buffer, r.volume, r.loop, r.offset), r.control, r.news))
+}
+
+/** Tells the handles of the sounds that have ended. */
+function report(live: Live[], all: boolean) {
+    const rest: Live[] = []
+    for (const l of live) {
+        if (all || l.sound.done) {
+            l.news.send(SOUND_END)
+        } else {
+            rest.push(l)
+        }
+    }
+    live.clear()
+    for (const l of rest) {
+        live.push(l)
+    }
+}
+
+/** The task that feeds the sounds to the device until none is left. It owns the mixer. */
+function feedMixer() {
+    const mixer = new Mixer(MIX_RATE, 2)
+    const live: Live[] = []
+    let going = true
+    while (going) {
+        try {
+            stream(MIX_RATE, 2, (frames: integer) => {
+                take(mixer, live)
+                if (mixer.active() == 0) {
+                    return []
+                }
+                const out = mixer.render(frames)
+                report(live, false)
+                return out
+            })
+        } catch (e: PlaybackError) {
+            errors.send(e.message.slice(10, e.message.length))
+            mixer.stopAll()
+        }
+        report(live, true)
+        // No sound is left: keep the master volume for the next feeder, give the token back
+        take(mixer, live)
+        report(live, true)
+        masters.send(mixer.master)
+        idle.send(true)
+        const late = plays.tryReceive()
+        if (late == null) {
+            going = false
+        } else if (idle.tryReceive() != null) {
+            add(mixer, live, late)
+        } else {
+            // Another feeder has been started: it plays the sound
+            plays.send(late)
+            going = false
+        }
+    }
+}
+
+/**
+ * Plays sound made piece by piece and returns when it has been played: `fill(frames)` gives the next samples,
+ * at most `frames` frames of `channels` samples each; an empty array ends the sound. `fill` is called in the
+ * task that plays, each time the system has room for about 50 ms more.
+ */
+export function stream(sampleRate: integer, channels: integer, fill: (integer) => number[]) {
+    if (sampleRate <= 0 || channels <= 0 || channels > 8) {
+        throw new PlaybackError(`a stream needs a sample rate above 0 and 1 to 8 channels (got ${sampleRate} and ${channels})`)
+    }
+    const feed = new Feed(channels, fill)
+    const frames = Math.max(64, sampleRate / 20)
+    if (comptime target.os == "windows") {
+        waveOut(sampleRate, channels, frames, feed)
+    } else if (comptime target.os == "linux") {
+        alsa(sampleRate, channels, frames, feed)
+    } else if (comptime target.os == "macos") {
+        coreAudio(sampleRate, channels, frames, feed)
+    } else {
+        throw new PlaybackError(`playing sound on ${process.platform()} is not supported yet (Windows, Linux and macOS)`)
+    }
+}
+
+/**
+ * What `fill` gave, handed out in pieces of at most `frames` frames (`fill` may give more than it was asked
+ * for; samples that do not make a whole frame at the end are left out).
+ */
+class Feed {
+    declare {
+        channels: integer
+        fill: (integer) => number[]
+        pending: number[]
+        at: integer
+        done: boolean
+    }
+
+    constructor(channels: integer, fill: (integer) => number[]) {
+        this.channels = channels
+        this.fill = fill
+        this.pending = []
+        this.at = 0
+        this.done = false
+    }
+
+    /**
+     * Writes up to `frames` frames into `out` as 16-bit samples; gives the frames written (0: the sound has
+     * ended).
+     */
+    function next(frames: integer, out: integer): integer {
+        let written = 0
+        while (written < frames && !this.done) {
+            if (this.at >= this.pending.length) {
+                const f = this.fill
+                this.pending = f(frames - written)
+                this.at = 0
+                if (this.pending.length < this.channels) {
+                    this.done = true
+                    break
+                }
+            }
+            const whole = (this.pending.length - this.at) / this.channels
+            const n = Math.min(frames - written, whole)
+            if (n <= 0) {
+                this.at = this.pending.length
+                continue
+            }
+            const base = out + written * this.channels * 2
+            for (const i of 0..n * this.channels) {
+                const s = Math.max(-1.0, Math.min(1.0, this.pending[this.at + i]))
+                mem.writeI16(base + i * 2, i16(integer(Math.round(s * 32767.0))))
+            }
+            this.at += n * this.channels
+            written += n
+        }
+        return written
+    }
+}
+
+// MMSYSERR_* and WAVERR_* codes.
+function why(code: integer): string {
+    switch (code) {
+        case 1: return "the sound device failed (MMSYSERR_ERROR)"
+        case 2: return "there is no sound output device"
+        case 4: return "the sound device is in use by another program"
+        case 6: return "there is no sound driver"
+        case 7: return "not enough memory for the sound device"
+        case 32: return "the sound device does not accept this format"
+        default: return `the sound device answered error ${code}`
+    }
+}
+
+/** The pieces that take turns on Windows. */
+const WAVE_BUFFERS = 3
+
+/** Only to know the size of a pointer: 8 on 64-bit systems, 4 on 32-bit ones. */
+raw class Word {
+    declare {
+        value: usize
+    }
+}
+
+function alignUp(n: integer, a: integer): integer => (n + a - 1) / a * a
+
+function waveOut(rate: integer, channels: integer, frames: integer, feed: Feed) {
+    if (integer(waveOutGetNumDevs()) == 0) {
+        throw new PlaybackError(why(2))
+    }
+    // WAVEFORMATEX: tag (PCM), channels, rate, bytes per second, block align, bits, extra size
+    const fmt = mem.alloc(20)
+    mem.writeU16(fmt, u16(1))
+    mem.writeU16(fmt + 2, u16(channels))
+    mem.writeU32(fmt + 4, u32(rate))
+    mem.writeU32(fmt + 8, u32(rate * channels * 2))
+    mem.writeU16(fmt + 12, u16(channels * 2))
+    mem.writeU16(fmt + 14, u16(16))
+    mem.writeU16(fmt + 16, u16(0))
+    const out = mem.alloc(8)
+    mem.writeUsize(out, usize(0))
+    // WAVE_MAPPER: the default device; CALLBACK_NULL: we look at the headers' flags
+    const rc = integer(waveOutOpen(usize(out), u32(4294967295), usize(fmt), usize(0), usize(0), u32(0)))
+    const handle = mem.readUsize(out)
+    mem.free(out)
+    mem.free(fmt)
+    if (rc != 0) {
+        throw new PlaybackError(why(rc))
+    }
+    const bytes = frames * channels * 2
+    // WAVEHDR: data, length, recorded, user, flags, loops, next, reserved
+    const word = sizeOf(Word)
+    const flagsAt = alignUp(word + 8, word) + word
+    const headerSize = alignUp(flagsAt + 8, word) + 2 * word
+    const headers: integer[] = []
+    const queued: boolean[] = []
+    for (const i of 0..WAVE_BUFFERS) {
+        const h = mem.alloc(headerSize)
+        mem.fill(h, u8(0), headerSize)
+        mem.writeUsize(h, usize(mem.alloc(bytes)))
+        headers.push(h)
+        queued.push(false)
+    }
+    // A piece is waited for at most its length for each piece ahead of it, plus 2 seconds
+    const limit = (frames * 1000 / rate + 1) * WAVE_BUFFERS + 2000
+    let failed = 0
+    let timedOut = false
+    let turn = 0
+    let ended = false
+    while (failed == 0 && !timedOut) {
+        const h = headers[turn]
+        if (queued[turn]) {
+            // WHDR_DONE is bit 0 of the flags
+            let waited = 0
+            while (integer(mem.readU32(h + flagsAt)) % 2 == 0) {
+                if (waited > limit) {
+                    timedOut = true
+                    break
+                }
+                Sleep(u32(5))
+                waited += 5
+            }
+            if (timedOut) { break }
+            waveOutUnprepareHeader(handle, usize(h), u32(headerSize))
+            queued[turn] = false
+        }
+        if (ended) {
+            // The last pieces are being played: wait for each
+            if (!queued.includes(true)) { break }
+            turn = (turn + 1) % WAVE_BUFFERS
+            continue
+        }
+        const n = feed.next(frames, integer(mem.readUsize(h)))
+        if (n == 0) {
+            ended = true
+            turn = (turn + 1) % WAVE_BUFFERS
+            continue
+        }
+        mem.writeU32(h + word, u32(n * channels * 2))
+        mem.writeU32(h + flagsAt, u32(0))
+        failed = integer(waveOutPrepareHeader(handle, usize(h), u32(headerSize)))
+        if (failed == 0) {
+            failed = integer(waveOutWrite(handle, usize(h), u32(headerSize)))
+            if (failed == 0) {
+                queued[turn] = true
+            } else {
+                waveOutUnprepareHeader(handle, usize(h), u32(headerSize))
+            }
+        }
+        turn = (turn + 1) % WAVE_BUFFERS
+    }
+    if (failed != 0 || timedOut) { waveOutReset(handle) }
+    for (const i of 0..WAVE_BUFFERS) {
+        if (queued[i]) { waveOutUnprepareHeader(handle, usize(headers[i]), u32(headerSize)) }
+    }
+    waveOutClose(handle)
+    for (const h of headers) {
+        mem.free(integer(mem.readUsize(h)))
+        mem.free(h)
+    }
+    if (failed != 0) {
+        throw new PlaybackError(why(failed))
+    }
+    if (timedOut) {
+        throw new PlaybackError("the sound device did not finish in time")
+    }
+}
+
+/**
+ * alsa-lib's own messages (`ALSA lib pcm.c: ... Unknown PCM`) are left out: the PlaybackError says what went
+ * wrong.
+ */
+function alsaQuiet(file: usize, line: i32, where: usize, error: i32, format: usize) {
+}
+
+/** A C `long` result (`snd_pcm_sframes_t`: a count, or a negative error) as a signed number. */
+function cLong(v: usize): integer {
+    const n = integer(v)
+    if (comptime target.pointerBits == 32) {
+        if (n >= 2147483648) { return n - 4294967296 }
+    }
+    return n
+}
+
+/** ALSA's text for an error code (a negative errno). */
+function alsaWhy(code: integer): string {
+    let text = `error ${code}`
+    try {
+        const p = snd_strerror(i32(code))
+        if (p != usize(0)) { text = mem.readCString(integer(p)) }
+    } catch (e) {
+    }
+    return text
+}
+
+function alsa(rate: integer, channels: integer, frames: integer, feed: Feed) {
+    // `AEVIUM_ALSA_DEVICE=null` and the like pick another device than ALSA's "default"
+    const device = process.env("AEVIUM_ALSA_DEVICE") ?? "default"
+    const out = mem.alloc(8)
+    mem.writeI64(out, 0)
+    let rc = 0
+    try {
+        snd_lib_error_set_handler(usize(mem.callback(alsaQuiet)))
+        // SND_PCM_STREAM_PLAYBACK, blocking
+        rc = integer(snd_pcm_open(usize(out), device, i32(0), i32(0)))
+    } catch (e) {
+        mem.free(out)
+        throw new PlaybackError(`ALSA's library (libasound.so.2) could not be loaded: ${e.message}`)
+    }
+    const pcm = mem.readI64(out)
+    mem.free(out)
+    if (rc < 0 || pcm == 0) {
+        throw new PlaybackError(`there is no sound output device (ALSA could not open "${device}": ${alsaWhy(rc)})`)
+    }
+    // SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, resampled when the device needs it, a tenth of a
+    // second of latency
+    rc = integer(snd_pcm_set_params(usize(pcm), i32(2), i32(3), u32(channels), u32(rate), i32(1), u32(100000)))
+    if (rc < 0) {
+        snd_pcm_close(usize(pcm))
+        throw new PlaybackError(`the sound device does not accept ${channels} channels at ${rate} Hz (${alsaWhy(rc)})`)
+    }
+    const data = mem.alloc(frames * channels * 2)
+    let failed = 0
+    while (failed == 0) {
+        const n = feed.next(frames, data)
+        if (n == 0) { break }
+        let sent = 0
+        let tries = 0
+        while (sent < n) {
+            const got = cLong(snd_pcm_writei(usize(pcm), usize(data + sent * channels * 2), usize(n - sent)))
+            if (got >= 0) {
+                sent += got
+                tries = 0
+                continue
+            }
+            // An underrun, -EPIPE, or a suspended device: ALSA puts it right, a few times
+            tries += 1
+            if (tries > 3 || integer(snd_pcm_recover(usize(pcm), i32(got), i32(1))) < 0) {
+                failed = got
+                break
+            }
+        }
+    }
+    if (failed == 0) { snd_pcm_drain(usize(pcm)) }
+    snd_pcm_close(usize(pcm))
+    mem.free(data)
+    if (failed != 0) {
+        throw new PlaybackError(`the sound device failed (${alsaWhy(failed)})`)
+    }
+}
+
+/** The pieces that take turns on macOS (as `WAVE_BUFFERS` on Windows). */
+const CORE_BUFFERS = 3
+
+/** `AudioQueue`'s "this buffer is played" call. */
+function coreAudioDone(user: usize, queue: usize, buffer: usize) {
+    mem.writeUsize(integer(buffer) + 24, usize(1))
+}
+
+function coreAudio(rate: integer, channels: integer, frames: integer, feed: Feed) {
+    // AudioStreamBasicDescription (40 bytes): rate (a double), format 'lpcm', flags, bytes per packet, frames
+    // per packet (1)
+    const fmt = mem.alloc(40)
+    mem.fill(fmt, u8(0), 40)
+    mem.writeF64(fmt, number(rate))
+    mem.writeU32(fmt + 8, u32(0x6c70636d))
+    mem.writeU32(fmt + 12, u32(12))
+    mem.writeU32(fmt + 16, u32(channels * 2))
+    mem.writeU32(fmt + 20, u32(1))
+    mem.writeU32(fmt + 24, u32(channels * 2))
+    mem.writeU32(fmt + 28, u32(channels))
+    mem.writeU32(fmt + 32, u32(16))
+    const out = mem.alloc(8)
+    mem.writeI64(out, 0)
+    let rc = 0
+    try {
+        // No run loop: CoreAudio calls `coreAudioDone` on a thread of its own
+        rc = integer(AudioQueueNewOutput(usize(fmt), usize(mem.callback(coreAudioDone)), usize(0), usize(0), usize(0), u32(0), usize(out)))
+    } catch (e) {
+        mem.free(out)
+        mem.free(fmt)
+        throw new PlaybackError(`AudioToolbox could not be loaded: ${e.message}`)
+    }
+    const queue = integer(mem.readUsize(out))
+    mem.free(fmt)
+    if (rc != 0 || queue == 0) {
+        mem.free(out)
+        throw new PlaybackError(`there is no sound output device (AudioToolbox error ${rc})`)
+    }
+    const bytes = frames * channels * 2
+    const buffers: integer[] = []
+    const queued: boolean[] = []
+    let failed = 0
+    for (const i of 0..CORE_BUFFERS) {
+        mem.writeI64(out, 0)
+        failed = integer(AudioQueueAllocateBuffer(usize(queue), u32(bytes), usize(out)))
+        if (failed != 0) { break }
+        const b = integer(mem.readUsize(out))
+        mem.writeUsize(b + 24, usize(0))
+        buffers.push(b)
+        queued.push(false)
+    }
+    mem.free(out)
+    // A piece is waited for at most its length for each piece ahead of it, plus 2 seconds
+    const limit = (frames * 1000 / rate + 1) * CORE_BUFFERS + 2000
+    let timedOut = false
+    let started = false
+    let ended = false
+    let turn = 0
+    while (failed == 0 && !timedOut) {
+        const b = buffers[turn]
+        if (queued[turn]) {
+            if (!started) {
+                // Every piece is queued, or the sound ended early: it starts to play
+                failed = integer(AudioQueueStart(usize(queue), usize(0)))
+                started = true
+                if (failed != 0) { break }
+            }
+            let waited = 0
+            while (integer(mem.readUsize(b + 24)) == 0) {
+                if (waited > limit) {
+                    timedOut = true
+                    break
+                }
+                usleep(u32(2000))
+                waited += 2
+            }
+            if (timedOut) { break }
+            queued[turn] = false
+        }
+        if (ended) {
+            // The last pieces are being played: wait for each
+            if (!queued.includes(true)) { break }
+            turn = (turn + 1) % CORE_BUFFERS
+            continue
+        }
+        const n = feed.next(frames, integer(mem.readUsize(b + 8)))
+        if (n == 0) {
+            ended = true
+            turn = (turn + 1) % CORE_BUFFERS
+            continue
+        }
+        mem.writeU32(b + 16, u32(n * channels * 2))
+        mem.writeUsize(b + 24, usize(0))
+        failed = integer(AudioQueueEnqueueBuffer(usize(queue), usize(b), u32(0), usize(0)))
+        if (failed == 0) { queued[turn] = true }
+        turn = (turn + 1) % CORE_BUFFERS
+    }
+    // Everything has been played, or not: stop at once; the queue frees its buffers
+    AudioQueueStop(usize(queue), u8(1))
+    AudioQueueDispose(usize(queue), u8(1))
+    if (failed != 0) {
+        throw new PlaybackError(`the sound device failed (AudioToolbox error ${failed})`)
+    }
+    if (timedOut) {
+        throw new PlaybackError("the sound device did not finish in time")
+    }
+}

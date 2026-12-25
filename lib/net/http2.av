@@ -1,0 +1,2019 @@
+//! HTTP/2 (RFC 9113), the client side (the server side is in `internal.webserver`), written in Aevium over
+//! `internal.net` and `internal.tls`, with the header compression of `internal.hpack`.
+
+import * as net from internal.net
+import * as tls from internal.tls
+import * as text from internal.text
+import * as time from internal.time
+import * as hpack from internal.hpack
+import * as websocket from internal.websocket
+
+const FRAME_DATA = 0
+const FRAME_HEADERS = 1
+const FRAME_PRIORITY = 2
+const FRAME_RST_STREAM = 3
+const FRAME_SETTINGS = 4
+const FRAME_PUSH_PROMISE = 5
+const FRAME_PING = 6
+const FRAME_GOAWAY = 7
+const FRAME_WINDOW_UPDATE = 8
+const FRAME_CONTINUATION = 9
+// RFC 9218: a client's new priority for a stream.
+const FRAME_PRIORITY_UPDATE = 16
+
+const FLAG_END_STREAM = 1
+const FLAG_ACK = 1
+const FLAG_END_HEADERS = 4
+const FLAG_PADDED = 8
+const FLAG_PRIORITY = 32
+
+const SET_HEADER_TABLE_SIZE = 1
+const SET_ENABLE_PUSH = 2
+const SET_MAX_CONCURRENT_STREAMS = 3
+const SET_INITIAL_WINDOW_SIZE = 4
+const SET_MAX_FRAME_SIZE = 5
+const SET_MAX_HEADER_LIST_SIZE = 6
+// RFC 8441: the server takes extended CONNECT.
+const SET_ENABLE_CONNECT_PROTOCOL = 8
+// RFC 9218 2.1: the priorities of RFC 7540 are not used.
+const SET_NO_RFC7540_PRIORITIES = 9
+
+/** The error codes of RFC 9113, 7. */
+export const NO_ERROR = 0
+export const PROTOCOL_ERROR = 1
+export const INTERNAL_ERROR = 2
+export const FLOW_CONTROL_ERROR = 3
+export const SETTINGS_TIMEOUT = 4
+export const STREAM_CLOSED = 5
+export const FRAME_SIZE_ERROR = 6
+export const REFUSED_STREAM = 7
+export const CANCEL = 8
+export const COMPRESSION_ERROR = 9
+export const CONNECT_ERROR = 10
+export const ENHANCE_YOUR_CALM = 11
+export const INADEQUATE_SECURITY = 12
+export const HTTP_1_1_REQUIRED = 13
+
+const ERROR_NAMES: string[] = ["NO_ERROR", "PROTOCOL_ERROR", "INTERNAL_ERROR", "FLOW_CONTROL_ERROR", "SETTINGS_TIMEOUT", "STREAM_CLOSED", "FRAME_SIZE_ERROR", "REFUSED_STREAM", "CANCEL", "COMPRESSION_ERROR", "CONNECT_ERROR", "ENHANCE_YOUR_CALM", "INADEQUATE_SECURITY", "HTTP_1_1_REQUIRED"]
+
+const PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+// What this side allows: see the limits above.
+const MAX_FRAME = 16384
+const MAX_BLOCK = 65536
+const MAX_BLOCK_FRAMES = 64
+const MAX_LIST = 65536
+const MAX_STREAMS = 100
+// Streams started and not yet waited for, open or answered: answers are held until `wait`.
+const MAX_KEPT = 256
+const DEFAULT_SETTINGS_TIMEOUT = 10000
+const STREAM_WINDOW = 262144
+const CONNECTION_WINDOW = 1048576
+const MAX_CHATTER = 1000
+const MAX_WINDOW = 2147483647
+const DEFAULT_MAX_BODY = 67108864
+
+/**
+ * The name of an error code (`errorName(1)` is `"PROTOCOL_ERROR"`; an unknown code is `"UNKNOWN_0x..."`,
+ * which RFC 9113 says to treat as INTERNAL_ERROR).
+ */
+export function errorName(code: integer): string {
+    if (code >= 0 && code < ERROR_NAMES.length) {
+        return ERROR_NAMES[code]
+    }
+    return `UNKNOWN_0x${text.toBase(code, 16)}`
+}
+
+/**
+ * What fails on an HTTP/2 connection or stream. `code` is the HTTP/2 error code (`PROTOCOL_ERROR`, ...) and
+ * `codeName` its name; `stream` the stream it is about (0: the whole connection); `remote` whether the server
+ * sent it (RST_STREAM, GOAWAY) rather than this side finding it.
+ */
+export class Http2Error extends Error {
+    declare {
+        code: integer
+        codeName: string
+        stream: integer
+        remote: boolean
+    }
+
+    constructor(message: string, code: integer, stream: integer = 0, remote: boolean = false) {
+        super(`http2: ${message} (${errorName(code)})`)
+        this.code = code
+        this.codeName = errorName(code)
+        this.stream = stream
+        this.remote = remote
+    }
+}
+
+/** Nothing came in the time given; the connection stays as it is. */
+class TunnelStall extends Error {
+    constructor() {
+        super("http2: nothing within the time given")
+    }
+}
+
+/**
+ * A whole answer: the status, the headers (names in lowercase; a name sent twice has its values joined with
+ * `, `), the trailers (headers sent after the body; empty when none) and the body.
+ */
+export class Answer {
+    declare {
+        status: integer
+        headers: Map<string, string>
+        trailers: Map<string, string>
+        /** Every `set-cookie` line, one string each, not joined. */
+        setCookies: string[]
+        data: u8[]
+    }
+
+    /** One header (any upper / lower case in `name`), or `null`. */
+    function header(name: string): string || null => this.headers.get(name.toLowerCase())
+}
+
+class Frame {
+    declare {
+        kind: integer
+        flags: integer
+        stream: integer
+        payload: u8[]
+    }
+}
+
+class Stream {
+    declare {
+        id: integer
+        method: string
+        sendWindow: integer
+        recvWindow: integer
+        unacked: integer
+        status: integer
+        headers: Map<string, string>
+        trailers: Map<string, string>
+        setCookies: string[]
+        parts: u8[][]
+        total: integer
+        done: boolean
+        failed: Http2Error || null
+        length: integer
+        /** Whether this side has ended its half (END_STREAM sent, or RST_STREAM). */
+        sentEnd: boolean
+        /** An extended CONNECT (`openTunnel`): its data is read as it comes, not kept as a body. */
+        tunnel: boolean
+        /** A stream the server opened with PUSH_PROMISE (an even number). */
+        pushed: boolean
+    }
+}
+
+/**
+ * A server push (RFC 9113 8.4) that this side took: the server promised, on stream `parent` (a request of
+ * this side), the answer to a `GET` (or `HEAD`) of `path` with `headers`, and sends it on stream `id`:
+ * `wait(id)` gives it, `cancel(id)` refuses it.
+ */
+export class Push {
+    declare {
+        id: integer
+        parent: integer
+        method: string
+        path: string
+        headers: Map<string, string>
+    }
+}
+
+function u31(b: u8[], at: integer): integer {
+    return ((integer(b[at]) & 0x7F) << 24) | (integer(b[at + 1]) << 16) | (integer(b[at + 2]) << 8) | integer(b[at + 3])
+}
+
+function u32bytes(n: integer): u8[] {
+    return [u8((n >> 24) & 0xFF), u8((n >> 16) & 0xFF), u8((n >> 8) & 0xFF), u8(n & 0xFF)]
+}
+
+function joinParts(parts: u8[][], total: integer): u8[] {
+    if (parts.length == 1) {
+        return parts[0]
+    }
+    const out: u8[] = []
+    out.reserve(total)
+    for (const p of parts) {
+        for (const b of p) {
+            out.push(b)
+        }
+    }
+    return out
+}
+
+/**
+ * Whether a header name is fit for HTTP/2: not empty, lowercase, and only the characters of a token (a
+ * pseudo-header's leading `:` aside).
+ */
+function goodName(name: string): boolean {
+    const b = text.toBytes(name)
+    if (b.length == 0) {
+        return false
+    }
+    let i = 0
+    if (b[0] == 58) {
+        i = 1
+        if (b.length == 1) {
+            return false
+        }
+    }
+    while (i < b.length) {
+        const c = integer(b[i])
+        const ok = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 33 || c == 35 || c == 36 || c == 37 || c == 38 || c == 39 || c == 42 || c == 43 || c == 45 || c == 46 || c == 94 || c == 95 || c == 96 || c == 124 || c == 126
+        if (!ok) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+/** Whether a header value has no NUL, CR or LF (RFC 9113, 8.2.1). */
+function goodValue(value: string): boolean {
+    for (const c of text.toBytes(value)) {
+        if (c == 0 || c == 10 || c == 13) {
+            return false
+        }
+    }
+    return true
+}
+
+/** Headers that belong to one HTTP/1.1 connection and are not sent over HTTP/2 (8.2.2). */
+function connectionSpecific(name: string): boolean {
+    return name == "connection" || name == "keep-alive" || name == "proxy-connection" || name == "transfer-encoding" || name == "upgrade"
+}
+
+/** One HTTP/2 connection to a server (see the module's text for how to use it from tasks). */
+export class Connection {
+    declare {
+        socket: integer
+        secure: tls.Connection || null
+        authority: string
+        scheme: string
+        readTimeout: integer
+        deadline: number
+        maxBody: integer
+        settingsTimeout: integer
+        private settingsSent: number
+        private ackPending: boolean
+        private buf: u8[]
+        private pos: integer
+        private enc: hpack.Encoder
+        private dec: hpack.Decoder
+        private encTable: integer
+        private streams: Map<integer, Stream>
+        private nextId: integer
+        private sendWindow: integer
+        private recvWindow: integer
+        private unacked: integer
+        private peerWindow: integer
+        private peerFrame: integer
+        private peerStreams: integer
+        private gotSettings: boolean
+        private goingAway: boolean
+        private closed: boolean
+        private failure: Http2Error || null
+        private chatter: integer
+        private peerConnect: boolean
+        /** ENABLE_PUSH as this side last sent it, and as the server has acknowledged it. */
+        private pushSaid: boolean
+        private pushOn: boolean
+        /** Per SETTINGS sent and not acknowledged: its ENABLE_PUSH (0 or 1). */
+        private settingsQueue: integer[]
+        private lastPromised: integer
+        private promises: Push[]
+        /** When the server last sent some of an answer, or a wait began (`time.clock()`). */
+        private progressAt: number
+        /** How long this wait may take (`time.clock()`; 0: not such a wait). */
+        private lookUntil: number
+    }
+
+    constructor(socket: integer, secure: tls.Connection || null, authority: string, scheme: string) {
+        this.socket = socket
+        this.secure = secure
+        this.authority = authority
+        this.scheme = scheme
+        this.readTimeout = 0
+        this.deadline = 0.0
+        this.maxBody = DEFAULT_MAX_BODY
+        this.settingsTimeout = DEFAULT_SETTINGS_TIMEOUT
+        this.settingsSent = 0.0
+        this.ackPending = false
+        this.buf = []
+        this.pos = 0
+        this.enc = new hpack.Encoder()
+        this.dec = new hpack.Decoder(hpack.DEFAULT_TABLE_SIZE, MAX_LIST)
+        this.encTable = hpack.DEFAULT_TABLE_SIZE
+        this.streams = new Map()
+        this.nextId = 1
+        this.sendWindow = 65535
+        this.recvWindow = CONNECTION_WINDOW
+        this.unacked = 0
+        this.peerWindow = 65535
+        this.peerFrame = 16384
+        this.peerStreams = MAX_STREAMS
+        this.gotSettings = false
+        this.goingAway = false
+        this.closed = false
+        this.failure = null
+        this.chatter = 0
+        this.peerConnect = false
+        this.pushSaid = false
+        this.pushOn = false
+        this.settingsQueue = []
+        this.lastPromised = 0
+        this.promises = []
+        this.progressAt = time.clock()
+        this.lookUntil = 0.0
+    }
+
+    /** Sends a request and gives its stream number (for `wait`). */
+    function start(method: string, path: string, headers: (string, string)[], body: u8[]): integer {
+        this.usable()
+        if (method == "" || method != method.toUpperCase() || !goodName(method.toLowerCase()) || method.startsWith(":")) {
+            throw new Http2Error(`the method \`${method}\` is not a token in capitals`, INTERNAL_ERROR)
+        }
+        if (path == "" || !goodValue(path) || path.includes(" ")) {
+            throw new Http2Error("the path is empty or has a space or control character", INTERNAL_ERROR)
+        }
+        const fields: (string, string)[] = [(":method", method), (":scheme", this.scheme), (":authority", this.authority), (":path", path)]
+        let hasLength = false
+        for (const (k, v) of headers) {
+            const name = k.toLowerCase()
+            if (connectionSpecific(name) || name == "host" || (name == "te" && v.toLowerCase() != "trailers")) {
+                continue
+            }
+            if (!goodName(name) || name.startsWith(":") || !goodValue(v)) {
+                throw new Http2Error(`the header \`${k}\` has a character HTTP/2 does not allow`, INTERNAL_ERROR)
+            }
+            if (name == "content-length") {
+                hasLength = true
+            }
+            fields.push((name, v))
+        }
+        if (!hasLength && (body.length > 0 || method == "POST" || method == "PUT" || method == "PATCH")) {
+            fields.push(("content-length", `${body.length}`))
+        }
+        // Answers that came but were not waited for stay in memory: their number is capped
+        if (this.streams.size >= MAX_KEPT) {
+            throw new Http2Error(`${MAX_KEPT} streams were started and not waited for: \`wait\` for or \`cancel\` some first`, REFUSED_STREAM)
+        }
+        while (this.openCount() >= this.peerStreams || this.openCount() >= MAX_STREAMS) {
+            this.handleFrame()
+            this.usable()
+        }
+        const id = this.nextId
+        if (id > MAX_WINDOW) {
+            throw new Http2Error("no stream numbers left on this connection: open a new one", REFUSED_STREAM)
+        }
+        this.nextId += 2
+        const s = Stream { id: id, method: method, sendWindow: this.peerWindow, recvWindow: STREAM_WINDOW, unacked: 0, status: 0, headers: new Map(), trailers: new Map(), setCookies: [], parts: [], total: 0, done: false, failed: null, length: -1, sentEnd: body.length == 0, tunnel: false, pushed: false }
+        this.streams.set(id, s)
+        this.sendBlock(id, this.enc.encode(fields), if (body.length == 0) { FLAG_END_STREAM } else { 0 })
+        try {
+            this.sendBody(s, body)
+        } catch (e) {
+            // The caller never gets this stream's number: it is given up here
+            try {
+                this.cancel(id)
+            } catch (e2) {
+            }
+            throw e
+        }
+        return id
+    }
+
+    /**
+     * Whether the server takes extended CONNECT (RFC 8441: it sent SETTINGS_ENABLE_CONNECT_PROTOCOL = 1),
+     * once its SETTINGS have come (waits for them).
+     */
+    function allowsTunnels(): boolean {
+        while (!this.gotSettings) {
+            this.usable()
+            this.handleFrame()
+        }
+        return this.peerConnect
+    }
+
+    /**
+     * Opens a tunnel with an extended CONNECT (RFC 8441): `:protocol` is `protocol` (`"websocket"`), `path`
+     * the path and query on the server.
+     */
+    function openTunnel(path: string, protocol: string, headers: (string, string)[] = []): Tunnel {
+        if (!this.allowsTunnels()) {
+            throw new Http2Error("the server does not take extended CONNECT (no SETTINGS_ENABLE_CONNECT_PROTOCOL = 1, RFC 8441)", CONNECT_ERROR)
+        }
+        this.usable()
+        if (protocol == "" || !goodName(protocol.toLowerCase()) || protocol.startsWith(":")) {
+            throw new Http2Error(`the protocol \`${protocol}\` is not a token`, INTERNAL_ERROR)
+        }
+        if (path == "" || !goodValue(path) || path.includes(" ")) {
+            throw new Http2Error("the path is empty or has a space or control character", INTERNAL_ERROR)
+        }
+        const fields: (string, string)[] = [(":method", "CONNECT"), (":protocol", protocol), (":scheme", this.scheme), (":authority", this.authority), (":path", path)]
+        for (const (k, v) of headers) {
+            const name = k.toLowerCase()
+            if (connectionSpecific(name) || name == "host" || name == "content-length" || name == "te") {
+                continue
+            }
+            if (!goodName(name) || name.startsWith(":") || !goodValue(v)) {
+                throw new Http2Error(`the header \`${k}\` has a character HTTP/2 does not allow`, INTERNAL_ERROR)
+            }
+            fields.push((name, v))
+        }
+        if (this.streams.size >= MAX_KEPT) {
+            throw new Http2Error(`${MAX_KEPT} streams were started and not waited for: \`wait\` for or \`cancel\` some first`, REFUSED_STREAM)
+        }
+        while (this.openCount() >= this.peerStreams || this.openCount() >= MAX_STREAMS) {
+            this.handleFrame()
+            this.usable()
+        }
+        const id = this.nextId
+        if (id > MAX_WINDOW) {
+            throw new Http2Error("no stream numbers left on this connection: open a new one", REFUSED_STREAM)
+        }
+        this.nextId += 2
+        const s = Stream { id: id, method: "CONNECT", sendWindow: this.peerWindow, recvWindow: STREAM_WINDOW, unacked: 0, status: 0, headers: new Map(), trailers: new Map(), setCookies: [], parts: [], total: 0, done: false, failed: null, length: -1, sentEnd: false, tunnel: true, pushed: false }
+        this.streams.set(id, s)
+        this.sendBlock(id, this.enc.encode(fields), 0)
+        while (s.status == 0 && !s.done && s.failed == null) {
+            const f = this.failure
+            if (f != null) {
+                this.streams.delete(id)
+                throw f
+            }
+            this.handleFrame()
+        }
+        const e = s.failed
+        if (e != null) {
+            this.streams.delete(id)
+            throw e
+        }
+        if (s.status < 200 || s.status > 299 || s.done) {
+            const status = s.status
+            this.cancel(id)
+            throw new Http2Error(`the server answered the extended CONNECT with ${status}`, CONNECT_ERROR, id, true)
+        }
+        return Tunnel { conn: this, id: id, status: s.status, headers: s.headers }
+    }
+
+    /**
+     * The next bytes of a tunnel, at most `max` (waits for them, handling frames); empty at its end. The
+     * stream's window is given back as they are read.
+     */
+    function tunnelRead(id: integer, max: integer): u8[] => this.tunnelReadWithin(id, max, -1) ?? []
+
+    /** The same, but null when nothing has come within `ms` (below 0: no limit). */
+    function tunnelReadWithin(id: integer, max: integer, ms: integer): u8[] || null {
+        const s = this.streams.get(id)
+        if (s == null) {
+            return []
+        }
+        const until = time.clock() + number(ms)
+        while (s.parts.length == 0 && !s.done && s.failed == null) {
+            const f = this.failure
+            if (f != null) {
+                throw f
+            }
+            // A tunnel may be silent for long: every frame, a PING too, shows that the server is there
+            this.progressAt = time.clock()
+            this.lookUntil = if (ms >= 0) { until } else { 0.0 }
+            let stalled = false
+            let failed: Error || null = null
+            try {
+                this.handleFrame()
+            } catch (e: Error) {
+                if (e is TunnelStall) {
+                    stalled = true
+                } else {
+                    failed = e
+                }
+            }
+            this.lookUntil = 0.0
+            if (stalled) {
+                return null
+            }
+            if (failed != null) {
+                throw failed!
+            }
+        }
+        if (s.parts.length == 0) {
+            const e = s.failed
+            if (e != null && !(e.remote && e.code == NO_ERROR)) {
+                throw e
+            }
+            return []
+        }
+        let piece = s.parts[0]
+        if (piece.length > max) {
+            s.parts[0] = piece.slice(max)
+            piece = piece.slice(0, max)
+        } else {
+            s.parts.remove(0)
+        }
+        s.total -= piece.length
+        s.unacked += piece.length
+        if (s.unacked >= STREAM_WINDOW / 2 && !s.done && s.failed == null && !this.closed) {
+            this.writeFrame(FRAME_WINDOW_UPDATE, 0, s.id, u32bytes(s.unacked))
+            s.recvWindow += s.unacked
+            s.unacked = 0
+        }
+        return piece
+    }
+
+    /** Sends `data` on a tunnel, as the windows allow (waits, handling frames). */
+    function tunnelWrite(id: integer, data: u8[]) {
+        const s = this.streams.get(id) ?? throw new Http2Error(`the tunnel on stream ${id} is closed`, STREAM_CLOSED, id)
+        const f = this.failure
+        if (f != null) {
+            throw f
+        }
+        const e = s.failed
+        if (e != null) {
+            throw e
+        }
+        if (s.sentEnd || this.closed) {
+            throw new Http2Error(`the tunnel on stream ${id} is closed for sending`, STREAM_CLOSED, id)
+        }
+        this.sendBody(s, data, false)
+        const e2 = s.failed
+        if (e2 != null) {
+            throw e2
+        }
+    }
+
+    /**
+     * Ends a tunnel: this side's END_STREAM, then the stream is let go (reset with CANCEL when the server has
+     * not ended its side yet).
+     */
+    function tunnelClose(id: integer) {
+        const s = this.streams.get(id)
+        if (s == null) {
+            return
+        }
+        if (!s.sentEnd && s.failed == null && !this.closed && this.failure == null) {
+            s.sentEnd = true
+            try {
+                this.writeFrame(FRAME_DATA, FLAG_END_STREAM, id, [])
+            } catch (e) {
+            }
+        }
+        try {
+            this.cancel(id)
+        } catch (e) {
+        }
+    }
+
+    /**
+     * The answer of stream `id` (from `start`), once it has all come. Throws an `Http2Error` when the server
+     * reset the stream, went away without handling it (GOAWAY: such a request can be sent again; `code` is
+     * then the GOAWAY's and `remote` true), the connection failed, or the answer broke a rule or limit.
+     */
+    function wait(id: integer): Answer {
+        this.progressAt = time.clock()
+        const s = this.streams.get(id) ?? throw new Http2Error(`no stream ${id} is waiting on this connection`, INTERNAL_ERROR, id)
+        while (!s.done && s.failed == null) {
+            const f = this.failure
+            if (f != null) {
+                this.streams.delete(id)
+                throw f
+            }
+            this.handleFrame()
+        }
+        this.streams.delete(id)
+        const e = s.failed
+        if (e != null) {
+            throw e
+        }
+        return Answer { status: s.status, headers: s.headers, trailers: s.trailers, setCookies: s.setCookies, data: joinParts(s.parts, s.total) }
+    }
+
+    /** `start` and `wait` in one: one request and its answer. */
+    function request(method: string, path: string, headers: (string, string)[] = [], body: u8[] = []): Answer {
+        const id = this.start(method, path, headers, body)
+        return this.wait(id)
+    }
+
+    /**
+     * Gives up stream `id` (from `start`): a stream still open is reset with RST_STREAM(CANCEL) and its
+     * answer, also one already here, is dropped; frames the server still sends for it are ignored. A stream
+     * that is unknown (never started, waited for or cancelled already) is nothing to do.
+     */
+    function cancel(id: integer) {
+        const s = this.streams.get(id)
+        if (s == null) {
+            return
+        }
+        this.streams.delete(id)
+        if (!this.closed && this.failure == null && !(s.done && s.sentEnd) && s.failed == null) {
+            s.failed = new Http2Error(`stream ${id} was cancelled`, CANCEL, id)
+            s.sentEnd = true
+            this.writeFrame(FRAME_RST_STREAM, 0, id, u32bytes(CANCEL))
+        }
+    }
+
+    /**
+     * Lets the server push (`true`: SETTINGS_ENABLE_PUSH = 1) or stops it (`false`, the default of a new
+     * connection). Pushed answers come as `Push`es (`takePushes`); each must be waited for (`wait(push.id)`)
+     * or refused (`cancel(push.id)`), as they are held until then and count against the 256 streams kept.
+     */
+    function allowPush(on: boolean) {
+        this.usable()
+        this.pushSaid = on
+        this.sendSettings([(SET_ENABLE_PUSH, if (on) { 1 } else { 0 })])
+    }
+
+    /**
+     * The pushes promised since the last call (in the order they came), handing them over: each is then the
+     * caller's to `wait` for or `cancel`. Promises come with the frames that are read (in `start`, `wait`,
+     * ...), so a push promised on a request is here once its `wait` returns.
+     */
+    function takePushes(): Push[] {
+        const out = this.promises
+        this.promises = []
+        return out
+    }
+
+    /**
+     * A new priority for stream `id`: `urgency` 0 (first) to 7 (last), 3 by default; `incremental` an answer
+     * that is of use in parts. The first priority of a request goes as its `priority` header (`u=1, i`) in
+     * `start`. A server may take it or not.
+     */
+    function prioritize(id: integer, urgency: integer, incremental: boolean = false) {
+        this.usable()
+        if (urgency < 0 || urgency > 7) {
+            throw new Http2Error(`the urgency ${urgency} is not 0 to 7`, INTERNAL_ERROR)
+        }
+        const st = this.streams.get(id)
+        if (st == null || id % 2 == 0) {
+            throw new Http2Error(`no stream ${id} of this side is open`, INTERNAL_ERROR, id)
+        }
+        const value = if (incremental) { `u=${urgency}, i` } else { `u=${urgency}` }
+        this.writeFrame(FRAME_PRIORITY_UPDATE, 0, 0, u32bytes(id).concat(text.toBytes(value)))
+    }
+
+    /** How many streams were started and not yet waited for or cancelled (open, or answered and held). */
+    function pending(): integer => this.streams.size
+
+    /**
+     * Ends the connection: a GOAWAY that says nothing went wrong, then the socket is closed. Streams not yet
+     * waited for are dropped.
+     */
+    function close() {
+        if (this.closed) {
+            return
+        }
+        try {
+            this.writeFrame(FRAME_GOAWAY, 0, 0, u32bytes(0).concat(u32bytes(NO_ERROR)))
+        } catch (e) {
+        }
+        this.shut()
+    }
+
+    /** Whether the server said it is going away (GOAWAY): no new streams can start. */
+    function isGoingAway(): boolean => this.goingAway
+
+    /** The preface and this side's SETTINGS, then a larger window for the whole connection (`open` calls it). */
+    function greet() {
+        const settings: u8[] = []
+        for (const (id, value) of [(SET_ENABLE_PUSH, 0), (SET_MAX_CONCURRENT_STREAMS, MAX_STREAMS), (SET_INITIAL_WINDOW_SIZE, STREAM_WINDOW), (SET_MAX_HEADER_LIST_SIZE, MAX_LIST), (SET_NO_RFC7540_PRIORITIES, 1)]) {
+            settings.push(u8(0))
+            settings.push(u8(id))
+            for (const b of u32bytes(value)) {
+                settings.push(b)
+            }
+        }
+        this.send(text.toBytes(PREFACE))
+        this.writeFrame(FRAME_SETTINGS, 0, 0, settings)
+        this.settingsSent = time.clock()
+        this.ackPending = true
+        this.settingsQueue.push(0)
+        this.writeFrame(FRAME_WINDOW_UPDATE, 0, 0, u32bytes(CONNECTION_WINDOW - 65535))
+    }
+
+    /** The SETTINGS payload of this side's first SETTINGS (for `HTTP2-Settings` of an upgrade). */
+    function firstSettings(): u8[] {
+        const settings: u8[] = []
+        for (const (id, value) of [(SET_ENABLE_PUSH, 0), (SET_MAX_CONCURRENT_STREAMS, MAX_STREAMS), (SET_INITIAL_WINDOW_SIZE, STREAM_WINDOW), (SET_MAX_HEADER_LIST_SIZE, MAX_LIST), (SET_NO_RFC7540_PRIORITIES, 1)]) {
+            settings.push(u8(0))
+            settings.push(u8(id))
+            for (const b of u32bytes(value)) {
+                settings.push(b)
+            }
+        }
+        return settings
+    }
+
+    /**
+     * Stream 1 of an upgraded connection (RFC 7540 3.2): the HTTP/1.1 request that asked for the upgrade,
+     * whose answer comes on it; and the bytes that came after the `101` answer.
+     */
+    function upgraded(method: string, rest: u8[]) {
+        const s = Stream { id: 1, method: method, sendWindow: this.peerWindow, recvWindow: STREAM_WINDOW, unacked: 0, status: 0, headers: new Map(), trailers: new Map(), setCookies: [], parts: [], total: 0, done: false, failed: null, length: -1, sentEnd: true, tunnel: false, pushed: false }
+        this.streams.set(1, s)
+        this.nextId = 3
+        this.buf = rest
+        this.pos = 0
+    }
+
+    private function sendSettings(pairs: (integer, integer)[]) {
+        const settings: u8[] = []
+        let push = -1
+        for (const (id, value) of pairs) {
+            if (id == SET_ENABLE_PUSH) {
+                push = value
+            }
+            settings.push(u8(0))
+            settings.push(u8(id))
+            for (const b of u32bytes(value)) {
+                settings.push(b)
+            }
+        }
+        this.writeFrame(FRAME_SETTINGS, 0, 0, settings)
+        if (!this.ackPending) {
+            this.settingsSent = time.clock()
+        }
+        this.ackPending = true
+        this.settingsQueue.push(push)
+    }
+
+    private function openCount(): integer {
+        let n = 0
+        for (const id of this.streams.keys()) {
+            const s = this.streams.get(id)!
+            if (!s.pushed && !s.done && s.failed == null) {
+                n += 1
+            }
+        }
+        return n
+    }
+
+    private function usable() {
+        this.progressAt = time.clock()
+        const f = this.failure
+        if (f != null) {
+            throw f
+        }
+        if (this.closed) {
+            throw new Http2Error("the connection is closed", INTERNAL_ERROR)
+        }
+        if (this.goingAway) {
+            throw new Http2Error("the server is going away (GOAWAY): open a new connection", REFUSED_STREAM, 0, true)
+        }
+    }
+
+    private function shut() {
+        if (this.closed) {
+            return
+        }
+        this.closed = true
+        const sec = this.secure
+        try {
+            if (sec != null) {
+                sec.close()
+            } else {
+                net.close(this.socket)
+            }
+        } catch (e) {
+        }
+    }
+
+    /**
+     * A connection error: GOAWAY with `code`, the socket closed, every stream failed; gives the error to
+     * throw.
+     */
+    private function fail(message: string, code: integer): Http2Error {
+        if (this.failure == null) {
+            this.failure = new Http2Error(message, code)
+            if (!this.closed) {
+                try {
+                    this.writeFrame(FRAME_GOAWAY, 0, 0, u32bytes(0).concat(u32bytes(code)).concat(text.toBytes(message)))
+                } catch (e2) {
+                }
+            }
+            this.shut()
+        }
+        return this.failure!
+    }
+
+    /** A stream error found here: RST_STREAM with `code`, and the stream failed. */
+    private function resetStream(s: Stream, message: string, code: integer) {
+        if (s.failed == null && !s.done) {
+            s.failed = new Http2Error(`stream ${s.id}: ${message}`, code, s.id)
+            this.writeFrame(FRAME_RST_STREAM, 0, s.id, u32bytes(code))
+        }
+    }
+
+    /**
+     * A header block as HEADERS (with `endStream`) and, when larger than the server's frame size, CONTINUATION frames.
+     */
+    private function sendBlock(id: integer, block: u8[], endStream: integer) {
+        let at = 0
+        let first = true
+        while (true) {
+            const n = if (block.length - at > this.peerFrame) { this.peerFrame } else { block.length - at }
+            const last = at + n == block.length
+            const flags = if (last) { FLAG_END_HEADERS } else { 0 }
+            if (first) {
+                this.writeFrame(FRAME_HEADERS, flags | endStream, id, block.slice(at, at + n))
+                first = false
+            } else {
+                this.writeFrame(FRAME_CONTINUATION, flags, id, block.slice(at, at + n))
+            }
+            at += n
+            if (last) {
+                break
+            }
+        }
+    }
+
+    /**
+     * Sends bytes on the connection: as long as the server takes some within `readTimeout` and the `deadline`
+     * has not passed.
+     */
+    private function send(data: u8[]) {
+        let ms = this.readTimeout
+        if (this.deadline > 0.0) {
+            const left = integer(Math.ceil(this.deadline - time.clock()))
+            if (left <= 0) {
+                throw new Http2Error("the request was not sent in time", CANCEL)
+            }
+            if (ms == 0 || left < ms) {
+                ms = left
+            }
+        }
+        const sec = this.secure
+        if (sec != null) {
+            sec.writeTimeout = ms
+            sec.writeBytes(data)
+        } else {
+            websocket.writeFully(this.socket, data, ms)
+        }
+    }
+
+    private function writeFrame(kind: integer, flags: integer, stream: integer, payload: u8[]) {
+        const n = payload.length
+        const head: u8[] = [u8((n >> 16) & 0xFF), u8((n >> 8) & 0xFF), u8(n & 0xFF), u8(kind), u8(flags)]
+        const frame = head.concat(u32bytes(stream & MAX_WINDOW)).concat(payload)
+        // The failure is handled after the `catch`, not in it: a call with a `try` of its own inside a
+        // `catch` block crashed the x86 code now and then
+        let broken = false
+        let why = ""
+        try {
+            this.send(frame)
+        } catch (e) {
+            broken = true
+            why = e.message
+        }
+        if (broken) {
+            // A connection that cannot be written to has failed: every stream with it
+            if (this.failure == null) {
+                this.failure = new Http2Error(`the connection failed while sending: ${why}`, INTERNAL_ERROR)
+                this.shut()
+            }
+            throw this.failure!
+        }
+    }
+
+    /**
+     * Sends `body` as DATA frames of stream `s`, as far as the windows allow (handling frames while they are
+     * full); stops early when the stream ends (the server answered or reset it).
+     */
+    private function sendBody(s: Stream, body: u8[], end: boolean = true) {
+        let at = 0
+        while (at < body.length) {
+            if (s.failed != null) {
+                return
+            }
+            if (s.done && end) {
+                // The whole answer came before the whole request was sent: this side stops sending and closes
+                // its half without an error, RFC 9113 8.1
+                this.handleBuffered()
+                if (!s.sentEnd) {
+                    s.sentEnd = true
+                    this.writeFrame(FRAME_RST_STREAM, 0, s.id, u32bytes(NO_ERROR))
+                }
+                return
+            }
+            let n = body.length - at
+            if (n > this.peerFrame) {
+                n = this.peerFrame
+            }
+            if (n > this.sendWindow) {
+                n = this.sendWindow
+            }
+            if (n > s.sendWindow) {
+                n = s.sendWindow
+            }
+            if (n <= 0) {
+                this.handleFrame()
+                const f = this.failure
+                if (f != null) {
+                    throw f
+                }
+                continue
+            }
+            const last = at + n == body.length && end
+            if (last) {
+                s.sentEnd = true
+            }
+            this.writeFrame(FRAME_DATA, if (last) { FLAG_END_STREAM } else { 0 }, s.id, body.slice(at, at + n))
+            // The server takes the request: that is progress, and WINDOW_UPDATE frames belong to it
+            this.chatter = 0
+            this.progressAt = time.clock()
+            this.sendWindow -= n
+            s.sendWindow -= n
+            at += n
+        }
+    }
+
+    /** Handles the frames that are already whole in the buffer, without waiting for more. */
+    private function handleBuffered() {
+        while (this.buf.length - this.pos >= 9) {
+            const b = this.buf
+            const p = this.pos
+            const n = (integer(b[p]) << 16) | (integer(b[p + 1]) << 8) | integer(b[p + 2])
+            if (b.length - p < 9 + n || integer(b[p + 3]) == FRAME_HEADERS) {
+                // A header block may go on in CONTINUATION frames that are not here yet
+                return
+            }
+            this.handleFrame()
+        }
+    }
+
+    /** More bytes from the server into the buffer; false at the end of the connection. */
+    private function fill(): boolean {
+        let ms = this.readTimeout
+        if (ms > 0) {
+            // What is left since the server last sent some of an answer
+            const left = ms - integer(time.clock() - this.progressAt)
+            if (left <= 0) {
+                throw new Http2Error(`no answer within ${ms} ms`, CANCEL)
+            }
+            ms = left
+        }
+        if (this.deadline > 0.0) {
+            const left = integer(Math.ceil(this.deadline - time.clock()))
+            if (left <= 0) {
+                throw new Http2Error("no answer in time", CANCEL)
+            }
+            if (ms == 0 || left < ms) {
+                ms = left
+            }
+        }
+        // A wait never runs past the moment the SETTINGS acknowledgement is due
+        let forAck = false
+        if (this.ackPending && this.settingsTimeout > 0) {
+            let left = integer(Math.ceil(this.settingsSent + number(this.settingsTimeout) - time.clock()))
+            if (left < 1) {
+                left = 1
+            }
+            if (ms == 0 || left < ms) {
+                ms = left
+                forAck = true
+            }
+        }
+        let looking = false
+        if (this.lookUntil > 0.0) {
+            let left = integer(Math.ceil(this.lookUntil - time.clock()))
+            if (left < 1) {
+                left = 1
+            }
+            if (ms == 0 || left < ms) {
+                ms = left
+                forAck = false
+                looking = true
+            }
+        }
+        let part: u8[] = []
+        const sec = this.secure
+        if (sec != null) {
+            sec.readTimeout = ms
+            let broken = false
+            let why = ""
+            try {
+                part = sec.readBytes(65536)
+            } catch (e: Error) {
+                broken = true
+                why = e.message
+            }
+            if (broken) {
+                if (why.includes("no data within")) {
+                    if (looking) {
+                        throw new TunnelStall()
+                    }
+                    if (forAck) {
+                        this.ackLate()
+                    }
+                    throw new Http2Error(`no answer within ${this.waited(ms)} ms`, CANCEL)
+                }
+                throw this.fail(`the TLS connection failed: ${why}`, INTERNAL_ERROR)
+            }
+        } else {
+            let got: u8[] || null = null
+            let broken = false
+            let why = ""
+            try {
+                got = if (ms > 0) { net.readWithin(this.socket, 65536, ms) } else { net.readBytes(this.socket, 65536) }
+            } catch (e) {
+                broken = true
+                why = e.message
+            }
+            if (broken) {
+                throw this.fail(`the connection failed: ${why}`, INTERNAL_ERROR)
+            }
+            if (got == null && forAck) {
+                this.ackLate()
+            }
+            if (got == null && looking) {
+                throw new TunnelStall()
+            }
+            part = got ?? throw new Http2Error(`no answer within ${this.waited(ms)} ms`, CANCEL)
+        }
+        if (part.length == 0) {
+            return false
+        }
+        if (this.pos >= this.buf.length) {
+            this.buf = part
+        } else {
+            this.buf = this.buf.slice(this.pos).concat(part)
+        }
+        this.pos = 0
+        return true
+    }
+
+    // The limit a wait of `ms` ran into, for its message.
+    private function waited(ms: integer): integer => if (this.deadline == 0.0 && this.readTimeout > 0) { this.readTimeout } else { ms }
+
+    /** The SETTINGS acknowledgement did not come in time (a wait for it ran out): a connection error (6.5.3). */
+    private function ackLate() {
+        throw this.fail(`the server did not acknowledge this side's SETTINGS within ${this.settingsTimeout} ms`, SETTINGS_TIMEOUT)
+    }
+
+    /** The next frame (at most 16 KiB of payload, else FRAME_SIZE_ERROR). */
+    private function readFrame(): Frame {
+        while (this.buf.length - this.pos < 9) {
+            if (!this.fill()) {
+                throw this.fail("the server closed the connection", if (this.goingAway) { NO_ERROR } else { PROTOCOL_ERROR })
+            }
+        }
+        const b = this.buf
+        const p = this.pos
+        const n = (integer(b[p]) << 16) | (integer(b[p + 1]) << 8) | integer(b[p + 2])
+        if (n > MAX_FRAME) {
+            throw this.fail(`a frame of ${n} bytes, more than the ${MAX_FRAME} allowed`, FRAME_SIZE_ERROR)
+        }
+        while (this.buf.length - this.pos < 9 + n) {
+            if (!this.fill()) {
+                throw this.fail("the server closed the connection inside a frame", PROTOCOL_ERROR)
+            }
+        }
+        const c = this.buf
+        const q = this.pos
+        const f = Frame { kind: integer(c[q + 3]), flags: integer(c[q + 4]), stream: u31(c, q + 5), payload: c.slice(q + 9, q + 9 + n) }
+        this.pos = q + 9 + n
+        return f
+    }
+
+    /** Reads one frame (with its CONTINUATION frames) and does what it says. */
+    private function handleFrame() {
+        const f = this.readFrame()
+        if (!this.gotSettings && (f.kind != FRAME_SETTINGS || (f.flags & FLAG_ACK) != 0)) {
+            throw this.fail("the server's first frame is not SETTINGS", PROTOCOL_ERROR)
+        }
+        switch (f.kind) {
+            case FRAME_DATA:
+                this.onData(f)
+                break
+            case FRAME_HEADERS:
+                this.onHeaders(f)
+                break
+            case FRAME_PRIORITY:
+                // RFC 7540's priorities: read, checked and not used, RFC 9113 5.3.2
+                if (f.stream == 0) {
+                    throw this.fail("PRIORITY on stream 0", PROTOCOL_ERROR)
+                }
+                this.calm()
+                const ps = this.streams.get(f.stream)
+                if (ps != null) {
+                    if (f.payload.length != 5) {
+                        this.resetStream(ps, "PRIORITY that is not 5 bytes", FRAME_SIZE_ERROR)
+                    } else if (u31(f.payload, 0) == f.stream) {
+                        this.resetStream(ps, "PRIORITY that makes the stream depend on itself", PROTOCOL_ERROR)
+                    }
+                }
+                break
+            case FRAME_PRIORITY_UPDATE:
+                throw this.fail("PRIORITY_UPDATE from a server (RFC 9218 7.1)", PROTOCOL_ERROR)
+            case FRAME_RST_STREAM:
+                this.onReset(f)
+                break
+            case FRAME_SETTINGS:
+                this.onSettings(f)
+                break
+            case FRAME_PUSH_PROMISE:
+                this.onPushPromise(f)
+                break
+            case FRAME_PING:
+                if (f.stream != 0) {
+                    throw this.fail("PING on a stream", PROTOCOL_ERROR)
+                }
+                if (f.payload.length != 8) {
+                    throw this.fail("PING that is not 8 bytes", FRAME_SIZE_ERROR)
+                }
+                this.calm()
+                if ((f.flags & FLAG_ACK) == 0) {
+                    this.writeFrame(FRAME_PING, FLAG_ACK, 0, f.payload)
+                }
+                break
+            case FRAME_GOAWAY:
+                this.onGoaway(f)
+                break
+            case FRAME_WINDOW_UPDATE:
+                this.onWindowUpdate(f)
+                break
+            case FRAME_CONTINUATION:
+                throw this.fail("CONTINUATION without HEADERS before it", PROTOCOL_ERROR)
+            default:
+                // Frames of unknown types are ignored, 4.1
+                this.calm()
+                break
+        }
+    }
+
+    /** Counts a frame that carries no answer's headers or data; too many in a row end the connection. */
+    private function calm() {
+        this.chatter += 1
+        if (this.chatter > MAX_CHATTER) {
+            throw this.fail(`more than ${MAX_CHATTER} control frames in a row`, ENHANCE_YOUR_CALM)
+        }
+    }
+
+    /** The server has sent some of an answer. */
+    private function progress() {
+        this.chatter = 0
+        this.progressAt = time.clock()
+    }
+
+    /**
+     * The stream a frame names, or null for one that is closed and forgotten; a stream this side never opened
+     * is a connection error.
+     */
+    private function streamOf(id: integer, what: string): Stream || null {
+        const s = this.streams.get(id)
+        if (s != null) {
+            return s
+        }
+        if (id % 2 == 0 && id <= this.lastPromised) {
+            // A push this side refused or let go
+            return null
+        }
+        if (id % 2 == 0 || id >= this.nextId) {
+            throw this.fail(`${what} on stream ${id}, which was never opened`, PROTOCOL_ERROR)
+        }
+        return null
+    }
+
+    private function onSettings(f: Frame) {
+        if (f.stream != 0) {
+            throw this.fail("SETTINGS on a stream", PROTOCOL_ERROR)
+        }
+        this.calm()
+        if ((f.flags & FLAG_ACK) != 0) {
+            if (f.payload.length != 0) {
+                throw this.fail("a SETTINGS acknowledgement with a payload", FRAME_SIZE_ERROR)
+            }
+            if (this.settingsQueue.length > 0) {
+                const push = this.settingsQueue[0]
+                this.settingsQueue = this.settingsQueue.slice(1)
+                if (push >= 0) {
+                    this.pushOn = push == 1
+                }
+            }
+            this.ackPending = this.settingsQueue.length > 0
+            if (this.ackPending) {
+                this.settingsSent = time.clock()
+            }
+            return
+        }
+        if (f.payload.length % 6 != 0) {
+            throw this.fail("SETTINGS whose length is not a multiple of 6", FRAME_SIZE_ERROR)
+        }
+        this.gotSettings = true
+        let i = 0
+        while (i < f.payload.length) {
+            const id = (integer(f.payload[i]) << 8) | integer(f.payload[i + 1])
+            // The top bit separately: a value may be up to 2^32-1
+            const value = (integer(f.payload[i + 2]) * 16777216) + ((integer(f.payload[i + 3]) << 16) | (integer(f.payload[i + 4]) << 8) | integer(f.payload[i + 5]))
+            i += 6
+            if (id == SET_HEADER_TABLE_SIZE) {
+                // Our encoder never uses more than the default 4 KiB
+                const want = if (value < hpack.DEFAULT_TABLE_SIZE) { value } else { hpack.DEFAULT_TABLE_SIZE }
+                if (want != this.encTable) {
+                    this.encTable = want
+                    this.enc.setMaxTableSize(want)
+                }
+            } else if (id == SET_ENABLE_PUSH) {
+                if (value != 0) {
+                    throw this.fail("a server may not set ENABLE_PUSH", PROTOCOL_ERROR)
+                }
+            } else if (id == SET_MAX_CONCURRENT_STREAMS) {
+                this.peerStreams = value
+            } else if (id == SET_INITIAL_WINDOW_SIZE) {
+                if (value > MAX_WINDOW) {
+                    throw this.fail("SETTINGS_INITIAL_WINDOW_SIZE above 2^31-1", FLOW_CONTROL_ERROR)
+                }
+                // The change applies to every open stream's window, which may go below 0: 6.9.2
+                const delta = value - this.peerWindow
+                this.peerWindow = value
+                for (const sid of this.streams.keys()) {
+                    const s = this.streams.get(sid)!
+                    s.sendWindow += delta
+                    if (s.sendWindow > MAX_WINDOW) {
+                        throw this.fail("a stream's window above 2^31-1", FLOW_CONTROL_ERROR)
+                    }
+                }
+            } else if (id == SET_MAX_FRAME_SIZE) {
+                if (value < 16384 || value > 16777215) {
+                    throw this.fail("SETTINGS_MAX_FRAME_SIZE outside 16384 to 16777215", PROTOCOL_ERROR)
+                }
+                this.peerFrame = value
+            } else if (id == SET_ENABLE_CONNECT_PROTOCOL) {
+                if (value > 1) {
+                    throw this.fail("SETTINGS_ENABLE_CONNECT_PROTOCOL other than 0 or 1", PROTOCOL_ERROR)
+                }
+                this.peerConnect = value == 1
+            } else if (id == SET_NO_RFC7540_PRIORITIES) {
+                if (value > 1) {
+                    throw this.fail("SETTINGS_NO_RFC7540_PRIORITIES other than 0 or 1", PROTOCOL_ERROR)
+                }
+            }
+            // SETTINGS_MAX_HEADER_LIST_SIZE is advice; unknown settings are ignored
+        }
+        this.writeFrame(FRAME_SETTINGS, FLAG_ACK, 0, [])
+    }
+
+    private function onWindowUpdate(f: Frame) {
+        if (f.payload.length != 4) {
+            throw this.fail("WINDOW_UPDATE that is not 4 bytes", FRAME_SIZE_ERROR)
+        }
+        this.calm()
+        const inc = u31(f.payload, 0)
+        if (f.stream == 0) {
+            if (inc == 0) {
+                throw this.fail("WINDOW_UPDATE of 0 for the connection", PROTOCOL_ERROR)
+            }
+            this.sendWindow += inc
+            if (this.sendWindow > MAX_WINDOW) {
+                throw this.fail("the connection's window above 2^31-1", FLOW_CONTROL_ERROR)
+            }
+            return
+        }
+        const found = this.streamOf(f.stream, "WINDOW_UPDATE")
+        if (found == null) {
+            return
+        }
+        const s: Stream = found
+        if (inc == 0) {
+            this.resetStream(s, "WINDOW_UPDATE of 0", PROTOCOL_ERROR)
+            return
+        }
+        s.sendWindow += inc
+        if (s.sendWindow > MAX_WINDOW) {
+            this.resetStream(s, "the stream's window above 2^31-1", FLOW_CONTROL_ERROR)
+        }
+    }
+
+    private function onReset(f: Frame) {
+        if (f.stream == 0) {
+            throw this.fail("RST_STREAM on stream 0", PROTOCOL_ERROR)
+        }
+        if (f.payload.length != 4) {
+            throw this.fail("RST_STREAM that is not 4 bytes", FRAME_SIZE_ERROR)
+        }
+        this.calm()
+        const found = this.streamOf(f.stream, "RST_STREAM")
+        if (found == null) {
+            return
+        }
+        const s: Stream = found
+        const code = u31(f.payload, 0)
+        // The stream is closed both ways now: nothing more is sent on it, not even a RST_STREAM back, 5.4.2
+        s.sentEnd = true
+        if (!s.done && s.failed == null) {
+            s.failed = new Http2Error(`the server reset stream ${s.id}`, code, s.id, true)
+        }
+    }
+
+    private function onGoaway(f: Frame) {
+        if (f.stream != 0) {
+            throw this.fail("GOAWAY on a stream", PROTOCOL_ERROR)
+        }
+        if (f.payload.length < 8) {
+            throw this.fail("GOAWAY shorter than 8 bytes", FRAME_SIZE_ERROR)
+        }
+        const last = u31(f.payload, 0)
+        const code = u31(f.payload, 4)
+        const end = if (f.payload.length > 264) { 264 } else { f.payload.length }
+        const why = text.fromBytes(f.payload.slice(8, end))
+        const said = if (why == "") { "" } else { `: ${why}` }
+        this.goingAway = true
+        // Streams above `last` were not handled and may be sent again; those at or below it go on
+        for (const id of this.streams.keys()) {
+            const s = this.streams.get(id)!
+            if (id > last && !s.done && s.failed == null) {
+                s.failed = new Http2Error(`the server went away (GOAWAY) without handling stream ${id}: it can be sent again${said}`, code, id, true)
+            }
+        }
+        if (code != NO_ERROR) {
+            // A GOAWAY with an error ends the connection for every stream
+            const e = new Http2Error(`the server ended the connection (GOAWAY)${said}`, code, 0, true)
+            for (const id of this.streams.keys()) {
+                const s = this.streams.get(id)!
+                if (!s.done && s.failed == null) {
+                    s.failed = e
+                }
+            }
+            this.failure = e
+            this.shut()
+        }
+    }
+
+    private function onData(f: Frame) {
+        if (f.stream == 0) {
+            throw this.fail("DATA on stream 0", PROTOCOL_ERROR)
+        }
+        const n = f.payload.length
+        // The whole frame, padding too, counts against both windows: 6.9.1
+        this.recvWindow -= n
+        if (this.recvWindow < 0) {
+            throw this.fail("DATA beyond the connection's window", FLOW_CONTROL_ERROR)
+        }
+        this.credit(n)
+        const found = this.streamOf(f.stream, "DATA")
+        if (found == null) {
+            return
+        }
+        const s: Stream = found
+        if (s.failed != null) {
+            return
+        }
+        if (s.done) {
+            this.resetStream(s, "DATA after the end of the stream", STREAM_CLOSED)
+            return
+        }
+        if (s.status == 0) {
+            this.resetStream(s, "DATA before the answer's headers", PROTOCOL_ERROR)
+            return
+        }
+        s.recvWindow -= n
+        if (s.recvWindow < 0) {
+            this.resetStream(s, "DATA beyond the stream's window", FLOW_CONTROL_ERROR)
+            return
+        }
+        let start = 0
+        let end = n
+        if ((f.flags & FLAG_PADDED) != 0) {
+            if (n < 1 || integer(f.payload[0]) >= n) {
+                throw this.fail("DATA whose padding is longer than the frame", PROTOCOL_ERROR)
+            }
+            start = 1
+            end = n - integer(f.payload[0])
+        }
+        const endStream = (f.flags & FLAG_END_STREAM) != 0
+        if (end > start) {
+            this.progress()
+            if (!s.tunnel && s.total + end - start > this.maxBody) {
+                this.resetStream(s, `the answer's body is larger than ${this.maxBody} bytes`, CANCEL)
+                return
+            }
+            s.parts.push(f.payload.slice(start, end))
+            s.total += end - start
+        } else if (!endStream) {
+            this.calm()
+        }
+        if (endStream) {
+            this.finish(s)
+            return
+        }
+        if (s.tunnel) {
+            // A tunnel's window is given back as it is read; the padding at once
+            s.unacked += n - (end - start)
+            return
+        }
+        s.unacked += n
+        if (s.unacked >= STREAM_WINDOW / 2) {
+            this.writeFrame(FRAME_WINDOW_UPDATE, 0, s.id, u32bytes(s.unacked))
+            s.recvWindow += s.unacked
+            s.unacked = 0
+        }
+    }
+
+    /** `n` bytes of the connection's window used: given back with WINDOW_UPDATE once half is used. */
+    private function credit(n: integer) {
+        this.unacked += n
+        if (this.unacked >= CONNECTION_WINDOW / 2) {
+            this.writeFrame(FRAME_WINDOW_UPDATE, 0, 0, u32bytes(this.unacked))
+            this.recvWindow += this.unacked
+            this.unacked = 0
+        }
+    }
+
+    /** The end of a stream's answer: the body must be as long as its `content-length` said. */
+    private function finish(s: Stream) {
+        if (!s.tunnel && s.length >= 0 && s.method != "HEAD" && s.status != 204 && s.status != 304 && s.length != s.total) {
+            this.resetStream(s, `the body has ${s.total} bytes, its content-length says ${s.length}`, PROTOCOL_ERROR)
+            return
+        }
+        s.done = true
+    }
+
+    private function onHeaders(f: Frame) {
+        if (f.stream == 0) {
+            throw this.fail("HEADERS on stream 0", PROTOCOL_ERROR)
+        }
+        const n = f.payload.length
+        let start = 0
+        let end = n
+        if ((f.flags & FLAG_PADDED) != 0) {
+            if (n < 1) {
+                throw this.fail("HEADERS too short for its padding", FRAME_SIZE_ERROR)
+            }
+            start = 1
+            end = n - integer(f.payload[0])
+        }
+        let selfDep = false
+        if ((f.flags & FLAG_PRIORITY) != 0) {
+            selfDep = end - start >= 5 && u31(f.payload, start) == f.stream
+            start += 5
+        }
+        if (end < start) {
+            throw this.fail("HEADERS whose padding or priority is longer than the frame", PROTOCOL_ERROR)
+        }
+        const block = this.blockOf(f, start, end)
+        // Every block is decoded, also for a stream that is gone: the table must stay in step
+        let fields: (string, string)[] = []
+        let broken = false
+        let why = ""
+        try {
+            fields = this.dec.decode(block)
+        } catch (e) {
+            broken = true
+            why = e.message
+        }
+        if (broken) {
+            throw this.fail(`a header block that cannot be decoded: ${why}`, COMPRESSION_ERROR)
+        }
+        const found = this.streamOf(f.stream, "HEADERS")
+        if (found == null) {
+            return
+        }
+        const s: Stream = found
+        if (selfDep) {
+            this.resetStream(s, "HEADERS that make the stream depend on itself", PROTOCOL_ERROR)
+            return
+        }
+        this.onFields(s, f.flags, fields)
+    }
+
+    /**
+     * A header block that starts in `f` (its bytes `start` to `end`) with the CONTINUATION frames that follow
+     * until END_HEADERS.
+     */
+    private function blockOf(f: Frame, start: integer, end: integer): u8[] {
+        let block = f.payload.slice(start, end)
+        let flags = f.flags
+        let frames = 1
+        while ((flags & FLAG_END_HEADERS) == 0) {
+            // A wait that runs out here ends the connection: the HEADERS frame is already used up
+            let next: Frame || null = null
+            let why = ""
+            this.lookUntil = 0.0
+            try {
+                next = this.readFrame()
+            } catch (e) {
+                why = e.message
+            }
+            if (next == null) {
+                throw this.fail(`a header block cut short: ${why}`, PROTOCOL_ERROR)
+            }
+            const c: Frame = next!
+            if (c.kind != FRAME_CONTINUATION || c.stream != f.stream) {
+                throw this.fail("a header block not followed by its CONTINUATION", PROTOCOL_ERROR)
+            }
+            frames += 1
+            if (frames > MAX_BLOCK_FRAMES || block.length + c.payload.length > MAX_BLOCK) {
+                throw this.fail(`a header block of more than ${MAX_BLOCK} bytes or ${MAX_BLOCK_FRAMES} frames`, ENHANCE_YOUR_CALM)
+            }
+            block = block.concat(c.payload)
+            flags = c.flags
+        }
+        return block
+    }
+
+    /**
+     * A PUSH_PROMISE (RFC 9113 6.6, 8.4): the promised stream is taken as a `Push` when this side allows push
+     * and the promised request is a GET or HEAD of this connection's server, else it is refused with
+     * RST_STREAM.
+     */
+    private function onPushPromise(f: Frame) {
+        if (f.stream == 0) {
+            throw this.fail("PUSH_PROMISE on stream 0", PROTOCOL_ERROR)
+        }
+        if (!this.pushOn && !this.pushSaid) {
+            throw this.fail("PUSH_PROMISE, though push is turned off", PROTOCOL_ERROR)
+        }
+        const n = f.payload.length
+        let start = 0
+        let end = n
+        if ((f.flags & FLAG_PADDED) != 0) {
+            if (n < 1) {
+                throw this.fail("PUSH_PROMISE too short for its padding", FRAME_SIZE_ERROR)
+            }
+            start = 1
+            end = n - integer(f.payload[0])
+        }
+        if (end - start < 4) {
+            throw this.fail("PUSH_PROMISE whose padding is longer than the frame, or without a stream number", PROTOCOL_ERROR)
+        }
+        const promised = u31(f.payload, start)
+        const block = this.blockOf(f, start + 4, end)
+        let fields: (string, string)[] = []
+        let broken = false
+        let why = ""
+        try {
+            fields = this.dec.decode(block)
+        } catch (e) {
+            broken = true
+            why = e.message
+        }
+        if (broken) {
+            throw this.fail(`a header block that cannot be decoded: ${why}`, COMPRESSION_ERROR)
+        }
+        if (promised % 2 != 0 || promised <= this.lastPromised) {
+            throw this.fail(`PUSH_PROMISE of stream ${promised}, not a new even number`, PROTOCOL_ERROR)
+        }
+        this.lastPromised = promised
+        // The stream it comes on must be a request of this side that the server has not ended
+        const parent = this.streams.get(f.stream)
+        if (parent == null || f.stream % 2 == 0) {
+            if (f.stream % 2 == 1 && f.stream < this.nextId) {
+                this.calm()
+                this.writeFrame(FRAME_RST_STREAM, 0, promised, u32bytes(CANCEL))
+                return
+            }
+            throw this.fail(`PUSH_PROMISE on stream ${f.stream}, which is not a request of this side`, PROTOCOL_ERROR)
+        }
+        if (parent.done || parent.pushed) {
+            throw this.fail(`PUSH_PROMISE on stream ${f.stream}, which the server has ended`, PROTOCOL_ERROR)
+        }
+        // 8.4.1: a safe, cacheable request without content, for this server
+        let method = ""
+        let path = ""
+        let authority = ""
+        let scheme = ""
+        let bad = ""
+        let regular = false
+        const headers: Map<string, string> = new Map()
+        for (const (name, value) of fields) {
+            if (!goodName(name) || !goodValue(value)) {
+                bad = `a malformed header \`${name}\``
+                break
+            }
+            if (name.startsWith(":")) {
+                const known = name == ":method" || name == ":path" || name == ":authority" || name == ":scheme"
+                if (regular || !known || (name == ":method" && method != "") || (name == ":path" && path != "") || (name == ":authority" && authority != "") || (name == ":scheme" && scheme != "")) {
+                    bad = `the pseudo-header \`${name}\` is wrong or out of place`
+                    break
+                }
+                if (name == ":method") {
+                    method = value
+                } else if (name == ":path") {
+                    path = value
+                } else if (name == ":authority") {
+                    authority = value
+                } else {
+                    scheme = value
+                }
+                continue
+            }
+            regular = true
+            if (connectionSpecific(name)) {
+                bad = `the header \`${name}\` is not allowed in HTTP/2`
+                break
+            }
+            if (name == "content-length" && value != "0") {
+                bad = "a promised request with content"
+                break
+            }
+            const before = headers.get(name)
+            headers.set(name, if (before == null) { value } else { `${before}, ${value}` })
+        }
+        if (bad == "" && (method != "GET" && method != "HEAD")) {
+            bad = `a promised ${if (method == "") { "request without :method" } else { method }}, not GET or HEAD`
+        }
+        if (bad == "" && (path == "" || authority.toLowerCase() != this.authority.toLowerCase() || scheme != this.scheme)) {
+            bad = `a promise for ${scheme}://${authority}${path}, not of this connection's server`
+        }
+        if (bad != "") {
+            this.calm()
+            this.writeFrame(FRAME_RST_STREAM, 0, promised, u32bytes(PROTOCOL_ERROR))
+            return
+        }
+        let pushedOpen = 0
+        for (const id of this.streams.keys()) {
+            if (this.streams.get(id)!.pushed) {
+                pushedOpen += 1
+            }
+        }
+        if (this.streams.size >= MAX_KEPT || pushedOpen >= MAX_STREAMS) {
+            this.calm()
+            this.writeFrame(FRAME_RST_STREAM, 0, promised, u32bytes(REFUSED_STREAM))
+            return
+        }
+        this.chatter = 0
+        const s = Stream { id: promised, method: method, sendWindow: this.peerWindow, recvWindow: STREAM_WINDOW, unacked: 0, status: 0, headers: new Map(), trailers: new Map(), setCookies: [], parts: [], total: 0, done: false, failed: null, length: -1, sentEnd: true, tunnel: false, pushed: true }
+        this.streams.set(promised, s)
+        this.promises.push(Push { id: promised, parent: f.stream, method: method, path: path, headers: headers })
+    }
+
+    /** The fields of a whole header block on stream `s`: the answer's headers, or its trailers. */
+    private function onFields(s: Stream, frameFlags: integer, fields: (string, string)[]) {
+        const f = Frame { kind: FRAME_HEADERS, flags: frameFlags, stream: s.id, payload: [] }
+        if (s.failed != null) {
+            return
+        }
+        if (s.done) {
+            this.resetStream(s, "HEADERS after the end of the stream", STREAM_CLOSED)
+            return
+        }
+        const endStream = (f.flags & FLAG_END_STREAM) != 0
+        if (s.status != 0) {
+            // A second block is the trailers: it ends the stream and has no pseudo-headers
+            if (!endStream) {
+                this.resetStream(s, "trailers that do not end the stream", PROTOCOL_ERROR)
+                return
+            }
+            for (const (name, value) of fields) {
+                if (name.startsWith(":") || !goodName(name) || !goodValue(value)) {
+                    this.resetStream(s, `a malformed trailer \`${name}\``, PROTOCOL_ERROR)
+                    return
+                }
+                const before = s.trailers.get(name)
+                s.trailers.set(name, if (before == null) { value } else { `${before}, ${value}` })
+            }
+            this.finish(s)
+            return
+        }
+        let status = -1
+        let regular = false
+        const headers: Map<string, string> = new Map()
+        const cookies: string[] = []
+        for (const (name, value) of fields) {
+            if (!goodName(name) || !goodValue(value)) {
+                this.resetStream(s, `a malformed header \`${name}\``, PROTOCOL_ERROR)
+                return
+            }
+            if (name.startsWith(":")) {
+                if (name != ":status" || status >= 0 || regular) {
+                    this.resetStream(s, `the pseudo-header \`${name}\` is wrong or out of place`, PROTOCOL_ERROR)
+                    return
+                }
+                const code = integer(value) else -1
+                if (value.length != 3 || code < 100 || code > 999) {
+                    this.resetStream(s, `the status \`${value}\` is not three digits`, PROTOCOL_ERROR)
+                    return
+                }
+                status = code
+                continue
+            }
+            regular = true
+            if (connectionSpecific(name)) {
+                this.resetStream(s, `the header \`${name}\` is not allowed in HTTP/2`, PROTOCOL_ERROR)
+                return
+            }
+            if (name == "set-cookie") {
+                cookies.push(value)
+            }
+            const before = headers.get(name)
+            headers.set(name, if (before == null) { value } else { `${before}, ${value}` })
+        }
+        if (status < 0) {
+            this.resetStream(s, "the answer has no :status", PROTOCOL_ERROR)
+            return
+        }
+        if (status < 200) {
+            // An interim answer such as 103: skipped; 101 does not exist in HTTP/2
+            if (status == 101 || endStream) {
+                this.resetStream(s, `the interim status ${status} is not allowed here`, PROTOCOL_ERROR)
+            }
+            this.calm()
+            return
+        }
+        const cl = headers.get("content-length")
+        if (cl != null) {
+            const len = integer(cl) else -1
+            if (len < 0 || cl.length > 15) {
+                this.resetStream(s, `the content-length \`${cl}\` is not one number`, PROTOCOL_ERROR)
+                return
+            }
+            s.length = len
+            if (len > this.maxBody && s.method != "HEAD") {
+                this.resetStream(s, `the answer's body is larger than ${this.maxBody} bytes`, CANCEL)
+                return
+            }
+        }
+        this.progress()
+        s.status = status
+        s.headers = headers
+        s.setCookies = cookies
+        if (endStream) {
+            this.finish(s)
+        }
+    }
+}
+
+/**
+ * A tunnel of an extended CONNECT (`Connection.openTunnel`): the stream's data both ways, as a
+ * `websocket.Stream`. `status` and `headers` are the server's answer.
+ */
+export class Tunnel {
+    declare {
+        conn: Connection
+        id: integer
+        status: integer
+        headers: Map<string, string>
+    }
+
+    function streamReadBytes(max: integer): u8[] => this.conn.tunnelRead(this.id, max)
+    function streamReadWithin(max: integer, ms: integer): u8[] || null => this.conn.tunnelReadWithin(this.id, max, ms)
+
+    function streamReadLine(): string || null {
+        const line: u8[] = []
+        while (true) {
+            const b = this.conn.tunnelRead(this.id, 1)
+            if (b.length == 0) {
+                if (line.length == 0) {
+                    return null
+                }
+                break
+            }
+            if (b[0] == 10) {
+                break
+            }
+            line.push(b[0])
+        }
+        if (line.length > 0 && line[line.length - 1] == 13) {
+            line.pop()
+        }
+        return text.fromBytes(line)
+    }
+
+    function streamWriteBytes(data: u8[]) {
+        this.conn.tunnelWrite(this.id, data)
+    }
+
+    function streamClose() {
+        this.conn.tunnelClose(this.id)
+    }
+}
+
+/**
+ * A WebSocket over HTTP/2 (RFC 8441): an extended CONNECT with `:protocol` `websocket` to `path` (`headers`
+ * go with it: `origin`, `sec-websocket-protocol`, ...), then the WebSocket's frames on that stream. The
+ * connection's other streams go on meanwhile; the WebSocket belongs to the task that owns the connection.
+ */
+export function websocketOver(conn: Connection, path: string = "/", headers: (string, string)[] = []): websocket.WebSocket {
+    const asked: (string, string)[] = [("sec-websocket-version", "13")]
+    const t = conn.openTunnel(path, "websocket", asked.concat(headers))
+    return new websocket.WebSocket(-1, true, path, t.headers, t, [])
+}
+
+/**
+ * HTTP/2 on a connection that is already open: `socket` from internal.net, and `secure` the TLS connection
+ * over it (null for cleartext: h2c with prior knowledge). `authority` is the `:authority` of every request
+ * (`host` or `host:port`), `scheme` `"https"` or `"http"`.
+ */
+export function open(socket: integer, secure: tls.Connection || null, authority: string, scheme: string): Connection {
+    if (!goodAuthority(authority)) {
+        throw new Http2Error("the authority is not a host, or a host and a port", INTERNAL_ERROR)
+    }
+    const c = new Connection(socket, secure, authority, scheme)
+    c.greet()
+    return c
+}
+
+/**
+ * Connects to the server of `url` (its path is not used) and starts HTTP/2: `https://` asks for `h2` by ALPN
+ * and refuses a server that picks something else; `http://` speaks HTTP/2 at once. `timeout` is the most
+ * milliseconds for the TCP connection and each wait after it (0: no limit).
+ */
+export function connect(url: string, options: tls.Options || null = null, timeout: integer = 60000, upgrade: boolean = false): Connection {
+    const sep = url.indexOf("://")
+    if (sep < 0) {
+        throw new Http2Error(`\`${url}\` is not an http:// or https:// address`, INTERNAL_ERROR)
+    }
+    const scheme = url.slice(0, sep).toLowerCase()
+    if (scheme != "http" && scheme != "https") {
+        throw new Http2Error(`\`${scheme}://\` is not http:// or https://`, INTERNAL_ERROR)
+    }
+    let authority = url.slice(sep + 3)
+    let target = "/"
+    const slash = authority.indexOf("/")
+    if (slash >= 0) {
+        target = authority.slice(slash)
+        const hash = target.indexOf("#")
+        if (hash >= 0) {
+            target = target.slice(0, hash)
+        }
+    }
+    for (const stop of ["/", "?", "#"]) {
+        const at = authority.indexOf(stop)
+        if (at >= 0) {
+            authority = authority.slice(0, at)
+        }
+    }
+    if (authority.includes("@") || authority == "") {
+        throw new Http2Error("the address has no host, or has a user name", INTERNAL_ERROR)
+    }
+    let host = authority
+    let port = if (scheme == "https") { 443 } else { 80 }
+    const bracket = authority.indexOf("]")
+    const colon = authority.lastIndexOf(":")
+    if (authority.startsWith("[")) {
+        if (bracket < 0) {
+            throw new Http2Error("the address has a `[` without `]`", INTERNAL_ERROR)
+        }
+        host = authority.slice(1, bracket)
+        if (colon > bracket) {
+            port = integer(authority.slice(colon + 1)) else -1
+        }
+    } else if (colon >= 0) {
+        host = authority.slice(0, colon)
+        port = integer(authority.slice(colon + 1)) else -1
+    }
+    if (port < 1 || port > 65535) {
+        throw new Http2Error("the address has a port that is not 1 to 65535", INTERNAL_ERROR)
+    }
+    if (!validHost(host, authority.startsWith("["))) {
+        throw new Http2Error("the address has a host with a character that is not allowed", INTERNAL_ERROR)
+    }
+    let socket = 0
+    if (timeout > 0) {
+        socket = net.connectWithin(host, port, timeout) ?? throw new Http2Error(`no connection to ${host}:${port} within ${timeout} ms`, CONNECT_ERROR)
+    } else {
+        socket = net.connect(host, port)
+    }
+    let secure: tls.Connection || null = null
+    if (scheme == "https") {
+        const o = options ?? tls.Options {}
+        o.alpn = ["h2", "http/1.1"]
+        if (o.readTimeout == 0) {
+            o.readTimeout = timeout
+        }
+        const sec = tls.clientOn(socket, host, o)
+        if (sec.alpn != "h2") {
+            sec.close()
+            const picked = if (sec.alpn == "") { "no protocol" } else { `\`${sec.alpn}\`` }
+            throw new Http2Error(`the server picked ${picked} by ALPN, not h2`, HTTP_1_1_REQUIRED)
+        }
+        secure = sec
+    }
+    if (upgrade) {
+        if (scheme != "http") {
+            net.close(socket)
+            throw new Http2Error("an upgrade to h2c is for http:// only (https:// asks by ALPN)", INTERNAL_ERROR)
+        }
+        return upgradeOn(socket, authority, target, timeout)
+    }
+    const c = new Connection(socket, secure, authority, scheme)
+    c.readTimeout = timeout
+    c.greet()
+    return c
+}
+
+/**
+ * Whether `host` can be the host of an address: not empty, and only letters, digits, `-`, `.`, `_` and `~` (a
+ * name or an IPv4 address), or with `ip6`, for what stands between brackets, hex digits, `:` and `.`. A
+ * control character in a host would end its header line, and what follows would be a header or a request of
+ * its own.
+ */
+export function validHost(host: string, ip6: boolean): boolean {
+    for (const c of text.toBytes(host)) {
+        const digit = c >= 48 && c <= 57
+        const letter = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        const mark = c == 45 || c == 46 || c == 95 || c == 126
+        if (ip6) {
+            const hex = digit || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+            if (!hex && c != 58 && c != 46) {
+                return false
+            }
+        } else if (!digit && !letter && !mark) {
+            return false
+        }
+    }
+    return host != ""
+}
+
+/** Whether `authority` is `host` or `host:port` (an IPv6 address in brackets). */
+function goodAuthority(authority: string): boolean {
+    const colon = authority.lastIndexOf(":")
+    const bracket = authority.lastIndexOf("]")
+    let host = authority
+    if (colon > bracket) {
+        const port = authority.slice(colon + 1)
+        if (port == "" || port.length > 5 || !allDigits(port)) {
+            return false
+        }
+        host = authority.slice(0, colon)
+    }
+    if (host.startsWith("[")) {
+        return host.endsWith("]") && validHost(host.slice(1, host.length - 1), true)
+    }
+    return validHost(host, false)
+}
+
+function allDigits(t: string): boolean {
+    for (const c of text.toBytes(t)) {
+        if (c < 48 || c > 57) {
+            return false
+        }
+    }
+    return true
+}
+
+// RFC 4648 5: base64 with `-` and `_`, without padding.
+function base64Url(b: u8[]): string => text.toBase64(b).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "")
+
+/**
+ * The upgrade of `connect(url, ..., true)` on an open socket: the HTTP/1.1 GET with `Upgrade: h2c`, then,
+ * after `101`, the preface and this side's SETTINGS.
+ */
+function upgradeOn(socket: integer, authority: string, target: string, timeout: integer): Connection {
+    const c = new Connection(socket, null, authority, "http")
+    c.readTimeout = timeout
+    const ask = `GET ${target} HTTP/1.1\r\nHost: ${authority}\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: ${base64Url(c.firstSettings())}\r\n\r\n`
+    if (!goodValue(target) || target.includes(" ")) {
+        net.close(socket)
+        throw new Http2Error("the path has a space or control character", INTERNAL_ERROR)
+    }
+    const started = time.clock()
+    let unsent = ""
+    try {
+        websocket.writeFully(socket, text.toBytes(ask), timeout)
+    } catch (e) {
+        unsent = e.message
+    }
+    if (unsent != "") {
+        net.close(socket)
+        throw new Http2Error(`sending the upgrade failed: ${unsent}`, INTERNAL_ERROR)
+    }
+    // The answer's head, up to the empty line; what follows it is HTTP/2 already
+    let got: u8[] = []
+    let end = -1
+    while (end < 0) {
+        let part: u8[] || null = null
+        if (timeout > 0) {
+            const left = timeout - integer(time.clock() - started)
+            part = net.readWithin(socket, 65536, if (left < 1) { 1 } else { left })
+        } else {
+            part = net.readBytes(socket, 65536)
+        }
+        if (part == null || part.length == 0) {
+            net.close(socket)
+            throw new Http2Error(if (part == null) { `no answer to the upgrade within ${timeout} ms` } else { "the server closed the connection instead of answering the upgrade" }, if (part == null) { CANCEL } else { PROTOCOL_ERROR })
+        }
+        got = got.concat(part)
+        for (let i = 0; i + 3 < got.length; i += 1) {
+            if (got[i] == 13 && got[i + 1] == 10 && got[i + 2] == 13 && got[i + 3] == 10) {
+                end = i + 4
+                break
+            }
+        }
+        if (end < 0 && got.length > 65536) {
+            net.close(socket)
+            throw new Http2Error("the answer to the upgrade has a head of more than 64 KiB", PROTOCOL_ERROR)
+        }
+    }
+    const head = text.fromBytes(got.slice(0, end)).split("\r\n")
+    const status = head[0].split(" ")
+    let switched = status.length >= 2 && status[0].startsWith("HTTP/1.") && status[1] == "101"
+    if (switched) {
+        let saysH2c = false
+        for (const line of head.slice(1)) {
+            const colon = line.indexOf(":")
+            if (colon > 0 && line.slice(0, colon).trim().toLowerCase() == "upgrade" && line.slice(colon + 1).trim().toLowerCase() == "h2c") {
+                saysH2c = true
+            }
+        }
+        switched = saysH2c
+    }
+    if (!switched) {
+        net.close(socket)
+        throw new Http2Error(`the server answered the upgrade with \`${head[0]}\`, not 101 to h2c`, HTTP_1_1_REQUIRED)
+    }
+    c.upgraded("GET", got.slice(end, got.length))
+    c.greet()
+    return c
+}

@@ -1,0 +1,575 @@
+//! `av build --sign key.pem` and `av cert <name> -o key.pem`: Authenticode signatures of Windows programs,
+//! DLLs and UEFI applications (PE files), and self-signed certificates to test them with.
+
+import * as fs from internal.fs
+import * as process from internal.process
+import * as crypto from internal.crypto
+import { bytes as randomBytes } from internal.random
+import * as asn1 from internal.asn1
+import * as x509 from internal.x509
+import * as bi from internal.bigint
+import * as time from internal.time
+import * as http from internal.http
+
+class SignError extends Error {
+    constructor(message: string) {
+        super(message)
+    }
+}
+
+/** What signs: the key (RSA or EC), the signer's certificate and the chain after it. */
+class Signer {
+    declare {
+        rsa: crypto.RsaPrivateKey || null
+        ec: crypto.EcPrivateKey || null
+        cert: x509.Certificate
+        chain: x509.Certificate[]
+    }
+}
+
+function load(path: string, nowMs: integer): Signer {
+    let pem = ""
+    try {
+        pem = fs.readFile(path)
+    } catch (e: Error) {
+        throw new SignError(`cannot read the key file \`${path}\`: ${e.message}`)
+    }
+    const blocks = asn1.pemDecode(pem) else null
+    if (blocks == null) {
+        throw new SignError(`\`${path}\` is not a PEM file (a private key and a certificate as \`-----BEGIN ...-----\` blocks)`)
+    }
+    let keyLabel = ""
+    let keyDer: u8[] = []
+    const certs: x509.Certificate[] = []
+    for (const b of blocks) {
+        if (b.label == "ENCRYPTED PRIVATE KEY") {
+            throw new SignError(`the private key in \`${path}\` is encrypted: signing needs it unencrypted`)
+        }
+        if (b.label.endsWith("PRIVATE KEY") && keyLabel == "") {
+            keyLabel = b.label
+            keyDer = b.der
+        } else if (b.label == "CERTIFICATE") {
+            const c = x509.parse(b.der) else null
+            if (c == null) {
+                throw new SignError(`a certificate in \`${path}\` cannot be read`)
+            }
+            certs.push(c)
+        }
+    }
+    if (keyLabel == "") {
+        throw new SignError(`\`${path}\` has no private key (a PEM block \`PRIVATE KEY\`, \`RSA PRIVATE KEY\` or \`EC PRIVATE KEY\`)`)
+    }
+    if (certs.length == 0) {
+        throw new SignError(`\`${path}\` has no certificate (a PEM block \`CERTIFICATE\` after the key)`)
+    }
+    // The kind of key; the messages never show any part of it
+    let kind = if (keyLabel == "EC PRIVATE KEY") { "ec" } else if (keyLabel == "RSA PRIVATE KEY") { "rsa" } else { "" }
+    if (kind == "") {
+        try {
+            const alg = asn1.oidName(asn1.parse(keyDer).get(1).get(0).asOid())
+            kind = if (alg == "ecPublicKey") { "ec" } else if (alg == "rsaEncryption") { "rsa" } else { alg }
+        } catch (e: Error) {
+            throw new SignError(`the private key in \`${path}\` cannot be read`)
+        }
+    }
+    let rsa: crypto.RsaPrivateKey || null = null
+    let ec: crypto.EcPrivateKey || null = null
+    let signer: x509.Certificate || null = null
+    if (kind == "rsa") {
+        const k = crypto.rsaPrivateKeyDer(keyDer) else null
+        if (k == null) {
+            throw new SignError(`the private key in \`${path}\` cannot be read`)
+        }
+        if (k.bits < 2048 || k.bits > 4096) {
+            throw new SignError(`the RSA key in \`${path}\` has ${k.bits} bits: signing takes 2048 to 4096`)
+        }
+        const nHex = k.n.toHex()
+        const eHex = k.e.toHex()
+        for (const c of certs) {
+            const pub = c.rsaPublicKey() else null
+            if (pub != null && signer == null && pub.n.toHex() == nHex && pub.e.toHex() == eHex) {
+                signer = c
+            }
+        }
+        rsa = k
+    } else if (kind == "ec") {
+        const k = crypto.ecPrivateKeyDer(keyDer) else null
+        if (k == null) {
+            throw new SignError(`the private key in \`${path}\` cannot be read`)
+        }
+        if (k.curve.name != "P-256" && k.curve.name != "P-384") {
+            throw new SignError(`the EC key in \`${path}\` is on ${k.curve.name}: signing takes P-256 or P-384`)
+        }
+        const mine = k.pub.toSpkiDer()
+        for (const c of certs) {
+            if (signer == null && crypto.equal(c.publicKeyDer, mine)) {
+                signer = c
+            }
+        }
+        ec = k
+    } else {
+        throw new SignError(`the private key in \`${path}\` is of a kind that cannot sign programs (${kind}): RSA or EC`)
+    }
+    if (signer == null) {
+        throw new SignError(`the private key in \`${path}\` does not belong to any of its certificates`)
+    }
+    const who = signer.subject.toString()
+    if (!signer.extendedKeyUsage.includes("codeSigning")) {
+        throw new SignError(`the certificate \`${who}\` in \`${path}\` is not for code signing (its extended key usage has no codeSigning)`)
+    }
+    if (signer.keyUsage.length > 0 && !signer.keyUsage.includes("digitalSignature")) {
+        throw new SignError(`the certificate \`${who}\` in \`${path}\` may not sign (its key usage has no digitalSignature)`)
+    }
+    if (nowMs > signer.notAfter) {
+        throw new SignError(`the certificate \`${who}\` in \`${path}\` expired on ${time.iso(signer.notAfter)}`)
+    }
+    if (nowMs < signer.notBefore) {
+        throw new SignError(`the certificate \`${who}\` in \`${path}\` is valid only from ${time.iso(signer.notBefore)}`)
+    }
+    // The chain: every other certificate, in the file's order
+    const chain: x509.Certificate[] = []
+    for (const c of certs) {
+        if (!crypto.equal(c.der, signer.der)) {
+            chain.push(c)
+        }
+    }
+    return Signer { rsa, ec, cert: signer, chain }
+}
+
+function getU16(d: u8[], at: integer): integer => integer(d[at]) | (integer(d[at + 1]) << 8)
+
+function getU32(d: u8[], at: integer): integer => getU16(d, at) | (getU16(d, at + 2) << 16)
+
+function putU32(d: u8[], at: integer, v: integer) {
+    d[at] = u8(v & 0xFF)
+    d[at + 1] = u8((v >> 8) & 0xFF)
+    d[at + 2] = u8((v >> 16) & 0xFF)
+    d[at + 3] = u8((v >> 24) & 0xFF)
+}
+
+/** Where the checksum field and the certificate table's directory entry of a PE file are. */
+class PeFields {
+    declare {
+        checksum: integer
+        certEntry: integer
+    }
+}
+
+function peFields(d: u8[], name: string): PeFields {
+    if (d.length < 64 || d[0] != 0x4D || d[1] != 0x5A) {
+        throw new SignError(`\`${name}\` is not a Windows program (no MZ header)`)
+    }
+    const pe = getU32(d, 0x3C)
+    if (pe + 24 + 128 > d.length || d[pe] != 0x50 || d[pe + 1] != 0x45 || d[pe + 2] != 0 || d[pe + 3] != 0) {
+        throw new SignError(`\`${name}\` is not a Windows program (no PE header)`)
+    }
+    const opt = pe + 24
+    const magic = getU16(d, opt)
+    const wide = magic == 0x20B
+    if (!wide && magic != 0x10B) {
+        throw new SignError(`\`${name}\` has an optional header of an unknown kind`)
+    }
+    const count = getU32(d, opt + if (wide) { 108 } else { 92 })
+    const dirs = opt + if (wide) { 112 } else { 96 }
+    if (count < 5 || getU16(d, pe + 20) < dirs - opt + 40) {
+        throw new SignError(`\`${name}\` has no room for a certificate table in its header`)
+    }
+    return PeFields { checksum: opt + 64, certEntry: dirs + 32 }
+}
+
+/** The Authenticode hash (SHA-256) of a PE file without a certificate table, padded to 8 bytes. */
+function imageHash(d: u8[], f: PeFields): u8[] {
+    const h = crypto.hasher("sha256")
+    h.update(d.slice(0, f.checksum))
+    h.update(d.slice(f.checksum + 4, f.certEntry))
+    h.update(d.slice(f.certEntry + 8, d.length))
+    return h.finish()
+}
+
+/** The PE checksum (what MapFileAndCheckSumW computes), with the field itself taken as 0. */
+function checksum(d: u8[], at: integer): integer {
+    let sum = 0
+    let i = 0
+    while (i + 1 < d.length) {
+        if (i != at && i != at + 2) {
+            sum += integer(d[i]) | (integer(d[i + 1]) << 8)
+            sum = (sum & 0xFFFF) + (sum >> 16)
+        }
+        i += 2
+    }
+    if (i < d.length) {
+        sum += integer(d[i])
+    }
+    sum = (sum & 0xFFFF) + (sum >> 16)
+    sum = (sum & 0xFFFF) + (sum >> 16)
+    return (sum + d.length) & 0xFFFF_FFFF
+}
+
+const SPC_INDIRECT_DATA = "1.3.6.1.4.1.311.2.1.4"
+const SPC_PE_IMAGE_DATA = "1.3.6.1.4.1.311.2.1.15"
+const SPC_SP_OPUS_INFO = "1.3.6.1.4.1.311.2.1.12"
+const SPC_STATEMENT_TYPE = "1.3.6.1.4.1.311.2.1.11"
+const SPC_INDIVIDUAL_SP_KEY_PURPOSE = "1.3.6.1.4.1.311.2.1.21"
+const PKCS7_SIGNED_DATA = "1.2.840.113549.1.7.2"
+const PKCS9_CONTENT_TYPE = "1.2.840.113549.1.9.3"
+const PKCS9_MESSAGE_DIGEST = "1.2.840.113549.1.9.4"
+const SHA256 = "2.16.840.1.101.3.4.2.1"
+const RSA_ENCRYPTION = "1.2.840.113549.1.1.1"
+const ECDSA_SHA256 = "1.2.840.10045.4.3.2"
+
+function sha256Id(): u8[] => asn1.sequence([asn1.oid(SHA256), asn1.nullValue()])
+
+function attribute(type: string, value: u8[]): u8[] => asn1.sequence([asn1.oid(type), asn1.set([value])])
+
+/**
+ * The content octets of a DER value (without its tag and length): what PKCS #7 hashes of the content it
+ * signs.
+ */
+function contentOctets(der: u8[]): u8[] {
+    const n = integer(der[1])
+    const head = if (n < 0x80) { 2 } else { 2 + (n - 0x80) }
+    return der.slice(head, der.length)
+}
+
+/** The PKCS #7 SignedData (DER, in a ContentInfo) of an image whose Authenticode hash is `hash`. */
+function signedData(s: Signer, hash: u8[], tsa: string): u8[] {
+    // SpcPeImageData: no flags, the file as the obsolete link signtool writes (`<<<Obsolete>>>`)
+    const obsolete: u8[] = []
+    for (const ch of "<<<Obsolete>>>".chars()) {
+        obsolete.push(0)
+        obsolete.push(u8(ch.codePointAt(0)))
+    }
+    const peImage = asn1.sequence([asn1.bitString([]), asn1.explicit(0, asn1.explicit(2, asn1.tlv(0x80, obsolete)))])
+    const spc = asn1.sequence([
+        asn1.sequence([asn1.oid(SPC_PE_IMAGE_DATA), peImage]),
+        asn1.sequence([sha256Id(), asn1.octetString(hash)]),
+    ])
+    const attrs = asn1.set([
+        attribute(PKCS9_CONTENT_TYPE, asn1.oid(SPC_INDIRECT_DATA)),
+        attribute(SPC_SP_OPUS_INFO, asn1.sequence([])),
+        attribute(SPC_STATEMENT_TYPE, asn1.sequence([asn1.oid(SPC_INDIVIDUAL_SP_KEY_PURPOSE)])),
+        attribute(PKCS9_MESSAGE_DIGEST, asn1.octetString(crypto.sha256(contentOctets(spc)))),
+    ])
+    // The signature covers the attributes as a SET; they are stored as [0] IMPLICIT
+    let sigAlg: u8[] = []
+    let sig: u8[] = []
+    const rsa = s.rsa
+    const ec = s.ec
+    if (rsa != null) {
+        sigAlg = asn1.sequence([asn1.oid(RSA_ENCRYPTION), asn1.nullValue()])
+        sig = crypto.rsaSign(rsa, attrs, "sha256")
+    } else if (ec != null) {
+        sigAlg = asn1.sequence([asn1.oid(ECDSA_SHA256)])
+        sig = crypto.ecdsaSign(ec, attrs, "sha256", "der")
+    }
+    const parts = [
+        asn1.intValue(1),
+        asn1.sequence([s.cert.issuer.der, asn1.integerValue(s.cert.serial)]),
+        sha256Id(),
+        asn1.implicit(0, attrs),
+        sigAlg,
+        asn1.octetString(sig),
+    ]
+    if (tsa != "") {
+        // unauthenticatedAttributes [1] IMPLICIT SET OF Attribute: the token, as signtool /tr writes it
+        parts.push(asn1.implicit(1, asn1.set([attribute(MS_RFC3161_TIMESTAMP, timeStamp(tsa, sig))])))
+    }
+    const signerInfo = asn1.sequence(parts)
+    let certs: u8[] = s.cert.der.copy()
+    for (const c of s.chain) {
+        certs = certs.concat(c.der)
+    }
+    const sd = asn1.sequence([
+        asn1.intValue(1),
+        asn1.set([sha256Id()]),
+        asn1.sequence([asn1.oid(SPC_INDIRECT_DATA), asn1.explicit(0, spc)]),
+        asn1.tlv(0xA0, certs),
+        asn1.set([signerInfo]),
+    ])
+    return asn1.sequence([asn1.oid(PKCS7_SIGNED_DATA), asn1.explicit(0, sd)])
+}
+
+/**
+ * The signed file: `data` padded to 8 bytes, the WIN_CERTIFICATE after it, the directory entry and the
+ * checksum set.
+ */
+function signImage(data: u8[], name: string, s: Signer, tsa: string): u8[] {
+    const f = peFields(data, name)
+    if (getU32(data, f.certEntry) != 0 || getU32(data, f.certEntry + 4) != 0) {
+        throw new SignError(`\`${name}\` has a certificate table already (it is signed)`)
+    }
+    const d = data.copy()
+    // Windows' own lookup of a signature refuses a 32-bit image whose linker version is below 2.50: major < 3
+    // and minor < 5.
+    const opt = getU32(d, 0x3C) + 24
+    if (getU16(d, opt) == 0x10B && integer(d[opt + 2]) < 3 && integer(d[opt + 3]) < 5) {
+        if (d[opt + 2] != 0 || d[opt + 3] != 1) {
+            throw new SignError(`\`${name}\` says it was made by a linker older than 2.50 (version ${d[opt + 2]}.${d[opt + 3]}): Windows reads no signature of such a 32-bit file`)
+        }
+        d[opt + 3] = 10
+    }
+    while (d.length % 8 != 0) {
+        d.push(0)
+    }
+    const p7 = signedData(s, imageHash(d, f), tsa)
+    const at = d.length
+    let total = 8 + p7.length
+    while (total % 8 != 0) {
+        total += 1
+    }
+    const head: u8[] = [0, 0, 0, 0, 0x00, 0x02, 0x02, 0x00]
+    putU32(head, 0, total)
+    const out = d.concat(head).concat(p7)
+    while (out.length < at + total) {
+        out.push(0)
+    }
+    putU32(out, f.certEntry, at)
+    putU32(out, f.certEntry + 4, total)
+    putU32(out, f.checksum, 0)
+    putU32(out, f.checksum, checksum(out, f.checksum))
+    return out
+}
+
+// The time stamp (RFC 3161).
+
+const MS_RFC3161_TIMESTAMP = "1.3.6.1.4.1.311.3.3.1"
+const ID_CT_TSTINFO = "1.2.840.113549.1.9.16.1.4"
+const TIMESTAMP_MS = 30000
+const MAX_REPLY = 1048576
+
+/**
+ * The RFC 3161 time-stamp token (a ContentInfo with SignedData over a TSTInfo) of the signature value `sig`,
+ * from the server at `url`.
+ */
+function timeStamp(url: string, sig: u8[]): u8[] {
+    const imprint = crypto.sha256(sig)
+    const nonceBytes = randomBytes(8)
+    nonceBytes[0] = u8((integer(nonceBytes[0]) & 0x7F) | 0x01)
+    const nonce = asn1.integerValue(bi.fromBytes(nonceBytes))
+    const req = asn1.sequence([
+        asn1.intValue(1),
+        asn1.sequence([sha256Id(), asn1.octetString(imprint)]),
+        nonce,
+        asn1.booleanValue(true),
+    ])
+    const headers: Map<string, string> = new Map()
+    headers.set("Content-Type", "application/timestamp-query")
+    headers.set("Accept", "application/timestamp-reply")
+    let got: http.Response || null = null
+    // A reply is a few KiB: a larger one is refused before it is read
+    switch (http.send(url, http.Options { method: "POST", data: req, headers: headers, followRedirects: false, timeout: TIMESTAMP_MS, maxBody: MAX_REPLY })) {
+        case a: http.Response:
+            got = a
+            break
+        case e: Error:
+            const why = oneLine(e.message.replaceAll(`request to \`${url}\` failed: `, ""))
+            // An https:// server whose certificate the library's TLS client refuses: its chain must end in a
+            // trusted root and it must be for the URL's host
+            if (why.startsWith("tls: the certificate is not trusted: ")) {
+                throw new SignError(`the time-stamp server \`${url}\` is not trusted: ${why.slice(37)} (trusted roots: the system's, or the PEM file named by SSL_CERT_FILE)`)
+            }
+            throw new SignError(`the time-stamp server \`${url}\` cannot be reached: ${why}`)
+    }
+    const r = got
+    if (r == null) {
+        throw new SignError(`the time-stamp server \`${url}\` gave no answer`)
+    }
+    if (r.status != 200) {
+        throw new SignError(`the time-stamp server \`${url}\` refused the request: HTTP ${r.status} ${r.reason}`)
+    }
+    const bad = `the time-stamp server \`${url}\` answered something that does not match the request`
+    const top = asn1.decode(r.data) else null
+    if (top == null) {
+        throw new SignError(`${bad}: it is not a time-stamp response (RFC 3161 TimeStampResp)`)
+    }
+    try {
+        const status = top.get(0)
+        const code = status.get(0).asInt()
+        if (code != 0 && code != 1) {
+            let words = ""
+            for (const c of status.children) {
+                if (c.tag == 0x30) {
+                    for (const t of c.children) {
+                        words += ` "${oneLine(t.asText())}"`
+                    }
+                }
+            }
+            throw new SignError(`the time-stamp server \`${url}\` refused the request: status ${code} (${statusName(code)})${words}`)
+        }
+        if (top.length < 2) {
+            throw new SignError(`${bad}: status granted but no token`)
+        }
+        const token = top.get(1)
+        checkToken(token, imprint, nonce, bad)
+        return token.der
+    } catch (e: SignError) {
+        throw e
+    } catch (e: Error) {
+        throw new SignError(`${bad}: ${oneLine(e.message)}`)
+    }
+    return []
+}
+
+function statusName(code: integer): string {
+    return if (code == 2) { "rejection" } else if (code == 3) { "waiting" } else if (code == 4) { "revocation warning" } else if (code == 5) { "revocation notification" } else { "unknown status" }
+}
+
+function digestName(oid: string): string {
+    const name = asn1.oidName(oid)
+    // Not SHA-1: collisions in it can be made, and Windows no longer takes it
+    if (name == "sha256" || name == "sha384" || name == "sha512") {
+        return name
+    }
+    throw new SignError(`the time stamp uses a digest this tool does not check (${name})`)
+}
+
+/** The checks of a time-stamp token (`timeStamp` says which). */
+function checkToken(token: asn1.Node, imprint: u8[], nonce: u8[], bad: string) {
+    if (token.get(0).asOid() != PKCS7_SIGNED_DATA) {
+        throw new SignError(`${bad}: the token is not SignedData`)
+    }
+    const sd = token.get(1).get(0)
+    const content = sd.get(2)
+    if (content.get(0).asOid() != ID_CT_TSTINFO) {
+        throw new SignError(`${bad}: the token's content is not a TSTInfo`)
+    }
+    const tstDer = content.get(1).get(0).content
+    const tst = asn1.parse(tstDer)
+    const mi = tst.get(2)
+    if (mi.get(0).get(0).asOid() != SHA256 || !crypto.equal(mi.get(1).content, imprint)) {
+        throw new SignError(`${bad}: the time stamp is for another hash`)
+    }
+    let theirs: u8[] = []
+    let i = 5
+    while (i < tst.length) {
+        const c = tst.get(i)
+        if (c.tag == 0x02) {
+            theirs = c.der
+        }
+        i += 1
+    }
+    if (!crypto.equal(theirs, nonce)) {
+        throw new SignError(`${bad}: the nonce is not ours`)
+    }
+    // The token's own signature, with the certificate it carries
+    const certs: x509.Certificate[] = []
+    const held = sd.context(0)
+    if (held != null) {
+        for (const one of held.children) {
+            const c = x509.parse(one.der) else null
+            if (c != null) {
+                certs.push(c)
+            }
+        }
+    }
+    const si = sd.get(sd.length - 1).get(0)
+    const sid = si.get(1)
+    let tsaCert: x509.Certificate || null = null
+    for (const c of certs) {
+        if (sid.tag == 0x30 && crypto.equal(c.issuer.der, sid.get(0).der) && crypto.equal(asn1.integerValue(c.serial), sid.get(1).der)) {
+            tsaCert = c
+        }
+    }
+    const who = tsaCert
+    if (who == null) {
+        throw new SignError(`${bad}: the token does not carry the certificate that signed it (asked for with certReq)`)
+    }
+    if (!who.extendedKeyUsage.includes("timeStamping")) {
+        throw new SignError(`${bad}: the token's signer \`${who.subject.toString()}\` is not a time-stamp authority (its extended key usage has no timeStamping)`)
+    }
+    const hashName = digestName(si.get(2).get(0).asOid())
+    const attrs = si.get(3)
+    if (!attrs.isContext(0)) {
+        throw new SignError(`${bad}: the token has no signed attributes`)
+    }
+    let digest: u8[] = []
+    let typeOk = false
+    for (const a of attrs.children) {
+        const oid = a.get(0).asOid()
+        if (oid == PKCS9_MESSAGE_DIGEST) {
+            digest = a.get(1).get(0).content
+        } else if (oid == PKCS9_CONTENT_TYPE) {
+            typeOk = a.get(1).get(0).asOid() == ID_CT_TSTINFO
+        }
+    }
+    if (!typeOk || !crypto.equal(digest, crypto.digest(hashName, tstDer))) {
+        throw new SignError(`${bad}: the token's signed attributes do not match its TSTInfo`)
+    }
+    // The signature covers the attributes as a SET
+    const signed = asn1.tlv(0x31, attrs.content)
+    const alg = asn1.oidName(si.get(4).get(0).asOid())
+    const sigValue = si.get(5).content
+    let good = false
+    if (alg == "rsaEncryption" || alg.endsWith("WithRSAEncryption")) {
+        const k = who.rsaPublicKey() else null
+        good = k != null && crypto.rsaVerify(k, signed, sigValue, hashName)
+    } else if (alg.startsWith("ecdsa-with-SHA")) {
+        const k = who.ecPublicKey() else null
+        good = k != null && crypto.ecdsaVerify(k, signed, sigValue, hashName, "der")
+    }
+    if (!good) {
+        throw new SignError(`${bad}: the token's signature does not verify with its certificate \`${who.subject.toString()}\``)
+    }
+}
+
+function makeCertificate(name: string, out: string, nowMs: integer): string {
+    if (name.trim().length == 0) {
+        throw new SignError("the certificate needs a name: `av cert \"My Name\" -o key.pem`")
+    }
+    if (fs.exists(out) && fs.size(out) > 0) {
+        throw new SignError(`\`${out}\` exists already (it is not overwritten)`)
+    }
+    const key = crypto.rsaGenerate(3072)
+    const cn = name.trim().replaceAll("\\", "\\\\").replaceAll(",", "\\,")
+    const start = nowMs - nowMs % 1000
+    const serialBytes = randomBytes(16)
+    serialBytes[0] = u8((integer(serialBytes[0]) & 0x7F) | 0x40)
+    const spec = x509.CertificateSpec {
+        serial: bi.fromBytes(serialBytes),
+        subject: `CN=${cn}`,
+        issuer: `CN=${cn}`,
+        notBefore: start,
+        notAfter: start + 3 * 365 * 86400000,
+        publicKey: key.publicKey().toSpkiDer(),
+        keyUsage: ["digitalSignature"],
+        extendedKeyUsage: ["codeSigning"],
+    }
+    const der = x509.createCertificate(spec, "sha256WithRSAEncryption", (tbs: u8[]) => crypto.rsaSign(key, tbs, "sha256"))
+    const cert = x509.parse(der) else null
+    if (cert == null) {
+        throw new SignError("the new certificate cannot be read back")
+    }
+    fs.writeFile(out, key.toPem("pkcs8") + cert.toPem())
+    return `${cert.subject.toString()}, valid until ${time.iso(cert.notAfter)}, SHA-256 ${crypto.hex(cert.fingerprint("sha256"))}`
+}
+
+function oneLine(s: string): string => s.replaceAll("\r", " ").replaceAll("\n", " ")
+
+export function toolMain(args: string[]) {
+    if (args.length < 3) {
+        print("usage: sign check <key.pem> <result> | sign sign <image> <key.pem> [<time-stamp url>] <result> | sign cert <name> <out.pem> <result>")
+        process.exit(2)
+    }
+    const result = args[args.length - 1]
+    let out = ""
+    try {
+        const now = time.now()
+        if (args[0] == "check" && args.length == 3) {
+            const s = load(args[1], now)
+            out = `ok ${s.cert.subject.toString()}\n`
+        } else if (args[0] == "sign" && (args.length == 4 || args.length == 5)) {
+            const s = load(args[2], now)
+            const data = fs.readBytes(args[1])
+            // The file is written once, whole, after the signature and any time stamp are made
+            fs.writeBytes(args[1], signImage(data, args[1], s, if (args.length == 5) { args[3] } else { "" }))
+            out = `ok ${s.cert.subject.toString()}\n`
+        } else if (args[0] == "cert" && args.length == 4) {
+            out = `ok ${makeCertificate(args[1], args[2], now)}\n`
+        } else {
+            out = "error the sign tool was called with the wrong arguments\n"
+        }
+    } catch (e: Error) {
+        out = `error ${oneLine(e.message)}\n`
+    }
+    fs.writeFile(result, out)
+}

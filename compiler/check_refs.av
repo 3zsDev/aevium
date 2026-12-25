@@ -1,0 +1,1168 @@
+// The checker's part for references (`ref`) and value types (`value class`).
+
+import { Span, span, demangle } from "./source.av"
+import { Diagnostic } from "./diag.av"
+import * as ast from "./ast.av"
+import {
+    Expr, ExprKind, Stmt, StmtKind, Block, Ident, Arg, Param, TypeExpr, FnDecl, Program, Item, BinOp, NodeId, VisitMut,
+    walkBody, REF, REF_ARRAY, VALUE_LAYOUT,
+} from "./ast.av"
+import { isTuple } from "./modules.av"
+import { atLeast } from "./fix.av"
+import * as process from internal.process
+import { checkReadonly } from "./check_classes.av"
+import { names08Ref } from "./check_names08.av"
+import {
+    Checker, Ty, FnSig, Info, CallKind, MethodKind, IdentRes, sameTy, fits, subst, unify, hasInfer, an, nonNull, spanKey,
+    pairKey, NO_SPAN, currentTarget,
+} from "./check.av"
+
+// What a `ref` is made from, for `Info.fatRefs`.
+export enum RefSource {
+    // A variable or a field of an object: an address that stays valid (objects never move).
+    Stable
+    // An element of an array (or a field inside one): the array and the index.
+    Element
+    // Another `ref` name, by its declaration.
+    Name(decl: Span)
+}
+
+// keys: `Span` -> check.av `spanKey`.
+export class RefState {
+    declare {
+        // The `ref` names by declaration: how many functions deep the declaration is (`Checker.fns.length`).
+        decls: Map<string, integer> = new Map()
+        // Each `ref x = place`, and each argument for a `ref` parameter.
+        sources: (Span, RefSource)[] = []
+        // `ref` parameters that are always passed in the general form.
+        general: Span[] = []
+        // While a method of a value type is checked: where its `this` is declared, and how many functions
+        // deep the method's body is.
+        valueThis: (Span, integer) || null = null
+        // Calls of a value type's method on a constant: decided at the end, by `finishValueCalls`.
+        constCalls: (string, Span, Diagnostic)[] = []
+        // The value types whose fields the program assigns or names with a `ref` somewhere (`noteValueWrite`)
+        valueWrites: Set<string> = new Set()
+        // A field of a value of a type parameter is assigned: every value type may change
+        valueWritesAll: boolean = false
+    }
+}
+
+// Is `e` the `this` of a method, or a field inside it (through fields of value types)?
+function rootedAtThis(info: Info, e: Expr): boolean {
+    let cur = e
+    while (true) {
+        if (cur.kind is ExprKind.Ident(n)) {
+            return n == "this" || (n == "self" && info.defs.get(cur.id) == null)
+        }
+        if (cur.kind is ExprKind.Field(b, _)) {
+            const bt = info.ty(b.id)
+            if (bt is Ty.Struct(n)) {
+                if (info.valueTypes.has(n)) {
+                    cur = b
+                    continue
+                }
+            }
+        }
+        return false
+    }
+}
+
+// What a method of a value type does to its object: changes a field of it directly (an assignment, a `ref` to
+// it), and the methods it calls on it (`Type.method`).
+class Changes implements VisitMut {
+    declare {
+        info: Info
+        direct: boolean = false
+        calls: string[] = []
+    }
+    function stmt(s: Stmt) {
+        if (s.kind is StmtKind.Assign(_, target, _, _)) {
+            if (rootedAtThis(self.info, target)) {
+                self.direct = true
+            }
+        }
+    }
+    function expr(e: Expr) {
+        const p = ast.refPlace(e)
+        if (p != null) {
+            if (rootedAtThis(self.info, p)) {
+                self.direct = true
+            }
+        }
+        if (e.kind is ExprKind.MethodCall(recv, method, _)) {
+            const k = self.info.methods.get(e.id)
+            if (k != null && k is MethodKind.Struct(sn)) {
+                if (rootedAtThis(self.info, recv)) {
+                    self.calls.push(`${sn}.${method.name}`)
+                }
+            }
+        }
+    }
+}
+
+function isValue(c: Checker, t: Ty): boolean {
+    if (t is Ty.Struct(n)) { return c.info.valueTypes.has(n) }
+    return false
+}
+
+// A field of `base` is assigned, or named by a `ref`: when `base` is of a value type, values of that type can
+// change after they are made (`finishRefs`).
+function noteValueWrite(c: Checker, base: Expr) {
+    const t = nonNull(c.info.ty(base.id))
+    if (t is Ty.Struct(n)) {
+        if (c.info.valueTypes.has(n)) { c.rv.valueWrites.add(n) }
+    } else if (t is Ty.App(n, _)) {
+        if (c.info.valueTypes.has(n)) { c.rv.valueWrites.add(n) }
+    } else if (t is Ty.Param || t is Ty.Err || t is Ty.Dyn || t is Ty.Interface) {
+        // A type parameter may stand for any value type: none of them is left uncopied
+        c.rv.valueWritesAll = true
+    }
+}
+
+// The value types a copy of which cannot be told from the value itself: no field of such a value is ever
+// assigned or named by a `ref`, and every field holds a number, a boolean or a string.
+function frozenValueTypes(c: Checker): Set<string> {
+    const out: Set<string> = new Set()
+    if (c.rv.valueWritesAll || process.env("AEVIUM_VALUE_COPIES") == "all") { return out }
+    for (const n of c.info.valueTypes.values()) {
+        if (c.rv.valueWrites.has(n)) { continue }
+        const si = c.info.structs.get(n)
+        if (si == null || si.tparams.length > 0 || si.variants != null) { continue }
+        if (c.info.rawTypes.has(n)) { continue }
+        let plainFields = true
+        for (const (_, ft) of si.fields) {
+            if (!(ft is Ty.Int || ft is Ty.Float || ft is Ty.Num || ft is Ty.Bool || ft is Ty.Str)) {
+                plainFields = false
+                break
+            }
+        }
+        if (plainFields) { out.add(n) }
+    }
+    // arm64, thumb, riscv and wasi hold a value-type field of a `raw` / value type in place.
+    if (out.size > 0) {
+        const inPlace: Set<string> = new Set()
+        for (const (sn, si) of c.info.structs) {
+            if (!c.info.valueTypes.has(sn) && !c.info.rawTypes.has(sn)) { continue }
+            for (const (_, ft) of si.fields) { heldIn(ft, inPlace) }
+        }
+        let anyHeld = false
+        for (const n of out.values()) {
+            if (inPlace.has(n)) { anyHeld = true }
+        }
+        if (anyHeld) {
+            const target = currentTarget().name
+            if (!(target == "x86" || target == "interp" || target == "js" || target == "wasm" || target == "native")) {
+                for (const n of inPlace.values()) { out.delete(n) }
+            }
+        }
+    }
+    return out
+}
+
+// The value types `t` names, also as an array element or `T || null`.
+function heldIn(t: Ty, into: Set<string>) {
+    switch (t) {
+        case Ty.Struct(n):
+            into.add(n)
+            break
+        case Ty.Array(e):
+            heldIn(e, into)
+            break
+        case Ty.Nullable(x):
+            heldIn(x, into)
+            break
+        default:
+            break
+    }
+}
+
+// `ref` parameters of a function or method whose body is about to be checked: they can be assigned to (which
+// changes the caller's place).
+export function declareRefParams(c: Checker, f: FnDecl, sig: FnSig, thisTy: Ty || null) {
+    // A method of a value type: `this` is the value it was called on, see `refUse`
+    c.rv.valueThis = if (thisTy != null && isValue(c, thisTy!)) { (f.name.span, c.fns.length) } else { null }
+    if (!f.params.some((p) => p.isRef)) {
+        return
+    }
+    const method = thisTy != null
+    let owner: string || null = null
+    if (thisTy != null) {
+        if (thisTy is Ty.Struct(n)) { owner = n }
+        if (thisTy is Ty.App(n, _)) { owner = n }
+    }
+    if (f.name.name == "constructor" && method) {
+        refuseRefParams(c, f.params, "a constructor", "set the caller's variable from the new object after it is made")
+    } else if (f.mods.accessor != 0) {
+        refuseRefParams(c, f.params, "a getter or setter", "use an ordinary method")
+    } else if (owner != null) {
+        // A call through an interface does not know which type's method runs
+        let through: string || null = null
+        for (const (i, ii) of c.info.interfaces) {
+            if (ii.methods.some((m) => m.0 == f.name.name) && fits(i, owner!)) {
+                through = i
+                break
+            }
+        }
+        if (through != null) {
+            refuseRefParams(c, f.params, `\`${f.name.name}\`, a method of the interface \`${demangle(through!)}\`,`, "take the value and give the new one back as the result")
+        }
+    }
+    for (let i = 0; i < f.params.length; i++) {
+        const p = f.params[i]
+        if (!p.isRef) {
+            continue
+        }
+        if (i >= sig.params.length) { continue }
+        const (n, t) = sig.params[i]
+        c.declare(n, t, true, p.name.span)
+        c.paramSpans.delete(spanKey(p.name.span))
+        c.rv.decls.set(spanKey(p.name.span), c.fns.length)
+        if (method) {
+            c.rv.general.push(p.name.span)
+        }
+        const d = p.default
+        if (d != null) {
+            c.err(
+                Diagnostic.error("E0434", `the \`ref\` parameter \`${p.name.name}\` cannot have a default value`)
+                    .primary(d.span, "a `ref` names a variable of the caller: there is none to fall back on")
+                    .help("remove the default value, or take the parameter by value (without `ref`)"),
+            )
+        }
+    }
+}
+
+// The places where a function with `ref` parameters cannot be declared.
+export function refuseRefParams(c: Checker, params: Param[], what: string, help: string) {
+    for (const p of params) {
+        if (!p.isRef) { continue }
+        c.err(
+            Diagnostic.error("E0434", `${what} cannot have a \`ref\` parameter`)
+                .primary(p.name.span, `\`${p.name.name}\` is declared \`ref\` here`)
+                .note("a `ref` lives only as long as the call it is passed to, so the function that takes it must be called directly, by its name")
+                .help(help),
+        )
+    }
+}
+
+// A function used as a value (`const f = addOne`): not with `ref` parameters.
+export function refuseRefFnValue(c: Checker, name: string, sp: Span) {
+    const sig = c.info.fns.get(name)
+    if (sig == null) { return }
+    if (!sig.refs.some((r) => r)) {
+        return
+    }
+    const d = Diagnostic.error("E0434", `\`${demangle(name)}\` has a \`ref\` parameter, so it cannot be used as a value`)
+        .primary(sp, "used as a value here")
+        .secondary(sig.span, "declared here")
+        .note("a `ref` lives only as long as the call it is passed to, so the function that takes it must be called directly, by its name")
+        .help("call it in a lambda instead, with a variable the lambda owns: `x => { let v = x; f(ref v); v }`")
+    c.err(d)
+}
+
+// A use of a name (read or assignment): if it is a `ref` name, the backends go through the reference, and it
+// must be in the function that declares it.
+export function refUse(c: Checker, id: NodeId, decl: Span, sp: Span) {
+    // `this` / `self` in a method of a value type is the place the method was called on: like a `ref`, a
+    // lambda cannot keep it.
+    const vt = c.rv.valueThis
+    if (vt != null) {
+        const (thisDecl, depth) = vt!
+        if (thisDecl == decl && depth != c.fns.length) {
+            const v = c.lookup("this")
+            if (v != null && v.span == decl) {
+                c.err(
+                    Diagnostic.error("E0434", "`this` of a value type cannot be used inside a lambda")
+                        .primary(sp, "used in a lambda")
+                        .note("in a method of a `value class` type, `this` is the variable, field or array element the method was called on; a lambda may be called later, when that place may be gone")
+                        .help("copy the value before the lambda (`const me = this`) and use the copy"),
+                )
+            }
+        }
+    }
+    const depth = c.rv.decls.get(spanKey(decl))
+    if (depth == null) { return }
+    c.info.refIdents.add(id)
+    if (depth != c.fns.length) {
+        c.err(
+            Diagnostic.error("E0434", "a `ref` cannot be used inside another function")
+                .primary(sp, "used in a lambda or a function declared inside")
+                .secondary(decl, "the `ref` is declared here")
+                .note("a lambda may be kept and called later, when the place the `ref` names may be gone")
+                .help("copy the value into a variable before the lambda (`const v = name`), or pass the `ref` on to a function with a `ref` parameter"),
+        )
+    }
+}
+
+// `ref place` where no `ref` can be written (reached through the ordinary `expr`).
+export function strayRef(c: Checker, e: Expr): Ty {
+    const (t, _) = refPlace(c, e)
+    c.err(
+        Diagnostic.error("E0430", "`ref` cannot be used here")
+            .primary(e.span, "this is not an argument for a `ref` parameter")
+            .note("`ref` is written in three places: an argument for a parameter declared `ref` (`addOne(ref k)`), `ref name = place`, and `for (ref x of array)`")
+            .help("to use the value, remove `ref`"),
+    )
+    return t
+}
+
+// An argument for parameter `i` of `sig`, when the parameter is a `ref` or the argument is written with
+// `ref`: both must be.
+export function refArg(c: Checker, sig: FnSig, i: integer, a: Arg, map: Map<string, Ty>): boolean {
+    const isParam = if (i < sig.refs.length) { sig.refs[i] } else { false }
+    const isArg = ast.refPlace(a.value) != null
+    if (!isParam && !isArg) {
+        return false
+    }
+    const pname = if (i < sig.params.length) { sig.params[i].0 } else { "" }
+    const pspan: Span || null = if (i < sig.paramSpans.length) { sig.paramSpans[i] } else { null }
+    if (!isArg) {
+        const raw = sig.params[i].1
+        const pt = subst(raw, map)
+        const at = c.expr(a.value, if (pt is Ty.Infer) { null } else { pt })
+        unify(raw, at, map)
+        let d = Diagnostic.error("E0432", `parameter \`${pname}\` is a \`ref\`: the argument needs \`ref\` too`)
+            .primary(a.value.span, "write `ref` before this")
+        if (pspan != null) {
+            d = d.secondary(pspan!, "declared `ref` here")
+        }
+        c.err(d.note("the function can change what is passed for a `ref` parameter, and the call says so").help(`write \`ref\` before the argument, e.g. \`f(ref ${pname})\`; it must be a variable, a field or an array element`))
+        return true
+    }
+    const (at, source) = refPlace(c, a.value)
+    if (!isParam) {
+        let d = Diagnostic.error("E0432", `\`ref\` argument for parameter \`${pname}\`, which is not a \`ref\``).primary(a.value.span, "this parameter takes a value")
+        if (pspan != null && pspan! != NO_SPAN) {
+            d = d.secondary(pspan!, "declared without `ref` here")
+        }
+        c.err(d.help(`remove \`ref\` here, or declare the parameter as \`ref ${pname}: Type\` if the function should change the variable`))
+        return true
+    }
+    const raw = sig.params[i].1
+    unify(raw, at, map)
+    const pt = subst(raw, map)
+    if (!(at is Ty.Err) && !(pt is Ty.Err) && !hasInfer(pt) && !sameTy(pt, at)) {
+        let d = Diagnostic.error("E0433", "a `ref` needs exactly the parameter's type").primary(a.value.span, `this is ${an(at)}, the parameter is \`${pt.show()}\``)
+        if (pspan != null) {
+            d = d.secondary(pspan!, `parameter \`${pname}\` is declared here`)
+        }
+        c.err(d.note(`no conversion happens through a \`ref\`: the function may store any \`${pt.show()}\` in the place, and reads what is there as \`${pt.show()}\``).help(`pass a variable of type \`${pt.show()}\`, or take the parameter by value`))
+    }
+    if (pspan != null) {
+        c.rv.sources.push((pspan!, source))
+        c.info.refTargets.set(a.value.id, pspan!)
+    }
+    return true
+}
+
+// `ref name = place` / `ref name: Type = place` (a `let` whose value is `__ref(place)`).
+export function refLet(c: Checker, id: NodeId, name: Ident, ty: TypeExpr || null, value: Expr) {
+    let ann: (Ty, Span) || null = null
+    if (ty != null) {
+        ann = (c.resolve(ty), ty.span())
+    }
+    const (pt, source) = refPlace(c, value)
+    if (ann != null) {
+        const (at, asp) = ann!
+        if (!(pt is Ty.Err) && !(at is Ty.Err) && !sameTy(at, pt)) {
+            c.err(
+                Diagnostic.error("E0433", "a `ref` has exactly the type of the place it names")
+                    .primary(value.span, `this is ${an(pt)}`)
+                    .secondary(asp, `the \`ref\` is declared as \`${at.show()}\``)
+                    .help(`write \`ref ${name.name}: ${pt.show()} = ...\`, or leave the type out`),
+            )
+        }
+    }
+    c.info.locals.set(id, pt)
+    c.declare(name.name, pt, true, name.span)
+    c.rv.decls.set(spanKey(name.span), c.fns.length)
+    c.rv.sources.push((name.span, source))
+    c.info.refTargets.set(value.id, name.span)
+}
+
+// Checks the hidden call `__ref(place)`: gives the type of the place and what it is made from. The place must
+// be something that can be assigned to and that stays where it is.
+function refPlace(c: Checker, call: Expr): (Ty, RefSource) {
+    c.info.calls.set(call.id, CallKind.Builtin(REF))
+    if (!(call.kind is ExprKind.Call)) { return (Ty.Err, RefSource.Stable) }
+    let p = Expr { id: 0, span: call.span, kind: ExprKind.Null }
+    if (call.kind is ExprKind.Call(_, args)) { p = args[0].value }
+    // `for (ref x of text)` / `of map`: said in the loop's own words
+    if (p.kind is ExprKind.Index(b, _)) {
+        let isLoop = false
+        if (b.kind is ExprKind.Ident(n)) { isLoop = n.startsWith(REF_ARRAY) }
+        if (isLoop) {
+            const bt = c.expr(b, null)
+            if (!(bt is Ty.Array || bt is Ty.Err)) {
+                c.err(
+                    Diagnostic.error("E0431", `\`for (ref ...)\` needs an array, not ${an(bt)}`)
+                        .primary(b.span, "only the elements of an array can be changed in place")
+                        .help("loop with `for (const x of ...)` to read the items"),
+                )
+            }
+            if (!(bt is Ty.Array)) {
+                c.record(call.id, Ty.Err)
+                return (Ty.Err, RefSource.Stable)
+            }
+        }
+    }
+    let t: Ty = Ty.Err
+    if (!(p.kind is ExprKind.Ident)) {
+        // The place is not read as `a.b!` after a null check
+        c.unwrapped.add(p.id)
+        t = c.expr(p, null)
+    }
+    const shape = placeShape(c, p, true)
+    let source = RefSource.Stable
+    if (shape.err != null) {
+        c.err(shape.err!)
+        t = Ty.Err
+    } else {
+        t = shape.ty ?? t
+        source = shape.source
+    }
+    c.info.noCopy.add(p.id)
+    c.record(call.id, t)
+    return (t, source)
+}
+
+class Shape {
+    declare {
+        ty: Ty || null = null
+        source: RefSource = RefSource.Stable
+        err: Diagnostic || null = null
+    }
+}
+
+function shapeOk(ty: Ty || null, source: RefSource): Shape => Shape { ty: ty, source: source }
+function shapeErr(d: Diagnostic): Shape => Shape { err: d }
+
+function notAPlace(sp: Span, what: string, help: string): Diagnostic {
+    return Diagnostic.error("E0431", `cannot take a \`ref\` to ${what}`)
+        .primary(sp, "this is not a place that keeps a value")
+        .note("a `ref` names a `let` variable, a field of an object, an element of an array, or another `ref`")
+        .help(help)
+}
+
+function trimUnderscores(s: string): string {
+    let k = 0
+    while (k < s.length && s.slice(k, k + 1) == "_") { k += 1 }
+    return s.slice(k)
+}
+
+// Is `p` (already checked, unless it is a name) a place a `ref` can name?
+function placeShape(c: Checker, p: Expr, top: boolean): Shape {
+    const sp = p.span
+    switch (p.kind) {
+        case ExprKind.Ident(name):
+            const shown = demangle(name)
+            const v = c.lookup(name)
+            if (v == null) {
+                const t = c.expr(p, null)
+                if (t is Ty.Err) {
+                    return shapeOk(Ty.Err, RefSource.Stable)
+                }
+                return shapeErr(notAPlace(sp, `\`${shown}\``, "only a variable declared with `let` can be changed through a `ref`"))
+            }
+            const ty = v.wide ?? v.ty
+            const mutable = v.mutable
+            const decl = v.span
+            const res = v.res
+            c.info.idents.set(p.id, res)
+            c.info.defs.set(p.id, decl)
+            c.record(p.id, ty)
+            // The `ref` may change it at any time: what assignment or a test found about it no longer holds,
+            // and assignment does not narrow it
+            c.escaped.add(spanKey(decl))
+            c.assigned(name, Ty.Null)
+            if (c.rv.decls.has(spanKey(decl))) {
+                refUse(c, p.id, decl, sp)
+                return shapeOk(ty, RefSource.Name(decl))
+            }
+            if (res == IdentRes.Global) {
+                c.checkVisible(name, sp)
+            }
+            // Inside a method of a value type, `this` is the value the method was called on
+            const ownValue = name == "this" && isValue(c, ty) && !top
+            if (!mutable && !ownValue) {
+                let d = Diagnostic.error("E0431", `cannot take a \`ref\` to \`${shown}\` because it is a constant`).primary(sp, "a `ref` could change it")
+                const xs = c.loopElems.get(spanKey(decl))
+                if (res == IdentRes.Import) {
+                    d = d.secondary(decl, "this is an imported module")
+                } else if (c.paramSpans.has(spanKey(decl))) {
+                    d = d.secondary(decl, `\`${shown}\` is a parameter, and parameters cannot be changed`)
+                        .help(`declare it as \`ref ${shown}: Type\` to pass the caller's variable on, or copy it first: \`let ${shown}2 = ${shown}\``)
+                } else if (xs != null) {
+                    d = d.secondary(decl, `\`${shown}\` is a copy of each element of \`${xs}\` in turn`).help(`loop with \`for (ref ${shown} of ${xs})\`: then \`${shown}\` is the element itself`)
+                } else if (name == "this") {
+                    d = d.help("a `ref` can name a field of the object: `ref this.count`")
+                } else {
+                    d = d.secondary(decl, `\`${shown}\` is declared as a constant here`).help(`declare it with \`let\` to allow changes: \`let ${shown} = ...\``)
+                }
+                return shapeErr(d)
+            }
+            return shapeOk(ty, RefSource.Stable)
+        case ExprKind.Field(base, f):
+            const bt = c.info.ty(base.id)
+            noteValueWrite(c, base)
+            const fname = trimUnderscores(f.name)
+            let tupleName: string || null = null
+            if (bt is Ty.Struct(n)) {
+                if (isTuple(n)) { tupleName = n }
+            } else if (bt is Ty.App(n, _)) {
+                if (isTuple(n)) { tupleName = n }
+            } else if (bt is Ty.Err) {
+                return shapeOk(Ty.Err, RefSource.Stable)
+            } else {
+                return shapeErr(notAPlace(sp, `a field of ${an(bt)}`, "only a field of an object of a `class` or `value class` type can be named"))
+            }
+            if (tupleName != null) {
+                return shapeErr(notAPlace(sp, `part \`${fname}\` of a tuple`, "the parts of a tuple cannot be changed; use a class or a `value class` type for parts that change"))
+            }
+            // (a fixed-size array of values in a `raw` object is stored in the object, not as an array of its own)
+            if (fixedArrayField(c, p) && bt is Ty.Struct(s)) {
+                if (c.info.rawTypes.has(s) && !c.info.valueTypes.has(s)) {
+                    let elementsAreValues = false
+                    const si = c.info.structs.get(s)
+                    if (si != null) {
+                        for (const (n, ft) of si.fields) {
+                            if (n == f.name) {
+                                if (ft is Ty.Array(et)) { elementsAreValues = isValue(c, et) }
+                                break
+                            }
+                        }
+                    }
+                    if (elementsAreValues) {
+                        return shapeErr(notAPlace(sp, `the fixed-size array field \`${fname}\` of values`, "its values are stored inside the object: copy it with `let a = obj.field`, pass `ref a`, and write it back with `obj.field = a`"))
+                    }
+                }
+            }
+            const marker = Expr { id: 0, span: sp, kind: ExprKind.Null }
+            const before = c.diags.length
+            checkReadonly(c, p, marker, null)
+            if (c.diags.length > before) {
+                return shapeOk(Ty.Err, RefSource.Stable)
+            }
+            if (isValue(c, bt)) {
+                // A field inside a value: the value itself must be a place
+                const inner = placeShape(c, base, false)
+                if (inner.err != null) { return inner }
+                c.info.noCopy.add(base.id)
+                return shapeOk(null, inner.source)
+            }
+            return shapeOk(null, RefSource.Stable)
+        case ExprKind.Index(base, _):
+            const it = c.info.ty(base.id)
+            if (it is Ty.Array) {
+                if (fixedArrayField(c, base)) {
+                    return shapeErr(notAPlace(sp, "an element of a fixed-size array field", "read and write it by its index instead"))
+                }
+                return shapeOk(null, RefSource.Element)
+            }
+            if (it is Ty.Str) {
+                return shapeErr(notAPlace(sp, "a character of a string", "strings cannot be changed in place; keep the characters in an array: `const cs = s.chars()`"))
+            }
+            if (it is Ty.Err) {
+                return shapeOk(Ty.Err, RefSource.Stable)
+            }
+            return shapeErr(notAPlace(sp, `an element of ${an(it)}`, "only the elements of an array can be named"))
+        case ExprKind.OptField(_, _):
+            return shapeErr(notAPlace(sp, "a field read with `?.`", "check for null first: `if (obj != null) { ... ref obj.field ... }`"))
+        default:
+            break
+    }
+    // `ref xs.length`: a property of a built-in kind, read-only; `check_names08.av`
+    if (p.kind is ExprKind.MethodCall || p.kind is ExprKind.OptMethodCall) {
+        const shownLen = names08Ref(c, p)
+        if (shownLen != null) {
+            return shapeErr(notAPlace(sp, `\`${shownLen}\``, `the length of a string or an array and the size of a Map or a Set are read-only values; store it in a variable first (\`let n = ${shownLen}\`) and pass \`ref n\``))
+        }
+    }
+    let callLike = p.kind is ExprKind.Call || p.kind is ExprKind.MethodCall || p.kind is ExprKind.Block
+    if (p.kind is ExprKind.Binary(op, _, _)) { callLike = op == BinOp.Coalesce }
+    if (callLike) {
+        // A getter, a map entry `m[k]` and `xs.at(i)` have become calls or blocks
+        return shapeErr(notAPlace(sp, "the result of a call", "a getter property, a map entry and the result of a function are values, not places; store the value in a variable first (`let v = ...`), pass `ref v`, and store `v` back if needed"))
+    }
+    return shapeErr(notAPlace(sp, "a temporary value", "store it in a variable first: `let v = ...`, then pass `ref v`"))
+}
+
+// The inner function `kept` of `refLoop`.
+function kept(e: Expr): boolean {
+    switch (e.kind) {
+        case ExprKind.Ident(_): return true
+        case ExprKind.Field(_, _): return true
+        case ExprKind.Index(_, _): return true
+        case ExprKind.Binary(op, l, _): return op == BinOp.Coalesce && kept(l)
+        default: return false
+    }
+}
+
+// `__refarrkN[__refiN]`.
+function refKey(c: Checker, lsp: Span, keys: string, ixName: string): Expr {
+    const k = c.node(lsp, ExprKind.Ident(keys))
+    const i = c.node(lsp, ExprKind.Ident(ixName))
+    return c.node(lsp, ExprKind.Index(k, i))
+}
+
+// The block the parser writes for `for (ref x of xs)` (`{ const __refarrN = xs; for (...) { ref x =
+// __refarrN[__refiN]; body } }`), before it is checked:
+export function refLoop(c: Checker, b: Block) {
+    if (b.stmts.length != 2) { return }
+    let arr = ""
+    let iter = Expr { id: 0, span: b.span, kind: ExprKind.Null }
+    let isFor = false
+    if (b.stmts[0].kind is StmtKind.Let(_, _, name, _, value, _)) {
+        if (b.stmts[1].kind is StmtKind.CFor) {
+            if (name.name.startsWith(REF_ARRAY)) {
+                arr = name.name
+                iter = value
+                isFor = true
+            }
+        }
+    }
+    if (!isFor) { return }
+    const mark = c.diags.length
+    const look = c.freshCopy(iter)
+    const t = c.expr(look, null)
+    while (c.diags.length > mark) { c.diags.pop() }
+    let isMap = false
+    if (t is Ty.App(n, _)) { isMap = n == "Map" }
+    if (!kept(iter) && atLeast(0, 5) && (t is Ty.Array || t is Ty.App)) {
+        const isp = iter.span
+        let onValues = false
+        if (iter.kind is ExprKind.MethodCall(_, method, _)) { onValues = method.name == "values" }
+        c.err(
+            Diagnostic.error("E0431", "`for (ref ...)` needs an array that is kept somewhere, not a temporary value")
+                .primary(isp, "this value is made for the loop and thrown away after it")
+                .note("the loop would change the elements of a copy that nothing keeps, so the changes would be lost")
+                .help(if (isMap || onValues) {
+                    "to change the values of a map, loop over the map itself: `for (ref v of m)`; otherwise store the array first (`let items = ...`) and loop with `for (ref x of items)`"
+                } else {
+                    "store it first (`let items = ...`), loop with `for (ref x of items)`, and use `items` afterwards; to read the items, loop with `for (const x of ...)`"
+                }),
+        )
+    }
+    if (!isMap) {
+        return
+    }
+    const n = arr.slice(REF_ARRAY.length)
+    const map = `__refmap${n}`
+    const keys = `${REF_ARRAY}k${n}`
+    const vals = `${REF_ARRAY}v${n}`
+    let lsp = b.span
+    if (b.stmts[0].kind is StmtKind.Let(_, _, name, _, _, sp0)) {
+        name.name = map
+        lsp = sp0
+    } else {
+        return
+    }
+    const lets: Stmt[] = []
+    const made: (string, string)[] = [(keys, "keys"), (vals, "values")]
+    for (let k = 0; k < made.length; k++) {
+        const (local, m) = made[k]
+        const recv = c.node(lsp, ExprKind.Ident(map))
+        const all = c.node(lsp, ExprKind.MethodCall(recv, Ident { name: m, span: lsp }, []))
+        // Each made name gets a declaration place of its own
+        const pos = if (lsp.lo + 1 + k < lsp.hi) { lsp.lo + 1 + k } else { lsp.hi }
+        const place = span(lsp.file, pos, pos)
+        lets.push(Stmt { kind: StmtKind.Let(c.stmtId(), false, Ident { name: local, span: place }, null, all, lsp) })
+    }
+    if (!(b.stmts[1].kind is StmtKind.CFor)) { return }
+    let body = Block { stmts: [], tail: null, span: b.span }
+    if (b.stmts[1].kind is StmtKind.CFor(_, cond, _, bd, _)) {
+        body = bd
+        // `__refiN < __refarrN.length` counts the keys
+        if (cond != null) {
+            if (cond.kind is ExprKind.Binary(_, _, len)) {
+                if (len.kind is ExprKind.MethodCall(recv, _, _)) {
+                    recv.kind = ExprKind.Ident(keys)
+                }
+            }
+        }
+    }
+    const rest = body.stmts
+    body.stmts = []
+    // The body's last expression is a statement of the loop too
+    const tl = body.tail
+    if (tl != null) {
+        body.tail = null
+        rest.push(Stmt { kind: StmtKind.Expr(tl) })
+    }
+    if (rest.length == 0) {
+        return
+    }
+    const first = rest.remove(0)
+    if (!(first.kind is StmtKind.Let)) { return }
+    let id = 0
+    let mutable = false
+    let variable = Ident { name: "", span: lsp }
+    let ty: TypeExpr || null = null
+    let value = Expr { id: 0, span: lsp, kind: ExprKind.Null }
+    let vsp = lsp
+    if (first.kind is StmtKind.Let(i0, m0, v0, t0, x0, s0)) {
+        id = i0
+        mutable = m0
+        variable = v0
+        ty = t0
+        value = x0
+        vsp = s0
+    }
+    if (!(value.kind is ExprKind.Call)) { return }
+    let elem = Expr { id: 0, span: lsp, kind: ExprKind.Null }
+    if (value.kind is ExprKind.Call(_, args)) { elem = args.remove(0).value }
+    if (!(elem.kind is ExprKind.Index)) { return }
+    let ixName: string || null = null
+    if (elem.kind is ExprKind.Index(base, ix)) {
+        base.kind = ExprKind.Ident(vals)
+        if (ix.kind is ExprKind.Ident(i)) { ixName = i }
+    }
+    if (ixName == null) { return }
+    const bsp = body.span
+    const m1 = c.node(lsp, ExprKind.Ident(map))
+    const k1 = refKey(c, lsp, keys, ixName!)
+    const has = c.node(lsp, ExprKind.MethodCall(m1, Ident { name: "has", span: lsp }, [Arg { name: null, value: k1 }]))
+    const m2 = c.node(lsp, ExprKind.Ident(map))
+    const k2 = refKey(c, lsp, keys, ixName!)
+    const v = c.node(variable.span, ExprKind.Ident(variable.name))
+    const set = c.node(lsp, ExprKind.MethodCall(m2, Ident { name: "set", span: lsp }, [Arg { name: null, value: k2 }, Arg { name: null, value: v }]))
+    const put = c.node(lsp, ExprKind.If(has, Block { stmts: [Stmt { kind: StmtKind.Expr(set) }], tail: null, span: lsp }, null))
+    const attempt = Stmt { kind: StmtKind.Try(Block { stmts: rest, tail: null, span: bsp }, null, Block { stmts: [Stmt { kind: StmtKind.Expr(put) }], tail: null, span: lsp }, bsp) }
+    body.stmts = [Stmt { kind: StmtKind.Let(id, mutable, variable, ty, elem, vsp) }, attempt]
+    const head = b.stmts[0]
+    const tail = b.stmts.slice(1)
+    const all: Stmt[] = [head]
+    for (const s of lets) { all.push(s) }
+    for (const s of tail) { all.push(s) }
+    b.stmts = all
+}
+
+// Is `e` a fixed-size array field of a `raw` type (`entry.name` with `name: u8[16]`)?
+function fixedArrayField(c: Checker, e: Expr): boolean {
+    if (e.kind is ExprKind.Field(b, f)) {
+        const bt = c.info.ty(b.id)
+        if (bt is Ty.Struct(s)) {
+            return c.info.fixedFields.has(pairKey(s, f.name))
+        }
+    }
+    return false
+}
+
+// A `value class` type is copied whenever a value of it goes from one place to another.
+
+// A type whose values are copied by assignment: a value type, or a type parameter (which may stand for one;
+// the copy then looks at the value while the program runs).
+function copyable(c: Checker, t: Ty): boolean {
+    switch (t) {
+        case Ty.Struct(n): return c.info.valueTypes.has(n)
+        case Ty.Param(_, _): return true
+        case Ty.Nullable(inner): return copyable(c, inner)
+        default: return false
+    }
+}
+
+// A type whose values may contain values of value types directly: the result of a built-in method of such a
+// type is made of copies.
+function holdsValues(c: Checker, t: Ty): boolean {
+    switch (t) {
+        case Ty.Array(inner): return holdsValues(c, inner)
+        case Ty.Nullable(inner): return holdsValues(c, inner)
+        case Ty.App(n, xs):
+            if (isTuple(n)) { return xs.some((x) => holdsValues(c, x)) }
+            return copyable(c, t)
+        default: return copyable(c, t)
+    }
+}
+
+// Before `e` is checked: the expressions it uses as places.
+export function markPlaces(c: Checker, e: Expr) {
+    if (c.info.valueTypes.size == 0) {
+        return
+    }
+    switch (e.kind) {
+        case ExprKind.Field(b, _):
+            c.info.noCopy.add(b.id)
+            break
+        case ExprKind.OptField(b, _):
+            c.info.noCopy.add(b.id)
+            break
+        case ExprKind.MethodCall(recv, _, _):
+            c.info.noCopy.add(recv.id)
+            break
+        case ExprKind.OptMethodCall(recv, _, _):
+            c.info.noCopy.add(recv.id)
+            break
+        // Comparing reads both sides and keeps neither
+        case ExprKind.Binary(op, a, b):
+            if (op == BinOp.Eq || op == BinOp.Ne) {
+                c.info.noCopy.add(a.id)
+                c.info.noCopy.add(b.id)
+            }
+            break
+        default:
+            break
+    }
+}
+
+// The `MethodCall` / `OptMethodCall` case of `markCopy`.
+function markCopyCall(c: Checker, e: Expr, recv: Expr, args: Arg[], t: Ty) {
+    const k = c.info.methods.get(e.id)
+    if (k == null || !(k is MethodKind.Array || k is MethodKind.Map || k is MethodKind.Set)) {
+        return
+    }
+    if (holdsValues(c, t)) {
+        c.info.deepCopies.add(e.id)
+    }
+    // A function the method calls with the elements gets copies of them
+    const rt = c.info.ty(recv.id)
+    let elems = false
+    if (rt is Ty.Array(inner)) {
+        elems = holdsValues(c, inner)
+    } else if (rt is Ty.App(_, xs)) {
+        elems = xs.some((x) => holdsValues(c, x))
+    }
+    if (elems) {
+        for (const a of args) {
+            if (c.info.ty(a.value.id) is Ty.Fn) {
+                c.info.deepCopies.add(a.value.id)
+            }
+        }
+    }
+}
+
+// After `e` is checked (its type is `t`): is its value a copy?
+export function markCopy(c: Checker, e: Expr, t: Ty) {
+    if (c.info.valueTypes.size == 0) {
+        return
+    }
+    switch (e.kind) {
+        case ExprKind.Ident(_):
+        case ExprKind.Field(_, _):
+        case ExprKind.Index(_, _):
+        case ExprKind.OptField(_, _):
+            if (copyable(c, t)) {
+                c.info.copies.add(e.id)
+            }
+            break
+        case ExprKind.MethodCall(recv, _, args):
+            markCopyCall(c, e, recv, args, t)
+            break
+        case ExprKind.OptMethodCall(recv, _, args):
+            markCopyCall(c, e, recv, args, t)
+            break
+        default:
+            break
+    }
+}
+
+// `for (const x of xs)`: `x` is a copy of each element when the elements are values.
+export function markCopyLoop(c: Checker, iter: NodeId, elem: Ty) {
+    if (c.info.valueTypes.size > 0 && copyable(c, elem)) {
+        c.info.copyLoops.add(iter)
+    }
+}
+
+// The help of E0441 for a constant `shown` declared at `decl`.
+function constantHelp(c: Checker, d0: Diagnostic, decl: Span, shown: string, paramHelp: string): Diagnostic {
+    const xs = c.loopElems.get(spanKey(decl))
+    if (c.paramSpans.has(spanKey(decl))) {
+        return d0.secondary(decl, `\`${shown}\` is a parameter, and parameters cannot be changed`).help(paramHelp)
+    } else if (xs != null) {
+        return d0.secondary(decl, `\`${shown}\` is a copy of each element of \`${xs}\` in turn`).help(`loop with \`for (ref ${shown} of ${xs})\`: then \`${shown}\` is the element itself`)
+    } else {
+        return d0.secondary(decl, `\`${shown}\` is declared as a constant here`).help(`declare it with \`let\` to allow changes: \`let ${shown} = ...\``)
+    }
+}
+
+// The target of an assignment: it is a place (never copied), and when it is a field inside a value (`a.pos.x
+// = 1`), that value must itself be something that can be changed.
+export function valueTarget(c: Checker, target: Expr) {
+    c.info.noCopy.add(target.id)
+    if (c.info.valueTypes.size == 0) {
+        return
+    }
+    if (target.kind is ExprKind.Field(b0, _)) {
+        noteValueWrite(c, b0)
+    }
+    let cur = target
+    let inside = false
+    while (cur.kind is ExprKind.Field) {
+        let next: Expr || null = null
+        if (cur.kind is ExprKind.Field(b, _)) { next = b }
+        const b = next!
+        if (!isValue(c, nonNull(c.info.ty(b.id)))) {
+            break
+        }
+        inside = true
+        cur = b
+    }
+    if (!inside) {
+        return
+    }
+    let d: Diagnostic || null = null
+    switch (cur.kind) {
+        case ExprKind.Field(_, _): return
+        case ExprKind.Index(_, _): return
+        case ExprKind.Ident(name):
+            const v = c.lookup(name)
+            if (v == null) { return }
+            const mutable = v.mutable
+            const decl = v.span
+            if (mutable || name == "this" || c.rv.decls.has(spanKey(decl))) {
+                return
+            }
+            const shown = demangle(name)
+            const d0 = Diagnostic.error("E0441", `cannot change a field of \`${shown}\` because it is a constant`)
+                .primary(target.span, "assigned here")
+                .note("a value of a `value class` type is its fields: a constant of such a type cannot be changed at all")
+            d = constantHelp(c, d0, decl, shown, `copy it into a variable first (\`let ${shown}2 = ${shown}\`), or declare the parameter \`ref ${shown}: Type\` to change the caller's value`)
+            break
+        default:
+            d = Diagnostic.error("E0441", "cannot change a field of a temporary value")
+                .primary(target.span, "the value this field belongs to is not stored anywhere")
+                .note("a value of a `value class` type is a copy wherever it is not a variable, a field or an array element: the change would be lost")
+                .help("store the value in a variable first (`let v = ...`), change it there, and put it back where it belongs")
+            break
+    }
+    c.err(d!)
+}
+
+// After a method call is checked: a method of a value type called on a constant is noted, and refused at the
+// end if the method changes its object.
+export function noteValueCall(c: Checker, e: Expr) {
+    if (c.info.valueTypes.size == 0) {
+        return
+    }
+    if (!(e.kind is ExprKind.MethodCall)) { return }
+    let recv = e
+    let method = Ident { name: "", span: e.span }
+    if (e.kind is ExprKind.MethodCall(r, m, _)) {
+        recv = r
+        method = m
+    }
+    const k = c.info.methods.get(e.id)
+    if (k == null) { return }
+    let sn = ""
+    if (k is MethodKind.Struct(s)) {
+        sn = s
+    } else {
+        return
+    }
+    if (!c.info.valueTypes.has(sn)) {
+        return
+    }
+    let cur = recv
+    while (cur.kind is ExprKind.Field) {
+        let next: Expr || null = null
+        if (cur.kind is ExprKind.Field(b, _)) { next = b }
+        const b = next!
+        if (!isValue(c, nonNull(c.info.ty(b.id)))) {
+            return // (a field of an object or an element: a place that can change)
+        }
+        cur = b
+    }
+    let name = ""
+    if (cur.kind is ExprKind.Ident(n)) {
+        name = n
+    } else {
+        return
+    }
+    const v = c.lookup(name)
+    if (v == null) { return }
+    const mutable = v.mutable
+    const decl = v.span
+    if (mutable || name == "this" || c.rv.decls.has(spanKey(decl))) {
+        return
+    }
+    const shown = demangle(name)
+    const m = method.name
+    const d0 = Diagnostic.error("E0441", `cannot call \`${m}\` on \`${shown}\` because it is a constant`)
+        .primary(method.span, `\`${m}\` changes the \`${demangle(sn)}\` it is called on`)
+        .note("a value of a `value class` type is its fields: a constant of such a type cannot be changed at all, also not by its own methods")
+    const d = constantHelp(c, d0, decl, shown, `copy it into a variable first (\`let ${shown}2 = ${shown}\`), or declare the parameter \`ref ${shown}: ${demangle(sn)}\` to change the caller's value`)
+    const key = `${sn}.${m}`
+    if (!c.rv.constCalls.some((x) => x.0 == key && x.1 == method.span)) {
+        c.rv.constCalls.push((key, method.span, d))
+    }
+}
+
+// Which methods of value types change their object, and the calls of those on constants.
+export function finishValueCalls(c: Checker, prog: Program) {
+    if (c.rv.constCalls.length == 0 || !atLeast(0, 5)) {
+        return
+    }
+    const direct: Set<string> = new Set()
+    const edges: (string, string[])[] = []
+    for (const it of prog.items) {
+        if (it is Item.Impl(im)) {
+            if (!c.info.valueTypes.has(im.target.name)) {
+                continue
+            }
+            const target = im.target.name
+            for (const m of im.methods) {
+                if (m.isStatic) { continue }
+                const v = Changes { info: c.info }
+                walkBody(m.body, v)
+                const key = `${target}.${m.name.name}`
+                if (v.direct) {
+                    direct.add(key)
+                }
+                edges.push((key, v.calls))
+            }
+        }
+    }
+    while (true) {
+        const before = direct.size
+        for (const (k, calls) of edges) {
+            if (!direct.has(k) && calls.some((x) => direct.has(x))) {
+                direct.add(k)
+            }
+        }
+        if (direct.size == before) {
+            break
+        }
+    }
+    const calls = c.rv.constCalls
+    c.rv.constCalls = []
+    for (const (key, _, d) of calls) {
+        if (direct.has(key)) {
+            c.err(d)
+        }
+    }
+}
+
+// A value type where an `any` is wanted: not possible (an `any` holds a reference to an object that records
+// its type; a value has neither).
+export function valueAsAny(c: Checker, want: Ty, found: Ty, sp: Span) {
+    if (want is Ty.Dyn && isValue(c, nonNull(found))) {
+        c.err(
+            Diagnostic.error("E0442", `a \`${found.show()}\` cannot be used as \`any\``)
+                .primary(sp, "this is a value of a `value class` type")
+                .note("an `any` refers to an object that records what it is; a value type is only its fields")
+                .help("pass the fields, or keep the value in a `class` object"),
+        )
+    }
+}
+
+function valueNo(what: string): Diagnostic => Diagnostic.error("E0440", `a \`value class\` type cannot ${what}`)
+
+// The rules for declaring a `value class` type (E0440).
+export function checkValueTypes(c: Checker, prog: Program) {
+    if (c.info.valueTypes.size == 0) {
+        return
+    }
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Struct(s):
+                if (s.layout == VALUE_LAYOUT) {
+                    if (s.tparams.length > 0) {
+                        const tp = s.tparams[0]
+                        c.err(valueNo("have type parameters").primary(tp.span, "remove the type parameters").help("generic types can hold values of value types (`Box<Point>`, `Map<string, Point>`); the value type itself has fixed field types"))
+                    }
+                    // A value inside itself would have no size
+                    const seen: string[] = [s.name.name]
+                    const todo: (string, Ty)[] = []
+                    const si0 = c.info.structs.get(s.name.name)
+                    if (si0 != null) {
+                        for (const x of si0.fields) { todo.push(x) }
+                    }
+                    while (todo.length > 0) {
+                        const (f, t) = todo.pop()
+                        if (!(t is Ty.Struct)) { continue }
+                        let n = ""
+                        if (t is Ty.Struct(tn)) { n = tn }
+                        if (!c.info.valueTypes.has(n)) {
+                            continue
+                        }
+                        if (n == s.name.name) {
+                            let at = s.name.span
+                            for (const (x, _) of s.fields) {
+                                if (x.name == f) {
+                                    at = x.span
+                                    break
+                                }
+                            }
+                            c.err(
+                                valueNo("contain itself")
+                                    .primary(at, `every \`${s.name.name}\` would hold another \`${s.name.name}\`, without end`)
+                                    .help(`hold it as \`${s.name.name} || null\` or in an array (\`${s.name.name}[]\`): those are references`),
+                            )
+                            break
+                        }
+                        if (!seen.includes(n)) {
+                            seen.push(n)
+                            // Reported at the field of this type that leads there
+                            const si = c.info.structs.get(n)
+                            if (si != null) {
+                                for (const (_, ft) of si.fields) { todo.push((f, ft)) }
+                            }
+                        }
+                    }
+                } else {
+                    const p = s.parent
+                    if (p != null && c.info.valueTypes.has(p.name)) {
+                        c.err(valueNo("be extended").primary(p.span, "a value does not record which class it is").help("put the shared fields in both types, or hold a value of the type in a field"))
+                    }
+                }
+                break
+            case Item.Impl(im):
+                if (c.info.valueTypes.has(im.target.name)) {
+                    for (const i of im.ifaces) {
+                        c.err(valueNo("implement an interface").primary(i.span, "calls through an interface need an object that records which type it is").help("call the type's methods directly, or use an ordinary `class` type"))
+                    }
+                    for (const m of im.methods) {
+                        if (m.name.name != "constructor") { continue }
+                        c.err(valueNo("have a constructor").primary(m.name.span, "a value is made with a field literal").help(`write \`${im.target.name} { field: value, ... }\`, give fields default values, or add a \`static\` function that makes one`))
+                    }
+                }
+                break
+            default:
+                break
+        }
+    }
+}
+
+// After the whole program is checked: which `ref` names may hold an array element (`Info.fatRefs`).
+export function finishRefs(c: Checker) {
+    const fat: Set<string> = new Set()
+    for (const g of c.rv.general) { fat.add(spanKey(g)) }
+    while (true) {
+        const before = fat.size
+        for (const (decl, source) of c.rv.sources) {
+            let isFat = false
+            switch (source) {
+                case RefSource.Stable:
+                    isFat = false
+                    break
+                case RefSource.Element:
+                    isFat = true
+                    break
+                case RefSource.Name(other):
+                    isFat = fat.has(spanKey(other))
+                    break
+            }
+            if (isFat) {
+                fat.add(spanKey(decl))
+            }
+        }
+        if (fat.size == before) {
+            break
+        }
+    }
+    c.info.fatRefs = fat
+    // An expression used as a place is never copied
+    const places = c.info.noCopy
+    for (const id of c.info.copies.values()) {
+        if (places.has(id)) { c.info.copies.delete(id) }
+    }
+    // Values of a type that never changes are not copied, `frozenValueTypes`
+    if (c.info.valueTypes.size > 0) {
+        const frozen = frozenValueTypes(c)
+        if (frozen.size > 0) {
+            for (const id of c.info.copies.values()) {
+                const t = nonNull(c.info.ty(id))
+                if (t is Ty.Struct(n) && frozen.has(n)) { c.info.copies.delete(id) }
+            }
+        }
+    }
+}

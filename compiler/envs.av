@@ -1,0 +1,1220 @@
+// Package environments: `av install` / `av i` and `av remove` for every kind of
+// package, where they go, which Python and Node a program runs with, and the standalone Python and Node `av`
+// downloads when the computer has none.
+
+import * as process from internal.process
+import * as fs from "./inputs.av"
+import * as random from internal.random
+import * as digest from internal.digest
+import * as compress from internal.compress
+import * as text from internal.text
+import * as pathbuf from "./pathbuf.av"
+import * as pkg from "./pkg.av"
+import { Opts, makeExecutable, privateDir, PrivateDirError } from "./main_shared.av"
+import { Manifest, findManifest, controlLines } from "./tools.av"
+import { Json, jsonParse } from "./json.av"
+
+export const PYLIB_LOCK = "pylib.lock"
+
+const NO_PROJECT = "this folder is not in a project, and `av install` puts packages into the project's environment: run it in a project (`av new` / `av init` make one), or add `--global` for the shared environment in your home folder (`[packages] install = \"global\"` in `~/.aevium/settings.avc` makes that the default)"
+
+// The user's own settings: `.aevium/settings.avc` in the home folder, in the format of control/config.avc.
+export function userSettingsFile(): string || null {
+    const home = pathbuf.homeDir()
+    if (home == null) { return null }
+    return pathbuf.join(pathbuf.join(home!, ".aevium"), "settings.avc")
+}
+
+// Where `av install` / `av remove` work: "project" or "global". `--global` / `--project` first; then the
+// project's `[packages] install` (control/config.avc); then the user's (`~/.aevium/settings.avc`); else
+// "project".
+export function chooseScope(o: Opts, m: Manifest || null): string || Error {
+    if (o.scope != null) { return o.scope! }
+    if (m != null && m!.installScope != null) { return m!.installScope! }
+    const f = userSettingsFile()
+    if (f != null) {
+        const body = pathbuf.readToString(f!)
+        if (body != null) {
+            for (const (section, k, v) of controlLines(body!)) {
+                if (section == "packages" && k == "install") {
+                    if (v == "project" || v == "global") { return v }
+                    return new Error(`\`install = "${v}"\` under \`[packages]\` in \`${f!}\`: expected "project" or "global"`)
+                }
+            }
+        }
+    }
+    return "project"
+}
+
+// The environment folder of a project: `.aevium/env` in it.
+export function projectEnvDir(root: string): string => pathbuf.join(pathbuf.join(root, ".aevium"), "env")
+
+// The environment folder of a scope.
+function envDir(scope: string, m: Manifest || null): string || Error {
+    if (scope == "global") {
+        const g = pkg.globalEnvDir()
+        if (g == null) {
+            return new Error("there is no home folder (USERPROFILE / HOME), so there is no shared environment: install into the project (`--project`)")
+        }
+        return g!
+    }
+    if (m == null) { return new Error(NO_PROJECT) }
+    return projectEnvDir(m!.root)
+}
+
+// The Python program of a venv.
+export function venvPython(venv: string): string {
+    if (process.platform() == "windows") { return pathbuf.join(pathbuf.join(venv, "Scripts"), "python.exe") }
+    return pathbuf.join(pathbuf.join(venv, "bin"), "python")
+}
+
+// The site-packages folder of a venv, or null.
+function sitePackages(venv: string): string || null {
+    if (process.platform() == "windows") {
+        const p = pathbuf.join(pathbuf.join(venv, "Lib"), "site-packages")
+        return if (fs.isDir(p)) { p } else { null }
+    }
+    const lib = pathbuf.join(venv, "lib")
+    if (!fs.isDir(lib)) { return null }
+    try {
+        for (const n of fs.readDir(lib)) {
+            const p = pathbuf.join(pathbuf.join(lib, n), "site-packages")
+            if (n.startsWith("python") && fs.isDir(p)) { return p }
+        }
+    } catch (e) { }
+    return null
+}
+
+// `mkdir -p`; the error's text, or null.
+export function mkdirAll(dir: string): string || null {
+    if (fs.isDir(dir)) { return null }
+    const up = pathbuf.parent(dir)
+    if (up != null && up! != "" && up! != dir) {
+        const e = mkdirAll(up!)
+        if (e != null) { return e }
+    }
+    try {
+        fs.mkdir(dir)
+    } catch (e) {
+        if (!fs.isDir(dir)) { return e.message }
+    }
+    return null
+}
+
+export function say(s: string) {
+    process.printErr(s)
+}
+
+// The file of program `name` on the PATH (also `name.exe`, `.cmd`, `.bat` on Windows), or null.
+export function onPath(name: string): string || null {
+    const win = process.platform() == "windows"
+    const sep = if (win) { ";" } else { ":" }
+    const exts: string[] = if (win) { [".exe", ".cmd", ".bat", ""] } else { [""] }
+    for (const d of (process.env("PATH") ?? "").split(sep)) {
+        if (d == "") { continue }
+        for (const x of exts) {
+            const p = pathbuf.join(d, name + x)
+            if (fs.isFile(p)) { return p }
+        }
+    }
+    return null
+}
+
+// Runs a program with this process's input and output (what npm and pip print shows as it comes); its exit
+// code.
+function runShown(program: string, args: string[], folder: string || null): integer || Error {
+    process.flush()
+    try {
+        const child = if (folder != null) {
+            process.spawn(program, args, "inherit", "inherit", "inherit", folder!)
+        } else {
+            process.spawn(program, args, "inherit", "inherit", "inherit")
+        }
+        return process.wait(child) ?? 1
+    } catch (e) {
+        let m: string = e.message
+        const prefix = `cannot run \`${program}\`: `
+        if (m.startsWith(prefix)) { m = m.slice(prefix.length) }
+        return new Error(`could not run \`${program}\`: ${m}`)
+    }
+}
+
+// Before a program runs (`av run`, `av test`): `AEVIUM_PYTHON` set to the Python of the environment, unless
+// the user set it: the venv of the project `dir` is in, else the shared venv, else the standalone Python `av`
+// downloaded.
+export function prepareRun(dir: string) {
+    const set = process.env("AEVIUM_PYTHON")
+    if (set != null && set! != "") { return }
+    const g = pkg.globalEnvDir()
+    const shared: string || null = if (g != null) { pathbuf.join(g!, "python") } else { null }
+    let chosen: string || null = null
+    const m = findManifest(dir)
+    if (m != null) {
+        const p = venvPython(pathbuf.join(projectEnvDir(m!.root), "python"))
+        if (fs.isFile(p)) {
+            chosen = p
+            if (shared != null) {
+                const site = sitePackages(shared!)
+                if (site != null) { process.setEnv("AEVIUM_PYTHON_AFTER", site!) }
+            }
+        }
+    }
+    if (chosen == null && shared != null && fs.isFile(venvPython(shared!))) {
+        chosen = venvPython(shared!)
+    }
+    if (chosen == null) {
+        const s = standaloneFor("python")
+        if (s != null) { chosen = installedProgram(s!) }
+    }
+    if (chosen != null) { process.setEnv("AEVIUM_PYTHON", chosen!) }
+}
+
+// The Node a JavaScript program runs with: `node` on the PATH, else the standalone Node `av` downloaded, else
+// `node` (starting it then fails with the usual message).
+export function nodeProgram(): string {
+    if (onPath("node") != null) { return "node" }
+    const s = standaloneFor("node")
+    if (s != null) {
+        const p = installedProgram(s!)
+        if (p != null) { return p! }
+    }
+    return "node"
+}
+
+// Lets a program import npm packages of the shared environment: Node resolves every import as usual first.
+const NPM_HOOK: string = [
+    `// Written by \`av run\`: lets the program import npm packages of the shared environment (\`av install --global npm:<name>\`).\n`,
+    `import * as mod from "node:module";\n`,
+    `import { pathToFileURL } from "node:url";\n`,
+    `const dir = process.env.AEVIUM_NPM_GLOBAL;\n`,
+    `if (dir && typeof mod.register === "function") {\n`,
+    `  const hooks = "let parent; export function initialize(d) { parent = d; } export async function resolve(spec, ctx, next) { try { return await next(spec, ctx); } catch (e) { if (e && e.code === 'ERR_MODULE_NOT_FOUND' && !/^[./]/.test(spec) && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(spec)) { return next(spec, { ...ctx, parentURL: parent }); } throw e; } }";\n`,
+    `  mod.register("data:text/javascript," + encodeURIComponent(hooks), { data: pathToFileURL(dir + "/index.mjs").href });\n`,
+    `}\n`,
+].join("")
+
+// `file:///...` for an absolute path (what `node --import` takes).
+export function fileUrl(path: string): string {
+    let p = path.replaceAll("\\", "/")
+    if (!p.startsWith("/")) { p = "/" + p }
+    let out = ""
+    for (const c of p.chars()) {
+        if (c == " ") {
+            out += "%20"
+        } else if (c == "%") {
+            out += "%25"
+        } else if (c == "#") {
+            out += "%23"
+        } else if (c == "?") {
+            out += "%3F"
+        } else {
+            out += c
+        }
+    }
+    return "file://" + out
+}
+
+// The command that starts a JavaScript program for `av run`: the Node of `nodeProgram`, and, when the shared
+// environment has npm packages, the hook above.
+export function nodeCommand(cmd: string[], outDir: string): string[] {
+    if (cmd.length == 0 || cmd[0] != "node") { return cmd }
+    const out: string[] = [nodeProgram()]
+    const g = pkg.globalEnvDir()
+    if (g != null && fs.isDir(pathbuf.join(g!, "node_modules"))) {
+        const hook = pathbuf.canonical(pathbuf.join(outDir, "aevium_npm.mjs"))
+        try {
+            fs.writeFile(hook, NPM_HOOK)
+            process.setEnv("AEVIUM_NPM_GLOBAL", g!)
+            out.push("--import")
+            out.push(fileUrl(hook))
+        } catch (e) { }
+    }
+    for (const a of cmd.slice(1)) { out.push(a) }
+    return out
+}
+
+// Whether the npm package `spec` (`lodash`, `@scope/name/sub`) is in the shared environment's `node_modules`
+// (main.av `npmInstalled` looks above the program first).
+export function npmShared(spec: string): boolean {
+    const g = pkg.globalEnvDir()
+    if (g == null) { return false }
+    const parts = spec.split("/")
+    const name = if (spec.startsWith("@") && parts.length >= 2) { `${parts[0]}/${parts[1]}` } else { parts[0] }
+    return fs.exists(pathbuf.join(pathbuf.join(g!, "node_modules"), name))
+}
+
+// A Python or Node that `av` downloads when the computer has none: one pinned release per system and
+// processor, checked against its SHA-256 before anything is unpacked.
+export class Standalone {
+    declare {
+        what: string
+        folder: string
+        name: string
+        url: string
+        file: string
+        sha256: string
+        size: integer
+        top: string
+        program: string
+        // (Node only) npm's own program inside the folder: `node <it>` runs npm.
+        npmCli: string = ""
+    }
+}
+
+// Python 3.12.8 from python-build-standalone 20241206 (the `install_only` builds; github.com/astral-sh) and
+// Node 22.12.0 (LTS; nodejs.org/dist).
+const PY_VERSION = "3.12.8"
+const PY_RELEASE = "20241206"
+const NODE_VERSION = "22.12.0"
+
+function pyBuild(triple: string, sha: string, size: integer): Standalone {
+    const file = `cpython-${PY_VERSION}+${PY_RELEASE}-${triple}-install_only.tar.gz`
+    const win = triple.includes("windows")
+    return Standalone {
+        what: `Python ${PY_VERSION}`, folder: "python", name: PY_VERSION,
+        url: `https://github.com/astral-sh/python-build-standalone/releases/download/${PY_RELEASE}/cpython-${PY_VERSION}%2B${PY_RELEASE}-${triple}-install_only.tar.gz`,
+        file: file, sha256: sha, size: size, top: "python",
+        program: if (win) { "python.exe" } else { "bin/python3.12" },
+    }
+}
+
+function nodeBuild(plat: string, sha: string, size: integer): Standalone {
+    const win = plat.startsWith("win")
+    const top = `node-v${NODE_VERSION}-${plat}`
+    const file = if (win) { `${top}.zip` } else { `${top}.tar.gz` }
+    return Standalone {
+        what: `Node.js ${NODE_VERSION}`, folder: "node", name: NODE_VERSION,
+        url: `https://nodejs.org/dist/v${NODE_VERSION}/${file}`,
+        file: file, sha256: sha, size: size, top: top,
+        program: if (win) { "node.exe" } else { "bin/node" },
+        npmCli: if (win) { "node_modules/npm/bin/npm-cli.js" } else { "lib/node_modules/npm/bin/npm-cli.js" },
+    }
+}
+
+// The pinned build of `kind` ("python" or "node") for this computer, or null when there is none.
+export function standaloneFor(kind: string): Standalone || null {
+    const os = process.platform()
+    const arm = process.arch() == "aarch64"
+    const x64 = process.arch() == "x86_64"
+    if (kind == "python") {
+        if (os == "windows" && (x64 || arm)) { return pyBuild("x86_64-pc-windows-msvc", "767b4be3ddf6b99e5ade519789c1615c191d8cf99d5aff4685cc18b48931f1e6", 41557538) }
+        if (os == "linux" && x64) { return pyBuild("x86_64-unknown-linux-gnu", "b9d6ee5ddac1198e72d53112698773fc8bb597de095592eb849ca794306699ba", 66969702) }
+        if (os == "linux" && arm) { return pyBuild("aarch64-unknown-linux-gnu", "ce674b55442b732973afb2932c281bb1ded4ad7e22bcf9b07071165770758c7e", 24449549) }
+        if (os == "macos" && x64) { return pyBuild("x86_64-apple-darwin", "3ba35c706577d755e8e52a4c161a042464577c0e695e2a605362fa469e26de10", 16021395) }
+        if (os == "macos" && arm) { return pyBuild("aarch64-apple-darwin", "e3c4aa607717b23903ca2650d5c3ee24f89b97543e2db2b0f463bddc7a9e92f3", 15678025) }
+        return null
+    }
+    if (kind == "node") {
+        if (os == "windows" && x64) { return nodeBuild("win-x64", "2b8f2256382f97ad51e29ff71f702961af466c4616393f767455501e6aece9b8", 34872043) }
+        if (os == "windows" && arm) { return nodeBuild("win-arm64", "17401720af48976e3f67c41e8968a135fb49ca1f88103a92e0e8c70605763854", 30538928) }
+        if (os == "linux" && x64) { return nodeBuild("linux-x64", "e05a4d65232ae2b27b3d77da2e368522fb46b923335b8e0d5f77624c32484044", 53958425) }
+        if (os == "linux" && arm) { return nodeBuild("linux-arm64", "9e7905fdee722f9650a03ae644b51c4c6effd3b98ac93c588700072ab35c9ddb", 53504891) }
+        if (os == "macos" && x64) { return nodeBuild("darwin-x64", "52bc25dd026db7247c3c00439afdb83e95087248267f02d6c1a7250d1f896173", 49317806) }
+        if (os == "macos" && arm) { return nodeBuild("darwin-arm64", "293dcc6c2408da21562d135b0412525e381bb6fe150d688edb58fe850d0f3e13", 48568612) }
+        return null
+    }
+    return null
+}
+
+// `~/.aevium/<folder>`, or null without a home folder.
+function standaloneBase(s: Standalone): string || null {
+    const home = pathbuf.homeDir()
+    if (home == null) { return null }
+    return pathbuf.join(pathbuf.join(home!, ".aevium"), s.folder)
+}
+
+// The program of a standalone build that is already unpacked, or null.
+export function installedProgram(s: Standalone): string || null {
+    const base = standaloneBase(s)
+    if (base == null) { return null }
+    const p = pathbuf.join(pathbuf.join(base!, s.name), s.program)
+    return if (fs.isFile(p)) { p } else { null }
+}
+
+// Downloads `url` (https only) into the new file `file`: `curl` where there is one: fast. The problem as a
+// message, or null.
+export function downloadTo(url: string, file: string, o: Opts): string || null {
+    const curl = onPath("curl")
+    if (curl != null) {
+        let code = 1
+        try {
+            code = process.exec(curl!, ["-fsSL", "--proto", "=https", "--proto-redir", "=https", "-o", file, url])
+        } catch (e) {
+            code = 1
+        }
+        if (code != 0) {
+            try { if (fs.exists(file)) { fs.remove(file) } } catch (e) { }
+            return `could not download ${url}: ${process.lastError().trim()}`
+        }
+        return null
+    }
+    switch (pkg.downloadFile(url, file, o)) {
+        case e: Error: return `could not download ${url}: ${e.message}`
+        case n: integer: return null
+    }
+}
+
+// Where `url` (https) sends a GET on to (the `Location` of its first answer, which is not followed), or the
+// error.
+export function redirectOf(url: string, o: Opts): string || Error {
+    const curl = onPath("curl")
+    if (curl != null) {
+        let dir = ""
+        switch (privateDir()) {
+            case e: PrivateDirError: return e
+            case d: string:
+                dir = d
+                break
+        }
+        const heads = pathbuf.join(dir, "redirect.txt")
+        const dump = pathbuf.join(dir, "redirect.body")
+        let code = 1
+        try {
+            code = process.exec(curl!, ["-sS", "--proto", "=https", "-o", dump, "-D", heads, url])
+        } catch (e) {
+            code = 1
+        }
+        const body = pathbuf.readToString(heads)
+        try { if (fs.exists(heads)) { fs.remove(heads) } } catch (e) { }
+        try { if (fs.exists(dump)) { fs.remove(dump) } } catch (e) { }
+        if (code != 0 || body == null) { return new Error(`could not reach ${url}: ${process.lastError().trim()}`) }
+        for (const l of body!.lines()) {
+            if (l.toLowerCase().startsWith("location:")) { return l.slice(9).trim() }
+        }
+        return new Error(`${url} did not send us on anywhere`)
+    }
+    return pkg.locateUrl(url, o)
+}
+
+// The program of the standalone build `s`: the one unpacked before, or downloaded, checked and unpacked now.
+export function ensureStandalone(s: Standalone, o: Opts): string || Error {
+    const have = installedProgram(s)
+    if (have != null) { return have! }
+    const base0 = standaloneBase(s)
+    if (base0 == null) { return new Error(`${s.what} is needed and there is no home folder to put it in: install it yourself`) }
+    const base = base0!
+    const made = mkdirAll(base)
+    if (made != null) { return new Error(`cannot create \`${base}\`: ${made!}`) }
+    const archive = pathbuf.join(base, `.download-${random.uuid()}`)
+    const tmp = pathbuf.join(base, `.unpack-${random.uuid()}`)
+    const clean = () => {
+        try { if (fs.exists(archive)) { fs.remove(archive) } } catch (e) { }
+        try { if (fs.exists(tmp)) { fs.removeAll(tmp) } } catch (e) { }
+    }
+    clean()
+    const mb = div(s.size + 524288, 1048576)
+    const local = process.env("AEVIUM_DOWNLOADS")
+    if (local != null && local! != "") {
+        const from = pathbuf.join(local!, s.file)
+        say(`${s.what} is not on this computer: unpacking ${from} (about ${mb} MB) into ${pathbuf.displayName(base)}`)
+        try {
+            fs.copy(from, archive)
+        } catch (e) {
+            clean()
+            return new Error(`cannot read \`${from}\` (AEVIUM_DOWNLOADS): ${e.message}`)
+        }
+    } else {
+        say(`${s.what} is not on this computer: downloading it (about ${mb} MB) from ${s.url} into ${pathbuf.displayName(base)}`)
+        const bad = downloadTo(s.url, archive, o)
+        if (bad != null) {
+            clean()
+            return new Error(bad!)
+        }
+    }
+    let data: u8[] = []
+    try {
+        data = fs.readBytes(archive)
+    } catch (e) {
+        clean()
+        return new Error(`cannot read the download: ${e.message}`)
+    }
+    const got = digest.hex(digest.sha256(data))
+    if (got != s.sha256) {
+        clean()
+        return new Error(`${s.file} does not have the SHA-256 \`av\` expects (${s.sha256}; it has ${got}): it was deleted and nothing was installed`)
+    }
+    const mk = mkdirAll(tmp)
+    if (mk != null) {
+        clean()
+        return new Error(`cannot create \`${tmp}\`: ${mk!}`)
+    }
+    let bad: string || null = null
+    try {
+        if (s.file.endsWith(".zip")) {
+            bad = unzipInto(data, tmp)
+        } else {
+            bad = untar(compress.gunzip(data, 1 << 30), tmp)
+        }
+    } catch (e) {
+        bad = e.message
+    }
+    const final = pathbuf.join(base, s.name)
+    if (bad == null) {
+        try {
+            if (fs.exists(final)) { fs.removeAll(final) }
+            fs.rename(pathbuf.join(tmp, s.top), final)
+        } catch (e) {
+            bad = `cannot move it into place: ${e.message}`
+        }
+    }
+    clean()
+    if (bad != null) { return new Error(`cannot unpack ${s.file}: ${bad!}`) }
+    const program = pathbuf.join(final, s.program)
+    if (!fs.isFile(program)) { return new Error(`${s.file} has no \`${s.program}\``) }
+    makeExecutable(program)
+    say(`Installed ${s.what} into ${pathbuf.displayName(final)}`)
+    return program
+}
+
+// A path inside an archive as parts, or null when it may not be written (`..`, a leading `/`, a drive, `\`).
+export function safeParts(name: string): string[] || null {
+    if (name.startsWith("/") || name.includes("\\") || name.includes(":")) { return null }
+    const parts: string[] = []
+    for (const p of name.split("/")) {
+        if (p == "" || p == ".") { continue }
+        if (p == "..") { return null }
+        parts.push(p)
+    }
+    return parts
+}
+
+export function joinAll(dir: string, parts: string[]): string {
+    let p = dir
+    for (const x of parts) { p = pathbuf.join(p, x) }
+    return p
+}
+
+// Writes the entries of a ZIP archive under `dir`; the problem, or null.
+function unzipInto(data: u8[], dir: string): string || null {
+    for (const e of compress.unzip(data, 1 << 30)) {
+        const parts = safeParts(e.name)
+        if (parts == null) { return `the archive has the path \`${e.name}\`` }
+        if (parts!.length == 0) { continue }
+        const p = joinAll(dir, parts!)
+        if (e.name.endsWith("/")) {
+            const made = mkdirAll(p)
+            if (made != null) { return made }
+            continue
+        }
+        const up = mkdirAll(pathbuf.parent(p) ?? dir)
+        if (up != null) { return up }
+        fs.writeBytes(p, e.data)
+    }
+    return null
+}
+
+// The text of a NUL-ended field of `n` bytes at `at`.
+function field(data: u8[], at: integer, n: integer): string {
+    let end = at
+    while (end < at + n && data[end] != 0) { end += 1 }
+    return text.fromBytes(data.slice(at, end))
+}
+
+// An octal number field (spaces and NULs around it); -1 when it is not one.
+function octal(data: u8[], at: integer, n: integer): integer {
+    let v = 0
+    let any = false
+    for (let i = at; i < at + n; i++) {
+        const c = integer(data[i])
+        if (c == 0 || c == 32) {
+            if (any) { break }
+            continue
+        }
+        if (c < 48 || c > 55) { return -1 }
+        v = v * 8 + (c - 48)
+        any = true
+    }
+    return v
+}
+
+function zeroBlock(data: u8[], at: integer): boolean {
+    for (let i = at; i < at + 512; i++) {
+        if (data[i] != 0) { return false }
+    }
+    return true
+}
+
+// The `path` of a pax extended header (`<length> <key>=<value>\n` records), or null.
+function paxPath(data: u8[], start: integer, end: integer): string || null {
+    let p = start
+    while (p < end) {
+        let sp = p
+        while (sp < end && data[sp] != 32) { sp += 1 }
+        const len = integer(text.fromBytes(data.slice(p, sp))) else 0
+        if (len <= 0 || p + len > end) { return null }
+        const rec = text.fromBytes(data.slice(sp + 1, p + len - 1))
+        if (rec.startsWith("path=")) { return rec.slice(5) }
+        p += len
+    }
+    return null
+}
+
+// Writes the files and folders of a tar archive (ustar, pax `path`, GNU long names) under `dir`; the problem,
+// or null.
+function untar(data: u8[], dir: string): string || null {
+    let at = 0
+    let longName: string || null = null
+    const links: (string[], string[])[] = []
+    while (at + 512 <= data.length) {
+        if (zeroBlock(data, at)) { break }
+        const name0 = field(data, at, 100)
+        const mode = octal(data, at + 100, 8)
+        const size = octal(data, at + 124, 12)
+        const kind = integer(data[at + 156])
+        const linkName = field(data, at + 157, 100)
+        const ustar = field(data, at + 257, 6).startsWith("ustar")
+        const prefix = if (ustar) { field(data, at + 345, 155) } else { "" }
+        if (size < 0 || mode < 0) { return "a damaged tar header" }
+        const start = at + 512
+        const end = start + size
+        if (end > data.length) { return "the archive ends inside a file" }
+        at = start + div(size + 511, 512) * 512
+        if (kind == 120) {
+            // 'x': a pax header for the next entry
+            longName = paxPath(data, start, end)
+            continue
+        }
+        if (kind == 76) {
+            // 'L': a GNU long name for the next entry
+            longName = field(data, start, size)
+            continue
+        }
+        if (kind == 103) { continue }
+        const name = longName ?? (if (prefix != "") { `${prefix}/${name0}` } else { name0 })
+        longName = null
+        const parts = safeParts(name)
+        if (parts == null) { return `the archive has the path \`${name}\`` }
+        if (parts!.length == 0) { continue }
+        const p = joinAll(dir, parts!)
+        if (kind == 53) {
+            const m = mkdirAll(p)
+            if (m != null) { return m }
+        } else if (kind == 48 || kind == 0) {
+            const m = mkdirAll(pathbuf.parent(p) ?? dir)
+            if (m != null) { return m }
+            fs.writeBytes(p, data.slice(start, end))
+            if ((mode & 0o111) != 0) { makeExecutable(p) }
+        } else if (kind == 50 || kind == 49) {
+            // '2' a symbolic link, relative to its folder; '1' a hard link, relative to the archive's top
+            const base: string[] = if (kind == 50) { parts!.slice(0, parts!.length - 1) } else { [] }
+            const target: string[] = []
+            for (const x of base) { target.push(x) }
+            let ok = !linkName.startsWith("/")
+            for (const x of linkName.split("/")) {
+                if (x == "" || x == ".") { continue }
+                if (x == "..") {
+                    if (target.length == 0) { ok = false } else { target.pop() }
+                } else {
+                    target.push(x)
+                }
+            }
+            if (ok) { links.push((parts!, target)) }
+        }
+    }
+    for (const (linkAt, to) of links) {
+        const src = joinAll(dir, to)
+        const dst = joinAll(dir, linkAt)
+        if (fs.isFile(src) && !fs.exists(dst)) {
+            try {
+                fs.copy(src, dst)
+                makeExecutable(dst)
+            } catch (e) { }
+        }
+    }
+    return null
+}
+
+// The Python that makes a venv: `AEVIUM_PYTHON`.
+function basePython(o: Opts): string || Error {
+    const set = process.env("AEVIUM_PYTHON")
+    if (set != null && set! != "") { return set! }
+    for (const n of ["python3", "python"]) {
+        const p = onPath(n)
+        if (p != null && isPython3(p!)) { return p! }
+    }
+    const s = standaloneFor("python")
+    if (s == null) {
+        return new Error(`there is no Python 3 on this computer, and \`av\` has no standalone Python for ${process.platform()} on ${process.arch()}: install Python 3, or set AEVIUM_PYTHON to one`)
+    }
+    return ensureStandalone(s!, o)
+}
+
+function isPython3(program: string): boolean {
+    try {
+        const code = process.exec(program, ["-c", "import sys, venv, ensurepip; print(sys.version_info[0])"])
+        return code == 0 && process.lastOutput().trim() == "3"
+    } catch (e) {
+        return false
+    }
+}
+
+// `pylib:<name>[@version]` without `pylib:` as pip's requirement (`name==version`), or null when it is not
+// written so.
+export function pipRequirement(spec: string): string || null {
+    const at = spec.indexOf("@")
+    const name = if (at >= 0) { spec.slice(0, at) } else { spec }
+    const version = if (at >= 0) { spec.slice(at + 1) } else { "" }
+    let base = name
+    let extras = ""
+    const open = name.indexOf("[")
+    if (open >= 0) {
+        if (!name.endsWith("]")) { return null }
+        base = name.slice(0, open)
+        extras = name.slice(open)
+        for (const c of extras.slice(1, extras.length - 1).chars()) {
+            if (!(nameChar(c) || c == ",")) { return null }
+        }
+    }
+    if (base == "" || !alnum(base.slice(0, 1))) { return null }
+    for (const c of base.chars()) {
+        if (!nameChar(c)) { return null }
+    }
+    if (at >= 0) {
+        if (version == "") { return null }
+        for (const c of version.chars()) {
+            if (!(alnum(c) || c == "." || c == "*" || c == "+" || c == "!" || c == "-")) { return null }
+        }
+        return `${base}${extras}==${version}`
+    }
+    return `${base}${extras}`
+}
+
+// The name of a `pylib:` word as written (without `[extras]` and `@version`).
+function pylibName(spec: string): string {
+    const at = spec.indexOf("@")
+    let n = if (at >= 0) { spec.slice(0, at) } else { spec }
+    const open = n.indexOf("[")
+    if (open >= 0) { n = n.slice(0, open) }
+    return n
+}
+
+// Is `spec` (what follows `npm:`) an npm package: `name`, `@scope/name`, each maybe with `@version`?
+export function npmSpecOk(spec: string): boolean {
+    let rest = spec
+    if (rest.startsWith("@")) {
+        const slash = rest.indexOf("/")
+        if (slash < 0 || !npmName(rest.slice(1, slash))) { return false }
+        rest = rest.slice(slash + 1)
+    }
+    const at = rest.indexOf("@")
+    if (!npmName(if (at >= 0) { rest.slice(0, at) } else { rest })) { return false }
+    if (at < 0) { return true }
+    const version = rest.slice(at + 1)
+    for (const c of version.chars()) {
+        if (!(nameChar(c) || c == "+" || c == "~" || c == "*")) { return false }
+    }
+    return version != "" && !version.startsWith("-")
+}
+
+function npmName(n: string): boolean {
+    if (n == "" || n.length > 214 || !alnum(n.slice(0, 1))) { return false }
+    for (const c of n.chars()) {
+        if (!(nameChar(c) || c == "~")) { return false }
+    }
+    return true
+}
+
+function alnum(c: string): boolean {
+    const k = c.codePointAt(0)
+    return (k >= 48 && k <= 57) || (k >= 65 && k <= 90) || (k >= 97 && k <= 122)
+}
+
+function nameChar(c: string): boolean => alnum(c) || c == "." || c == "_" || c == "-"
+
+// A Python package's name as pip compares names: lower case, each run of `-`, `_`, `.` one `-`.
+export function pyCanonical(name: string): string {
+    let out = ""
+    let sep = false
+    for (const c of name.toLowerCase().chars()) {
+        if (c == "-" || c == "_" || c == ".") {
+            sep = true
+        } else {
+            if (sep && out != "") { out += "-" }
+            sep = false
+            out += c
+        }
+    }
+    return out
+}
+
+// The venv of an environment folder, made now (with `basePython`) when it is not there.
+function ensureVenv(env: string, o: Opts): string || Error {
+    const venv = pathbuf.join(env, "python")
+    const py = venvPython(venv)
+    if (fs.isFile(py)) { return py }
+    const base = basePython(o)?
+    const made = mkdirAll(env)
+    if (made != null) { return new Error(`cannot create \`${env}\`: ${made!}`) }
+    say(`Making the Python environment ${pathbuf.displayName(venv)}`)
+    const code = runShown(base, ["-m", "venv", venv], null)?
+    if (code != 0 || !fs.isFile(py)) {
+        return new Error(`\`${base} -m venv\` could not make the environment \`${venv}\` (on Debian and Ubuntu: \`sudo apt install python3-venv\`; or set AEVIUM_PYTHON to another Python)`)
+    }
+    return py
+}
+
+// `pip freeze` of a venv: (name, version) of every package in it, and the lines as pip wrote them.
+class Frozen {
+    declare {
+        versions: (string, string)[] = []
+        lines: string[] = []
+    }
+}
+
+function freeze(py: string): Frozen || Error {
+    let code = 1
+    try {
+        code = process.exec(py, ["-m", "pip", "freeze"])
+    } catch (e) {
+        return new Error(`could not run \`${py} -m pip freeze\`: ${e.message}`)
+    }
+    if (code != 0) { return new Error(`\`${py} -m pip freeze\` failed: ${process.lastError().trim()}`) }
+    const f = Frozen {}
+    for (const l0 of process.lastOutput().lines()) {
+        const l = l0.trim()
+        if (l == "" || l.startsWith("#")) { continue }
+        f.lines.push(l)
+        const eq = l.indexOf("==")
+        if (eq > 0) { f.versions.push((pyCanonical(l.slice(0, eq)), l.slice(eq + 2))) }
+    }
+    return f
+}
+
+function pylibLockFile(m: Manifest): string => pathbuf.join(pathbuf.join(m.root, "control"), PYLIB_LOCK)
+
+// One package of the lock.
+class Pinned {
+    declare {
+        name: string
+        version: string
+        hashes: string[]
+    }
+}
+
+// Is `s` a SHA-256 as 64 lower-case hexadecimal digits?
+export function hexHash(s: string): boolean {
+    if (s.length != 64) { return false }
+    for (const c of text.toBytes(s)) {
+        if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) { return false }
+    }
+    return true
+}
+
+// What the lock says (nothing when there is no lock), or which line is wrong.
+function readPylibLock(m: Manifest, needHashes: boolean): Pinned[] || Error {
+    const out: Pinned[] = []
+    const file = pylibLockFile(m)
+    const body = pathbuf.readToString(file)
+    if (body == null) { return out }
+    const shownFile = pathbuf.displayName(file)
+    for (const l0 of body!.lines()) {
+        const l = l0.trim()
+        if (l == "" || l.startsWith("#")) { continue }
+        const words = l.split(" ")
+        const eq = words[0].indexOf("==")
+        const p = Pinned { name: "", version: "", hashes: [] }
+        let ok = eq > 0
+        if (ok) {
+            p.name = words[0].slice(0, eq)
+            p.version = words[0].slice(eq + 2)
+            ok = !p.name.includes("[") && pipRequirement(`${p.name}@${p.version}`) == words[0]
+        }
+        for (let i = 1; i < words.length; i++) {
+            const h = words[i]
+            if (h.startsWith("--hash=sha256:") && hexHash(h.slice(14))) { p.hashes.push(h.slice(14)) } else { ok = false }
+        }
+        if (!ok) {
+            return new Error(`\`${shownFile}\` has the line \`${l}\`: only \`name==version --hash=sha256:...\` may be there (\`av install pylib:<name>\` writes it)`)
+        }
+        if (needHashes && p.hashes.length == 0) {
+            return new Error(`\`${shownFile}\` has no hash for \`${p.name}\` (an \`av\` before hashes wrote it, or a person): delete the file and run \`av fetch\`, which writes it again`)
+        }
+        out.push(p)
+    }
+    return out
+}
+
+function member(j: Json || null, name: string): Json || null {
+    if (j == null) { return null }
+    switch (j!) {
+        case Json.Object(o): return o.get(name)
+        default: return null
+    }
+}
+
+function items(j: Json || null): Json[] {
+    const none: Json[] = []
+    if (j == null) { return none }
+    switch (j!) {
+        case Json.Array(xs): return xs
+        default: return none
+    }
+}
+
+function stringOf(j: Json || null): string {
+    if (j == null) { return "" }
+    switch (j!) {
+        case Json.Str(s): return s
+        default: return ""
+    }
+}
+
+// Fills in the hashes of `wanted`: pip says which file of each it would install here, from where, and its
+// SHA-256.
+function findHashes(py: string, wanted: Pinned[], o: Opts): boolean || Error {
+    if (wanted.length == 0) { return true }
+    let dir = ""
+    switch (privateDir()) {
+        case e: PrivateDirError: return e
+        case d: string:
+            dir = d
+            break
+    }
+    const report = pathbuf.join(dir, "pip-report.json")
+    const args = ["-m", "pip", "install", "--dry-run", "--ignore-installed", "--no-deps", "--quiet", "--report", report]
+    for (const p of wanted) { args.push(`${p.name}==${p.version}`) }
+    let code = 1
+    try {
+        code = process.exec(py, args)
+    } catch (e) {
+        return new Error(`could not run \`${py} -m pip\`: ${e.message}`)
+    }
+    const said = process.lastError().trim()
+    const body = pathbuf.readToString(report)
+    try { if (fs.exists(report)) { fs.remove(report) } } catch (e) { }
+    if (code != 0 || body == null) {
+        return new Error(`pip could not say the hashes of the packages (it needs pip 22.2 or later: \`${py} -m pip install --upgrade pip\`): ${said}`)
+    }
+    for (const x of items(member(jsonParse(body!), "install"))) {
+        const meta = member(x, "metadata")
+        const name = pyCanonical(stringOf(member(meta, "name")))
+        const from = member(x, "download_info")
+        const hash = stringOf(member(member(member(from, "archive_info"), "hashes"), "sha256"))
+        if (!hexHash(hash)) { continue }
+        for (const p of wanted) {
+            if (pyCanonical(p.name) != name) { continue }
+            p.hashes = [hash]
+            if (!stringOf(member(from, "url")).startsWith("https://files.pythonhosted.org/")) { continue }
+            const all = pypiHashes(name, p.version, pathbuf.join(dir, "pypi.json"), o)
+            if (all.includes(hash)) {
+                p.hashes = all
+            } else {
+                say(`note: PyPI did not give the hashes of the other files of ${p.name} ${p.version}: on another system \`av fetch\` may refuse it`)
+            }
+        }
+    }
+    for (const p of wanted) {
+        if (p.hashes.length == 0) { return new Error(`pip gave no hash for \`${p.name}\` ${p.version}, so it cannot be locked`) }
+    }
+    return true
+}
+
+// The SHA-256 of every file of a version on PyPI (none when it cannot be asked); `file`: where to put the
+// answer.
+function pypiHashes(name: string, version: string, file: string, o: Opts): string[] {
+    const out: string[] = []
+    if (downloadTo(`https://pypi.org/pypi/${name}/${version}/json`, file, o) != null) { return out }
+    const body = pathbuf.readToString(file)
+    try { fs.remove(file) } catch (e) { }
+    if (body == null) { return out }
+    for (const u of items(member(jsonParse(body!), "urls"))) {
+        const h = stringOf(member(member(u, "digests"), "sha256"))
+        if (hexHash(h) && !out.includes(h)) { out.push(h) }
+    }
+    return out
+}
+
+// The lock's new text for what `pip freeze` gave.
+function pylibLockText(m: Manifest, py: string, f: Frozen, o: Opts): string || Error {
+    let old: Pinned[] = []
+    switch (readPylibLock(m, false)) {
+        case e: Error: break // (it is written anew)
+        case ps: Pinned[]:
+            old = ps
+            break
+    }
+    const all: Pinned[] = []
+    const ask: Pinned[] = []
+    for (const l of f.lines) {
+        const eq = l.indexOf("==")
+        if (eq <= 0) { return new Error(`the environment has \`${l}\`, which is not from a package index: it cannot be locked`) }
+        const p = Pinned { name: l.slice(0, eq), version: l.slice(eq + 2), hashes: [] }
+        for (const q of old) {
+            if (pyCanonical(q.name) == pyCanonical(p.name) && q.version == p.version) { p.hashes = q.hashes }
+        }
+        all.push(p)
+        if (p.hashes.length == 0) { ask.push(p) }
+    }
+    findHashes(py, ask, o)?
+    let t = "# The exact Python packages of this project's environment (.aevium/env/python), with the SHA-256 of their files:\n# written by `av install pylib:<name>` and `av remove pylib:<name>`; `av fetch` installs exactly these.\n"
+    for (const p of all) {
+        t += `${p.name}==${p.version}`
+        for (const h of p.hashes) { t += ` --hash=sha256:${h}` }
+        t += "\n"
+    }
+    return t
+}
+
+function writePylibLock(m: Manifest, t: string): boolean || Error {
+    const lock = pylibLockFile(m)
+    try {
+        fs.writeFile(lock, t)
+    } catch (e) {
+        return new Error(`cannot write \`${lock}\`: ${e.message}`)
+    }
+    return true
+}
+
+// After an install or a removal in a project: `[pylib]` of package.avm (each name asked for = its exact
+// version; `removed` taken out) and control/pylib.lock.
+function recordPylibs(m: Manifest, py: string, added: string[], removed: string[], o: Opts): boolean || Error {
+    const f = freeze(py)?
+    const lock = pylibLockText(m, py, f, o)? // (first: nothing is written when it cannot be made)
+    let body = pathbuf.readToString(m.packageFile) ?? ""
+    for (const n of removed) {
+        for (const (k, _) of m.pylibs) {
+            if (pyCanonical(k) == pyCanonical(n)) { body = pkg.editSection(body, "pylib", k, null) }
+        }
+    }
+    for (const n of added) {
+        let v = ""
+        for (const (k, x) of f.versions) {
+            if (k == pyCanonical(n)) { v = x }
+        }
+        if (v == "") { return new Error(`pip installed \`${n}\`, but \`pip freeze\` does not list it`) }
+        // The name as the project wrote it before, else as written now
+        let key = n
+        for (const (k, _) of m.pylibs) {
+            if (pyCanonical(k) == pyCanonical(n)) { key = k }
+        }
+        body = pkg.editSection(body, "pylib", key, `"${v}"`)
+    }
+    try {
+        fs.writeFile(m.packageFile, body)
+    } catch (e) {
+        return new Error(`cannot write \`${m.packageFile}\`: ${e.message}`)
+    }
+    return writePylibLock(m, lock)
+}
+
+function installPylibs(specs: string[], scope: string, m: Manifest || null, o: Opts): boolean || Error {
+    const env = envDir(scope, m)?
+    const py = ensureVenv(env, o)?
+    const args = ["-m", "pip", "install"]
+    const names: string[] = []
+    for (const s of specs) {
+        args.push(pipRequirement(s)!)
+        names.push(pylibName(s))
+    }
+    const code = runShown(py, args, null)?
+    if (code != 0) {
+        return new Error(`pip could not install ${names.join(", ")} (it says why above); nothing was recorded`)
+    }
+    const none: string[] = []
+    if (scope == "project") { recordPylibs(m!, py, names, none, o)? }
+    const where = if (scope == "global") { "the shared environment" } else { "the project's environment" }
+    for (const n of names) {
+        say(`Installed ${n} into ${where}: import * as x from py.<module>`)
+    }
+    return true
+}
+
+function removePylibs(specs: string[], scope: string, m: Manifest || null, o: Opts): boolean || Error {
+    const env = envDir(scope, m)?
+    const py = venvPython(pathbuf.join(env, "python"))
+    if (!fs.isFile(py)) { return new Error(`there is no Python environment in \`${env}\`: nothing to remove`) }
+    const args = ["-m", "pip", "uninstall", "-y"]
+    for (const s of specs) {
+        if (s.includes("@")) { return new Error(`\`pylib:${s}\`: \`av remove\` takes the name only`) }
+        args.push(pylibName(s))
+    }
+    const code = runShown(py, args, null)?
+    if (code != 0) { return new Error("pip could not remove them (it says why above)") }
+    if (scope == "project") {
+        const names: string[] = []
+        for (const s of specs) { names.push(pylibName(s)) }
+        const none: string[] = []
+        recordPylibs(m!, py, none, names, o)?
+    }
+    return true
+}
+
+// `av fetch`, the Python part: a project with `[pylib]` gets its venv, with exactly control/pylib.lock (else
+// the versions `[pylib]` names, and the lock is written).
+function fetchPylibs(m: Manifest, o: Opts): boolean || Error {
+    if (m.pylibs.length == 0) { return true }
+    readPylibLock(m, true)?
+    const py = ensureVenv(projectEnvDir(m.root), o)?
+    const lock = pylibLockFile(m)
+    const locked = fs.isFile(lock)
+    const args = ["-m", "pip", "install"]
+    if (locked) {
+        args.push("--require-hashes")
+        args.push("-r")
+        args.push(lock)
+    } else {
+        for (const (k, v) of m.pylibs) {
+            const word = if (v == "" || v == "*") { k } else { `${k}@${v}` }
+            const r = pipRequirement(word)
+            if (r == null) { return new Error(`\`${k} = "${v}"\` under \`[pylib]\` in \`${pathbuf.displayName(m.packageFile)}\` is not a Python package and version`) }
+            args.push(r!)
+        }
+    }
+    const code = runShown(py, args, null)?
+    if (code != 0) { return new Error("pip could not install the project's Python packages (it says why above)") }
+    if (!locked) { writePylibLock(m, pylibLockText(m, py, freeze(py)?, o)?)? }
+    return true
+}
+
+// How npm runs: `npm` on the PATH; else the standalone Node's own npm (`node npm-cli.js`), downloaded now if
+// it is not there yet.
+function npmCommand(o: Opts): string[] || Error {
+    if (onPath("npm") != null) {
+        return if (process.platform() == "windows") { ["cmd", "/C", "npm"] } else { ["npm"] }
+    }
+    const s = standaloneFor("node")
+    if (s == null) {
+        return new Error(`there is no npm on this computer, and \`av\` has no standalone Node.js for ${process.platform()} on ${process.arch()}: install Node.js`)
+    }
+    const node = ensureStandalone(s!, o)?
+    const base = standaloneBase(s!)!
+    return [node, pathbuf.join(pathbuf.join(base, s!.name), s!.npmCli)]
+}
+
+// The folder npm works in: the project's own (its `package.json` and `node_modules`), or the shared
+// environment's.
+function npmFolder(scope: string, m: Manifest || null): string || Error {
+    if (scope == "global") { return envDir("global", null) }
+    if (m == null) { return new Error(NO_PROJECT) }
+    return m!.root
+}
+
+function runNpm(verb: string, names: string[], scope: string, m: Manifest || null, o: Opts): boolean || Error {
+    const folder = npmFolder(scope, m)?
+    const made = mkdirAll(folder)
+    if (made != null) { return new Error(`cannot create \`${folder}\`: ${made!}`) }
+    const pj = pathbuf.join(folder, "package.json")
+    if (verb == "install" && !fs.exists(pj)) {
+        try { fs.writeFile(pj, "{\n  \"private\": true,\n  \"type\": \"module\"\n}\n") } catch (e) { }
+    }
+    const npm = npmCommand(o)?
+    const args: string[] = npm.slice(1)
+    args.push(verb)
+    for (const n of names) { args.push(n) }
+    const code = runShown(npm[0], args, folder)?
+    if (code != 0) { return new Error(`npm could not ${verb} ${names.join(", ")} (it says why above)`) }
+    return true
+}
+
+// The words of `av install` / `av remove`, by kind.
+class Words {
+    declare {
+        aevium: string[] = []
+        npm: string[] = []
+        pylib: string[] = []
+    }
+}
+
+function sortWords(words: string[], cmd: string): Words || Error {
+    const w = Words {}
+    for (const x of words) {
+        if (x.startsWith("npm:")) {
+            const n = x.slice(4)
+            if (!npmSpecOk(n)) { return new Error(`\`${x}\`: an npm package is written \`npm:<name>[@version]\`, e.g. \`av ${cmd} npm:lodash\``) }
+            w.npm.push(n)
+        } else if (x.startsWith("pylib:")) {
+            const n = x.slice(6)
+            if (pipRequirement(n) == null) {
+                return new Error(`\`${x}\`: a Python package is written \`pylib:<name>[@version]\`, e.g. \`av ${cmd} pylib:requests\` or \`pylib:requests@2.32.3\``)
+            }
+            w.pylib.push(n)
+        } else if (x.startsWith("-")) {
+            return new Error(`unknown option \`${x}\` for \`av ${cmd}\` (\`--global\` or \`--project\`)`)
+        } else {
+            w.aevium.push(x)
+        }
+    }
+    return w
+}
+
+// The shared environment's own project file, made on first use: Aevium packages of `--global` are listed
+// there.
+function globalProject(): string || Error {
+    const g = envDir("global", null)?
+    const control = pathbuf.join(g, "control")
+    const made = mkdirAll(control)
+    if (made != null) { return new Error(`cannot create \`${control}\`: ${made!}`) }
+    const f = pathbuf.join(control, "package.avm")
+    if (!fs.exists(f)) {
+        try {
+            fs.writeFile(f, "// The shared environment: Aevium packages installed with `av install --global`.\n\n[package]\nname = \"global\"\n\n[dependencies]\n")
+        } catch (e) {
+            return new Error(`cannot write \`${f}\`: ${e.message}`)
+        }
+    }
+    return g
+}
+
+// One Aevium package for `av install`, in the right project: the current one, or (`global`) the shared
+// environment's, whose folder `av` works in meanwhile.
+function aeviumOne(scope: string, m: Manifest || null, word: string, removing: boolean, o: Opts): boolean || Error {
+    if (scope != "global") {
+        if (m == null) { return new Error(NO_PROJECT) }
+        return if (removing) { pkg.removeAevium(word, o) } else { pkg.installAevium(word, o) }
+    }
+    const g = globalProject()?
+    const back = process.cwd()
+    try {
+        process.chdir(g)
+    } catch (e) {
+        return new Error(`cannot work in \`${g}\`: ${e.message}`)
+    }
+    const r = if (removing) { pkg.removeAevium(word, o) } else { pkg.installAevium(word, o) }
+    try { process.chdir(back) } catch (e) { }
+    return r
+}
+
+function install(o: Opts): boolean || Error {
+    if (o.extra.length == 0) {
+        return new Error("`av install` needs a package: `av install colors` (from your index), `av install https://host/someone/colors`, `av install npm:lodash` or `av install pylib:requests`; `av fetch` gets everything the project lists")
+    }
+    const w = sortWords(o.extra, "install")?
+    const m = findManifest(process.cwd())
+    const scope = chooseScope(o, m)?
+    if (scope == "project" && m == null) { return new Error(NO_PROJECT) }
+    for (const a of w.aevium) {
+        aeviumOne(scope, m, a, false, o)?
+    }
+    if (w.npm.length > 0) { runNpm("install", w.npm, scope, m, o)? }
+    if (w.pylib.length > 0) { installPylibs(w.pylib, scope, m, o)? }
+    return true
+}
+
+function remove(o: Opts): boolean || Error {
+    if (o.extra.length == 0) {
+        return new Error("`av remove` needs the name of a package, e.g. `av remove colors`, `av remove npm:lodash` or `av remove pylib:requests`")
+    }
+    const w = sortWords(o.extra, "remove")?
+    const m = findManifest(process.cwd())
+    const scope = chooseScope(o, m)?
+    if (scope == "project" && m == null) { return new Error(NO_PROJECT) }
+    for (const a of w.aevium) {
+        aeviumOne(scope, m, a, true, o)?
+    }
+    if (w.npm.length > 0) { runNpm("uninstall", w.npm, scope, m, o)? }
+    if (w.pylib.length > 0) { removePylibs(w.pylib, scope, m, o)? }
+    return true
+}
+
+// `av install <package>...` / `av i` (`--global`, `--project`).
+export function cmdInstall(o: Opts): integer => pkg.finishWith(install(o), o)
+
+// `av remove <package>...` (`--global`, `--project`).
+export function cmdRemove(o: Opts): integer => pkg.finishWith(remove(o), o)
+
+// `av fetch`, after the packages from git: the project's Python packages.
+export function cmdFetchEnv(o: Opts): integer {
+    const m = findManifest(process.cwd())
+    if (m == null) { return 0 }
+    return pkg.finishWith(fetchPylibs(m!, o), o)
+}

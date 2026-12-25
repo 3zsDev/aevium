@@ -1,0 +1,4505 @@
+// Register allocation for x86-64 code, in steps: 1 frame slots to registers, 2 copies, 3 values worked out twice,
+// 4 loops, 5 results nothing reads, 6 the order of the blocks, 7 jumps whose answer is known.
+
+import { Gen } from "../x86.av"
+import * as m64 from "./m64.av"
+import * as shared from "./shared.av"
+import * as strings from internal.strings
+import * as process from internal.process
+import * as time from internal.time
+
+// Read once.
+let ON: boolean || null = null
+
+export function on(): boolean {
+    if (ON == null) {
+        ON = process.env("AEVIUM_X86_NO_RA") == null
+    }
+    return ON!
+}
+
+// ids: 0..15 the general registers in encoding order, 16..31 %xmm0..%xmm15, 32 the flags.
+const FLAGS: integer = 32
+const RSP: integer = 4
+const RBP: integer = 5
+
+const N64: string[] = ["%rax", "%rcx", "%rdx", "%rbx", "%rsp", "%rbp", "%rsi", "%rdi", "%r8", "%r9", "%r10", "%r11", "%r12", "%r13", "%r14", "%r15"]
+const N32: string[] = ["%eax", "%ecx", "%edx", "%ebx", "%esp", "%ebp", "%esi", "%edi", "%r8d", "%r9d", "%r10d", "%r11d", "%r12d", "%r13d", "%r14d", "%r15d"]
+const N16: string[] = ["%ax", "%cx", "%dx", "%bx", "%sp", "%bp", "%si", "%di", "%r8w", "%r9w", "%r10w", "%r11w", "%r12w", "%r13w", "%r14w", "%r15w"]
+const N8: string[] = ["%al", "%cl", "%dl", "%bl", "%spl", "%bpl", "%sil", "%dil", "%r8b", "%r9b", "%r10b", "%r11b", "%r12b", "%r13b", "%r14b", "%r15b"]
+const H8: string[] = ["%ah", "%ch", "%dh", "%bh"]
+
+// Width codes of a register operand.
+const W64: integer = 0
+const W32: integer = 1
+const W16: integer = 2
+const W8: integer = 3
+const WH8: integer = 4
+const WX: integer = 5
+
+// Name -> id | width code << 8.
+const REGS: Map<string, integer> = regTable()
+
+function regTable(): Map<string, integer> {
+    const t: Map<string, integer> = new Map()
+    for (let i = 0; i < 16; i++) {
+        t.set(N64[i], i)
+        t.set(N32[i], i | (W32 << 8))
+        t.set(N16[i], i | (W16 << 8))
+        t.set(N8[i], i | (W8 << 8))
+        t.set(`%xmm${i}`, (16 + i) | (WX << 8))
+    }
+    for (let i = 0; i < 4; i++) {
+        t.set(H8[i], i | (WH8 << 8))
+    }
+    return t
+}
+
+function bit(r: integer): integer {
+    return 1 << r
+}
+
+// The name of register `r` at width code `wc`.
+function regName(r: integer, wc: integer): string {
+    if (r >= 16) { return `%xmm${r - 16}` }
+    if (wc == W32) { return N32[r] }
+    if (wc == W16) { return N16[r] }
+    if (wc == W8) { return N8[r] }
+    return N64[r]
+}
+
+// The registers a call of a compiled function changes; any other call also %rbx, %rsi, %rdi.
+const CLOBBER_KEEPS: integer = 1 | 2 | 4 | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (0xFFFF << 16) | (1 << 32)
+const CLOBBER_ANY: integer = CLOBBER_KEEPS | (1 << 3) | (1 << 6) | (1 << 7)
+// What the function's caller reads when the body ends: the result in %rax (and %rdx), %xmm0.
+const EXIT_LIVE: integer = 1 | 4 | (1 << 16)
+
+const OK_REG: integer = 0
+const OK_IMM: integer = 1
+const OK_MEM: integer = 2
+
+// Kinds of memory, as bits.
+const MC_FRAME: integer = 1
+const MC_STACK: integer = 2
+const MC_GLOBAL: integer = 4
+const MC_HEAP: integer = 8
+
+class Op {
+    declare {
+        kind: integer = 0
+        reg: integer = -1
+        wc: integer = 0
+        text: string = ""
+        disp: string = ""
+        base: integer = -1
+        index: integer = -1
+        scale: integer = 1
+        rip: boolean = false
+        mclass: integer = 0
+        off: integer = 0
+        // An immediate's text, a memory operand's displacement, as a number: `textId`
+        tid: integer = 0
+    }
+}
+
+const CALL_KEEPS: integer = 1
+const CALL_ANY: integer = 2
+const CALL_NEVER: integer = 3
+
+const J_ALWAYS: integer = 1
+const J_COND: integer = 2
+const J_END: integer = 3
+
+const FIT_GPR: integer = 1
+const FIT_XMM: integer = 2
+
+// The operands and roles of a line that has none: shared, never added to; `parseNew` gives a line its own.
+const NO_OPS: Op[] = []
+const NO_ROLES: integer[] = []
+
+// One line of the function: a label (`label` set) or an instruction and what it does.
+class RI {
+    declare {
+        label: string = ""
+        // A label line: `label` is its name; `at`: where it was last seen in its function's lines (`labelAt`)
+        lab: boolean = false
+        at: integer = -1
+        m: string = ""
+        ops: Op[] = NO_OPS
+        text: string = ""
+        // Operand roles: 1 read, 2 written, 3 both, 4 an address only
+        roles: integer[] = NO_ROLES
+        uses: integer = 0
+        defs: integer = 0
+        memR: integer = 0
+        memW: integer = 0
+        call: integer = 0
+        jump: integer = 0
+        target: string = ""
+        // What the line is, one bit each (`B_*`): it may go when nothing reads what it writes, it reads an
+        // address that may fault
+        bits: integer = 0
+        copy: boolean = false
+        // The frame operand: its index, width in bytes, how a register could take its place
+        fop: integer = -1
+        fwidth: integer = 0
+        fit: integer = 0
+        // Step 1: a store / load put in around a call; step 4: a load put before a loop
+        promoStore: integer = -1
+        promoLoad: integer = -1
+        hoisted: boolean = false
+        // The mnemonic as a number (`textId`), and what step 3 sees in it (`VF_*`)
+        mid: integer = 0
+        vf: integer = 0
+        // The final line, ` m64 <text>`, made once
+        out: string = ""
+        wm: WMemo || null = null
+        // What step 7 sees in the line, found once (`seven`): -1 not yet
+        s7: integer = -1
+        ck: string = ""
+    }
+}
+
+const B_PURE: integer = 1
+const B_FAULT: integer = 2
+const B_SP: integer = 4
+const B_SSEA: integer = 8
+const B_ANYSSE: integer = 16
+const B_SPREAD: integer = 32
+const B_KNOWN: integer = 64
+
+// Bit `b` of `r.bits` set to `v`.
+function setBit(r: RI, b: integer, v: boolean) {
+    if (v) { r.bits = r.bits | b } else { r.bits = r.bits & ~b }
+}
+
+// Step 3's view of a mnemonic, found once when a line is taken apart.
+const VF_MUL1: integer = 1
+const VF_CQTO: integer = 2
+const VF_CLTQ: integer = 4
+const VF_MOVC: integer = 8
+const VF_LEAQ: integer = 16
+const VF_LOAD: integer = 32
+const VF_MOVQ: integer = 64
+const VF_ALU: integer = 128
+const VF_ADCSBB: integer = 256
+const VF_COMM: integer = 512
+const VF_CVT: integer = 1024
+const VF_UN: integer = 2048
+const VF_IMUL: integer = 4096
+
+function vflags(m: string): integer {
+    let v = 0
+    if (m == "imulq" || m == "mulq") { v = v | VF_MUL1 }
+    if (m == "cqto" || m == "cqo") { v = v | VF_CQTO }
+    if (m == "cltq") { v = v | VF_CLTQ }
+    if (m == "movq" || m == "movl" || m == "movabsq") { v = v | VF_MOVC }
+    if (m == "leaq") { v = v | VF_LEAQ }
+    if (sfx(m, "mov") >= 4 || EXT.includes(m) || m == "movsd" || m == "movss" || m == "movq" || m == "movd") { v = v | VF_LOAD }
+    if (m == "movq") { v = v | VF_MOVQ }
+    if (sfxOf(m, ALU2) > 0 || sfxOf(m, SHIFTS) > 0 || m == "imulq" || m == "imull" || SD_OPS.includes(m) || SS_OPS.includes(m) || PACKED.includes(m)) { v = v | VF_ALU }
+    if (m.startsWith("adc") || m.startsWith("sbb")) { v = v | VF_ADCSBB }
+    const base = if (m.length > 0) { m.slice(0, m.length - 1) } else { "" }
+    if (base == "add" || base == "and" || base == "or" || base == "xor" || m == "imulq" || m == "imull" || m == "addsd" || m == "mulsd") { v = v | VF_COMM }
+    if (m.startsWith("cvt")) { v = v | VF_CVT }
+    if (sfxOf(m, UN1) > 0 || sfxOf(m, SHIFTS) > 0) { v = v | VF_UN }
+    if (m == "imulq" || m == "imull") { v = v | VF_IMUL }
+    return v
+}
+
+// Texts as numbers: the same text, the same number, for the whole build.
+const TEXT_IDS: Map<string, integer> = new Map()
+
+function textId(t: string): integer {
+    const had = TEXT_IDS.get(t)
+    if (had != null) { return had! }
+    const id = TEXT_IDS.size + 1
+    TEXT_IDS.set(t, id)
+    return id
+}
+
+// The registers some routines of the runtime read: their arguments are on the stack but for these; any other
+// call may read every register the function's own lines name.
+const KNOWN_USES: Map<string, integer> = knownUses()
+
+function knownUses(): Map<string, integer> {
+    const t: Map<string, integer> = new Map()
+    for (const n of ["av_alloc", "av_alloc_bytes", "av_alloc_manual", "av_panic", "av_panic_index", "av_cast_fail", "av_stack_overflow"]) {
+        t.set(n, 0)
+    }
+    // The value just stored; the kind of division
+    t.set("av_wb", 1)
+    t.set("av_div_zero", 2)
+    return t
+}
+
+function labelRI(name: string): RI {
+    const r = new RI()
+    if (PROF == 1) { PN[18] += 1 }
+    r.label = name
+    r.lab = name != ""
+    return r
+}
+
+const CC: string[] = ["e", "ne", "z", "nz", "l", "le", "g", "ge", "b", "be", "a", "ae", "s", "ns", "p", "np", "c", "nc", "o", "no", "nae", "nb", "nbe", "na", "nge", "nl", "nle", "ng", "pe", "po"]
+const ALU2: string[] = ["add", "sub", "and", "or", "xor", "adc", "sbb"]
+const UN1: string[] = ["inc", "dec", "neg", "not"]
+const SHIFTS: string[] = ["shl", "shr", "sar", "sal", "rol", "ror"]
+const SD_OPS: string[] = ["addsd", "subsd", "mulsd", "divsd", "minsd", "maxsd", "sqrtsd"]
+const SS_OPS: string[] = ["addss", "subss", "mulss", "divss", "minss", "maxss", "sqrtss"]
+const SD_CMP: string[] = ["ucomisd", "comisd"]
+const SS_CMP: string[] = ["ucomiss", "comiss"]
+const PACKED: string[] = ["xorps", "xorpd", "andps", "andpd", "andnps", "andnpd", "orps", "orpd", "pxor"]
+const WIDE_MOVES: string[] = ["movapd", "movaps", "movupd", "movups", "movdqa", "movdqu"]
+const EXT: string[] = ["movzbq", "movzwq", "movzbl", "movzwl", "movsbq", "movswq", "movslq", "movsbl", "movswl"]
+const EXT_W: integer[] = [1, 2, 1, 2, 1, 2, 4, 1, 2]
+
+// The width in bytes of mnemonic `m` = `base` + a size suffix; 0 when it is not that.
+function sfx(m: string, base: string): integer {
+    if (m.length != base.length + 1 || !m.startsWith(base)) { return 0 }
+    switch (m.slice(base.length)) {
+        case "q": return 8
+        case "l": return 4
+        case "w": return 2
+        case "b": return 1
+        default: return 0
+    }
+}
+
+// The width of `m` = one of `bases` + a suffix (0: none).
+function sfxOf(m: string, bases: string[]): integer {
+    for (const b of bases) {
+        const w = sfx(m, b)
+        if (w > 0) { return w }
+    }
+    return 0
+}
+
+// A label inside the function: `.L12`, or a numbered one `1f` / `1b`.
+function localLabel(t: string): boolean {
+    if (t.startsWith(".L")) { return true }
+    if (t.length < 2) { return false }
+    const last = t.slice(t.length - 1)
+    return (last == "f" || last == "b") && digits(t.slice(0, t.length - 1))
+}
+
+function digits(s: string): boolean {
+    if (s.length == 0) { return false }
+    for (let i = 0; i < s.length; i++) {
+        const c = s.codePointAt(i)
+        if (c < 48 || c > 57) { return false }
+    }
+    return true
+}
+
+// The operands of `rest` (commas inside parentheses do not part them).
+function splitOps(rest: string): string[] {
+    const ops: string[] = []
+    let depth = 0
+    let from = 0
+    for (let i = 0; i < rest.length; i++) {
+        const c = rest.codePointAt(i)
+        if (c == 40) {
+            depth += 1
+        } else if (c == 41) {
+            depth -= 1
+        } else if (c == 44 && depth == 0) {
+            ops.push(rest.slice(from, i).trim())
+            from = i + 1
+        }
+    }
+    if (rest.trim() != "") {
+        ops.push(rest.slice(from).trim())
+    }
+    return ops
+}
+
+function opOf(t: string): Op || null {
+    const o = new Op()
+    o.text = t
+    if (t.startsWith("%")) {
+        const v = REGS.get(t)
+        if (v == null) { return null }
+        o.kind = OK_REG
+        o.reg = v! & 255
+        o.wc = v! >> 8
+        return o
+    }
+    if (t.startsWith("$")) {
+        o.kind = OK_IMM
+        o.tid = textId(t)
+        return o
+    }
+    if (t.includes(":") || t.includes("*")) { return null }
+    o.kind = OK_MEM
+    const p = t.indexOf("(")
+    if (p < 0) {
+        o.disp = t
+        o.tid = textId(t)
+        o.mclass = MC_GLOBAL
+        return o
+    }
+    if (!t.endsWith(")")) { return null }
+    o.disp = t.slice(0, p)
+    o.tid = textId(o.disp)
+    const inner = t.slice(p + 1, t.length - 1).split(",")
+    if (inner.length > 3) { return null }
+    const b = inner[0].trim()
+    if (b == "%rip") {
+        if (inner.length != 1) { return null }
+        o.rip = true
+        o.mclass = MC_GLOBAL
+        return o
+    }
+    if (b != "") {
+        const v = REGS.get(b)
+        if (v == null || (v! >> 8) != W64) { return null }
+        o.base = v! & 255
+    }
+    if (inner.length >= 2) {
+        const v = REGS.get(inner[1].trim())
+        if (v == null || (v! >> 8) != W64) { return null }
+        o.index = v! & 255
+        if (o.index == RSP || o.index == RBP) { return null }
+        if (inner.length == 3) {
+            const s = m64.number(inner[2].trim())
+            if (s == null) { return null }
+            o.scale = s!
+        }
+    }
+    if (o.base == RBP) {
+        if (o.index >= 0) { return null }
+        const n = m64.number(if (o.disp == "") { "0" } else { o.disp })
+        if (n == null) { return null }
+        o.mclass = MC_FRAME
+        o.off = n!
+    } else if (o.base == RSP) {
+        o.mclass = MC_STACK
+    } else {
+        o.mclass = MC_HEAP
+    }
+    return o
+}
+
+// The text of a memory operand from its parts.
+function memText(o: Op): string {
+    if (o.rip) { return `${o.disp}(%rip)` }
+    if (o.base < 0 && o.index < 0) { return o.disp }
+    let s = o.disp + "(" + (if (o.base >= 0) { N64[o.base] } else { "" })
+    if (o.index >= 0) {
+        s = s + "," + N64[o.index] + "," + `${o.scale}`
+    }
+    return s + ")"
+}
+
+// An instruction line (no indentation) taken apart, with what it does; null: a form this pass does not know.
+// The line is shared (a cache): never change it; `own` gives a copy to change.
+function parseLine(t: string): RI || null {
+    const had = PARSED.get(t)
+    if (had != null) { return had! }
+    const r = parseNew(t)
+    if (r == null) { return null }
+    if (PARSED.size >= CACHE_LIMIT) { PARSED = new Map() }
+    PARSED.set(t, r!)
+    return r!
+}
+
+// The lines taken apart so far, and the body's lines taken in so far: the same lines come again and again.
+let PARSED: Map<string, RI> = new Map()
+let TAKEN: Map<string, Taken> = new Map()
+const CACHE_LIMIT: integer = 50000
+
+// Everything this pass keeps from one function to the next let go of: for a build whose code is written
+// (main.av, before the tools run).
+export function forget() {
+    PARSED = new Map()
+    TAKEN = new Map()
+    JUMP_TPL = null
+    TEXT_IDS.clear()
+}
+
+// A line of the body (as the generator wrote it) taken in: its lines of this model taken apart (shared, never
+// changed), or refused.
+class Taken {
+    declare {
+        ris: RI[] = []
+        bad: boolean = false
+        empty: boolean = false
+        // `pushl $<number>` / `call av_alloc...`: a block size the whole text's lowering checks
+        pushNum: boolean = false
+        allocCall: boolean = false
+        // An %xmm register read or written whole from memory
+        wide: boolean = false
+    }
+}
+
+// The body line `l` (indented) taken in.
+function taken(l: string): Taken {
+    const had = TAKEN.get(l)
+    if (had != null) { return had! }
+    const e = takeNew(l.trim())
+    if (PROF == 1) { PN[15] += 1 }
+    if (TAKEN.size >= CACHE_LIMIT) { TAKEN = new Map() }
+    TAKEN.set(l, e)
+    return e
+}
+
+function takeNew(t: string): Taken {
+    const e = new Taken()
+    if (t == "") {
+        e.empty = true
+        return e
+    }
+    // A `try` keeps %rbx / %rsi / %rdi in its handler record
+    if (t.includes("av_handler") || t.includes("/*") || t.includes("#") || (t.includes("$") && t.includes("_len")) || t.includes("\n") || t.includes(";")) {
+        e.bad = true
+        return e
+    }
+    e.pushNum = t.startsWith("pushl $") && m64.number(t.slice(7)) != null
+    e.allocCall = t.startsWith("call av_alloc")
+    const low = m64.lowerLine(t)
+    if (low == null) {
+        e.bad = true
+        return e
+    }
+    for (const ll of low!.split("\n")) {
+        const s = ll.trim()
+        if (s == "") { continue }
+        if (s.startsWith("lock") || s.startsWith("rep")) {
+            e.bad = true
+            return e
+        }
+        const r = parseLine(s)
+        if (r == null) {
+            e.bad = true
+            return e
+        }
+        // The stack pointer or the frame pointer may only be compared, changed, or kept in a frame slot
+        if ((r!.bits & B_SPREAD) != 0 && ((r!.defs & ~bit(FLAGS)) != 0 || (r!.memW & ~MC_FRAME) != 0)) {
+            e.bad = true
+            return e
+        }
+        if (WIDE_MOVES.includes(r!.m)) {
+            for (const o of r!.ops) {
+                if (o.kind == OK_MEM) { e.wide = true }
+            }
+        }
+        e.ris.push(r!)
+    }
+    return e
+}
+
+// The m64 lowering writes a jump to a label as it is: `jne .L12`.
+const M64_JUMPS: string[] = ["jmp", "je", "jne", "jz", "jnz", "jl", "jle", "jg", "jge", "jb", "jbe", "ja", "jae", "js", "jns", "jc", "jnc", "jo", "jno", "jp", "jnp"]
+
+// A jump to a label of the function, taken apart without the caches (each label is named by a few lines
+// only); null: not such a jump.
+function localJump(l: string): RI || null {
+    const t = l.trim()
+    const sp = t.indexOf(" ")
+    if (sp < 2) { return null }
+    const tpl = jumpTemplates().get(t.slice(0, sp))
+    if (tpl == null) { return null }
+    const target = t.slice(sp + 1)
+    if (target == "" || target.includes(" ") || target.includes("\t") || target.includes(",") || !localLabel(target)) { return null }
+    // What `parseNew(t)` gives: the mnemonic's line with this text and target
+    const r = cloneRI(tpl!)
+    r.text = t
+    r.target = target
+    return r
+}
+
+// A jump made by a step: one to a local label copied from the template, not kept in `PARSED` (its label is
+// new); null: a form this pass does not know.
+function jumpLine(t: string): RI || null {
+    const j = localJump(t)
+    if (j != null) { return j }
+    return parseLine(t)
+}
+
+// Each jump of `M64_JUMPS` to a local label, taken apart once: `localJump` copies it.
+let JUMP_TPL: Map<string, RI> || null = null
+
+function jumpTemplates(): Map<string, RI> {
+    if (JUMP_TPL == null) {
+        const m: Map<string, RI> = new Map()
+        for (const j of M64_JUMPS) { m.set(j, parseNew(`${j} .Ltemplate`)!) }
+        JUMP_TPL = m
+    }
+    return JUMP_TPL!
+}
+
+// A copy of a shared line that may be changed.
+function own(a: RI): RI {
+    const r = cloneRI(a)
+    r.promoStore = a.promoStore
+    r.promoLoad = a.promoLoad
+    r.hoisted = a.hoisted
+    return r
+}
+
+// `r` with the marks of steps 1 and 4 that `from` has: `r` itself when `from` has none.
+function marked(r: RI, from: RI): RI {
+    if (from.promoStore < 0 && from.promoLoad < 0 && !from.hoisted) { return r }
+    const x = own(r)
+    x.promoStore = from.promoStore
+    x.promoLoad = from.promoLoad
+    x.hoisted = from.hoisted
+    return x
+}
+
+// `r` marked as loaded before a loop when `h`.
+function hoistedAs(r: RI, h: boolean): RI {
+    if (!h) { return r }
+    const x = own(r)
+    x.hoisted = true
+    return x
+}
+
+// A copy of a line taken apart: its operands are shared, they never change.
+function cloneRI(a: RI): RI {
+    const r = new RI()
+    if (PROF == 1) { PN[19] += 1 }
+    r.label = a.label
+    r.lab = a.lab
+    r.m = a.m
+    r.ops = a.ops
+    r.text = a.text
+    r.roles = a.roles
+    r.uses = a.uses
+    r.defs = a.defs
+    r.memR = a.memR
+    r.memW = a.memW
+    r.call = a.call
+    r.jump = a.jump
+    r.target = a.target
+    r.bits = a.bits
+    r.copy = a.copy
+    r.fop = a.fop
+    r.fwidth = a.fwidth
+    r.fit = a.fit
+    r.mid = a.mid
+    r.vf = a.vf
+    return r
+}
+
+function parseNew(t: string): RI || null {
+    const r = new RI()
+    if (PROF == 1) { PN[20] += 1 }
+    r.text = t
+    const sp = t.indexOf(" ")
+    r.m = if (sp < 0) { t } else { t.slice(0, sp) }
+    const rest = if (sp < 0) { "" } else { t.slice(sp + 1).trim() }
+    const m = r.m
+    r.mid = textId(m)
+    r.vf = vflags(m)
+    // Jumps and calls: the operand is a name
+    if (m == "jmp" || (m.startsWith("j") && CC.includes(m.slice(1)))) {
+        if (rest.includes(" ") || rest.includes("*") || rest.includes("(") || rest.includes("%") || rest == "") { return null }
+        r.target = rest
+        if (localLabel(rest)) {
+            r.jump = if (m == "jmp") { J_ALWAYS } else { J_COND }
+            if (m != "jmp") { r.uses = bit(FLAGS) }
+            return r
+        }
+        // A jump out of the function: what a call reads
+        if (m != "jmp") { return null }
+        r.jump = J_END
+        r.call = CALL_NEVER
+        return r
+    }
+    if (m == "call") {
+        if (rest == "" || rest.includes(" ")) { return null }
+        r.target = rest
+        if (rest.startsWith("*")) {
+            const o = opOf(rest.slice(1))
+            // A call through a frame slot reads it: not followed
+            if (o == null || o!.mclass == MC_FRAME) { return null }
+            if (o!.kind == OK_REG) { r.uses = bit(o!.reg) }
+            if (o!.kind == OK_MEM) {
+                if (o!.base >= 0 && o!.base != RSP && o!.base != RBP) { r.uses = r.uses | bit(o!.base) }
+                if (o!.index >= 0) { r.uses = r.uses | bit(o!.index) }
+            }
+            r.call = CALL_ANY
+        } else if (m64.NEVER_BACK.includes(rest)) {
+            r.call = CALL_NEVER
+            r.jump = J_END
+        } else if (rest.startsWith("f_") || rest.startsWith("m_")) {
+            r.call = CALL_KEEPS
+        } else {
+            r.call = CALL_ANY
+        }
+        if (r.call == CALL_KEEPS) {
+            r.defs = CLOBBER_KEEPS
+        } else if (r.call == CALL_ANY) {
+            r.defs = CLOBBER_ANY
+        }
+        const known = KNOWN_USES.get(rest)
+        if (known != null) {
+            r.uses = known!
+            r.bits = r.bits | B_KNOWN
+        }
+        return r
+    }
+    const ts = splitOps(rest)
+    r.ops = []
+    r.roles = []
+    r.ops.reserve(ts.length)
+    r.roles.reserve(ts.length)
+    for (const x of ts) {
+        const o = opOf(x)
+        if (o == null) { return null }
+        r.ops.push(o!)
+        r.roles.push(0)
+    }
+    if (!describe(r)) { return null }
+    return r
+}
+
+// Operand k is read.
+function rd(r: RI, k: integer) {
+    const o = r.ops[k]
+    if (o.kind == OK_REG) {
+        if (o.reg == RSP || o.reg == RBP) {
+            // The stack pointer as data: never a value to follow; `allocate` looks at where it goes
+            r.bits = r.bits | B_SPREAD
+        } else {
+            r.uses = r.uses | bit(o.reg)
+        }
+    } else if (o.kind == OK_MEM) {
+        addrUses(r, o)
+        r.memR = r.memR | o.mclass
+    }
+    r.roles[k] = r.roles[k] | 1
+}
+
+// Operand k is written; `whole`: the whole register gets a new value.
+function wr(r: RI, k: integer, whole: boolean) {
+    const o = r.ops[k]
+    if (o.kind == OK_REG) {
+        if (o.reg == RSP || o.reg == RBP) {
+            r.bits = r.bits | B_SP
+        } else {
+            r.defs = r.defs | bit(o.reg)
+            if (!whole || o.wc == W16 || o.wc == W8 || o.wc == WH8) {
+                r.uses = r.uses | bit(o.reg)
+            }
+        }
+    } else if (o.kind == OK_MEM) {
+        addrUses(r, o)
+        r.memW = r.memW | o.mclass
+    }
+    r.roles[k] = r.roles[k] | 2
+}
+
+function addrUses(r: RI, o: Op) {
+    if (o.base >= 0 && o.base != RSP && o.base != RBP) { r.uses = r.uses | bit(o.base) }
+    if (o.index >= 0) { r.uses = r.uses | bit(o.index) }
+}
+
+function isX(o: Op): boolean {
+    return o.kind == OK_REG && o.wc == WX
+}
+
+function isG64(o: Op): boolean {
+    return o.kind == OK_REG && o.wc == W64 && o.reg != RSP && o.reg != RBP
+}
+
+// The frame operand of `r`, if any, with its access width and the registers that may take its place.
+function frameAt(r: RI, width: integer, fit: integer) {
+    for (let k = 0; k < r.ops.length; k++) {
+        if (r.ops[k].kind == OK_MEM && r.ops[k].mclass == MC_FRAME) {
+            r.fop = k
+            r.fwidth = width
+            r.fit = fit
+            return
+        }
+    }
+}
+
+// What instruction `r` does (its operands parsed). false: not known here.
+function describe(r: RI): boolean {
+    const m = r.m
+    const n = r.ops.length
+    if (n == 0) {
+        if (m == "ud2") {
+            r.jump = J_END
+            return true
+        }
+        if (m == "nop") {
+            r.bits = r.bits | B_PURE
+            return true
+        }
+        if (m == "cqto" || m == "cqo" || m == "cltd" || m == "cdq") {
+            r.uses = bit(0)
+            r.defs = bit(2)
+            r.bits = r.bits | B_PURE
+            return true
+        }
+        if (m == "cltq") {
+            r.uses = bit(0)
+            r.defs = bit(0)
+            r.bits = r.bits | B_PURE
+            return true
+        }
+        return false
+    }
+    let anyX = false
+    for (const o of r.ops) {
+        if (isX(o)) { anyX = true }
+    }
+    // whole-word forms a register can take the frame operand's place in
+    const plain = (k: integer) => r.ops[k].kind == OK_IMM || isG64(r.ops[k])
+    // Moves
+    const mw = sfx(m, "mov")
+    if (mw > 0 && n == 2 && !anyX) {
+        rd(r, 0)
+        wr(r, 1, mw >= 4)
+        r.copy = mw == 8 && isG64(r.ops[0]) && isG64(r.ops[1])
+        if (mw == 8) {
+            let fit = 0
+            if (r.ops[0].mclass == MC_FRAME && isG64(r.ops[1])) { fit = FIT_GPR | FIT_XMM }
+            if (r.ops[1].mclass == MC_FRAME && isG64(r.ops[0])) { fit = FIT_GPR | FIT_XMM }
+            if (r.ops[1].mclass == MC_FRAME && r.ops[0].kind == OK_IMM) { fit = FIT_GPR }
+            frameAt(r, 8, fit)
+        } else {
+            frameAt(r, mw, 0)
+        }
+        return finishPure(r)
+    }
+    if (m == "movabsq" && n == 2) {
+        if (r.ops[0].kind != OK_IMM || r.ops[1].kind != OK_REG) { return false }
+        wr(r, 1, true)
+        return finishPure(r)
+    }
+    const ei = EXT.indexOf(m)
+    if (ei >= 0 && n == 2) {
+        rd(r, 0)
+        wr(r, 1, true)
+        frameAt(r, EXT_W[ei], 0)
+        return finishPure(r)
+    }
+    const lw = sfx(m, "lea")
+    if (lw > 0 && n == 2) {
+        const o = r.ops[0]
+        if (o.kind != OK_MEM || o.mclass == MC_FRAME) { return false }
+        addrUses(r, o)
+        r.roles[0] = 4
+        wr(r, 1, true)
+        return finishPure(r)
+    }
+    // whole-number arithmetic
+    const aw = sfxOf(m, ALU2)
+    if (aw > 0 && n == 2 && !anyX) {
+        const base = m.slice(0, m.length - 1)
+        const zero = (base == "xor" || base == "sub") && r.ops[0].kind == OK_REG && r.ops[1].kind == OK_REG && r.ops[0].reg == r.ops[1].reg && r.ops[0].wc == r.ops[1].wc && aw >= 4
+        if (zero) {
+            wr(r, 1, true)
+        } else {
+            rd(r, 0)
+            rd(r, 1)
+            wr(r, 1, aw >= 4)
+        }
+        if (base == "adc" || base == "sbb") { r.uses = r.uses | bit(FLAGS) }
+        r.defs = r.defs | bit(FLAGS)
+        frameAt(r, aw, if (aw == 8 && plain(0) || aw == 8 && plain(1)) { FIT_GPR } else { 0 })
+        return finishPure(r)
+    }
+    const cw = sfxOf(m, ["cmp", "test", "bt"])
+    if (cw > 0 && n == 2 && !anyX) {
+        rd(r, 0)
+        rd(r, 1)
+        r.defs = r.defs | bit(FLAGS)
+        frameAt(r, cw, if (cw == 8 && !m.startsWith("bt") && (plain(0) || plain(1))) { FIT_GPR } else { 0 })
+        return finishPure(r)
+    }
+    const bw = sfxOf(m, ["btc", "btr", "bts"])
+    if (bw > 0 && n == 2 && !anyX) {
+        rd(r, 0)
+        rd(r, 1)
+        wr(r, 1, true)
+        r.defs = r.defs | bit(FLAGS)
+        frameAt(r, bw, 0)
+        return finishPure(r)
+    }
+    const uw = sfxOf(m, UN1)
+    if (uw > 0 && n == 1) {
+        rd(r, 0)
+        wr(r, 0, uw >= 4)
+        if (!m.startsWith("not")) { r.defs = r.defs | bit(FLAGS) }
+        frameAt(r, uw, if (uw == 8) { FIT_GPR } else { 0 })
+        return finishPure(r)
+    }
+    const sw = sfxOf(m, SHIFTS)
+    if (sw > 0 && (n == 1 || n == 2)) {
+        const d = n - 1
+        if (n == 2) {
+            if (!(r.ops[0].kind == OK_IMM || (r.ops[0].kind == OK_REG && r.ops[0].reg == 1 && r.ops[0].wc == W8))) { return false }
+            rd(r, 0)
+        }
+        rd(r, d)
+        wr(r, d, sw >= 4)
+        r.defs = r.defs | bit(FLAGS)
+        frameAt(r, sw, if (sw == 8) { FIT_GPR } else { 0 })
+        return finishPure(r)
+    }
+    if ((m == "imulq" || m == "imull") && !anyX) {
+        const w = if (m == "imulq") { 8 } else { 4 }
+        if (n == 1) {
+            rd(r, 0)
+            r.uses = r.uses | bit(0)
+            r.defs = r.defs | bit(0) | bit(2)
+        } else if (n == 2) {
+            if (r.ops[1].kind != OK_REG) { return false }
+            rd(r, 0)
+            rd(r, 1)
+            wr(r, 1, true)
+        } else if (n == 3) {
+            if (r.ops[0].kind != OK_IMM || r.ops[2].kind != OK_REG) { return false }
+            rd(r, 1)
+            wr(r, 2, true)
+        } else {
+            return false
+        }
+        r.defs = r.defs | bit(FLAGS)
+        frameAt(r, w, if (w == 8 && n >= 1) { FIT_GPR } else { 0 })
+        return finishPure(r)
+    }
+    if ((m == "mulq" || m == "mull") && n == 1 && !anyX) {
+        rd(r, 0)
+        r.uses = r.uses | bit(0)
+        r.defs = r.defs | bit(0) | bit(2) | bit(FLAGS)
+        frameAt(r, if (m == "mulq") { 8 } else { 4 }, 0)
+        return finishPure(r)
+    }
+    if ((m == "idivq" || m == "divq" || m == "idivl" || m == "divl") && n == 1 && !anyX) {
+        rd(r, 0)
+        r.uses = r.uses | bit(0) | bit(2)
+        r.defs = r.defs | bit(0) | bit(2) | bit(FLAGS)
+        r.bits = r.bits | B_FAULT
+        frameAt(r, if (m.endsWith("q")) { 8 } else { 4 }, 0)
+        return finishPure(r)
+    }
+    if (m == "pushq" && n == 1) {
+        rd(r, 0)
+        r.memW = r.memW | MC_STACK
+        frameAt(r, 8, FIT_GPR)
+        return finishPure(r)
+    }
+    if (m == "popq" && n == 1) {
+        wr(r, 0, true)
+        r.memR = r.memR | MC_STACK
+        frameAt(r, 8, FIT_GPR)
+        return finishPure(r)
+    }
+    if (m.startsWith("set") && CC.includes(m.slice(3)) && n == 1) {
+        r.uses = r.uses | bit(FLAGS)
+        wr(r, 0, false)
+        frameAt(r, 1, 0)
+        return finishPure(r)
+    }
+    // SSE
+    if ((m == "movsd" || m == "movss") && n == 2) {
+        const w = if (m == "movsd") { 8 } else { 4 }
+        rd(r, 0)
+        if (isX(r.ops[0]) && isX(r.ops[1])) {
+            wr(r, 1, false)
+        } else {
+            wr(r, 1, true)
+        }
+        r.bits = r.bits | B_ANYSSE
+        frameAt(r, w, if (w == 8) { FIT_GPR | FIT_XMM } else { 0 })
+        return finishPure(r)
+    }
+    if (WIDE_MOVES.includes(m) && n == 2) {
+        rd(r, 0)
+        wr(r, 1, true)
+        r.copy = (m == "movapd" || m == "movaps") && isX(r.ops[0]) && isX(r.ops[1])
+        frameAt(r, 16, 0)
+        return finishPure(r)
+    }
+    if ((m == "movq" || m == "movd") && n == 2 && anyX) {
+        rd(r, 0)
+        wr(r, 1, true)
+        if (m == "movq") {
+            const other = if (r.ops[0].mclass == MC_FRAME) { r.ops[1] } else { r.ops[0] }
+            frameAt(r, 8, if (isX(other) || isG64(other)) { FIT_GPR | FIT_XMM } else { 0 })
+        } else {
+            frameAt(r, 4, 0)
+        }
+        return finishPure(r)
+    }
+    if ((SD_OPS.includes(m) || SS_OPS.includes(m)) && n == 2 && isX(r.ops[1])) {
+        rd(r, 0)
+        wr(r, 1, false)
+        if (SD_OPS.includes(m)) {
+            frameAt(r, 8, FIT_XMM)
+            setBit(r, B_SSEA, r.fop >= 0)
+        } else {
+            frameAt(r, 4, 0)
+        }
+        r.bits = r.bits | B_ANYSSE
+        return finishPure(r)
+    }
+    if ((SD_CMP.includes(m) || SS_CMP.includes(m)) && n == 2) {
+        rd(r, 0)
+        rd(r, 1)
+        r.defs = r.defs | bit(FLAGS)
+        if (SD_CMP.includes(m)) {
+            frameAt(r, 8, FIT_XMM)
+            setBit(r, B_SSEA, r.fop >= 0)
+        } else {
+            frameAt(r, 4, 0)
+        }
+        r.bits = r.bits | B_ANYSSE
+        return finishPure(r)
+    }
+    if (PACKED.includes(m) && n == 2 && isX(r.ops[1])) {
+        if (m.startsWith("xor") || m == "pxor") {
+            if (isX(r.ops[0]) && r.ops[0].reg == r.ops[1].reg) {
+                wr(r, 1, true)
+                return finishPure(r)
+            }
+        }
+        rd(r, 0)
+        wr(r, 1, false)
+        frameAt(r, 16, 0)
+        return finishPure(r)
+    }
+    if ((m == "cvtsi2sdq" || m == "cvtsi2sdl" || m == "cvtsi2sd" || m == "cvtsi2ssq" || m == "cvtsi2ssl" || m == "cvtsi2ss") && n == 2 && isX(r.ops[1])) {
+        rd(r, 0)
+        wr(r, 1, false)
+        frameAt(r, if (m.endsWith("q")) { 8 } else { 4 }, if (m == "cvtsi2sdq" || m == "cvtsi2ssq") { FIT_GPR } else { 0 })
+        return finishPure(r)
+    }
+    if ((m == "cvttsd2siq" || m == "cvttsd2si" || m == "cvtsd2siq" || m == "cvtsd2si" || m == "cvttss2siq" || m == "cvttss2si" || m == "cvtss2siq" || m == "cvtss2si") && n == 2 && r.ops[1].kind == OK_REG && !isX(r.ops[1])) {
+        rd(r, 0)
+        wr(r, 1, true)
+        frameAt(r, if (m.includes("sd")) { 8 } else { 4 }, if (m.includes("sd")) { FIT_XMM } else { 0 })
+        setBit(r, B_SSEA, r.fop >= 0 && m.includes("sd"))
+        return finishPure(r)
+    }
+    if ((m == "cvtss2sd" || m == "cvtsd2ss") && n == 2 && isX(r.ops[1])) {
+        rd(r, 0)
+        wr(r, 1, false)
+        frameAt(r, if (m == "cvtss2sd") { 4 } else { 8 }, 0)
+        return finishPure(r)
+    }
+    if ((m == "roundsd" || m == "roundss") && n == 3 && r.ops[0].kind == OK_IMM && isX(r.ops[2])) {
+        rd(r, 1)
+        wr(r, 2, false)
+        frameAt(r, 8, 0)
+        return finishPure(r)
+    }
+    return false
+}
+
+// Whether `r` may go when nothing reads what it writes: no memory written, no address read that might fault,
+// no call or jump, not the stack pointer.
+function finishPure(r: RI): boolean {
+    setBit(r, B_PURE, r.memW == 0 && (r.memR & MC_HEAP) == 0 && r.call == 0 && r.jump == 0 && (r.bits & (B_SP | B_FAULT)) == 0 && r.m != "pushq" && r.m != "popq")
+    return true
+}
+
+// The instruction's text from its parts (after an operand changed).
+function textOf(m: string, ops: Op[]): string {
+    if (ops.length == 0) { return m }
+    const parts: string[] = []
+    for (const o of ops) { parts.push(o.text) }
+    return `${m} ${parts.join(", ")}`
+}
+
+// `r` with operand k replaced by `text` (taken apart again); null: not a known form.
+class WMemo {
+    declare {
+        ks: integer[] = []
+        ts: string[] = []
+        rs: (RI || null)[] = []
+        next: integer = 0
+    }
+}
+
+const W_MEMO: integer = 6
+
+// The memo of `r`, made at the first ask.
+function memoOf(r: RI): WMemo {
+    if (r.wm == null) { r.wm = new WMemo() }
+    return r.wm!
+}
+
+// The line the memo has for (k, text); `found` false: none.
+let MEMO_FOUND = false
+
+function memoGet(wm: WMemo, k: integer, text: string): RI || null {
+    for (let q = 0; q < wm.ks.length; q++) {
+        if (wm.ks[q] == k && wm.ts[q] == text) {
+            MEMO_FOUND = true
+            return wm.rs[q]
+        }
+    }
+    MEMO_FOUND = false
+    return null
+}
+
+function memoPut(wm: WMemo, k: integer, text: string, nr: RI || null) {
+    if (wm.ks.length < W_MEMO) {
+        wm.ks.push(k)
+        wm.ts.push(text)
+        wm.rs.push(nr)
+    } else {
+        wm.ks[wm.next] = k
+        wm.ts[wm.next] = text
+        wm.rs[wm.next] = nr
+        wm.next = (wm.next + 1) % W_MEMO
+    }
+}
+
+function withOperand(r: RI, k: integer, text: string): RI || null {
+    // A line is mostly asked the same again: the same slot to the same register, in function after function
+    const wm = memoOf(r)
+    const had = memoGet(wm, k, text)
+    if (MEMO_FOUND) { return had }
+    const ts: string[] = []
+    for (let i = 0; i < r.ops.length; i++) {
+        ts.push(if (i == k) { text } else { r.ops[i].text })
+    }
+    const nr = parseLine(`${r.m} ${ts.join(", ")}`)
+    memoPut(wm, k, text, nr)
+    return nr
+}
+
+class Fn {
+    declare {
+        code: RI[] = []
+        // What a call or a jump out may read: every register the generator's text names
+        callUses: integer = 0
+        // Every register any line names: the ones that are not are free for the steps
+        named: integer = 0
+        // Windows / UEFI: %xmm6..%xmm15 belong to the caller
+        ms: boolean = false
+        // An %xmm register is read or written whole from memory: step 3 leaves them alone
+        wideMem: boolean = false
+        // A number the lines get anew each time they change, and the blocks found for that number
+        ver: integer = 0
+        cfgVer: integer = -1
+        cfg: Cfg || null = null
+        // The registers live at each block's start and after each line, for version `liveVer` / `afterVer`
+        liveVer: integer = -1
+        live: integer[] = []
+        afterVer: integer = -1
+        after: integer[] = []
+        // Per step of `tidy`: the version it last found nothing to change in
+        idle: integer[] = [-1, -1, -1, -1, -1]
+        // The frame offsets the lines name, in order, found once: no step names a new one
+        offs: integer[] || null = null
+        // A version on which step 3 with spares would change nothing
+        noSpares: integer = -1
+        // The labels named `.L...`, by name: made at the first look (`labelAt`), each label a step adds is
+        // added
+        labs: Map<string, RI> || null = null
+    }
+
+    function renamed() {
+        let n = 0
+        for (const r of self.code) {
+            n = n | names(r)
+        }
+        self.named = n
+    }
+}
+
+function xmmOrder(ms: boolean): integer[] {
+    if (ms) { return [5, 4, 3, 2, 1] }
+    return [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]
+}
+
+// The result for `Gen.finish`: the new body and the kept registers it now names (`%ebx`, `%esi`, `%edi`: they
+// are saved and given back by the function).
+export class Ra {
+    declare {
+        body: string[] = []
+        saves: string[] = []
+    }
+}
+
+// The pass (see the top of this file). null: the function is left as it is.
+export function allocate(g: Gen, body: string[]): Ra || null {
+    if (prof()) {
+        PN[0] += 1
+        if (PN[0] % PROF_EVERY == 0) { profLine() }
+        const t0 = time.clock()
+        const b0 = process.allocBytes()
+        const a = allocate1(g, body)
+        const k = sizeClass(body.length)
+        PT[12 + k] = PT[12 + k] + (time.clock() - t0)
+        PB[12 + k] += process.allocBytes() - b0
+        PN[10 + k] += 1
+        if (a == null) { PN[1] += 1 }
+        return a
+    }
+    return allocate1(g, body)
+}
+
+function allocate1(g: Gen, body: string[]): Ra || null {
+    let t = tick()
+    const f = new Fn()
+    if (body.length > MAX_LINES) { return null }
+    f.code.reserve(body.length + body.length / 4)
+    f.ms = shared.msX64(g)
+    // The line before was `pushl $<number>`
+    let prevPush = false
+    for (const l of body) {
+        if (!l.startsWith(" ")) {
+            const n = strings.stripSuffix(l, ":")
+            if (n == null || n!.includes(" ")) { return null }
+            // Only labels of this function: a global name could be entered from elsewhere
+            if (!(n!.startsWith(".L") || digits(n!))) { return null }
+            // Its final line is the body's line: `<name>:`
+            const lr = labelRI(n!)
+            lr.out = l
+            f.code.push(lr)
+            continue
+        }
+        // A jump to a label of the function first: such a line is never in `TAKEN`, its label is new
+        const jl = l.startsWith("    j")
+        if (jl) {
+            const j = localJump(l)
+            if (j != null) {
+                f.code.push(j!)
+                prevPush = false
+                continue
+            }
+        }
+        let e = TAKEN.get(l)
+        if (e == null) {
+            const j = if (jl) { null } else { localJump(l) }
+            if (j != null) {
+                f.code.push(j!)
+                prevPush = false
+                continue
+            }
+            e = taken(l)
+        }
+        const x = e!
+        if (x.empty) { continue }
+        if (x.bad) { return null }
+        // The whole text's lowering refuses a block size that was not looked at: left to it
+        if (x.allocCall && prevPush) { return null }
+        prevPush = x.pushNum
+        if (x.wide) { f.wideMem = true }
+        for (const r of x.ris) { f.code.push(r) }
+    }
+    if (f.code.length == 0 || f.code.length > MAX_LINES) { return null }
+    // Jump targets must be labels of this function
+    if (cfgOf(f) == null) { return null }
+    PN[2] += f.code.length
+    f.renamed()
+    f.callUses = f.named
+    t = lap(0, t)
+    promote(f)
+    t = lap(1, t)
+    tidy(f, 4)
+    t = tick()
+    const ho = hoist(f)
+    t = lap(7, t)
+    if (ho) { tidy(f, 3) }
+    t = tick()
+    const sp = f.noSpares != f.ver && values(f, true)
+    t = lap(8, t)
+    if (sp) { tidy(f, 3) }
+    t = tick()
+    const ow = onTheWay(f)
+    t = lap(18, t)
+    if (ow) { tidy(f, 1) }
+    t = tick()
+    layout(f, g)
+    t = lap(9, t)
+    tails(f)
+    t = lap(10, t)
+    const out = new Ra()
+    out.body.reserve(f.code.length)
+    for (const r of f.code) {
+        if (r.lab) {
+            out.body.push(if (r.out != "") { r.out } else { `${r.label}:` })
+        } else {
+            if (r.out == "") { r.out = `    m64 ${r.text}` }
+            out.body.push(r.out)
+        }
+    }
+    f.renamed()
+    if (((f.named >> 3) & 1) == 1) { out.saves.push("%ebx") }
+    if (((f.named >> 6) & 1) == 1) { out.saves.push("%esi") }
+    if (((f.named >> 7) & 1) == 1) { out.saves.push("%edi") }
+    lap(11, t)
+    return out
+}
+
+// A function longer than this is left to pins: the steps are not linear in its size.
+const MAX_LINES: integer = 4000
+
+const NO_INTS: integer[] = []
+const NO_LISTS: integer[][] = []
+const NO_TEXTS: string[] = []
+
+// The arrays are given by `cfgMake`.
+class Cfg {
+    declare {
+        starts: integer[] = NO_INTS
+        ends: integer[] = NO_INTS
+        succ: integer[][] = NO_LISTS
+        pred: integer[][] = NO_LISTS
+        // A block has a way in from itself or from a later block
+        back: boolean = false
+        // Each block's shape: the label it starts with ("" none), how it ends (`endKind`), the label its last
+        // jump names
+        firstLab: string[] = NO_TEXTS
+        endKinds: integer[] = NO_INTS
+        endTargets: string[] = NO_TEXTS
+    }
+}
+
+// The blocks of the function; null: a jump to a label it does not have.
+function cfgOf(f: Fn): Cfg || null {
+    if (f.cfgVer == f.ver && f.cfg != null) { return f.cfg! }
+    const t = nestIn()
+    const made = cfgMake(f)
+    if (PROF == 1) {
+        nestOut(16, t)
+        PN[14] += 1
+    }
+    f.cfg = made
+    f.cfgVer = f.ver
+    return made
+}
+
+function cfgMake(f: Fn): Cfg || null {
+    const code = f.code
+    const c = new Cfg()
+    const n = code.length
+    c.starts = []
+    c.ends = []
+    // As many blocks as before, mostly
+    if (f.cfg != null) {
+        c.starts.reserve(f.cfg!.starts.length)
+        c.ends.reserve(f.cfg!.starts.length)
+    }
+    // A block starts at the first line, at a label, and after a jump or a call that does not come back
+    let next = true
+    for (let i = 0; i < n; i++) {
+        const r = code[i]
+        if (r.lab) { r.at = i }
+        if (next || r.lab) {
+            if (c.starts.length > 0) { c.ends.push(i) }
+            c.starts.push(i)
+        }
+        next = !r.lab && (r.jump != 0 || r.call == CALL_NEVER)
+    }
+    c.ends.push(n)
+    const nb = c.starts.length
+    // The lines changed but not the blocks' shapes: the ways between the blocks are the ones found before
+    const prev = f.cfg
+    if (prev != null && prev!.starts.length == nb && sameShape(code, c, prev!)) {
+        c.succ = prev!.succ
+        c.pred = prev!.pred
+        c.back = prev!.back
+        c.firstLab = prev!.firstLab
+        c.endKinds = prev!.endKinds
+        c.endTargets = prev!.endTargets
+        return c
+    }
+    if (PROF == 1) { PN[17] += 1 }
+    c.succ = []
+    c.pred = []
+    c.firstLab = []
+    c.endKinds = []
+    c.endTargets = []
+    for (let b = 0; b < nb; b++) {
+        const last = code[c.ends[b] - 1]
+        const k = endKind(last)
+        c.firstLab.push(code[c.starts[b]].label)
+        c.endKinds.push(k)
+        c.endTargets.push(if (k == 1 || k == 2) { last.target } else { "" })
+    }
+    // The numbered labels, each in order: found when a jump names one
+    let numbered: Map<string, integer[]> || null = null
+    for (let b = 0; b < nb; b++) {
+        c.succ.push([])
+        c.pred.push([])
+    }
+    for (let b = 0; b < nb; b++) {
+        const last = code[c.ends[b] - 1]
+        let falls = true
+        let target = -1
+        if (!last.lab) {
+            if (last.jump == J_ALWAYS || last.jump == J_COND) {
+                let at = -1
+                if (last.target.startsWith(".L")) {
+                    at = labelAt(f, last.target)
+                } else {
+                    if (numbered == null) { numbered = numberedOf(code) }
+                    at = numberedIndex(last.target, c.ends[b] - 1, numbered!)
+                }
+                if (at < 0) { return null }
+                target = blockAt(c, at)
+                falls = last.jump == J_COND
+            } else if (last.jump == J_END || last.call == CALL_NEVER) {
+                falls = false
+            }
+        }
+        if (falls && b + 1 < nb) {
+            c.succ[b].push(b + 1)
+        }
+        if (target >= 0 && !c.succ[b].includes(target)) {
+            c.succ[b].push(target)
+        }
+    }
+    for (let b = 0; b < nb; b++) {
+        for (const s of c.succ[b]) {
+            c.pred[s].push(b)
+            if (s <= b) { c.back = true }
+        }
+    }
+    return c
+}
+
+// The block line i is in.
+function blockAt(c: Cfg, i: integer): integer {
+    let lo = 0
+    let hi = c.starts.length - 1
+    while (lo < hi) {
+        const mid = (lo + hi + 1) / 2
+        if (c.starts[mid] <= i) { lo = mid } else { hi = mid - 1 }
+    }
+    return lo
+}
+
+// How a block whose last line is `last` ends: 0 it goes on, 1 a jump, 2 a conditional jump, 3 it does not go
+// on.
+function endKind(last: RI): integer {
+    if (last.lab) { return 0 }
+    if (last.jump == J_ALWAYS) { return 1 }
+    if (last.jump == J_COND) { return 2 }
+    if (last.jump == J_END || last.call == CALL_NEVER) { return 3 }
+    return 0
+}
+
+// The blocks `c` found in `code` have the shapes of `prev`'s, in order.
+function sameShape(code: RI[], c: Cfg, prev: Cfg): boolean {
+    for (let b = 0; b < c.starts.length; b++) {
+        if (code[c.starts[b]].label != prev.firstLab[b]) { return false }
+        const last = code[c.ends[b] - 1]
+        const k = endKind(last)
+        if (k != prev.endKinds[b]) { return false }
+        if ((k == 1 || k == 2) && last.target != prev.endTargets[b]) { return false }
+    }
+    return true
+}
+
+// Where label `t` (`.L...`) is in the function's lines; -1: not there.
+function labelAt(f: Fn, t: string): integer {
+    const code = f.code
+    if (f.labs == null) {
+        const m: Map<string, RI> = new Map()
+        for (const r of code) {
+            if (r.lab && !digits(r.label)) { m.set(r.label, r) }
+        }
+        f.labs = m
+    }
+    const lr = f.labs!.get(t)
+    if (lr == null) { return -1 }
+    const l = lr!
+    if (l.at < 0 || l.at >= code.length || code[l.at] != l) {
+        // The lines changed since: every label's place again
+        for (let i = 0; i < code.length; i++) {
+            if (code[i].lab) { code[i].at = i }
+        }
+        if (l.at < 0 || l.at >= code.length || code[l.at] != l) { return -1 }
+    }
+    return l.at
+}
+
+// A label line made by a step, known to `labelAt`.
+function newLabel(f: Fn, name: string): RI {
+    const r = labelRI(name)
+    if (f.labs != null && !digits(name)) { f.labs!.set(name, r) }
+    return r
+}
+
+// The numbered labels of `code`, each with its places in order.
+function numberedOf(code: RI[]): Map<string, integer[]> {
+    const numbered: Map<string, integer[]> = new Map()
+    for (let i = 0; i < code.length; i++) {
+        if (!code[i].lab) { continue }
+        const l = code[i].label
+        if (digits(l)) {
+            const v = numbered.get(l)
+            if (v == null) { numbered.set(l, [i]) } else { v!.push(i) }
+        }
+    }
+    return numbered
+}
+
+// The index of the numbered label (`1f`, `2b`) a jump at `from` names; -1: none.
+function numberedIndex(t: string, from: integer, numbered: Map<string, integer[]>): integer {
+    const num = t.slice(0, t.length - 1)
+    const at = numbered.get(num)
+    if (at == null) { return -1 }
+    if (t.endsWith("f")) {
+        for (const i of at!) {
+            if (i > from) { return i }
+        }
+        return -1
+    }
+    let best = -1
+    for (const i of at!) {
+        if (i < from) { best = i }
+    }
+    return best
+}
+
+// Whether block b falls off the end of the function (its successor is the caller).
+function fallsOut(f: Fn, c: Cfg, b: integer): boolean {
+    if (b != c.starts.length - 1) { return false }
+    const last = f.code[c.ends[b] - 1]
+    return last.lab || !(last.jump == J_ALWAYS || last.jump == J_END || last.call == CALL_NEVER)
+}
+
+// The registers live at the start of each block (`c` is the function's blocks now; kept per version: never
+// change the array).
+function liveIn(f: Fn, c: Cfg): integer[] {
+    if (f.liveVer == f.ver) { return f.live }
+    const t = nestIn()
+    f.live = liveMake(f, c)
+    if (PROF == 1) {
+        nestOut(17, t)
+        PN[16] += 1
+    }
+    f.liveVer = f.ver
+    return f.live
+}
+
+function liveMake(f: Fn, c: Cfg): integer[] {
+    const nb = c.starts.length
+    const ins = zeros(nb)
+    // Each block once: the registers it reads before it writes them (`bu`) and the ones it writes (`bd`)
+    const bu = room(L_USE, nb)
+    const bd = room(L_DEF, nb)
+    for (let b = 0; b < nb; b++) {
+        let u = 0
+        let d = 0
+        for (let i = c.ends[b] - 1; i >= c.starts[b]; i--) {
+            const r = f.code[i]
+            u = (u & ~r.defs) | usesOf(f, r)
+            d = d | r.defs
+        }
+        bu[b] = u
+        bd[b] = d
+    }
+    let changed = true
+    while (changed) {
+        changed = false
+        for (let b = nb - 1; b >= 0; b--) {
+            const live = bu[b] | (liveOutOf(f, c, ins, b) & ~bd[b])
+            if (live != ins[b]) {
+                ins[b] = live
+                changed = true
+            }
+        }
+        // No jump back: one walk from the end found every block's
+        if (!c.back) { changed = false }
+    }
+    return ins
+}
+
+function liveOutOf(f: Fn, c: Cfg, ins: integer[], b: integer): integer {
+    let live = if (fallsOut(f, c, b)) { EXIT_LIVE } else { 0 }
+    for (const s of c.succ[b]) { live = live | ins[s] }
+    return live
+}
+
+// The registers live after each instruction (`ins`: live at the start of each block, `liveIn`). One array per
+// function, written again for each version: a step reads it before it changes the lines, never after.
+function afterOf(f: Fn, c: Cfg, ins: integer[]): integer[] {
+    if (f.afterVer == f.ver) { return f.after }
+    afterMake(f, c, ins, f.after)
+    f.afterVer = f.ver
+    return f.after
+}
+
+function afterMake(f: Fn, c: Cfg, ins: integer[], after: integer[]) {
+    // Every number is written below: only the length is set
+    room(after, f.code.length)
+    while (after.length > f.code.length) { after.pop() }
+    for (let b = 0; b < c.starts.length; b++) {
+        let live = liveOutOf(f, c, ins, b)
+        for (let i = c.ends[b] - 1; i >= c.starts[b]; i--) {
+            after[i] = live
+            const r = f.code[i]
+            live = (live & ~r.defs) | usesOf(f, r)
+        }
+    }
+}
+
+// How deep in loops each block is: a loop is the blocks that reach a jump back to a label above it without
+// passing that label.
+function depths(f: Fn, c: Cfg): integer[] {
+    const nb = c.starts.length
+    const bd: integer[] = []
+    for (let b = 0; b < nb; b++) { bd.push(0) }
+    // The jumps back: from block eb[k] to head eh[k]
+    const eb: integer[] = []
+    const eh: integer[] = []
+    for (let b = 0; b < nb; b++) {
+        for (const h of c.succ[b]) {
+            if (h <= b) {
+                eb.push(b)
+                eh.push(h)
+            }
+        }
+    }
+    if (eb.length > 0) {
+        // Each head once, with every jump back to it: its blocks are marked with the head's number + 1
+        const mark = scratch(D_MARK, nb, 0)
+        const todo = D_TODO
+        for (let k = 0; k < eh.length; k++) {
+            const h = eh[k]
+            let first = true
+            for (let j = 0; j < k; j++) {
+                if (eh[j] == h) { first = false }
+            }
+            if (!first) { continue }
+            for (let j = k; j < eh.length; j++) {
+                if (eh[j] == h) { loopOf(c, h, eb[j], mark, h + 1, bd, todo) }
+            }
+        }
+    }
+    return bd
+}
+
+function falses(n: integer): boolean[] {
+    const a: boolean[] = []
+    a.reserve(n)
+    for (let i = 0; i < n; i++) { a.push(false) }
+    return a
+}
+
+// Marks in `body` the blocks of the loop with head h that jumps back from block b.
+function loopBody(c: Cfg, h: integer, b: integer, body: boolean[]) {
+    body[h] = true
+    const todo = [b]
+    while (todo.length > 0) {
+        const x = todo.pop()!
+        if (body[x]) { continue }
+        body[x] = true
+        for (const p of c.pred[x]) { todo.push(p) }
+    }
+}
+
+// Marks with `m` the blocks of the loop with head h that jumps back from block b, and counts the loop in `bd`
+// of each block it marks; `todo`: room for the work.
+function loopOf(c: Cfg, h: integer, b: integer, mark: integer[], m: integer, bd: integer[], todo: integer[]) {
+    if (mark[h] != m) {
+        mark[h] = m
+        bd[h] += 1
+    }
+    let tn = 0
+    if (todo.length == 0) { todo.push(b) } else { todo[0] = b }
+    tn = 1
+    while (tn > 0) {
+        tn -= 1
+        const x = todo[tn]
+        if (mark[x] == m) { continue }
+        mark[x] = m
+        bd[x] += 1
+        for (const p of c.pred[x]) {
+            if (tn == todo.length) { todo.push(p) } else { todo[tn] = p }
+            tn += 1
+        }
+    }
+}
+
+function weight(depth: integer): integer {
+    if (depth <= 0) { return 1 }
+    if (depth == 1) { return 8 }
+    if (depth == 2) { return 64 }
+    return 512
+}
+
+// The registers line r reads: a call of a routine whose register arguments are not known may read every
+// register the function's own lines name, `callUses`.
+function usesOf(f: Fn, r: RI): integer {
+    if (r.call != 0 && (r.bits & B_KNOWN) == 0) { return r.uses | f.callUses }
+    return r.uses
+}
+
+// The registers a line names itself: a call's own clobbers are not counted.
+function names(r: RI): integer {
+    if (r.call != 0) { return 0 }
+    return r.uses | r.defs
+}
+
+// The general registers steps 1, 3 and 4 may take, in the order they are tried.
+const GPR_POOL: integer[] = [8, 9, 10, 3, 6, 7, 11]
+
+// The %xmm pools: Windows / UEFI, others; made once.
+const XMM_POOLS: integer[][] = []
+
+function pool(xmm: boolean, ms: boolean): integer[] {
+    if (!xmm) { return GPR_POOL }
+    if (XMM_POOLS.length == 0) {
+        for (const w of [true, false]) {
+            const p: integer[] = []
+            for (const x of xmmOrder(w)) { p.push(16 + x) }
+            XMM_POOLS.push(p)
+        }
+    }
+    return if (ms) { XMM_POOLS[0] } else { XMM_POOLS[1] }
+}
+
+function bzero(words: integer): integer[] {
+    const b: integer[] = []
+    for (let i = 0; i < words; i++) { b.push(0) }
+    return b
+}
+
+function bget(b: integer[], i: integer): boolean {
+    return ((b[i / 62] >> (i % 62)) & 1) == 1
+}
+
+function bset(b: integer[], i: integer) {
+    b[i / 62] = b[i / 62] | (1 << (i % 62))
+}
+
+function bclr(b: integer[], i: integer) {
+    b[i / 62] = b[i / 62] & ~(1 << (i % 62))
+}
+
+function bsame(a: integer[], b: integer[]): boolean {
+    for (let i = 0; i < a.length; i++) {
+        if (a[i] != b[i]) { return false }
+    }
+    return true
+}
+
+function bany(a: integer[]): boolean {
+    for (const w of a) {
+        if (w != 0) { return true }
+    }
+    return false
+}
+
+class Slot {
+    declare {
+        off: integer = 0
+        bad: boolean = false
+        fit: integer = 3
+        sse: boolean = false
+        sseArith: boolean = false
+        // The candidate's number among the candidates, -1: not one
+        cand: integer = -1
+        benefit: integer = 0
+        reg: integer = -1
+        xmm: boolean = false
+        // The registers in use somewhere the slot is live
+        busy: integer = 0
+        // Its load and store put in around calls: one line each, shared by every place it goes
+        ldRI: RI || null = null
+        stRI: RI || null = null
+    }
+}
+
+// The load of slot s, number s among the candidates, marked as one step 1 put in.
+function promoLoadOf(sl: Slot, s: integer): RI {
+    if (sl.ldRI == null) {
+        const ld = own(parseLine(loadText(sl))!)
+        ld.promoLoad = s
+        sl.ldRI = ld
+    }
+    return sl.ldRI!
+}
+
+function promoStoreOf(sl: Slot, s: integer): RI {
+    if (sl.stRI == null) {
+        const st = own(parseLine(storeText(sl))!)
+        st.promoStore = s
+        sl.stRI = st
+    }
+    return sl.stRI!
+}
+
+// Step 1: frame slots to registers.
+function promote(f: Fn): boolean {
+    const code = f.code
+    const byOff: Map<integer, integer> = new Map()
+    const slots: Slot[] = []
+    // Each access once: offset * 32 + width (widths are below 32)
+    const seen: Set<integer> = new Set()
+    const accOff: integer[] = []
+    const accW: integer[] = []
+    for (const r of code) {
+        if (r.fop < 0) { continue }
+        const o = r.ops[r.fop]
+        const key = o.off * 32 + r.fwidth
+        if (!seen.has(key)) {
+            seen.add(key)
+            accOff.push(o.off)
+            accW.push(r.fwidth)
+        }
+        let s = byOff.get(o.off)
+        if (s == null) {
+            const sl = new Slot()
+            sl.off = o.off
+            s = slots.length
+            byOff.set(o.off, s!)
+            slots.push(sl)
+        }
+        const sl = slots[s!]
+        if (r.fwidth != 8) { sl.bad = true }
+        sl.fit = sl.fit & r.fit
+        if ((r.bits & B_SSEA) != 0) { sl.sseArith = true }
+        if ((r.bits & B_ANYSSE) != 0) { sl.sse = true }
+    }
+    // No other access on a byte of a slot
+    for (let k = 0; k < accOff.length; k++) {
+        const o = accOff[k]
+        const w = accW[k]
+        for (const sl of slots) {
+            if (sl.off != o && sl.off < o + w && o < sl.off + 8) { sl.bad = true }
+        }
+    }
+    const cands: Slot[] = []
+    for (const sl of slots) {
+        if (sl.bad || sl.fit == 0) { continue }
+        if (sl.sseArith && (sl.fit & FIT_XMM) == 0) { continue }
+        sl.xmm = (sl.fit & FIT_XMM) != 0 && (sl.sse || (sl.fit & FIT_GPR) == 0)
+        sl.cand = cands.length
+        cands.push(sl)
+    }
+    const nc = cands.length
+    if (nc == 0) { return false }
+    const c = cfgOf(f)!
+    const nb = c.starts.length
+    const words = (nc + 61) / 62
+    // Each line's slot: candidate number, read / written
+    const lineSlot = scratch(P_LSLOT, code.length, -1)
+    const lineRole = scratch(P_LROLE, code.length, 0)
+    for (let i = 0; i < code.length; i++) {
+        const r = code[i]
+        if (r.fop >= 0) {
+            const sl = slots[byOff.get(r.ops[r.fop].off)!]
+            lineSlot[i] = sl.cand
+            lineRole[i] = r.roles[r.fop]
+        }
+    }
+    // Liveness of the slots (where each block starts: `ins`, `words` numbers per block)
+    const ins = zeros(nb * words)
+    const live = zeros(words)
+    // Each block once: the slots it reads before it writes them (`su`) and the ones it only writes (`sk`)
+    const su = scratch(P_USE, nb * words, 0)
+    const sk = scratch(P_KILL, nb * words, 0)
+    for (let b = 0; b < nb; b++) {
+        const at = b * words
+        for (let i = c.ends[b] - 1; i >= c.starts[b]; i--) {
+            const s = lineSlot[i]
+            if (s < 0) { continue }
+            const w = at + s / 62
+            const m = 1 << (s % 62)
+            if ((lineRole[i] & 2) != 0 && (lineRole[i] & 1) == 0) {
+                su[w] = su[w] & ~m
+                sk[w] = sk[w] | m
+            }
+            if ((lineRole[i] & 1) != 0) { su[w] = su[w] | m }
+        }
+    }
+    let changed = true
+    while (changed) {
+        changed = false
+        for (let b = nb - 1; b >= 0; b--) {
+            for (let w = 0; w < words; w++) { live[w] = 0 }
+            for (const s of c.succ[b]) {
+                for (let w = 0; w < words; w++) { live[w] = live[w] | ins[s * words + w] }
+            }
+            const at = b * words
+            for (let w = 0; w < words; w++) { live[w] = su[at + w] | (live[w] & ~sk[at + w]) }
+            let same = true
+            for (let w = 0; w < words; w++) {
+                if (ins[at + w] != live[w]) { same = false }
+            }
+            if (!same) {
+                for (let w = 0; w < words; w++) { ins[at + w] = live[w] }
+                changed = true
+            }
+        }
+        // No jump back: one walk from the end found every block's
+        if (!c.back) { changed = false }
+    }
+    // The registers' liveness, for what the slots may not share
+    const rins = liveIn(f, c)
+    const rafter = afterOf(f, c, rins)
+    // Interference, calls each slot lives across, weights, registers in use
+    const conflicts = zeros(nc * words)
+    const bdep = depths(f, c)
+    let poolMask = 0
+    for (const x of pool(false, f.ms)) { poolMask = poolMask | bit(x) }
+    for (const x of pool(true, f.ms)) { poolMask = poolMask | bit(x) }
+    // Per register: the slots live somewhere it is in use
+    const occLive = zeros(33 * words)
+    // Each call's weight; the slots live across each call, `words` numbers per call
+    const callAt: integer[] = []
+    const callW: integer[] = []
+    const callLive: integer[] = []
+    const callIdx = scratch(P_CALLIDX, code.length, -1)
+    for (let b = 0; b < nb; b++) {
+        for (let w = 0; w < words; w++) { live[w] = 0 }
+        for (const s of c.succ[b]) {
+            for (let w = 0; w < words; w++) { live[w] = live[w] | ins[s * words + w] }
+        }
+        // The registers in use while `live` stays the same, added to `occLive` when it changes
+        let pend = 0
+        for (let i = c.ends[b] - 1; i >= c.starts[b]; i--) {
+            const r = code[i]
+            if ((r.call == CALL_KEEPS || r.call == CALL_ANY) && bany(live)) {
+                callIdx[i] = callAt.length
+                callAt.push(i)
+                callW.push(weight(bdep[b]))
+                for (let w = 0; w < words; w++) { callLive.push(live[w]) }
+            }
+            // The registers in use at this line: whatever slot is live here may not take them
+            const occ = (names(r) | rafter[i] | usesOf(f, r)) & poolMask
+            const s = lineSlot[i]
+            pend = pend | occ
+            if (s >= 0) {
+                if (pend != 0) {
+                    occAdd(occLive, live, pend, words)
+                    pend = 0
+                }
+                cands[s].benefit += weight(bdep[b])
+                cands[s].busy = cands[s].busy | occ
+                if ((lineRole[i] & 2) != 0) {
+                    const at = s * words
+                    for (let w = 0; w < words; w++) { conflicts[at + w] = conflicts[at + w] | live[w] }
+                    if ((lineRole[i] & 1) == 0) { bclr(live, s) }
+                }
+                if ((lineRole[i] & 1) != 0) { bset(live, s) }
+            }
+            pend = pend | occ
+        }
+        if (pend != 0) { occAdd(occLive, live, pend, words) }
+    }
+    for (let x = 0; x < 33; x++) {
+        if (((poolMask >> x) & 1) == 0) { continue }
+        for (let w = 0; w < words; w++) {
+            const m = occLive[x * words + w]
+            for (let k = 0; (m >> k) != 0; k++) {
+                if (((m >> k) & 1) == 1) {
+                    const s = w * 62 + k
+                    cands[s].busy = cands[s].busy | bit(x)
+                }
+            }
+        }
+    }
+    // Slots live at the start all meet, and may not take a register that holds something there
+    const entry = ins.slice(0, words)
+    for (let s = 0; s < nc; s++) {
+        if (bget(entry, s)) {
+            const at = s * words
+            for (let w = 0; w < words; w++) { conflicts[at + w] = conflicts[at + w] | entry[w] }
+            cands[s].busy = cands[s].busy | rins[0]
+        }
+    }
+    for (let s = 0; s < nc; s++) {
+        for (let w = 0; w < words; w++) {
+            const m = conflicts[s * words + w]
+            for (let k = 0; (m >> k) != 0; k++) {
+                if (((m >> k) & 1) == 1) {
+                    const t = w * 62 + k
+                    if (t != s) { conflicts[t * words + s / 62] = conflicts[t * words + s / 62] | (1 << (s % 62)) }
+                }
+            }
+        }
+    }
+    // The weights of the calls each slot lives across, of compiled functions and of others
+    const wKeeps = zeros(nc)
+    const wAny = zeros(nc)
+    for (let k = 0; k < callW.length; k++) {
+        const wt = callW[k]
+        const keeps = code[callAt[k]].call == CALL_KEEPS
+        for (let w = 0; w < words; w++) {
+            const m = callLive[k * words + w]
+            for (let q = 0; (m >> q) != 0; q++) {
+                if (((m >> q) & 1) == 1) {
+                    const s = w * 62 + q
+                    if (keeps) { wKeeps[s] += wt } else { wAny[s] += wt }
+                }
+            }
+        }
+    }
+    // Registers, most used slots first (`assigned`: per register, the slots given it, `words` numbers each)
+    const order: integer[] = []
+    for (let s = 0; s < nc; s++) { order.push(s) }
+    order.sort((a, b) => if (cands[b].benefit != cands[a].benefit) { cands[b].benefit - cands[a].benefit } else { cands[a].off - cands[b].off })
+    const assigned = zeros(33 * words)
+    let any = false
+    for (const s of order) {
+        const sl = cands[s]
+        let best = -1
+        let bestCost = sl.benefit
+        for (const reg of pool(sl.xmm, f.ms)) {
+            if (((sl.busy >> reg) & 1) == 1) { continue }
+            let taken = false
+            for (let w = 0; w < words; w++) {
+                if ((assigned[reg * words + w] & conflicts[s * words + w]) != 0) { taken = true }
+            }
+            if (taken) { continue }
+            // The cost: a load at the start, a store before / a load after the calls it lives across
+            let cost = if (bget(entry, s)) { 1 } else { 0 }
+            cost += wKeeps[s] * callCost(CLOBBER_KEEPS, reg, sl.xmm) + wAny[s] * callCost(CLOBBER_ANY, reg, sl.xmm)
+            if (cost < bestCost) {
+                best = reg
+                bestCost = cost
+            }
+        }
+        if (best >= 0) {
+            sl.reg = best
+            assigned[best * words + s / 62] = assigned[best * words + s / 62] | (1 << (s % 62))
+            any = true
+        }
+    }
+    if (!any) { return false }
+    const out: RI[] = []
+    out.reserve(code.length + 8)
+    for (let s = 0; s < nc; s++) {
+        if (cands[s].reg >= 0 && bget(entry, s)) { out.push(promoLoadOf(cands[s], s)) }
+    }
+    for (let i = 0; i < code.length; i++) {
+        const r = code[i]
+        const k = callIdx[i]
+        if (k >= 0) {
+            const after: RI[] = []
+            for (let s = 0; s < nc; s++) {
+                const sl = cands[s]
+                if (sl.reg < 0 || ((callLive[k * words + s / 62] >> (s % 62)) & 1) == 0) { continue }
+                const clob = ((r.defs >> sl.reg) & 1) == 1
+                if (!sl.xmm || clob) { out.push(promoStoreOf(sl, s)) }
+                if (clob) { after.push(promoLoadOf(sl, s)) }
+            }
+            out.push(r)
+            for (const a of after) { out.push(a) }
+            continue
+        }
+        const s = lineSlot[i]
+        if (s >= 0 && cands[s].reg >= 0) {
+            const nr = rewrite(r, cands[s])
+            if (nr == null) {
+                // Cannot happen: the forms were checked; keep the function as it was
+                return false
+            }
+            out.push(nr!)
+            continue
+        }
+        out.push(r)
+    }
+    f.code = out
+    f.ver += 1
+    f.renamed()
+    inStep(f, cands)
+    return true
+}
+
+// The registers `occ` are in use where the slots in `live` are live: `occLive`, `words` numbers per register.
+function occAdd(occLive: integer[], live: integer[], occ: integer, words: integer) {
+    if (!bany(live)) { return }
+    for (let x = 0; (occ >> x) != 0; x++) {
+        if (((occ >> x) & 1) == 0) { continue }
+        const at = x * words
+        for (let w = 0; w < words; w++) { occLive[at + w] = occLive[at + w] | live[w] }
+    }
+}
+
+// What a slot in register `reg` costs at a call that changes `clob`: a store before and a load after when the
+// call changes it, else a store.
+function callCost(clob: integer, reg: integer, xmm: boolean): integer {
+    if (((clob >> reg) & 1) == 1) { return 2 }
+    if (xmm) { return 0 }
+    return 1
+}
+
+function loadText(sl: Slot): string {
+    if (sl.xmm) { return `movsd ${sl.off}(%rbp), ${regName(sl.reg, WX)}` }
+    return `movq ${sl.off}(%rbp), ${N64[sl.reg]}`
+}
+
+function storeText(sl: Slot): string {
+    if (sl.xmm) { return `movsd ${regName(sl.reg, WX)}, ${sl.off}(%rbp)` }
+    return `movq ${N64[sl.reg]}, ${sl.off}(%rbp)`
+}
+
+// `r` with its frame operand replaced by the slot's register.
+function rewrite(r: RI, sl: Slot): RI || null {
+    const k = r.fop
+    const name = regName(sl.reg, if (sl.xmm) { WX } else { W64 })
+    if (r.m == "movsd") {
+        const other = r.ops[1 - k].text
+        if (sl.xmm) {
+            return if (k == 0) { parseLine(`movapd ${name}, ${other}`) } else { parseLine(`movapd ${other}, ${name}`) }
+        }
+        return if (k == 0) { parseLine(`movq ${name}, ${other}`) } else { parseLine(`movq ${other}, ${name}`) }
+    }
+    return withOperand(r, k, name)
+}
+
+// The stores put in before calls that are not needed: the slot already holds the register's value on every
+// way there.
+function inStep(f: Fn, cands: Slot[]) {
+    const code = f.code
+    const nc = cands.length
+    const words = (nc + 61) / 62
+    const c = cfgOf(f)!
+    const nb = c.starts.length
+    const regSlots: integer[][] = []
+    for (let r = 0; r < 33; r++) { regSlots.push([]) }
+    for (let s = 0; s < nc; s++) {
+        if (cands[s].reg >= 0) { regSlots[cands[s].reg].push(s) }
+    }
+    const all = bzero(words)
+    for (let s = 0; s < nc; s++) { bset(all, s) }
+    // The slots in step where each block ends, `words` numbers per block
+    const outs: integer[] = []
+    for (let b = 0; b < nb; b++) {
+        for (let w = 0; w < words; w++) { outs.push(all[w]) }
+    }
+    const st = zeros(words)
+    // With a jump back the walk below goes round more than once
+    const sg = if (c.back) { scratch(I_GEN, nb * words, 0) } else { I_GEN }
+    const sk = if (c.back) { scratch(I_KILL, nb * words, 0) } else { I_KILL }
+    if (c.back) {
+        for (let b = 0; b < nb; b++) {
+            const at = b * words
+            for (let i = c.starts[b]; i < c.ends[b]; i++) {
+                const r = code[i]
+                const p = if (r.promoStore >= 0) { r.promoStore } else { r.promoLoad }
+                if (p >= 0) {
+                    sg[at + p / 62] = sg[at + p / 62] | (1 << (p % 62))
+                    continue
+                }
+                let d = r.defs & 0xFFFFFFFF
+                for (let reg = 0; d != 0; reg++) {
+                    if ((d & 1) == 1) {
+                        for (const s of regSlots[reg]) {
+                            const m = 1 << (s % 62)
+                            sg[at + s / 62] = sg[at + s / 62] & ~m
+                            sk[at + s / 62] = sk[at + s / 62] | m
+                        }
+                    }
+                    d = d >> 1
+                }
+            }
+        }
+    }
+    let changed = true
+    while (changed) {
+        changed = false
+        for (let b = 0; b < nb; b++) {
+            stepIn(c, outs, b, words, all, st)
+            const at = b * words
+            if (c.back) {
+                for (let w = 0; w < words; w++) { st[w] = sg[at + w] | (st[w] & ~sk[at + w]) }
+            } else {
+                for (let i = c.starts[b]; i < c.ends[b]; i++) { stepSlots(code[i], st, regSlots) }
+            }
+            let same = true
+            for (let w = 0; w < words; w++) {
+                if (outs[at + w] != st[w]) { same = false }
+            }
+            if (!same) {
+                for (let w = 0; w < words; w++) { outs[at + w] = st[w] }
+                changed = true
+            }
+        }
+        // No jump back: one walk found every block's
+        if (!c.back) { changed = false }
+    }
+    const keep: RI[] = []
+    keep.reserve(f.code.length)
+    for (let b = 0; b < nb; b++) {
+        stepIn(c, outs, b, words, all, st)
+        for (let i = c.starts[b]; i < c.ends[b]; i++) {
+            const r = code[i]
+            if (r.promoStore >= 0 && bget(st, r.promoStore)) { continue }
+            stepSlots(r, st, regSlots)
+            keep.push(r)
+        }
+    }
+    f.code = keep
+    f.ver += 1
+}
+
+// Into `st`: the slots in step where block b starts: none at the start of the function.
+function stepIn(c: Cfg, outs: integer[], b: integer, words: integer, all: integer[], st: integer[]) {
+    if (b == 0 || c.pred[b].length == 0) {
+        for (let w = 0; w < words; w++) { st[w] = 0 }
+        return
+    }
+    for (let w = 0; w < words; w++) { st[w] = all[w] }
+    for (const p of c.pred[b]) {
+        const at = p * words
+        for (let w = 0; w < words; w++) { st[w] = st[w] & outs[at + w] }
+    }
+}
+
+function stepSlots(r: RI, st: integer[], regSlots: integer[][]) {
+    if (r.promoStore >= 0) {
+        bset(st, r.promoStore)
+        return
+    }
+    if (r.promoLoad >= 0) {
+        bset(st, r.promoLoad)
+        return
+    }
+    let d = r.defs & 0xFFFFFFFF
+    for (let reg = 0; d != 0; reg++) {
+        if ((d & 1) == 1) {
+            for (const s of regSlots[reg]) { bclr(st, s) }
+        }
+        d = d >> 1
+    }
+}
+
+// Step 2: copy propagation.
+function copies(f: Fn): boolean {
+    // No copy: nothing to follow, and no copy of a register to itself
+    let some = false
+    for (const r of f.code) {
+        if (r.copy) {
+            some = true
+            break
+        }
+    }
+    if (!some) { return false }
+    const c = cfgOf(f)!
+    const nb = c.starts.length
+    // A block's end: read only when it is seen, and only the registers in its mask
+    const outs = room(C_OUTS, nb * CW)
+    const seen = scratch(C_SEEN, nb, 0)
+    const st = scratch(C_ST, CW, -1)
+    st[32] = 0
+    let changed = true
+    while (changed) {
+        changed = false
+        for (let b = 0; b < nb; b++) {
+            meetCopies(c, outs, seen, b, st)
+            for (let i = c.starts[b]; i < c.ends[b]; i++) {
+                copyStep(f.code[i], st)
+            }
+            const at = b * CW
+            const m = st[32]
+            let same = seen[b] == 1 && outs[at + 32] == m
+            if (same) {
+                for (let k = 0; (m >> k) != 0; k++) {
+                    if (((m >> k) & 1) == 1 && outs[at + k] != st[k]) {
+                        same = false
+                        break
+                    }
+                }
+            }
+            if (!same) {
+                for (let k = 0; (m >> k) != 0; k++) {
+                    if (((m >> k) & 1) == 1) { outs[at + k] = st[k] }
+                }
+                outs[at + 32] = m
+                seen[b] = 1
+                changed = true
+            }
+        }
+        // No jump back: one walk found every state
+        if (!c.back) { changed = false }
+    }
+    // Rewrite with the states found (the lines kept: made at the first line that changes)
+    let keep: RI[] || null = null
+    for (let b = 0; b < nb; b++) {
+        meetCopies(c, outs, seen, b, st)
+        for (let i = c.starts[b]; i < c.ends[b]; i++) {
+            const r0 = f.code[i]
+            const r = if (st[32] == 0) { r0 } else { substitute(r0, st) }
+            const drop = r.copy && r.ops[0].reg == r.ops[1].reg
+            if (keep == null && (r != r0 || drop)) { keep = outAt(null, f.code, i) }
+            if (drop) { continue }
+            copyStep(r, st)
+            if (keep != null) { keep!.push(r) }
+        }
+    }
+    if (keep != null) {
+        f.code = keep!
+        f.ver += 1
+        f.renamed()
+    }
+    return keep != null
+}
+
+// The numbers of a copies state; a register that is not a copy (not in st[32]) is always -1.
+const CW: integer = 33
+
+// Into `st`: the state where block b starts, from its predecessors' ends seen so far.
+function meetCopies(c: Cfg, outs: integer[], seen: integer[], b: integer, st: integer[]) {
+    const m0 = st[32]
+    for (let r = 0; (m0 >> r) != 0; r++) { st[r] = -1 }
+    st[32] = 0
+    if (b == 0 || c.pred[b].length == 0) { return }
+    let first = true
+    for (const p of c.pred[b]) {
+        if (seen[p] == 0) { continue }
+        const at = p * CW
+        const pm = outs[at + 32]
+        if (first) {
+            for (let r = 0; (pm >> r) != 0; r++) {
+                if (((pm >> r) & 1) == 1) { st[r] = outs[at + r] }
+            }
+            st[32] = pm
+            first = false
+        } else {
+            const cur = st[32]
+            let m = cur
+            for (let r = 0; (cur >> r) != 0; r++) {
+                // (a register not in the predecessor's mask is no copy there: its number in `outs` means nothing)
+                if (((cur >> r) & 1) == 1 && (((pm >> r) & 1) == 0 || st[r] != outs[at + r])) {
+                    st[r] = -1
+                    m = m & ~bit(r)
+                }
+            }
+            st[32] = m
+        }
+    }
+}
+
+// The copies after `r`.
+function copyStep(r: RI, st: integer[]) {
+    if (r.call != 0) {
+        if (st[32] != 0) {
+            for (let k = 0; k < 32; k++) { st[k] = -1 }
+            st[32] = 0
+        }
+        return
+    }
+    if (r.defs != 0 && st[32] != 0) {
+        const m = st[32]
+        let left = m
+        for (let k = 0; (m >> k) != 0; k++) {
+            if (((m >> k) & 1) == 0) { continue }
+            // K is a copy of st[k]: no more when either is written
+            if (((r.defs >> k) & 1) == 1 || ((r.defs >> st[k]) & 1) == 1) {
+                st[k] = -1
+                left = left & ~bit(k)
+            }
+        }
+        st[32] = left
+    }
+    if (r.copy) {
+        const s = r.ops[0].reg
+        const d = r.ops[1].reg
+        if (s != d) {
+            st[d] = s
+            st[32] = st[32] | bit(d)
+        }
+    }
+}
+
+// `r` reading the registers its read registers are copies of (the same object when nothing changes).
+function substitute(r: RI, st: integer[]): RI {
+    if (r.lab || r.call != 0 || r.jump != 0) { return r }
+    // The registers each operand gets, as one number, 0: none changes
+    let key = 0
+    for (let k = 0; k < r.ops.length; k++) {
+        const o = r.ops[k]
+        let code = 0
+        if (o.kind == OK_REG && r.roles[k] == 1 && o.reg < 32 && st[o.reg] >= 0) {
+            if (o.wc == W64 || o.wc == W32 || o.wc == WX) { code = st[o.reg] + 1 }
+        } else if (o.kind == OK_MEM && !o.rip) {
+            const nbase = if (o.base >= 0 && o.base != RSP && o.base != RBP && st[o.base] >= 0) { st[o.base] } else { o.base }
+            const nidx = if (o.index >= 0 && st[o.index] >= 0) { st[o.index] } else { o.index }
+            if (nbase != o.base || nidx != o.index) { code = (nbase + 2) | ((nidx + 2) << 6) }
+        }
+        key = key | (code << (12 * k))
+    }
+    if (key == 0) { return r }
+    const wm = memoOf(r)
+    const had = memoGet(wm, key, "")
+    if (MEMO_FOUND) {
+        if (had == null || had! == r) { return r }
+        return marked(had!, r)
+    }
+    let ops: string[] || null = null
+    for (let k = 0; k < r.ops.length; k++) {
+        const o = r.ops[k]
+        let t = o.text
+        if (o.kind == OK_REG && r.roles[k] == 1 && o.reg < 32 && st[o.reg] >= 0) {
+            if (o.wc == W64 || o.wc == W32 || o.wc == WX) {
+                t = regName(st[o.reg], o.wc)
+            }
+        } else if (o.kind == OK_MEM && !o.rip) {
+            const nbase = if (o.base >= 0 && o.base != RSP && o.base != RBP && st[o.base] >= 0) { st[o.base] } else { o.base }
+            const nidx = if (o.index >= 0 && st[o.index] >= 0) { st[o.index] } else { o.index }
+            if (nbase != o.base || nidx != o.index) {
+                const q = new Op()
+                q.disp = o.disp
+                q.base = nbase
+                q.index = nidx
+                q.scale = o.scale
+                t = memText(q)
+            }
+        }
+        if (t != o.text) {
+            if (ops == null) {
+                ops = []
+                for (const x of r.ops) { ops!.push(x.text) }
+            }
+            ops![k] = t
+        }
+    }
+    if (ops == null) {
+        memoPut(wm, key, "", r)
+        return r
+    }
+    const nr = parseLine(`${r.m} ${ops!.join(", ")}`)
+    memoPut(wm, key, "", nr)
+    if (nr == null) { return r }
+    return marked(nr!, r)
+}
+
+// Step 5: instructions whose results nothing reads go.
+function dead(f: Fn): boolean {
+    let any = false
+    for (let round = 0; round < 4; round++) {
+        const c = cfgOf(f)!
+        const ins = liveIn(f, c)
+        // Each block from its end: a line whose results are not read goes at once, so what only fed it goes
+        // in the same walk
+        const gone = scratch(D_GONE, f.code.length, 0)
+        let some = false
+        for (let b = 0; b < c.starts.length; b++) {
+            let live = liveOutOf(f, c, ins, b)
+            for (let i = c.ends[b] - 1; i >= c.starts[b]; i--) {
+                const r = f.code[i]
+                if (!r.lab && (r.bits & B_PURE) != 0 && (r.defs & live) == 0) {
+                    gone[i] = 1
+                    some = true
+                    continue
+                }
+                live = (live & ~r.defs) | usesOf(f, r)
+            }
+        }
+        if (!some) {
+            // Nothing more to take out of these lines: `tidy` need not ask again
+            f.idle[2] = f.ver
+            break
+        }
+        const keep: RI[] = []
+        keep.reserve(f.code.length)
+        for (let i = 0; i < f.code.length; i++) {
+            if (gone[i] == 0) { keep.push(f.code[i]) }
+        }
+        f.code = keep
+        f.ver += 1
+        any = true
+    }
+    if (any) { f.renamed() }
+    return any
+}
+
+// Step 3 keeps its state in module arrays, not in objects per line or per block (cost).
+let VN: integer = 0
+const VREGS: integer[] = zeros(33)
+let VS_OFFS: integer[] = []
+let VS_VN: integer[] = []
+let VS_GEN: integer[] = []
+let VS_CUR: integer = 0
+let VEPOCH: integer = 0
+let UNDO: integer[] = []
+let UNDO_N: integer = 0
+const U_SLOT: integer = 1
+const U_EXPR: integer = 2
+const EXPRS: KTab = new KTab()
+const SRCS: KTab = new KTab()
+let SRC_N: integer = 0
+
+// The kinds of key.
+const K_MUL: integer = 1
+const K_MULH: integer = 2
+const K_CQTO: integer = 3
+const K_CLTQ: integer = 4
+const K_ZG: integer = 5
+const K_ZX: integer = 6
+const K_C: integer = 7
+const K_LEA: integer = 8
+const K_LEAX: integer = 9
+const K_FL: integer = 10
+const K_LD: integer = 11
+const K_ALU: integer = 12
+const K_CVT: integer = 13
+const K_UN: integer = 14
+const K_IMUL3: integer = 15
+// The kinds of operand kept in `SRCS`.
+const S_FR: integer = 1
+const S_MG: integer = 2
+const S_MH: integer = 3
+
+// The steps' working arrays, made once and used again: `scratch` gives the first n numbers set to v.
+const V_ACT: integer[] = []
+const V_FROM: integer[] = []
+const V_DST: integer[] = []
+const V_PARENT: integer[] = []
+const V_KIDF: integer[] = []
+const V_KIDL: integer[] = []
+const V_KIDN: integer[] = []
+const V_REACHED: integer[] = []
+const V_TODO: integer[] = []
+const V_END: integer[] = []
+const V_ENDE: integer[] = []
+const V_WORKB: integer[] = []
+const V_WORKM: integer[] = []
+const D_GONE: integer[] = []
+const L_USE: integer[] = []
+const I_GEN: integer[] = []
+const I_KILL: integer[] = []
+const P_USE: integer[] = []
+const P_LSLOT: integer[] = []
+const P_LROLE: integer[] = []
+const P_CALLIDX: integer[] = []
+const P_KILL: integer[] = []
+const L_DEF: integer[] = []
+const D_MARK: integer[] = []
+const D_TODO: integer[] = []
+const C_OUTS: integer[] = []
+const K_CHANGE: integer[] = []
+const C_SEEN: integer[] = []
+const C_ST: integer[] = []
+
+// `a` with at least n numbers, whatever they are.
+function room(a: integer[], n: integer): integer[] {
+    if (a.length < n) {
+        a.reserve(n)
+        while (a.length < n) { a.push(0) }
+    }
+    return a
+}
+
+function scratch(a: integer[], n: integer, v: integer): integer[] {
+    for (let i = 0; i < n && i < a.length; i++) { a[i] = v }
+    if (a.length < n) { a.reserve(n) }
+    while (a.length < n) { a.push(v) }
+    return a
+}
+
+function zeros(n: integer): integer[] {
+    const a: integer[] = []
+    a.reserve(n)
+    for (let i = 0; i < n; i++) { a.push(0) }
+    return a
+}
+
+function ints(n: integer, v: integer): integer[] {
+    const a: integer[] = []
+    a.reserve(n)
+    for (let i = 0; i < n; i++) { a.push(v) }
+    return a
+}
+
+// A table from keys of 6 numbers to a number (open addressing, linear probing).
+class KTab {
+    declare {
+        keys: integer[] = []
+        vals: integer[] = []
+        stamp: integer[] = []
+        cur: integer = 0
+        mask: integer = -1
+        count: integer = 0
+    }
+
+    // Empty, with room for `n` entries.
+    function reset(n: integer) {
+        let cap = 64
+        while (cap < n * 2) { cap = cap * 2 }
+        if (cap > self.mask + 1) {
+            self.keys = zeros(cap * 6)
+            self.vals = zeros(cap)
+            self.stamp = zeros(cap)
+            self.mask = cap - 1
+            self.cur = 0
+        }
+        self.cur += 1
+        self.count = 0
+    }
+
+    // The slot of key (a, b, c, d, e, g): the one it is in, or the empty one it would take.
+    function find(a: integer, b: integer, c: integer, d: integer, e: integer, g: integer): integer {
+        let h = a * 0x9E3779B1 + b
+        h = (h ^ (h >> 29)) * 0x85EBCA77 + c
+        h = (h ^ (h >> 31)) * 0xC2B2AE3D + d
+        h = (h ^ (h >> 29)) * 0x27D4EB2F + e
+        h = (h ^ (h >> 31)) * 0x165667B1 + g
+        h = h ^ (h >> 32)
+        let s = h & self.mask
+        while (true) {
+            if (self.stamp[s] != self.cur) { return s }
+            const at = s * 6
+            if (self.keys[at] == a && self.keys[at + 1] == b && self.keys[at + 2] == c && self.keys[at + 3] == d && self.keys[at + 4] == e && self.keys[at + 5] == g) { return s }
+            s = (s + 1) & self.mask
+        }
+    }
+
+    function full(s: integer): boolean {
+        return self.stamp[s] == self.cur
+    }
+
+    // A key put in slot s, which `slot` gave for it.
+    function put(s: integer, a: integer, b: integer, c: integer, d: integer, e: integer, g: integer, v: integer) {
+        if (self.count * 2 >= self.mask) { panic("x86 ra: a value table filled up") }
+        const at = s * 6
+        self.keys[at] = a
+        self.keys[at + 1] = b
+        self.keys[at + 2] = c
+        self.keys[at + 3] = d
+        self.keys[at + 4] = e
+        self.keys[at + 5] = g
+        self.vals[s] = v
+        self.stamp[s] = self.cur
+        self.count += 1
+    }
+
+    // The entry put in last goes.
+    function drop(s: integer) {
+        self.stamp[s] = 0
+        self.count -= 1
+    }
+}
+
+// Every register a new value number, in order: as `nextVn` 33 times.
+function newRegs() {
+    const base = VN + 1
+    for (let k = 0; k < 33; k++) { VREGS[k] = base + k }
+    VN += 33
+}
+
+function nextVn(): integer {
+    VN += 1
+    return VN
+}
+
+function undoPush(what: integer, which: integer, old: integer) {
+    if (UNDO_N + 3 > UNDO.length) {
+        UNDO.push(0)
+        UNDO.push(0)
+        UNDO.push(0)
+    }
+    UNDO[UNDO_N] = what
+    UNDO[UNDO_N + 1] = which
+    UNDO[UNDO_N + 2] = old
+    UNDO_N += 3
+}
+
+// The slots and the values back as they were when the undo list had `mark` numbers.
+function undoTo(mark: integer) {
+    while (UNDO_N > mark) {
+        UNDO_N -= 3
+        const which = UNDO[UNDO_N + 1]
+        if (UNDO[UNDO_N] == U_SLOT) {
+            VS_VN[which] = UNDO[UNDO_N + 2]
+            VS_GEN[which] = VS_CUR
+        } else {
+            EXPRS.drop(which)
+        }
+    }
+}
+
+// The place of frame offset `off` in `VS_OFFS`; -1: not there.
+function offIndex(off: integer): integer {
+    let lo = 0
+    let hi = VS_OFFS.length
+    while (lo < hi) {
+        const mid = (lo + hi) / 2
+        if (VS_OFFS[mid] < off) { lo = mid + 1 } else { hi = mid }
+    }
+    if (lo < VS_OFFS.length && VS_OFFS[lo] == off) { return lo }
+    return -1
+}
+
+// The value number slot k holds now, 0: not known.
+function slotNow(k: integer): integer {
+    if (VS_GEN[k] != VS_CUR) { return 0 }
+    return VS_VN[k]
+}
+
+function slotSet(k: integer, vn: integer) {
+    const old = slotNow(k)
+    if (old == vn) { return }
+    undoPush(U_SLOT, k, old)
+    VS_VN[k] = vn
+    VS_GEN[k] = VS_CUR
+}
+
+// The frame offsets the function's lines name, in order, for the slots' places: found at the first walk.
+function frameOffsets(f: Fn) {
+    if (f.offs == null) { f.offs = offsetsOf(f.code) }
+    const u = f.offs!
+    VS_OFFS = u
+    if (VS_VN.length < u.length) {
+        VS_VN = zeros(u.length)
+        VS_GEN = zeros(u.length)
+        VS_CUR = 0
+    }
+}
+
+function offsetsOf(code: RI[]): integer[] {
+    const offs: integer[] = []
+    for (const r of code) {
+        if (r.lab) { continue }
+        for (const o of r.ops) {
+            if (o.kind == OK_MEM && o.mclass == MC_FRAME) { offs.push(o.off) }
+        }
+    }
+    offs.sort((a, b) => a - b)
+    const u: integer[] = []
+    for (const x of offs) {
+        if (u.length == 0 || u[u.length - 1] != x) { u.push(x) }
+    }
+    return u
+}
+
+// The state of a tree's root: every register a new value, no slot known.
+function freshState() {
+    newRegs()
+    VEPOCH = nextVn()
+    VS_CUR += 1
+    UNDO_N = 0
+}
+
+class Cand {
+    declare {
+        at: integer = 0
+        vn: integer = 0
+        out: integer = 0
+        block: integer = 0
+    }
+}
+
+// What `valueOf` found: the register written, the value's key (`VK`, 6 numbers) or `V_SAME`, the number of a
+// value it copies.
+let V_OUT: integer = -1
+let V_SAME: integer = 0
+let V_OUT2: integer = -1
+let V_CHEAP: boolean = false
+// `exprVn` made a new number: no register holds it.
+let V_FRESH: boolean = false
+const VK: integer[] = zeros(6)
+const VK2: integer[] = zeros(6)
+
+function vkey(a: integer, b: integer, c: integer, d: integer, e: integer, g: integer) {
+    VK[0] = a
+    VK[1] = b
+    VK[2] = c
+    VK[3] = d
+    VK[4] = e
+    VK[5] = g
+}
+
+// The value number of a key: the one it has, or a new one; `first`: line i is where it is made first.
+function exprVn(k: integer[], i: integer, out: integer, first: boolean): integer {
+    const s = EXPRS.find(k[0], k[1], k[2], k[3], k[4], k[5])
+    if (EXPRS.full(s)) {
+        V_FRESH = false
+        return EXPRS.vals[s]
+    }
+    V_FRESH = true
+    const vn = nextVn()
+    EXPRS.put(s, k[0], k[1], k[2], k[3], k[4], k[5], vn)
+    undoPush(U_EXPR, s, 0)
+    if (first) {
+        while (FA.length <= vn) {
+            FA.push(-1)
+            FR.push(-1)
+        }
+        while (FA_N <= vn) {
+            FA[FA_N] = -1
+            FA_N += 1
+        }
+        FA[vn] = i
+        FR[vn] = out
+    }
+    return vn
+}
+
+// With spares: the line where each value number's value is first made, and its register; -1 none.
+const FA: integer[] = []
+const FR: integer[] = []
+let FA_N: integer = 0
+// With spares: the value numbers of the registers each line reads, `READS` from `READ_AT[i]`, `READ_LEN[i]`
+// of them.
+let READS: integer[] = []
+let READ_AT: integer[] = []
+let READ_LEN: integer[] = []
+
+// Step 3: value numbering over extended blocks (a block with one way in goes on from that way's state).
+function values(f: Fn, spares: boolean): boolean {
+    const c = cfgOf(f)!
+    const nb = c.starts.length
+    const code = f.code
+    const n = code.length
+    const after = afterOf(f, c, liveIn(f, c))
+    VN = 0
+    frameOffsets(f)
+    EXPRS.reset(2 * n + 8)
+    SRCS.reset(2 * n + 8)
+    SRC_N = 0
+    // Per line: 0 as it is, 1 it goes, 2 a copy from `from[i]` into `dst[i]`
+    const act = scratch(V_ACT, n, 0)
+    // Read only where `act` is 2, written with it
+    const from = room(V_FROM, n)
+    const dst = room(V_DST, n)
+    FA_N = 0
+    // Without spares: how many values spares would look at
+    let spareCands = 0
+    if (spares) {
+        // The same lists each time: emptied, zeroed
+        READS.clear()
+        READ_AT = scratch(READ_AT, n, 0)
+        READ_LEN = scratch(READ_LEN, n, 0)
+    }
+    const cands: Cand[] = []
+    // The tree of extended blocks (each block's kids in order: `kidFirst`, `kidNext`)
+    const parent = scratch(V_PARENT, nb, -1)
+    const kidFirst = scratch(V_KIDF, nb, -1)
+    const kidLast = scratch(V_KIDL, nb, -1)
+    const kidNext = scratch(V_KIDN, nb, -1)
+    const roots: integer[] = []
+    for (let b = 0; b < nb; b++) {
+        if (b != 0 && c.pred[b].length == 1 && c.pred[b][0] != b) {
+            const p = c.pred[b][0]
+            parent[b] = p
+            if (kidLast[p] < 0) { kidFirst[p] = b } else { kidNext[kidLast[p]] = b }
+            kidLast[p] = b
+        } else {
+            roots.push(b)
+        }
+    }
+    // A cycle of blocks with one way in each is never reached from a root: one of its blocks becomes a root
+    const reached = scratch(V_REACHED, nb, 0)
+    const todo = V_TODO
+    for (const r of roots) { markTree(kidFirst, kidNext, reached, r, todo) }
+    for (let b = 0; b < nb; b++) {
+        if (reached[b] == 0) {
+            const p = parent[b]
+            if (p >= 0) {
+                // B out of p's kids
+                let prev = -1
+                let k = kidFirst[p]
+                while (k >= 0 && k != b) {
+                    prev = k
+                    k = kidNext[k]
+                }
+                if (k == b) {
+                    if (prev < 0) { kidFirst[p] = kidNext[b] } else { kidNext[prev] = kidNext[b] }
+                    if (kidLast[p] == b) { kidLast[p] = prev }
+                    kidNext[b] = -1
+                }
+                parent[b] = -1
+            }
+            roots.push(b)
+            markTree(kidFirst, kidNext, reached, b, todo)
+        }
+    }
+    // The registers and the epoch where each block ends
+    const vend = room(V_END, nb * 33)
+    const vendEpoch = room(V_ENDE, nb)
+    // Walk each tree (the work: blocks, with the undo list's length where their parent ended)
+    const workB = V_WORKB
+    const workMark = V_WORKM
+    for (const root of roots) {
+        freshState()
+        if (workB.length == 0) {
+            workB.push(root)
+            workMark.push(0)
+        } else {
+            workB[0] = root
+            workMark[0] = 0
+        }
+        let wn = 1
+        // The block walked last: its kid walked right after it goes on from the registers as they are
+        let last = -1
+        while (wn > 0) {
+            wn -= 1
+            const b = workB[wn]
+            const mk = workMark[wn]
+            // Expressions and slots of other branches are forgotten; the parent's registers come back
+            undoTo(mk)
+            const p = parent[b]
+            if (p >= 0 && p != last) {
+                const at = p * 33
+                for (let r = 0; r < 33; r++) { VREGS[r] = vend[at + r] }
+                VEPOCH = vendEpoch[p]
+            }
+            for (let i = c.starts[b]; i < c.ends[b]; i++) {
+                const r = code[i]
+                if (r.lab) { continue }
+                if (spares) {
+                    READ_AT[i] = READS.length
+                    let cnt = 0
+                    const u = usesOf(f, r)
+                    if (u != 0) {
+                        for (let reg = 0; reg < 32; reg++) {
+                            if (((u >> reg) & 1) == 1) {
+                                READS.push(VREGS[reg])
+                                cnt += 1
+                            }
+                        }
+                    }
+                    READ_LEN[i] = cnt
+                }
+                if (!valueOf(f, r)) {
+                    effects(r)
+                    continue
+                }
+                let vn = V_SAME
+                let fresh = false
+                if (vn == 0) {
+                    vn = exprVn(VK, i, V_OUT, true)
+                    fresh = V_FRESH
+                }
+                let vn2 = 0
+                if (V_OUT2 >= 0) {
+                    vn2 = exprVn(VK2, i, V_OUT2, false)
+                }
+                // A register holds the value already: the line goes, or becomes a copy
+                const d = V_OUT
+                const flagsOk = ((r.defs >> FLAGS) & 1) == 0 || ((after[i] >> FLAGS) & 1) == 0
+                if (flagsOk && !r.hoisted) {
+                    if (VREGS[d] == vn && (V_OUT2 < 0 || VREGS[V_OUT2] == vn2)) {
+                        act[i] = 1
+                    } else if (V_OUT2 < 0 && !r.copy) {
+                        const h = if (fresh) { -1 } else { holder(vn, d) }
+                        if (h >= 0) {
+                            act[i] = 2
+                            from[i] = h
+                            dst[i] = d
+                        } else if (V_SAME == 0 && vn < FA_N && FA[vn] >= 0 && FA[vn] != i && !V_CHEAP) {
+                            spareCands += 1
+                            if (spares) {
+                                const cd = new Cand()
+                                cd.at = i
+                                cd.vn = vn
+                                cd.out = d
+                                cd.block = b
+                                cands.push(cd)
+                            }
+                        }
+                    }
+                }
+                const out2 = V_OUT2
+                effects(r)
+                VREGS[d] = vn
+                if (out2 >= 0) { VREGS[out2] = vn2 }
+            }
+            // Kept for the spares, and for a second kid
+            if (spares || (kidFirst[b] >= 0 && kidFirst[b] != kidLast[b])) {
+                const at = b * 33
+                for (let r = 0; r < 33; r++) { vend[at + r] = VREGS[r] }
+                vendEpoch[b] = VEPOCH
+            }
+            last = b
+            let k = kidFirst[b]
+            while (k >= 0) {
+                if (wn == workB.length) {
+                    workB.push(k)
+                    workMark.push(UNDO_N)
+                } else {
+                    workB[wn] = k
+                    workMark[wn] = UNDO_N
+                }
+                wn += 1
+                k = kidNext[k]
+            }
+        }
+    }
+    if (spares) {
+        return spareRegs(f, c, after, parent, cands, vend)
+    }
+    let any = false
+    for (let i = 0; i < n && !any; i++) { any = act[i] != 0 }
+    const out: RI[] = []
+    if (any) { out.reserve(n) }
+    for (let i = 0; i < n && any; i++) {
+        if (act[i] == 1) {
+            any = true
+            continue
+        }
+        if (act[i] == 2) {
+            out.push(parseLine(moveText(from[i], dst[i]))!)
+            any = true
+            continue
+        }
+        out.push(code[i])
+    }
+    if (any) {
+        f.code = out
+        f.ver += 1
+        f.renamed()
+    } else if (spareCands == 0) {
+        // The walk with spares would find nothing on these lines
+        f.noSpares = f.ver
+    }
+    return any
+}
+
+// Marks the blocks of the tree under b0; `todo`: room for the work.
+function markTree(kidFirst: integer[], kidNext: integer[], reached: integer[], b0: integer, todo: integer[]) {
+    let tn = 0
+    if (todo.length == 0) { todo.push(b0) } else { todo[0] = b0 }
+    tn = 1
+    while (tn > 0) {
+        tn -= 1
+        const b = todo[tn]
+        if (reached[b] == 1) { continue }
+        reached[b] = 1
+        let k = kidFirst[b]
+        while (k >= 0) {
+            if (tn == todo.length) { todo.push(k) } else { todo[tn] = k }
+            tn += 1
+            k = kidNext[k]
+        }
+    }
+}
+
+// (step 3 with spares) A value computed again whose result is used gets a register of its own, set where the
+// value is first made: the line that makes it again becomes a copy from that register.
+function spareRegs(f: Fn, c: Cfg, after: integer[], parent: integer[], cands: Cand[], vend: integer[]): boolean {
+    if (cands.length == 0) { return false }
+    const code = f.code
+    const isCand: Set<integer> = new Set()
+    for (const cd of cands) { isCand.add(cd.at) }
+    const liveIns = liveIn(f, c)
+    const plan: Map<integer, integer> = new Map()
+    const setAfter: Map<integer, string> = new Map()
+    const repl: Map<integer, string> = new Map()
+    let taken = 0
+    for (const cd of cands) {
+        // final: read by a line that is not made again itself, or live where the block ends
+        let final = false
+        for (let j = cd.at + 1; j < c.ends[cd.block] && !final; j++) {
+            if (!isCand.has(j) && readsHas(j, cd.vn)) { final = true }
+        }
+        if (!final) {
+            const lo = liveOutOf(f, c, liveIns, cd.block)
+            const at = cd.block * 33
+            for (let reg = 0; reg < 32; reg++) {
+                if (((lo >> reg) & 1) == 1 && vend[at + reg] == cd.vn) { final = true }
+            }
+        }
+        if (!final) { continue }
+        const i1 = FA[cd.vn]
+        const d1 = FR[cd.vn]
+        if ((d1 >= 16) != (cd.out >= 16)) { continue }
+        const lines = chain(c, parent, i1, cd.at)
+        if (lines == null) { continue }
+        let calls = false
+        for (const j of lines!) {
+            if (code[j].call != 0) { calls = true }
+        }
+        if (calls) { continue }
+        let reg = plan.get(cd.vn) ?? -1
+        if (reg >= 0) {
+            if (!freeOn(code, after, lines!, reg, cd.at)) { continue }
+        } else {
+            for (const x of pool(d1 >= 16, f.ms)) {
+                if (((taken >> x) & 1) == 0 && freeOn(code, after, lines!, x, cd.at)) {
+                    reg = x
+                    break
+                }
+            }
+            if (reg < 0) { continue }
+            plan.set(cd.vn, reg)
+            taken = taken | bit(reg)
+            setAfter.set(i1, moveText(d1, reg))
+        }
+        repl.set(cd.at, moveText(reg, cd.out))
+    }
+    if (repl.size == 0) { return false }
+    const out: RI[] = []
+    out.reserve(code.length)
+    for (let i = 0; i < code.length; i++) {
+        const t = repl.get(i)
+        if (t != null) {
+            out.push(parseLine(t!)!)
+        } else {
+            out.push(code[i])
+        }
+        const a = setAfter.get(i)
+        if (a != null) { out.push(parseLine(a!)!) }
+    }
+    f.code = out
+    f.ver += 1
+    f.renamed()
+    return true
+}
+
+// Line j reads a register holding value number vn.
+function readsHas(j: integer, vn: integer): boolean {
+    const at = READ_AT[j]
+    for (let k = 0; k < READ_LEN[j]; k++) {
+        if (READS[at + k] == vn) { return true }
+    }
+    return false
+}
+
+// The lines from a to b, b's block and its parents up to a's; null: a is not on that way.
+function chain(c: Cfg, parent: integer[], a: integer, b: integer): integer[] || null {
+    const ba = blockAt(c, a)
+    let blk = blockAt(c, b)
+    let to = b
+    const out: integer[] = []
+    while (true) {
+        if (blk == ba) {
+            if (a > to) { return null }
+            for (let i = to; i >= a; i--) { out.push(i) }
+            return out
+        }
+        for (let i = to; i >= c.starts[blk]; i--) { out.push(i) }
+        blk = parent[blk]
+        if (blk < 0) { return null }
+        to = c.ends[blk] - 1
+    }
+}
+
+// Register x is named by none of the lines and holds nothing needed after them, but the last.
+function freeOn(code: RI[], after: integer[], lines: integer[], x: integer, last: integer): boolean {
+    for (const j of lines) {
+        if (((names(code[j]) >> x) & 1) == 1) { return false }
+        if (j != last && ((after[j] >> x) & 1) == 1) { return false }
+    }
+    return true
+}
+
+// A copy of register a into register b.
+function moveText(a: integer, b: integer): string {
+    if (a >= 16) { return `movapd ${regName(a, WX)}, ${regName(b, WX)}` }
+    return `movq ${N64[a]}, ${N64[b]}`
+}
+
+// A register but `other` holding value `vn` in the same class, -1: none.
+function holder(vn: integer, other: integer): integer {
+    const lo = if (other >= 16) { 16 } else { 0 }
+    for (let r = lo; r < lo + 16; r++) {
+        if (VREGS[r] == vn && r != other && r != RSP && r != RBP) { return r }
+    }
+    return -1
+}
+
+// The value number a frame slot holds; a new one when not known.
+function slotVn(o: Op): integer {
+    const k = offIndex(o.off)
+    const sv = slotNow(k)
+    if (sv != 0) { return sv }
+    const n = nextVn()
+    slotSet(k, n)
+    return n
+}
+
+// A number for operand key (S_*, ...), the same for the same key.
+function srcId(a: integer, b: integer, c: integer, d: integer, e: integer, g: integer): integer {
+    const s = SRCS.find(a, b, c, d, e, g)
+    if (SRCS.full(s)) { return SRCS.vals[s] }
+    SRC_N += 1
+    SRCS.put(s, a, b, c, d, e, g, SRC_N)
+    return SRC_N
+}
+
+// A source operand's key: a register's value number * 4, an immediate's text * 4 + 1, a frame slot or memory
+// as `srcId` * 4 + 2; -1: not one followed (the stack).
+function srcKey(o: Op): integer {
+    if (o.kind == OK_IMM) { return o.tid * 4 + 1 }
+    if (o.kind == OK_REG) { return VREGS[o.reg] * 4 }
+    if (o.mclass == MC_FRAME) { return srcId(S_FR, o.off, slotVn(o), 0, 0, 0) * 4 + 2 }
+    if (o.mclass == MC_GLOBAL) { return srcId(S_MG, o.tid, VEPOCH, 0, 0, 0) * 4 + 2 }
+    if (o.mclass == MC_HEAP) {
+        const b = if (o.base >= 0) { VREGS[o.base] } else { -1 }
+        const x = if (o.index >= 0) { VREGS[o.index] } else { -1 }
+        return srcId(S_MH, o.tid, b, x, o.scale, VEPOCH) * 4 + 2
+    }
+    return -1
+}
+
+// The value an instruction gives the register it writes (into `V_OUT`, `VK` / `V_SAME`, ...); false when it
+// is not one this step follows (its registers get new values).
+function valueOf(f: Fn, r: RI): boolean {
+    if (r.call != 0 || r.jump != 0 || (r.bits & B_SP) != 0 || r.memW != 0) { return false }
+    const n = r.ops.length
+    const vf = r.vf
+    V_SAME = 0
+    V_OUT2 = -1
+    V_CHEAP = false
+    // Two results: %rdx:%rax
+    if ((vf & VF_MUL1) != 0 && n == 1) {
+        if (r.ops[0].kind != OK_REG) { return false }
+        const a = VREGS[0]
+        const b = VREGS[r.ops[0].reg]
+        const lo = if (a < b) { a } else { b }
+        const hi = if (a < b) { b } else { a }
+        V_OUT = 0
+        vkey(K_MUL, r.mid, lo, hi, 0, 0)
+        V_OUT2 = 2
+        VK2[0] = K_MULH
+        VK2[1] = r.mid
+        VK2[2] = lo
+        VK2[3] = hi
+        VK2[4] = 0
+        VK2[5] = 0
+        return true
+    }
+    if ((vf & VF_CQTO) != 0) {
+        V_OUT = 2
+        vkey(K_CQTO, VREGS[0], 0, 0, 0, 0)
+        return true
+    }
+    if ((vf & VF_CLTQ) != 0) {
+        V_OUT = 0
+        vkey(K_CLTQ, VREGS[0], 0, 0, 0, 0)
+        return true
+    }
+    const regDefs = r.defs & ~bit(FLAGS)
+    if (regDefs == 0 || (regDefs & (regDefs - 1)) != 0) { return false }
+    // The written operand: a whole register
+    let wk = -1
+    for (let k = 0; k < n; k++) {
+        if ((r.roles[k] & 2) != 0) { wk = k }
+    }
+    if (wk < 0 || r.ops[wk].kind != OK_REG) { return false }
+    const w = r.ops[wk]
+    if (w.wc == W16 || w.wc == W8 || w.wc == WH8) { return false }
+    const d = w.reg
+    if (regDefs != bit(d)) { return false }
+    if (d >= 16 && f.wideMem) { return false }
+    V_OUT = d
+    if (r.copy) {
+        V_SAME = VREGS[r.ops[0].reg]
+        return true
+    }
+    const a = r.ops[0]
+    const two = n == 2 && wk == 1
+    // Constants
+    if (two && a.kind == OK_IMM && (vf & VF_MOVC) != 0) {
+        if (a.text == "$0") { vkey(K_ZG, 0, 0, 0, 0, 0) } else { vkey(K_C, r.mid, a.tid, 0, 0, 0) }
+        V_CHEAP = true
+        return true
+    }
+    // Zero idioms: `xorl %eax, %eax`, no operand read
+    if (two && a.kind == OK_REG && a.reg == d && (r.uses & bit(d)) == 0) {
+        vkey(if (d >= 16) { K_ZX } else { K_ZG }, 0, 0, 0, 0, 0)
+        V_CHEAP = true
+        return true
+    }
+    if (two && (vf & VF_LEAQ) != 0) {
+        if (a.rip) {
+            vkey(K_LEA, a.tid, 0, 0, 0, 0)
+            V_CHEAP = true
+            return true
+        }
+        if (a.mclass != MC_HEAP) { return false }
+        const b = if (a.base >= 0) { VREGS[a.base] } else { -1 }
+        const x = if (a.index >= 0) { VREGS[a.index] } else { -1 }
+        vkey(K_LEAX, a.tid, b, x, a.scale, 0)
+        return true
+    }
+    // Loads, and moves of one class
+    if (two && (vf & VF_LOAD) != 0) {
+        if (a.kind == OK_MEM && a.mclass == MC_FRAME) {
+            const sv = slotVn(a)
+            if ((vf & VF_MOVQ) != 0 && d < 16) {
+                V_SAME = sv
+                return true
+            }
+            vkey(K_FL, r.mid, a.off, sv, 0, 0)
+            return true
+        }
+        const sk = srcKey(a)
+        if (sk < 0) { return false }
+        vkey(K_LD, r.mid, if (d >= 16) { 1 } else { 0 }, sk, 0, 0)
+        return true
+    }
+    // Operations on the written register: the source and its old value
+    if (two && (vf & VF_ALU) != 0) {
+        if ((vf & VF_ADCSBB) != 0) { return false }
+        const sk = srcKey(a)
+        if (sk < 0) { return false }
+        const old = VREGS[d] * 4
+        const comm = (vf & VF_COMM) != 0 && a.kind == OK_REG
+        if (comm && sk > old) { vkey(K_ALU, r.mid, old, sk, 0, 0) } else { vkey(K_ALU, r.mid, sk, old, 0, 0) }
+        return true
+    }
+    // conversions: only the low part of an %xmm register is followed
+    if (two && (vf & VF_CVT) != 0) {
+        const sk = srcKey(a)
+        if (sk < 0) { return false }
+        vkey(K_CVT, r.mid, sk, 0, 0, 0)
+        return true
+    }
+    if (n == 1 && wk == 0 && (vf & VF_UN) != 0) {
+        vkey(K_UN, r.mid, VREGS[d], 0, 0, 0)
+        return true
+    }
+    if (n == 3 && wk == 2 && (vf & VF_IMUL) != 0) {
+        const sk = srcKey(r.ops[1])
+        if (sk < 0) { return false }
+        vkey(K_IMUL3, r.mid, a.tid, sk, 0, 0)
+        return true
+    }
+    return false
+}
+
+// What `r` does to the state besides the value of the register it writes: registers it writes get new values,
+// stores change slots and memory, calls forget every register.
+function effects(r: RI) {
+    if (r.call != 0) {
+        newRegs()
+        VEPOCH = nextVn()
+        return
+    }
+    if (r.memW != 0) {
+        if ((r.memW & (MC_HEAP | MC_GLOBAL | MC_STACK)) != 0) { VEPOCH = nextVn() }
+        if ((r.memW & MC_FRAME) != 0 && r.fop >= 0) {
+            const o = r.ops[r.fop]
+            forgetSlots(o.off, r.fwidth)
+            if ((r.vf & VF_MOVQ) != 0 && r.fop == 1 && isG64(r.ops[0])) {
+                slotSet(offIndex(o.off), VREGS[r.ops[0].reg])
+            }
+        }
+    }
+    let d = r.defs
+    for (let k = 0; d != 0; k++) {
+        if ((d & 1) == 1) { VREGS[k] = nextVn() }
+        d = d >> 1
+    }
+}
+
+// The slots a store of `width` bytes at `off` changes are forgotten: those that start in (off - 8, off +
+// width).
+function forgetSlots(off: integer, width: integer) {
+    let lo = 0
+    let hi = VS_OFFS.length
+    while (lo < hi) {
+        const mid = (lo + hi) / 2
+        if (VS_OFFS[mid] <= off - 8) { lo = mid + 1 } else { hi = mid }
+    }
+    for (let k = lo; k < VS_OFFS.length && VS_OFFS[k] < off + width; k++) {
+        if (slotNow(k) != 0) { slotSet(k, 0) }
+    }
+}
+
+// Step 4: a top-level variable read in a loop that neither calls nor stores through an address nor stores
+// that variable is read once before the loop, into a register no line of the loop names.
+function hoist(f: Fn): boolean {
+    let any = false
+    let c = cfgOf(f)!
+    let hb = 1
+    while (hb < c.starts.length) {
+        // Only a loop's head: a block entered by a jump back
+        let back = false
+        for (const p of c.pred[hb]) {
+            if (p >= hb) { back = true }
+        }
+        if (back && hoistAt(f, c, hb)) {
+            any = true
+            c = cfgOf(f)!
+        } else {
+            hb += 1
+        }
+    }
+    return any
+}
+
+// Step 4 for the loop whose head is block hb; whether it changed the code.
+function hoistAt(f: Fn, c: Cfg, hb: integer): boolean {
+    const nb = c.starts.length
+    const body = falses(nb)
+    let head = false
+    for (const p of c.pred[hb]) {
+        if (p >= hb) {
+            loopBody(c, hb, p, body)
+            head = true
+        }
+    }
+    if (!head) { return false }
+    // One way in: the block before falls into the head, and nothing else from outside enters
+    if (body[hb - 1] || !c.succ[hb - 1].includes(hb)) { return false }
+    const pl = f.code[c.ends[hb - 1] - 1]
+    if (!pl.lab && pl.jump != 0 && !(pl.jump == J_COND && c.succ[hb - 1].length == 2)) { return false }
+    for (let b = 0; b < nb; b++) {
+        if (!body[b]) { continue }
+        for (const p of c.pred[b]) {
+            if (!body[p] && !(b == hb && p == hb - 1)) { return false }
+        }
+    }
+    // What the loop does
+    const stored: Set<string> = new Set()
+    let named = 0
+    for (let b = 0; b < nb; b++) {
+        if (!body[b]) { continue }
+        for (let i = c.starts[b]; i < c.ends[b]; i++) {
+            const x = f.code[i]
+            if (x.call != 0 || x.jump == J_END || (x.memW & MC_HEAP) != 0) { return false }
+            named = named | names(x)
+            if ((x.memW & MC_GLOBAL) != 0) {
+                for (const o of x.ops) {
+                    if (o.kind == OK_MEM && o.mclass == MC_GLOBAL) { stored.add(symbolOf(o.disp)) }
+                }
+            }
+        }
+    }
+    // The reads to take out
+    const syms: string[] = []
+    const lines: integer[][] = []
+    for (let b = 0; b < nb; b++) {
+        if (!body[b]) { continue }
+        for (let i = c.starts[b]; i < c.ends[b]; i++) {
+            const x = f.code[i]
+            if (x.hoisted || x.m != "movq" || x.ops.length != 2) { continue }
+            const a = x.ops[0]
+            if (a.kind != OK_MEM || !a.rip || !isG64(x.ops[1]) || stored.has(symbolOf(a.disp))) { continue }
+            const k = syms.indexOf(a.disp)
+            if (k < 0) {
+                syms.push(a.disp)
+                lines.push([i])
+            } else {
+                lines[k].push(i)
+            }
+        }
+    }
+    if (syms.length == 0) { return false }
+    const rins = liveIn(f, c)
+    let busy = named | rins[hb]
+    const before: RI[] = []
+    const repl: Map<integer, RI> = new Map()
+    for (let k = 0; k < syms.length; k++) {
+        let reg = -1
+        for (const x of GPR_POOL) {
+            if (((busy >> x) & 1) == 0) {
+                reg = x
+                break
+            }
+        }
+        if (reg < 0) { break }
+        busy = busy | bit(reg)
+        const ld = own(parseLine(`movq ${syms[k]}(%rip), ${N64[reg]}`)!)
+        ld.hoisted = true
+        before.push(ld)
+        for (const i of lines[k]) {
+            repl.set(i, parseLine(`movq ${N64[reg]}, ${N64[f.code[i].ops[1].reg]}`)!)
+        }
+    }
+    if (before.length == 0) { return false }
+    const out: RI[] = []
+    out.reserve(f.code.length + 8)
+    for (let i = 0; i < f.code.length; i++) {
+        if (i == c.starts[hb]) {
+            for (const x of before) { out.push(x) }
+        }
+        out.push(repl.get(i) ?? f.code[i])
+    }
+    f.code = out
+    f.ver += 1
+    f.renamed()
+    return true
+}
+
+// The symbol of an address `name+8`: what a store to any part of it changes.
+function symbolOf(disp: string): string {
+    for (let i = 1; i < disp.length; i++) {
+        const ch = disp.codePointAt(i)
+        if (ch == 43 || ch == 45) { return disp.slice(0, i) }
+    }
+    return disp
+}
+
+// Steps 2, 3, 5 and the folds, again until nothing changes (at most `rounds` times).
+function tidy(f: Fn, rounds: integer) {
+    for (let round = 0; round < rounds; round++) {
+        let t = tick()
+        const a1 = step(f, 0)
+        t = lap(2, t)
+        const a2 = step(f, 1)
+        t = lap(3, t)
+        const a3 = step(f, 2)
+        t = lap(4, t)
+        const a4 = step(f, 3)
+        t = lap(5, t)
+        const a5 = step(f, 4)
+        lap(6, t)
+        const any = a1 || a2 || a3 || a4 || a5
+        if (PROF == 1) {
+            PN[3] += 1
+            if (any) { PN[4] += 1 }
+            if (a1) { PN[5] += 1 }
+            if (a2) { PN[6] += 1 }
+            if (a3) { PN[7] += 1 }
+            if (a4) { PN[8] += 1 }
+            if (a5) { PN[9] += 1 }
+        }
+        if (!any) { return }
+    }
+}
+
+// Step k of `tidy`: copies, values, dead, fold, chains; each depends only on the lines, so one that found
+// nothing to change is not run again on the same lines.
+function step(f: Fn, k: integer): boolean {
+    if (f.idle[k] == f.ver) { return false }
+    const any = if (k == 0) { copies(f) } else if (k == 1) { values(f, false) } else if (k == 2) { dead(f) } else if (k == 3) { fold(f) } else { chains(f) }
+    if (!any) { f.idle[k] = f.ver }
+    return any
+}
+
+// Copies folded into the line before them, where the register between is not read after:
+// `movq A, T; op X, T; movq T, A` becomes `op X, A` `op ..., T; movq T, A` becomes `op ..., A` (op only
+// writes T) Whether anything changed.
+function fold(f: Fn): boolean {
+    const c = cfgOf(f)!
+    const after = afterOf(f, c, liveIn(f, c))
+    const code = f.code
+    // The new lines: made at the first line that changes
+    let out: RI[] || null = null
+    let any = false
+    let i = 0
+    while (i < code.length) {
+        const r = code[i]
+        if (i + 2 < code.length && r.copy && code[i + 2].copy && !code[i + 1].lab) {
+            const a = r.ops[0].reg
+            const t = r.ops[1].reg
+            const op = code[i + 1]
+            const back = code[i + 2]
+            if (back.ops[0].reg == t && back.ops[1].reg == a && ((after[i + 2] >> t) & 1) == 0 && opOn(op, t)) {
+                const k = op.ops.length - 1
+                const nr = withOperand(op, k, regName(a, op.ops[k].wc))
+                if (nr != null) {
+                    out = outAt(out, code, i)
+                    out!.push(nr!)
+                    i += 3
+                    any = true
+                    continue
+                }
+            }
+        }
+        if (i + 1 < code.length && code[i + 1].copy && !r.lab) {
+            const t = code[i + 1].ops[0].reg
+            const a = code[i + 1].ops[1].reg
+            const k = onlyWrites(r, t)
+            if (k >= 0 && ((after[i + 1] >> t) & 1) == 0) {
+                const nr = withOperand(r, k, regName(a, r.ops[k].wc))
+                if (nr != null) {
+                    out = outAt(out, code, i)
+                    out!.push(hoistedAs(nr!, r.hoisted))
+                    i += 2
+                    any = true
+                    continue
+                }
+            }
+        }
+        // A load read once, by the next line: `movq 8(%rax), %rcx; addq %rcx, %rdx` as `addq 8(%rax), %rdx`
+        if (i + 1 < code.length && !r.lab && r.ops.length == 2 && r.ops[0].kind == OK_MEM && r.ops[1].kind == OK_REG && (r.m == "movq" || r.m == "movsd") && !r.hoisted) {
+            const t = r.ops[1].reg
+            const op = code[i + 1]
+            const wide = r.m == "movq" && t < 16 && r.ops[1].wc == W64
+            const sse = r.m == "movsd" && t >= 16
+            const fits = !op.lab && op.ops.length == 2 && op.ops[0].kind == OK_REG && op.ops[0].reg == t && op.ops[1].kind == OK_REG && op.ops[1].reg != t && op.memW == 0 && ((after[i + 1] >> t) & 1) == 0
+            const form = fits && (wide && op.ops[0].wc == W64 && (sfxOf(op.m, ALU2) == 8 || op.m == "cmpq" || op.m == "imulq")) || (sse && (SD_OPS.includes(op.m) || SD_CMP.includes(op.m)))
+            if (fits && form) {
+                const nr = withOperand(op, 0, r.ops[0].text)
+                if (nr != null) {
+                    out = outAt(out, code, i)
+                    out!.push(nr!)
+                    i += 2
+                    any = true
+                    continue
+                }
+            }
+        }
+        // `movq $2, %rax; imulq %rcx, %rax` as `imulq $2, %rcx, %rax`
+        if (i + 1 < code.length && !r.lab && (r.vf & VF_MOVQ) != 0 && r.ops.length == 2 && r.ops[0].kind == OK_IMM && r.ops[1].kind == OK_REG) {
+            const t = r.ops[1].reg
+            const op = code[i + 1]
+            if (!op.lab && op.m == "imulq" && op.ops.length == 2 && op.ops[0].kind == OK_REG && op.ops[0].reg != t && op.ops[1].kind == OK_REG && op.ops[1].reg == t && op.ops[1].wc == W64) {
+                const nr = parseLine(`imulq ${r.ops[0].text}, ${op.ops[0].text}, ${op.ops[1].text}`)
+                if (nr != null) {
+                    out = outAt(out, code, i)
+                    out!.push(nr!)
+                    i += 2
+                    any = true
+                    continue
+                }
+            }
+        }
+        // `imulq $3, %rax, %rcx` as `leaq (%rax,%rax,2), %rcx` where its flags are not read
+        if ((r.vf & VF_IMUL) != 0 && r.m == "imulq" && r.ops.length == 3 && r.ops[1].kind == OK_REG && r.ops[1].wc == W64 && ((after[i] >> FLAGS) & 1) == 0) {
+            const k = r.ops[0].text
+            const s = r.ops[1].text
+            const t = if (k == "$3") { `(${s},${s},2)` } else if (k == "$5") { `(${s},${s},4)` } else if (k == "$9") { `(${s},${s},8)` } else if (k == "$2") { `(${s},${s})` } else { "" }
+            if (t != "") {
+                const nr = parseLine(`leaq ${t}, ${r.ops[2].text}`)
+                if (nr != null) {
+                    out = outAt(out, code, i)
+                    out!.push(nr!)
+                    i += 1
+                    any = true
+                    continue
+                }
+            }
+        }
+        if (out != null) { out!.push(r) }
+        i += 1
+    }
+    if (any) {
+        f.code = out!
+        f.ver += 1
+        f.renamed()
+    }
+    return any
+}
+
+// Whether `op` is `op X, T`: two operands, the second register t (whole, or its low 32 bits), the only
+// register written, and X does not name t.
+function outAt(out: RI[] || null, code: RI[], i: integer): RI[] {
+    if (out != null) { return out! }
+    // Room for all the lines at once: the rest are pushed
+    const a: RI[] = []
+    a.reserve(code.length)
+    for (let k = 0; k < i; k++) { a.push(code[k]) }
+    return a
+}
+
+function opOn(op: RI, t: integer): boolean {
+    if (op.lab || op.call != 0 || op.jump != 0 || (op.bits & B_SP) != 0 || op.memW != 0 || op.ops.length != 2) { return false }
+    const d = op.ops[1]
+    if (d.kind != OK_REG || d.reg != t || !(d.wc == W64 || d.wc == W32 || d.wc == WX)) { return false }
+    if ((op.defs & ~bit(FLAGS)) != bit(t)) { return false }
+    const x = op.ops[0]
+    if (x.kind == OK_REG && x.reg == t) { return false }
+    if (x.kind == OK_MEM && (x.base == t || x.index == t)) { return false }
+    return true
+}
+
+// The operand by which `r` writes register t and nothing else, write only (whole, or its low 32 bits, zeroing
+// the rest); -1: not so.
+function onlyWrites(r: RI, t: integer): integer {
+    if (r.call != 0 || r.jump != 0 || (r.bits & B_SP) != 0 || r.memW != 0) { return -1 }
+    if ((r.defs & ~bit(FLAGS)) != bit(t)) { return -1 }
+    let at = -1
+    for (let k = 0; k < r.ops.length; k++) {
+        const o = r.ops[k]
+        if (o.kind != OK_REG || o.reg != t) { continue }
+        // T named twice: `xorl %eax, %eax`, the zero idiom, is not a write of one operand
+        if (at >= 0) { return -1 }
+        if (r.roles[k] == 2 && (o.wc == W64 || o.wc == W32 || (o.wc == WX && (r.uses & bit(t)) == 0))) {
+            at = k
+        } else {
+            return -1
+        }
+    }
+    return at
+}
+
+// A copy `movq T, A` (T not read after) folded into the lines that made T in its block: the line that writes
+// T (only that) and the lines after it that change only T, none naming A, write A instead.
+function chains(f: Fn): boolean {
+    const c = cfgOf(f)!
+    const after = afterOf(f, c, liveIn(f, c))
+    const code = f.code
+    const repl: Map<integer, RI> = new Map()
+    const gone: Set<integer> = new Set()
+    for (let j = 0; j < code.length; j++) {
+        const cp = code[j]
+        if (!cp.copy) { continue }
+        const t = cp.ops[0].reg
+        const a = cp.ops[1].reg
+        if (((after[j] >> t) & 1) == 1) { continue }
+        const lo = c.starts[blockAt(c, j)]
+        const steps: integer[] = []
+        let start = -1
+        for (let k = j - 1; k >= lo; k--) {
+            const x = code[k]
+            if (x.lab || x.call != 0 || x.jump != 0 || repl.has(k) || gone.has(k)) { break }
+            const nm = names(x)
+            const nt = ((nm >> t) & 1) == 1
+            const na = ((nm >> a) & 1) == 1
+            if (!nt && !na) { continue }
+            if (nt && onlyWrites(x, t) >= 0) {
+                start = k
+                break
+            }
+            if (nt && !na && opOn(x, t)) {
+                steps.push(k)
+                continue
+            }
+            break
+        }
+        if (start < 0) { continue }
+        const made: Map<integer, RI> = new Map()
+        const sk = onlyWrites(code[start], t)
+        const ns = withOperand(code[start], sk, regName(a, code[start].ops[sk].wc))
+        if (ns == null) { continue }
+        made.set(start, hoistedAs(ns!, code[start].hoisted))
+        let ok = true
+        for (const k of steps) {
+            const x = code[k]
+            const w = x.ops.length - 1
+            const nx = withOperand(x, w, regName(a, x.ops[w].wc))
+            if (nx == null) {
+                ok = false
+                break
+            }
+            made.set(k, nx!)
+        }
+        if (!ok) { continue }
+        for (const k of made.keys()) { repl.set(k, made.get(k)!) }
+        gone.add(j)
+    }
+    if (gone.size == 0) { return false }
+    const out: RI[] = []
+    out.reserve(code.length)
+    for (let i = 0; i < code.length; i++) {
+        if (gone.has(i)) { continue }
+        out.push(repl.get(i) ?? code[i])
+    }
+    f.code = out
+    f.ver += 1
+    f.renamed()
+    return true
+}
+
+// The condition of the opposite jump.
+const INV_PAIRS: string[] = ["e", "ne", "z", "nz", "l", "ge", "le", "g", "b", "ae", "be", "a", "s", "ns", "p", "np", "c", "nc", "o", "no", "nae", "nb", "nbe", "na", "nge", "nl", "nle", "ng", "pe", "po"]
+
+function inverse(cc: string): string || null {
+    const pairs = INV_PAIRS
+    for (let k = 0; k < pairs.length; k += 2) {
+        if (pairs[k] == cc) { return pairs[k + 1] }
+        if (pairs[k + 1] == cc) { return pairs[k] }
+    }
+    return null
+}
+
+// Step 6: the way not taken goes last.
+function layout(f: Fn, g: Gen): boolean {
+    const code = f.code
+    for (const r of code) {
+        if (r.lab && digits(r.label)) { return false }
+    }
+    const c = cfgOf(f)!
+    const nb = c.starts.length
+    // Found when a run asks for them: the blocks' loop depths, what is moved
+    let bdep: integer[] = []
+    let runStart: string[] = []
+    let moved: boolean[] = []
+    const turned: Map<integer, RI> = new Map()
+    let any = false
+    for (let b = 0; b + 1 < nb; b++) {
+        if (any && moved[b]) { continue }
+        const j = c.ends[b] - 1
+        const last = code[j]
+        if (last.lab || last.jump != J_COND) { continue }
+        const fb = b + 1
+        if (c.pred[fb].length != 1 || c.pred[fb][0] != b) { continue }
+        // The run: fb, then each block entered only from the one before, until one that does not go on
+        let e = fb
+        let ok = true
+        while (true) {
+            const l = code[c.ends[e] - 1]
+            const stops = !l.lab && (l.jump == J_ALWAYS || l.jump == J_END || l.call == CALL_NEVER)
+            if (stops) { break }
+            if (e + 1 >= nb || c.pred[e + 1].length != 1 || c.pred[e + 1][0] != e) {
+                ok = false
+                break
+            }
+            e += 1
+        }
+        if (!ok || e + 1 >= nb) { continue }
+        const at = labelAt(f, last.target)
+        if (at < 0) { continue }
+        const tb = blockAt(c, at)
+        if (tb != e + 1) { continue }
+        const end = code[c.ends[e] - 1]
+        let cold = end.jump == J_END || end.call == CALL_NEVER
+        if (!cold && bdep.length == 0) {
+            bdep = depths(f, c)
+        }
+        if (!cold && bdep[b] > 0) {
+            cold = true
+            for (let x = fb; x <= e; x++) {
+                if (bdep[x] >= bdep[b]) { cold = false }
+            }
+        }
+        if (!cold) { continue }
+        const inv = inverse(last.m.slice(1))
+        if (inv == null) { continue }
+        const name = g.label()
+        const nj = jumpLine(`j${inv!} ${name}`)
+        if (nj == null) { continue }
+        if (!any) {
+            runStart = []
+            for (let x = 0; x < nb; x++) { runStart.push("") }
+            moved = falses(nb)
+        }
+        turned.set(j, nj!)
+        runStart[fb] = name
+        for (let x = fb; x <= e; x++) { moved[x] = true }
+        any = true
+        b = e
+    }
+    if (!any) { return false }
+    const out: RI[] = []
+    out.reserve(code.length + 2 * nb + 2)
+    for (let b = 0; b < nb; b++) {
+        if (moved[b]) { continue }
+        for (let i = c.starts[b]; i < c.ends[b]; i++) { out.push(turned.get(i) ?? code[i]) }
+    }
+    // The body's last line went on into what follows the function's lines: it still must
+    const tail = out[out.length - 1]
+    let endName = ""
+    if (tail.lab || !(tail.jump == J_ALWAYS || tail.jump == J_END || tail.call == CALL_NEVER)) {
+        endName = g.label()
+        out.push(jumpLine(`jmp ${endName}`)!)
+    }
+    for (let b = 0; b < nb; b++) {
+        if (!moved[b]) { continue }
+        if (runStart[b] != "") { out.push(newLabel(f, runStart[b])) }
+        for (let i = c.starts[b]; i < c.ends[b]; i++) { out.push(code[i]) }
+    }
+    if (endName != "") { out.push(newLabel(f, endName)) }
+    f.code = out
+    f.ver += 1
+    return true
+}
+
+const TAIL_COPY: RI[] = []
+
+// Step 6b: a jump to a few lines that end in a jump becomes those lines (`jmp .L150` to
+// `.L150: addq $1, %r8; jmp .L135` is `addq $1, %r8; jmp .L135`): one jump taken less.
+function tails(f: Fn): boolean {
+    const code = f.code
+    for (const r of code) {
+        if (r.lab && digits(r.label)) { return false }
+    }
+    // Made at the first change: the lines so far
+    let out: RI[] = []
+    let any = false
+    for (let ri = 0; ri < code.length; ri++) {
+        const r = code[ri]
+        if (r.lab || r.jump != J_ALWAYS) {
+            if (any) { out.push(r) }
+            continue
+        }
+        const at = labelAt(f, r.target)
+        // One list for every jump: emptied here
+        const copy = TAIL_COPY
+        copy.clear()
+        if (at >= 0) {
+            let ended = false
+            for (let i = at; i < code.length && copy.length <= 4; i++) {
+                const x = code[i]
+                if (x.lab) { continue }
+                if (x.call != 0 && x.call != CALL_NEVER || x.jump == J_COND) { break }
+                if (x.jump == J_ALWAYS && x.target == r.target) { break }
+                // The line without the marks of steps 1 and 4
+                const nx = if (x.promoStore < 0 && x.promoLoad < 0 && !x.hoisted) { x } else { parseLine(x.text) }
+                if (nx == null) { break }
+                copy.push(nx!)
+                if (x.jump == J_ALWAYS || x.jump == J_END || x.call == CALL_NEVER) {
+                    ended = true
+                    break
+                }
+            }
+            if (!ended || copy.length > 4) { copy.clear() }
+        }
+        if (copy.length == 0) {
+            if (any) { out.push(r) }
+            continue
+        }
+        if (!any) {
+            out.reserve(code.length + 8)
+            for (let k = 0; k < ri; k++) { out.push(code[k]) }
+        }
+        for (const x of copy) { out.push(x) }
+        any = true
+    }
+    if (!any) { return false }
+    f.code = out
+    f.ver += 1
+    return true
+}
+
+// `AEVIUM_RA_TIMING=1` prints the time of each pass.
+
+// Read once: -1 not yet, 0 off, 1 on.
+let PROF: integer = -1
+let PROF_EVERY: integer = 500
+// Milliseconds per step: intake, promote, copies, values, dead, fold, chains, hoist, spares, layout, tails,
+// output, whole by size <50 / <200 / <1000 / more.
+const PT: number[] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+// counts: functions, refused, lines, tidy rounds, rounds that changed, changes by copies / values / dead /
+// fold / chains, functions by size <50 / <200 / <1000 / more.
+const PN: integer[] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+// Bytes allocated, by the same steps as `PT`; blocks found and liveness not counted in the steps they are
+// found in.
+const PB: integer[] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+// The bytes allocated when the step now timed started; nested ones: when they started.
+let LB: integer = 0
+const NEST_T: number[] = []
+
+function prof(): boolean {
+    if (PROF < 0) {
+        const v = process.env("AEVIUM_RA_TIMING")
+        PROF = if (v == null) { 0 } else { 1 }
+        // `AEVIUM_RA_TIMING=1`: a line every 500 functions; any other value: every 20
+        if (v != null && v! != "1") { PROF_EVERY = 20 }
+    }
+    return PROF == 1
+}
+
+function tick(): number {
+    if (PROF != 1) { return 0.0 }
+    LB = process.allocBytes()
+    return time.clock()
+}
+
+function lap(k: integer, t0: number): number {
+    if (PROF != 1) { return 0.0 }
+    const t = time.clock()
+    PT[k] = PT[k] + (t - t0)
+    const b = process.allocBytes()
+    PB[k] += b - LB
+    LB = b
+    return t
+}
+
+// A step inside another: its bytes are taken out of the other's; the bytes allocated so far, the time kept
+// aside.
+function nestIn(): integer {
+    if (PROF != 1) { return 0 }
+    NEST_T.push(time.clock())
+    return process.allocBytes()
+}
+
+function nestOut(k: integer, b0: integer) {
+    const t0 = NEST_T.pop()!
+    PT[k] = PT[k] + (time.clock() - t0)
+    const d = process.allocBytes() - b0
+    PB[k] += d
+    LB += d
+}
+
+function sizeClass(n: integer): integer {
+    if (n < 50) { return 0 }
+    if (n < 200) { return 1 }
+    if (n < 1000) { return 2 }
+    return 3
+}
+
+function profLine() {
+    const ms: string[] = []
+    for (const x of PT) { ms.push(`${x}`) }
+    const ns: string[] = []
+    for (const x of PN) { ns.push(`${x}`) }
+    const bs: string[] = []
+    for (const x of PB) { bs.push(`${x / 1048576}`) }
+    process.printErr(`ra-timing: ms ${ms.join(" ")} | n ${ns.join(" ")} | MiB ${bs.join(" ")} | all MiB ${process.allocBytes() / 1048576}`)
+}
+
+// Step 7, after the spares and before the layout: a. known: a conditional jump whose compare was answered
+// already on the only way to it.
+let WAY_ON: boolean || null = null
+
+function onTheWay(f: Fn): boolean {
+    if (WAY_ON == null) {
+        WAY_ON = process.env("AEVIUM_X86_NO_WAY") == null
+    }
+    if (!WAY_ON!) { return false }
+    // Each part starts from a conditional jump: none, nothing to do
+    let conds = false
+    for (const r of f.code) {
+        if (r.lab) {
+            if (digits(r.label)) { return false }
+        } else if (r.jump == J_COND) {
+            conds = true
+        }
+    }
+    if (!conds) { return false }
+    let any = false
+    let t = nestIn()
+    if (known(f)) {
+        if (PROF == 1) { PN[21] += 1 }
+        unreached(f)
+        any = true
+    }
+    if (PROF == 1) {
+        nestOut(19, t)
+        t = nestIn()
+    }
+    // Turned first: a copy sunk past the jump to a panic can no longer be turned
+    const failed = [0]
+    for (let round = 0; round < 8; round++) {
+        if (!turnCopy(f, failed)) { break }
+        any = true
+    }
+    if (PROF == 1) {
+        nestOut(20, t)
+        t = nestIn()
+    }
+    if (sinkCopies(f)) { any = true }
+    if (PROF == 1) { nestOut(21, t) }
+    return any
+}
+
+// What a compare answered: the compare's text, the registers it read, and the condition that held.
+class Fact {
+    declare {
+        key: string = ""
+        regs: integer = 0
+        cond: integer = 0
+    }
+}
+
+// A condition: the order it is in (0: equal or not, 1: signed, 2: unsigned) * 8 + the outcomes it holds for
+// (1 less, 2 equal, 4 greater); -1: none of these.
+function condOf(cc: string): integer {
+    if (cc == "e" || cc == "z") { return 2 }
+    if (cc == "ne" || cc == "nz") { return 5 }
+    if (cc == "l" || cc == "nge") { return 9 }
+    if (cc == "le" || cc == "ng") { return 11 }
+    if (cc == "g" || cc == "nle") { return 12 }
+    if (cc == "ge" || cc == "nl") { return 14 }
+    if (cc == "b" || cc == "nae" || cc == "c") { return 17 }
+    if (cc == "be" || cc == "na") { return 19 }
+    if (cc == "a" || cc == "nbe") { return 20 }
+    if (cc == "ae" || cc == "nb" || cc == "nc") { return 22 }
+    return -1
+}
+
+// Whether condition q holds where condition k is known to: 1 yes, 0 no, -1 not known.
+function decide(k: integer, q: integer): integer {
+    const km = k & 7
+    const qm = q & 7
+    if ((k >> 3) == (q >> 3)) {
+        if ((km & ~qm) == 0) { return 1 }
+        if ((km & qm) == 0) { return 0 }
+        return -1
+    }
+    // Across orders only "equal" is the same outcome
+    if (km == 2) {
+        if ((qm & 2) != 0) { return 1 }
+        return 0
+    }
+    if ((km & 2) == 0) {
+        if (qm == 2) { return 0 }
+        if (qm == 5) { return 1 }
+    }
+    return -1
+}
+
+// The compare `r` is, as a key: registers and numbers only, `test R, R` as `cmp $0, R`; "": not one.
+const CMP_TEST: string[] = ["cmp", "test"]
+
+function compareKey(r: RI): string {
+    if (r.lab || r.ops.length != 2 || r.memR != 0 || (r.bits & B_SPREAD) != 0) { return "" }
+    // Only `cmp...` / `test...`: most lines that set the flags are not
+    if (!(r.m.startsWith("cmp") || r.m.startsWith("test"))) { return "" }
+    const cw = sfxOf(r.m, CMP_TEST)
+    if (cw <= 0) { return "" }
+    for (const o of r.ops) {
+        if (o.kind == OK_MEM || isX(o)) { return "" }
+    }
+    const a = r.ops[0]
+    const b = r.ops[1]
+    if (r.m.startsWith("test") && a.kind == OK_REG && b.kind == OK_REG && a.reg == b.reg && a.wc == b.wc) {
+        return `cmp${r.m.slice(4)} $0, ${b.text}`
+    }
+    return r.text
+}
+
+// The text `cmpq $0, R` of each register, made once.
+const SIGN_KEYS: string[] = []
+
+function signKey(reg: integer): string {
+    if (SIGN_KEYS.length == 0) {
+        for (const n of N64) { SIGN_KEYS.push(`cmpq $0, ${n}`) }
+    }
+    return SIGN_KEYS[reg]
+}
+
+// The fact `cmpq $0, R` with condition `cond` (below 32), made once: a fact is never changed.
+const SIGN_FACTS: Fact[] = []
+
+function signFact(reg: integer, cond: integer): Fact {
+    if (SIGN_FACTS.length == 0) {
+        for (let g = 0; g < 16; g++) {
+            for (let k = 0; k < 32; k++) {
+                const x = new Fact()
+                x.key = signKey(g)
+                x.regs = bit(g)
+                x.cond = k
+                SIGN_FACTS.push(x)
+            }
+        }
+    }
+    return SIGN_FACTS[reg * 32 + cond]
+}
+
+// The register `r` leaves >= 0: a number >= 0 moved in, a 32-bit or zero-extending move, the zero idiom; -1:
+// none.
+function nonNegative(r: RI): integer {
+    if (r.lab || r.ops.length != 2 || r.call != 0) { return -1 }
+    const a = r.ops[0]
+    const d = r.ops[1]
+    if (d.kind != OK_REG || d.reg >= 16 || d.reg == RSP || d.reg == RBP) { return -1 }
+    if (r.m == "movq" && a.kind == OK_IMM && d.wc == W64) {
+        const v = m64.number(a.text.slice(1))
+        if (v != null && v! >= 0) { return d.reg }
+        return -1
+    }
+    if ((r.m == "movl" && d.wc == W32 && (a.kind == OK_IMM || a.kind == OK_REG)) || r.m == "movzbl" || r.m == "movzwl" || r.m == "movzbq" || r.m == "movzwq") {
+        if (a.kind == OK_IMM && m64.number(a.text.slice(1)) == null) { return -1 }
+        return d.reg
+    }
+    if ((r.m == "xorl" || r.m == "xorq" || r.m == "subl" || r.m == "subq") && a.kind == OK_REG && a.reg == d.reg && a.wc == d.wc) {
+        return d.reg
+    }
+    return -1
+}
+
+// `r.s7`'s low 8 bits, found on the first call: 1 + `condOf` for a conditional jump, else 1 + `nonNegative`.
+function seven(r: RI): integer {
+    if (r.s7 < 0) {
+        r.s7 = if (r.jump == J_COND) { condOf(r.m.slice(1)) + 1 } else { nonNegative(r) + 1 }
+    }
+    return r.s7 & 255
+}
+
+// The facts on the way from block p into block b: p's, and what p's conditional jump answered; null: p not
+// walked yet.
+function edgeIn(c: Cfg, outs: (Fact[] || null)[], eKey: string[], eRegs: integer[], eCond: integer[], p: integer, b: integer): Fact[] || null {
+    const po = outs[p]
+    if (p >= b || po == null) { return null }
+    const st: Fact[] = []
+    for (const x of po!) { st.push(x) }
+    if (eKey[p] != "" && c.succ[p].length == 2) {
+        const fx = new Fact()
+        fx.key = eKey[p]
+        fx.regs = eRegs[p]
+        fx.cond = if (b == p + 1) { (eCond[p] & ~7) | (7 & ~eCond[p]) } else { eCond[p] }
+        st.push(fx)
+    }
+    return st
+}
+
+// A counted loop's head: block b is only `cmpq X, R; jge out`, R is >= 0 on the way in, and the loop changes
+// R only by `addq $1, R` right before a jump back to b.
+function headFact(f: Fn, c: Cfg, b: integer, outs: (Fact[] || null)[], eKey: string[], eRegs: integer[], eCond: integer[]): Fact || null {
+    const nb = c.starts.length
+    let i0 = c.starts[b]
+    const head = f.code[i0].label
+    if (head == "") { return null }
+    i0 += 1
+    if (i0 + 2 != c.ends[b] || b + 1 >= nb) { return null }
+    const cmp = f.code[i0]
+    const jge = f.code[i0 + 1]
+    if (cmp.m != "cmpq" || cmp.ops.length != 2 || jge.jump != J_COND || !(jge.m == "jge" || jge.m == "jnl")) { return null }
+    const x = cmp.ops[0]
+    const r = cmp.ops[1]
+    if (!isG64(r) || r.reg >= 16 || !(x.kind == OK_IMM || (isG64(x) && x.reg != r.reg))) { return null }
+    const reg = r.reg
+    // The loop: one way in, from above
+    const body = falses(nb)
+    let entry = -1
+    for (const p of c.pred[b]) {
+        if (p >= b) {
+            loopBody(c, b, p, body)
+        } else if (entry >= 0) {
+            return null
+        } else {
+            entry = p
+        }
+    }
+    if (entry < 0 || !body[b + 1]) { return null }
+    for (const s of c.succ[b]) {
+        if (s != b + 1 && body[s]) { return null }
+    }
+    for (let k = 0; k < nb; k++) {
+        if (!body[k] || k == b) { continue }
+        for (const p of c.pred[k]) {
+            if (!body[p]) { return null }
+        }
+    }
+    // R changed only by the step before a jump back
+    for (let k = 0; k < nb; k++) {
+        if (!body[k] || k == b) { continue }
+        for (let i = c.starts[k]; i < c.ends[k]; i++) {
+            const y = f.code[i]
+            if (((y.defs >> reg) & 1) == 0) { continue }
+            const step = (y.m == "addq" && y.ops.length == 2 && y.ops[0].text == "$1" && isG64(y.ops[1]) && y.ops[1].reg == reg) || (y.m == "incq" && y.ops.length == 1 && isG64(y.ops[0]) && y.ops[0].reg == reg)
+            if (!step || i + 1 >= c.ends[k]) { return null }
+            const nx = f.code[i + 1]
+            if (nx.lab || nx.jump != J_ALWAYS || nx.target != head) { return null }
+        }
+    }
+    // >= 0 on the way in
+    const e = edgeIn(c, outs, eKey, eRegs, eCond, entry, b)
+    if (e == null) { return null }
+    const key = signKey(reg)
+    for (const y of e!) {
+        if (y.key == key && decide(y.cond, 14) == 1) { return signFact(reg, 14) }
+    }
+    return null
+}
+
+// Step 7a: conditional jumps whose compare was answered on the only way to them.
+function known(f: Fn): boolean {
+    const c = cfgOf(f)!
+    const nb = c.starts.length
+    const outs: (Fact[] || null)[] = []
+    // Per block: the compare its conditional jump reads, the registers it read, the jump's condition
+    const eKey: string[] = []
+    const eRegs: integer[] = []
+    const eCond: integer[] = []
+    for (let b = 0; b < nb; b++) {
+        outs.push(null)
+        eKey.push("")
+        eRegs.push(0)
+        eCond.push(-1)
+    }
+    // Jump line -> 1: always taken, 0: never
+    const change = scratch(K_CHANGE, f.code.length, -1)
+    let changes = 0
+    for (let b = 0; b < nb; b++) {
+        let st: Fact[] = []
+        if (b > 0 && c.pred[b].length == 1) {
+            const e = edgeIn(c, outs, eKey, eRegs, eCond, c.pred[b][0], b)
+            if (e != null) { st = e! }
+        } else if (b > 0) {
+            const h = headFact(f, c, b, outs, eKey, eRegs, eCond)
+            if (h != null) { st.push(h!) }
+        }
+        // The registers the facts in `st` read, together: a line that writes none of them kills none
+        let sm = 0
+        for (const x of st) { sm = sm | x.regs }
+        let ck = ""
+        let cr = 0
+        for (let i = c.starts[b]; i < c.ends[b]; i++) {
+            const r = f.code[i]
+            if (r.lab) { continue }
+            if (r.jump == J_COND) {
+                const q = seven(r) - 1
+                if (ck != "" && q >= 0) {
+                    for (const x of st) {
+                        if (x.key != ck) { continue }
+                        const d = decide(x.cond, q)
+                        if (d >= 0) {
+                            change[i] = d
+                            changes += 1
+                            break
+                        }
+                    }
+                    eKey[b] = ck
+                    eRegs[b] = cr
+                    eCond[b] = q
+                }
+                continue
+            }
+            // `st` is this block's own list until it is kept in `outs`: emptied and filtered in place
+            if (r.call != 0) {
+                st.clear()
+                sm = 0
+                ck = ""
+                continue
+            }
+            const kill = r.defs & ~bit(FLAGS)
+            if (kill != 0) {
+                if ((sm & kill) != 0) {
+                    let j = 0
+                    sm = 0
+                    for (let k = 0; k < st.length; k++) {
+                        const x = st[k]
+                        if ((x.regs & kill) == 0) {
+                            st[j] = x
+                            sm = sm | x.regs
+                            j += 1
+                        }
+                    }
+                    while (st.length > j) { st.pop() }
+                }
+                if ((cr & kill) != 0) { ck = "" }
+            }
+            // A register known to be >= 0 by this line, or a copy of one
+            const z = seven(r) - 1
+            if (z >= 0) {
+                st.push(signFact(z, 14))
+                sm = sm | bit(z)
+            } else if (r.copy && st.length > 0 && r.ops[0].reg < 16 && r.ops[1].reg < 16 && ((sm >> r.ops[0].reg) & 1) == 1) {
+                const from = signKey(r.ops[0].reg)
+                const n0 = st.length
+                for (let k = 0; k < n0; k++) {
+                    if (st[k].key == from) {
+                        st.push(signFact(r.ops[1].reg, st[k].cond))
+                        sm = sm | bit(r.ops[1].reg)
+                    }
+                }
+            }
+            if (((r.defs >> FLAGS) & 1) == 1) {
+                if ((r.s7 & 256) == 0) {
+                    r.ck = compareKey(r)
+                    r.s7 = r.s7 | 256
+                }
+                ck = r.ck
+                cr = r.uses
+            }
+        }
+        outs[b] = st
+    }
+    if (changes == 0) { return false }
+    const out: RI[] = []
+    out.reserve(f.code.length)
+    for (let i = 0; i < f.code.length; i++) {
+        const d = change[i]
+        if (d < 0) {
+            out.push(f.code[i])
+        } else if (d == 1) {
+            const j = jumpLine(`jmp ${f.code[i].target}`)
+            if (j == null) { return false }
+            out.push(j!)
+        }
+    }
+    f.code = out
+    f.ver += 1
+    f.renamed()
+    return true
+}
+
+// Step 7a: the lines of blocks no way enters go, with their labels when no line names them, and a jump to the
+// label right after it.
+function unreached(f: Fn) {
+    for (let round = 0; round < 8; round++) {
+        const c = cfgOf(f)!
+        const code = f.code
+        // The names the lines use: found when a block no way enters starts with a label
+        let named: Set<string> || null = null
+        const gone = falses(code.length)
+        let some = false
+        for (let b = 1; b < c.starts.length; b++) {
+            // A block whose label some line names stays whole
+            const first = code[c.starts[b]]
+            if (c.pred[b].length > 0) { continue }
+            if (first.lab) {
+                if (named == null) { named = namesUsed(code) }
+                if (named!.has(first.label)) { continue }
+            }
+            for (let i = c.starts[b]; i < c.ends[b]; i++) {
+                gone[i] = true
+                some = true
+            }
+        }
+        for (let i = 0; i < code.length; i++) {
+            const r = code[i]
+            if (gone[i] || r.lab || r.jump != J_ALWAYS) { continue }
+            let k = i + 1
+            while (k < code.length && (gone[k] || (code[k].lab && code[k].label != r.target))) { k += 1 }
+            if (k < code.length && code[k].label == r.target) {
+                gone[i] = true
+                some = true
+            }
+        }
+        if (!some) { return }
+        const keep: RI[] = []
+        keep.reserve(f.code.length)
+        for (let i = 0; i < code.length; i++) {
+            if (!gone[i]) { keep.push(code[i]) }
+        }
+        f.code = keep
+        f.ver += 1
+        f.renamed()
+    }
+}
+
+// Every name the lines use: jump targets, the symbols of addresses, the text of numbers.
+function namesUsed(code: RI[]): Set<string> {
+    const named: Set<string> = new Set()
+    for (const r of code) {
+        if (r.target != "") { named.add(r.target) }
+        for (const o of r.ops) {
+            if (o.kind == OK_MEM && o.disp != "") { named.add(symbolOf(o.disp)) }
+            if (o.kind == OK_IMM) { named.add(o.text.slice(1)) }
+        }
+    }
+    return named
+}
+
+// Whether block b ends in a call that does not come back, or leaves the function.
+function endsCold(f: Fn, c: Cfg, b: integer): boolean {
+    const l = f.code[c.ends[b] - 1]
+    return !l.lab && (l.jump == J_END || l.call == CALL_NEVER)
+}
+
+// The lines with `add[b]` put at the start of block b, after its label, and the lines in `drop` gone.
+function rebuilt(f: Fn, c: Cfg, add: Map<integer, RI[]>, drop: Set<integer>, repl: Map<integer, RI>): RI[] {
+    const out: RI[] = []
+    out.reserve(f.code.length + 8)
+    for (let b = 0; b < c.starts.length; b++) {
+        let i = c.starts[b]
+        if (f.code[i].lab) {
+            out.push(f.code[i])
+            i += 1
+        }
+        const a = add.get(b)
+        if (a != null) {
+            for (const x of a!) { out.push(x) }
+        }
+        while (i < c.ends[b]) {
+            if (!drop.has(i)) { out.push(repl.get(i) ?? f.code[i]) }
+            i += 1
+        }
+    }
+    return out
+}
+
+// Step 7b: a copy before a jump to a panic moves to the only side that reads it.
+function sinkCopies(f: Fn): boolean {
+    const c = cfgOf(f)!
+    let ins: integer[] = []
+    const add: Map<integer, RI[]> = new Map()
+    const drop: Set<integer> = new Set()
+    for (let b = 0; b < c.starts.length; b++) {
+        // Only after a conditional jump, into a way that ends in a panic
+        const last = f.code[c.ends[b] - 1]
+        if (last.lab || last.jump != J_COND || c.succ[b].length != 2 || fallsOut(f, c, b)) { continue }
+        let coldWay = false
+        for (const x of c.succ[b]) {
+            if (x != b && c.pred[x].length == 1 && endsCold(f, c, x)) { coldWay = true }
+        }
+        if (!coldWay) { continue }
+        for (let j = c.starts[b]; j < c.ends[b]; j++) {
+            const cp = f.code[j]
+            if (!cp.copy) { continue }
+            const s = cp.ops[0].reg
+            const d = cp.ops[1].reg
+            if (ins.length == 0) { ins = liveIn(f, c) }
+            let to = -1
+            let ways = 0
+            for (const x of c.succ[b]) {
+                if (((ins[x] >> d) & 1) == 1) {
+                    to = x
+                    ways += 1
+                }
+            }
+            if (ways != 1 || to == b || c.pred[to].length != 1 || !endsCold(f, c, to)) { continue }
+            let ok = true
+            for (let k = j + 1; k < c.ends[b]; k++) {
+                const x = f.code[k]
+                if (x.call != 0 || ((names(x) >> d) & 1) == 1 || ((x.defs >> s) & 1) == 1) {
+                    ok = false
+                    break
+                }
+            }
+            if (!ok) { continue }
+            drop.add(j)
+            const a = add.get(to)
+            if (a == null) { add.set(to, [cp]) } else { a!.push(cp) }
+        }
+    }
+    if (drop.size == 0) { return false }
+    f.code = rebuilt(f, c, add, drop, new Map())
+    f.ver += 1
+    f.renamed()
+    return true
+}
+
+// Step 7c: one copy turned.
+function turnCopy(f: Fn, failed: integer[]): boolean {
+    const c = cfgOf(f)!
+    let ins: integer[] = []
+    if (failed[0] >= 4) { return false }
+    for (let b = 0; b < c.starts.length; b++) {
+        // Only before a conditional jump with a way that ends in a panic
+        const last = f.code[c.ends[b] - 1]
+        if (last.lab || last.jump != J_COND || c.succ[b].length != 2 || fallsOut(f, c, b)) { continue }
+        let coldWay = false
+        for (const x of c.succ[b]) {
+            if (x != b && c.pred[x].length == 1 && endsCold(f, c, x)) { coldWay = true }
+        }
+        if (!coldWay) { continue }
+        for (let j = c.starts[b]; j < c.ends[b]; j++) {
+            const cp = f.code[j]
+            if (!cp.copy || cp.ops[0].wc != W64) { continue }
+            const s = cp.ops[0].reg
+            const d = cp.ops[1].reg
+            if (s >= 16 || d >= 16) { continue }
+            if (ins.length == 0) { ins = liveIn(f, c) }
+            // The block's later lines: S and D keep their values; S read only as an operand
+            const st: integer[] = []
+            for (let k = 0; k < 32; k++) { st.push(-1) }
+            st[s] = d
+            const repl: Map<integer, RI> = new Map()
+            let ok = true
+            for (let k = j + 1; k < c.ends[b]; k++) {
+                const x = f.code[k]
+                if (x.call != 0 || ((x.defs >> s) & 1) == 1 || ((x.defs >> d) & 1) == 1) {
+                    ok = false
+                    break
+                }
+                if (((x.uses >> s) & 1) == 1) {
+                    const nx = substitute(x, st)
+                    if (nx == x || ((nx.uses >> s) & 1) == 1) {
+                        ok = false
+                        break
+                    }
+                    // `substitute` keeps x's marks: its line is shared when x has none, never changed
+                    repl.set(k, nx)
+                }
+            }
+            if (!ok) { continue }
+            // The ways out that read S: entered from here alone, ending in a panic
+            const add: Map<integer, RI[]> = new Map()
+            for (const x of c.succ[b]) {
+                if (((ins[x] >> s) & 1) == 0) { continue }
+                if (x == b || c.pred[x].length != 1 || !endsCold(f, c, x)) {
+                    ok = false
+                    break
+                }
+                add.set(x, [parseLine(`movq ${N64[d]}, ${N64[s]}`)!])
+            }
+            if (!ok || add.size == 0) { continue }
+            const before = f.code
+            const ver = f.ver
+            // What was found for these lines: given back with them when the try is undone
+            const keptCfg = if (f.cfgVer == ver) { f.cfg } else { null }
+            const keptLive = if (f.liveVer == ver) { f.live } else { null }
+            f.code = rebuilt(f, c, add, new Set(), repl)
+            f.ver += 1
+            const n = f.code.length
+            chains(f)
+            if (f.code.length < n) {
+                f.renamed()
+                return true
+            }
+            f.code = before
+            f.ver = ver + 2
+            f.renamed()
+            // The same lines as at version ver: their blocks, liveness and the steps that found nothing in
+            // them hold for the new number too
+            if (keptCfg != null) {
+                f.cfg = keptCfg
+                f.cfgVer = f.ver
+            }
+            if (keptLive != null) {
+                f.live = keptLive!
+                f.liveVer = f.ver
+            }
+            for (let k = 0; k < f.idle.length; k++) {
+                if (f.idle[k] == ver) { f.idle[k] = f.ver }
+            }
+            if (f.noSpares == ver) { f.noSpares = f.ver }
+            failed[0] += 1
+            if (failed[0] >= 4) { return false }
+        }
+    }
+    return false
+}

@@ -1,0 +1,1403 @@
+//! The storage half of `internal.sqlite`: SQLite's database file format in Aevium. A `Pager` holds the pages
+//! of the file in memory, with savepoints (copies of the page list), the free-page list, and a rollback
+//! journal in SQLite's own format that makes a commit safe against a crash.
+import * as fs from internal.fs
+import * as random from internal.random
+
+/** A failure of the engine; `internal.sqlite` turns it into a `SqliteError`. */
+export class EngineError extends Error {
+    declare {
+        code: integer
+    }
+
+    constructor(message: string, code: integer) {
+        super(message)
+        this.code = code
+    }
+}
+
+function malformed(): EngineError => new EngineError("database disk image is malformed", 11)
+
+// Reads of numbers named by the file refuse an offset outside the page: "malformed", not an index error.
+export function rd16(b: u8[], o: integer): integer {
+    if (o < 0 || o + 2 > b.length) {
+        throw malformed()
+    }
+    return (integer(b[o]) << 8) | integer(b[o + 1])
+}
+export function rd32(b: u8[], o: integer): integer {
+    if (o < 0 || o + 4 > b.length) {
+        throw malformed()
+    }
+    return (integer(b[o]) << 24) | (integer(b[o + 1]) << 16) | (integer(b[o + 2]) << 8) | integer(b[o + 3])
+}
+export function wr16(b: u8[], o: integer, v: integer) {
+    b[o] = u8((v >> 8) & 255)
+    b[o + 1] = u8(v & 255)
+}
+export function wr32(b: u8[], o: integer, v: integer) {
+    b[o] = u8((v >> 24) & 255)
+    b[o + 1] = u8((v >> 16) & 255)
+    b[o + 2] = u8((v >> 8) & 255)
+    b[o + 3] = u8(v & 255)
+}
+
+/** The number of bytes of the varint for `v` (a row id or length; negative gives 9). */
+export function varintLen(v: integer): integer {
+    let x: u64 = u64(v)
+    if ((x >> u64(56)) != u64(0)) {
+        return 9
+    }
+    let n = 1
+    x = x >> u64(7)
+    while (x != u64(0)) {
+        n += 1
+        x = x >> u64(7)
+    }
+    return n
+}
+
+/** Appends the varint for `v`. */
+export function putVarint(out: u8[], v: integer) {
+    let x: u64 = u64(v)
+    if ((x >> u64(56)) != u64(0)) {
+        const tmp: u8[] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+        tmp[8] = u8(x & u64(255))
+        x = x >> u64(8)
+        let i = 7
+        while (i >= 0) {
+            tmp[i] = u8((x & u64(127)) | u64(128))
+            x = x >> u64(7)
+            i -= 1
+        }
+        for (const b of tmp) {
+            out.push(b)
+        }
+        return
+    }
+    const groups: u8[] = []
+    groups.push(u8(x & u64(127)))
+    x = x >> u64(7)
+    while (x != u64(0)) {
+        groups.push(u8((x & u64(127)) | u64(128)))
+        x = x >> u64(7)
+    }
+    let k = groups.length - 1
+    while (k >= 0) {
+        out.push(groups[k])
+        k -= 1
+    }
+}
+
+/** Reads a varint at `o`: (value, bytes used). */
+export function getVarint(b: u8[], o: integer): (integer, integer) {
+    let x: u64 = u64(0)
+    let i = 0
+    if (o < 0) {
+        throw malformed()
+    }
+    while (i < 8) {
+        if (o + i >= b.length) {
+            throw malformed()
+        }
+        const c = b[o + i]
+        x = (x << u64(7)) | u64(c & 127)
+        i += 1
+        if ((c & 128) == 0) {
+            return (integer(x), i)
+        }
+    }
+    if (o + 8 >= b.length) {
+        throw malformed()
+    }
+    x = (x << u64(8)) | u64(b[o + 8])
+    return (integer(x), 9)
+}
+
+class Snap {
+    declare {
+        pages: u8[][]
+    }
+
+    constructor(pages: u8[][]) {
+        this.pages = pages
+    }
+}
+
+const MAGIC = "SQLite format 3"
+
+/** The pages of one database file. */
+export class Pager {
+    declare {
+        /** The file; "" for a database in memory. */
+        path: string
+        pages: u8[][]
+        gen: integer[]
+        dirty: boolean[]
+        image: u8[]
+        curgen: integer
+        pageSize: integer
+        usable: integer
+        snaps: Snap[]
+        /** The pages the file has now (0: no file content yet). */
+        filePages: integer
+        /**
+         * for tests: 1 stops a commit after the journal is written, 2 after the file is written, 3 in the middle of writing it
+         */
+        crashPoint: integer
+    }
+
+    constructor(path: string) {
+        this.path = path
+        this.pages = []
+        this.gen = []
+        this.dirty = []
+        this.image = []
+        this.curgen = 1
+        this.pageSize = 4096
+        this.usable = 4096
+        this.snaps = []
+        this.crashPoint = 0
+        this.filePages = 0
+        if (path != "") {
+            this.load()
+        }
+    }
+
+    private function load() {
+        if (!fs.exists(this.path)) {
+            try {
+                fs.writeBytes(this.path, [])
+            } catch (e) {
+                throw new EngineError(`unable to open database file (\`${this.path}\`)`, 14)
+            }
+            return
+        }
+        this.recover()
+        let data: u8[] = []
+        try {
+            data = fs.readBytes(this.path)
+        } catch (e) {
+            throw new EngineError(`unable to open database file (\`${this.path}\`)`, 14)
+        }
+        if (data.length == 0) {
+            return
+        }
+        if (data.length < 100) {
+            throw new EngineError("file is not a database", 26)
+        }
+        for (const i of 0..MAGIC.length) {
+            if (integer(data[i]) != MAGIC.codePointAt(i)) {
+                throw new EngineError("file is not a database", 26)
+            }
+        }
+        let ps = rd16(data, 16)
+        if (ps == 1) {
+            ps = 65536
+        }
+        if (ps < 512 || ps > 65536 || (ps & (ps - 1)) != 0) {
+            throw new EngineError("file is not a database", 26)
+        }
+        if (data[18] == 2 || data[19] == 2) {
+            throw new EngineError("unsupported: a database in WAL mode (switch it with `PRAGMA journal_mode=DELETE` in sqlite3)", 1)
+        }
+        const enc = rd32(data, 56)
+        if (enc != 0 && enc != 1) {
+            throw new EngineError("unsupported: a database with UTF-16 text", 1)
+        }
+        if (rd32(data, 52) != 0 || rd32(data, 64) != 0) {
+            throw new EngineError("unsupported: an auto-vacuum database", 1)
+        }
+        this.pageSize = ps
+        this.usable = ps - integer(data[20])
+        let n = rd32(data, 28)
+        if (n == 0 || rd32(data, 92) != rd32(data, 24)) {
+            n = data.length / ps
+        }
+        if (n * ps > data.length) {
+            throw malformed()
+        }
+        for (const i of 0..n) {
+            this.pages.push(data.slice(i * ps, (i + 1) * ps))
+            this.gen.push(0)
+            this.dirty.push(false)
+        }
+        this.image = data
+        this.filePages = n
+    }
+
+    /** A hot journal (left by a crash during a commit) is rolled back before the file is read. */
+    private function recover() {
+        const jpath = this.path + "-journal"
+        if (!fs.exists(jpath)) {
+            return
+        }
+        const j = fs.readBytes(jpath)
+        const magic: u8[] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]
+        let valid = j.length >= 28
+        if (valid) {
+            for (const i of 0..8) {
+                if (j[i] != magic[i]) {
+                    valid = false
+                }
+            }
+        }
+        if (!valid) {
+            // An unfinished journal: the database was not touched yet
+            fs.remove(jpath)
+            return
+        }
+        const nrec = rd32(j, 8)
+        const nonce = rd32(j, 12)
+        const size = rd32(j, 16)
+        const sector = rd32(j, 20)
+        const ps = rd32(j, 24)
+        let data = fs.readBytes(this.path)
+        // A journal that does not fit the database is refused before anything is changed
+        if (ps < 512 || ps > 65536 || (ps & (ps - 1)) != 0 || sector < 28 || sector > j.length || size < 1 || size > 0x7fffffff / ps) {
+            throw malformed()
+        }
+        if (data.length >= 100) {
+            let isDb = true
+            for (const i of 0..MAGIC.length) {
+                if (integer(data[i]) != MAGIC.codePointAt(i)) {
+                    isDb = false
+                }
+            }
+            let dbps = rd16(data, 16)
+            if (dbps == 1) {
+                dbps = 65536
+            }
+            if (isDb && dbps != ps) {
+                throw malformed()
+            }
+        }
+        // The file may only grow by what the journal itself can hold
+        if (size * ps > data.length + j.length) {
+            throw malformed()
+        }
+        let at = sector
+        let k = 0
+        while (k < nrec && at + 4 + ps + 4 <= j.length) {
+            const pg = rd32(j, at)
+            if (pg < 1 || pg > size) {
+                throw malformed()
+            }
+            let sum = nonce
+            let i = ps - 200
+            while (i > 0) {
+                sum += integer(j[at + 4 + i])
+                i -= 200
+            }
+            if ((sum & 0xffffffff) != rd32(j, at + 4 + ps)) {
+                break
+            }
+            const base = (pg - 1) * ps
+            while (data.length < base + ps) {
+                data.push(0)
+            }
+            for (const q of 0..ps) {
+                data[base + q] = j[at + 4 + q]
+            }
+            at += 4 + ps + 4
+            k += 1
+        }
+        if (size > 0 && data.length > size * ps) {
+            data = data.slice(0, size * ps)
+        }
+        fs.writeBytes(this.path, data)
+        fs.remove(jpath)
+    }
+
+    function count(): integer => this.pages.length
+
+    /** Page `n` (from 1) to read; never change it. */
+    function read(n: integer): u8[] {
+        if (n < 1 || n > this.pages.length) {
+            throw malformed()
+        }
+        return this.pages[n - 1]
+    }
+
+    /** Page `n` to change: the first change after a savepoint copies it. */
+    function write(n: integer): u8[] {
+        if (n < 1 || n > this.pages.length) {
+            throw malformed()
+        }
+        if (this.gen[n - 1] != this.curgen) {
+            this.pages[n - 1] = this.pages[n - 1].copy()
+            this.gen[n - 1] = this.curgen
+        }
+        this.dirty[n - 1] = true
+        return this.pages[n - 1]
+    }
+
+    private function blank(): u8[] {
+        const b: u8[] = []
+        b.reserve(this.pageSize)
+        for (const i of 0..this.pageSize) {
+            b.push(0)
+        }
+        return b
+    }
+
+    /** Makes page 1 (header and an empty `sqlite_schema` table) when the database is new. */
+    function init() {
+        if (this.pages.length > 0) {
+            return
+        }
+        const b = this.blank()
+        const magic = MAGIC
+        for (const i of 0..MAGIC.length) {
+            b[i] = u8(magic.codePointAt(i))
+        }
+        wr16(b, 16, if (this.pageSize == 65536) { 1 } else { this.pageSize })
+        b[18] = 1
+        b[19] = 1
+        b[21] = 64
+        b[22] = 32
+        b[23] = 32
+        wr32(b, 28, 1)
+        wr32(b, 44, 4)
+        wr32(b, 56, 1)
+        wr32(b, 96, 3046001)
+        b[100] = 13
+        wr16(b, 105, if (this.pageSize == 65536) { 0 } else { this.pageSize })
+        this.pages.push(b)
+        this.gen.push(this.curgen)
+        this.dirty.push(true)
+    }
+
+    /** A page for new content, from the free list or the end of the file; its bytes are zero. */
+    function alloc(): integer {
+        const h = this.write(1)
+        const trunk = rd32(h, 32)
+        if (trunk != 0) {
+            const t = this.write(trunk)
+            const leaves = rd32(t, 4)
+            wr32(h, 36, rd32(h, 36) - 1)
+            if (leaves > 0) {
+                const pg = rd32(t, 8 + 4 * (leaves - 1))
+                wr32(t, 4, leaves - 1)
+                this.zero(pg)
+                return pg
+            }
+            wr32(h, 32, rd32(t, 0))
+            this.zero(trunk)
+            return trunk
+        }
+        this.pages.push(this.blank())
+        this.gen.push(this.curgen)
+        this.dirty.push(true)
+        return this.pages.length
+    }
+
+    private function zero(n: integer) {
+        const b = this.write(n)
+        for (const i of 0..b.length) {
+            b[i] = 0
+        }
+    }
+
+    /** Gives page `n` back to the free list. */
+    function free(n: integer) {
+        const h = this.write(1)
+        const trunk = rd32(h, 32)
+        wr32(h, 36, rd32(h, 36) + 1)
+        if (trunk != 0) {
+            const leaves = rd32(this.read(trunk), 4)
+            if (leaves < this.usable / 4 - 8) {
+                const t = this.write(trunk)
+                wr32(t, 8 + 4 * leaves, n)
+                wr32(t, 4, leaves + 1)
+                this.zero(n)
+                return
+            }
+        }
+        this.zero(n)
+        const p = this.write(n)
+        wr32(p, 0, trunk)
+        wr32(h, 32, n)
+    }
+
+    /** Starts a savepoint (the first one is the transaction): gives its depth. */
+    function mark(): integer {
+        this.snaps.push(new Snap(this.pages.copy()))
+        this.curgen += 1
+        return this.snaps.length - 1
+    }
+
+    /** Keeps the changes made since savepoint `depth` and drops it (and the ones inside it). */
+    function release(depth: integer) {
+        while (this.snaps.length > depth) {
+            this.snaps.pop()
+        }
+    }
+
+    /** Undoes the changes made since savepoint `depth` and drops it (and the ones inside it). */
+    function undo(depth: integer) {
+        this.pages = this.snaps[depth].pages.copy()
+        while (this.snaps.length > depth) {
+            this.snaps.pop()
+        }
+        this.gen = []
+        for (const i of 0..this.pages.length) {
+            this.gen.push(0)
+        }
+        while (this.dirty.length > this.pages.length) {
+            this.dirty.pop()
+        }
+        while (this.dirty.length < this.pages.length) {
+            this.dirty.push(true)
+        }
+        this.curgen += 1
+    }
+
+    /** Increases the schema cookie (every `CREATE` and `DROP`). */
+    function bumpSchema() {
+        const h = this.write(1)
+        wr32(h, 40, (rd32(h, 40) + 1) & 0xffffffff)
+    }
+
+    /**
+     * Ends the transaction (savepoint 0): writes the file. The old pages go to the journal first, and the
+     * journal is removed once the file is complete, so that a crash in between leaves a database that opens
+     * (rolled back) in this library and in SQLite.
+     */
+    function commit() {
+        const base = this.snaps[0].pages
+        this.snaps = []
+        // The pages that really changed (a changed page may have been put back)
+        const changed: integer[] = []
+        for (const i of 0..this.pages.length) {
+            if (i >= base.length) {
+                changed.push(i)
+            } else if (this.dirty[i]) {
+                const a = this.pages[i]
+                const b = base[i]
+                let diff = false
+                for (const q of 0..a.length) {
+                    if (a[q] != b[q]) {
+                        diff = true
+                        break
+                    }
+                }
+                if (diff) {
+                    changed.push(i)
+                }
+            }
+        }
+        if (changed.length == 0) {
+            for (const i of 0..this.dirty.length) {
+                this.dirty[i] = false
+            }
+            return
+        }
+        // A fresh copy of page 1: the journal keeps the old header
+        this.curgen += 1
+        const h = this.write(1)
+        const counter = (rd32(h, 24) + 1) & 0xffffffff
+        wr32(h, 24, counter)
+        wr32(h, 92, counter)
+        wr32(h, 28, this.pages.length)
+        wr32(h, 96, 3046001)
+        if (changed.length == 0 || changed[0] != 0) {
+            changed.insert(0, 0)
+        }
+        if (this.path == "") {
+            for (const i of 0..this.dirty.length) {
+                this.dirty[i] = false
+            }
+            return
+        }
+        const jpath = this.path + "-journal"
+        if (this.filePages > 0) {
+            const j: u8[] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]
+            const recs: u8[] = []
+            let nrec = 0
+            // A number nobody knows before: the rest of an older journal never passes as part of this one
+            const nonce = rd32(random.bytes(4), 0)
+            // Every old page: the file is written whole, a crash inside that write may lose any of it
+            for (const k of 0..base.length) {
+                if (k >= this.filePages) {
+                    continue
+                }
+                const b = base[k]
+                const rec: u8[] = [0, 0, 0, 0]
+                wr32(rec, 0, k + 1)
+                for (const x of b) {
+                    rec.push(x)
+                }
+                let sum = nonce
+                let z = this.pageSize - 200
+                while (z > 0) {
+                    sum += integer(b[z])
+                    z -= 200
+                }
+                const tail: u8[] = [0, 0, 0, 0]
+                wr32(tail, 0, sum & 0xffffffff)
+                for (const x of rec) {
+                    recs.push(x)
+                }
+                for (const x of tail) {
+                    recs.push(x)
+                }
+                nrec += 1
+            }
+            const head: u8[] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            wr32(head, 0, nrec)
+            wr32(head, 4, nonce)
+            wr32(head, 8, this.filePages)
+            wr32(head, 12, 512)
+            wr32(head, 16, this.pageSize)
+            for (const x of head) {
+                j.push(x)
+            }
+            while (j.length < 512) {
+                j.push(0)
+            }
+            for (const x of recs) {
+                j.push(x)
+            }
+            fs.writeBytes(jpath, j)
+        }
+        if (this.crashPoint == 1) {
+            throw new EngineError("simulated crash", 99)
+        }
+        // The file image is kept in memory: only the changed pages are copied into it
+        while (this.image.length < this.pages.length * this.pageSize) {
+            this.image.push(0)
+        }
+        for (const k of changed) {
+            const pg = this.pages[k]
+            const at = k * this.pageSize
+            for (const q of 0..pg.length) {
+                this.image[at + q] = pg[q]
+            }
+        }
+        if (this.crashPoint == 3) {
+            // A write cut short: the first half of the file, then nothing
+            fs.writeBytes(this.path, this.image.slice(0, this.image.length / 2))
+            throw new EngineError("simulated crash", 99)
+        }
+        fs.writeBytes(this.path, this.image)
+        if (this.crashPoint == 2) {
+            throw new EngineError("simulated crash", 99)
+        }
+        if (fs.exists(jpath)) {
+            fs.remove(jpath)
+        }
+        for (const i of 0..this.dirty.length) {
+            this.dirty[i] = false
+        }
+        this.filePages = this.pages.length
+    }
+
+    /** The text of the schema cookie and other header numbers a test may want. */
+    function header(offset: integer): integer => rd32(this.read(1), offset)
+}
+
+/**
+ * One cell of a b-tree page. Table leaf: `rowid`, payload. Table interior: `child`, `rowid` (the largest row
+ * id on the left).
+ */
+export class Cell {
+    declare {
+        child: integer
+        rowid: integer
+        /** The whole payload size (more than `local.length` when it overflows). */
+        plen: integer
+        local: u8[]
+        /** First overflow page, 0 if none. */
+        ovfl: integer
+    }
+
+    constructor(child: integer, rowid: integer, plen: integer, local: u8[], ovfl: integer) {
+        this.child = child
+        this.rowid = rowid
+        this.plen = plen
+        this.local = local
+        this.ovfl = ovfl
+    }
+}
+
+class Node {
+    declare {
+        pgno: integer
+        kind: integer
+        cells: Cell[]
+        right: integer
+    }
+
+    constructor(pgno: integer, kind: integer, cells: Cell[], right: integer) {
+        this.pgno = pgno
+        this.kind = kind
+        this.cells = cells
+        this.right = right
+    }
+}
+
+function isLeaf(kind: integer): boolean => kind == 13 || kind == 10
+function isIndex(kind: integer): boolean => kind == 10 || kind == 2
+
+function maxLocal(usable: integer, index: boolean): integer => if (index) { (usable - 12) * 64 / 255 - 23 } else { usable - 35 }
+function minLocal(usable: integer): integer => (usable - 12) * 32 / 255 - 23
+
+function localSize(plen: integer, usable: integer, index: boolean): integer {
+    const x = maxLocal(usable, index)
+    if (plen <= x) {
+        return plen
+    }
+    const m = minLocal(usable)
+    const k = m + ((plen - m) % (usable - 4))
+    return if (k <= x) { k } else { m }
+}
+
+function cellSize(kind: integer, c: Cell): integer {
+    let n = 0
+    if (kind == 5) {
+        n = 4 + varintLen(c.rowid)
+    } else if (kind == 13) {
+        n = varintLen(c.plen) + varintLen(c.rowid) + c.local.length + (if (c.ovfl != 0) { 4 } else { 0 })
+    } else if (kind == 10) {
+        n = varintLen(c.plen) + c.local.length + (if (c.ovfl != 0) { 4 } else { 0 })
+    } else {
+        n = 4 + varintLen(c.plen) + c.local.length + (if (c.ovfl != 0) { 4 } else { 0 })
+    }
+    return if (n < 4) { 4 } else { n }
+}
+
+function cellBytes(kind: integer, c: Cell): u8[] {
+    const out: u8[] = []
+    if (kind == 5 || kind == 2) {
+        out.push(0)
+        out.push(0)
+        out.push(0)
+        out.push(0)
+        wr32(out, 0, c.child)
+    }
+    if (kind == 5) {
+        putVarint(out, c.rowid)
+    } else {
+        putVarint(out, c.plen)
+        if (kind == 13) {
+            putVarint(out, c.rowid)
+        }
+        for (const b of c.local) {
+            out.push(b)
+        }
+        if (c.ovfl != 0) {
+            const t: u8[] = [0, 0, 0, 0]
+            wr32(t, 0, c.ovfl)
+            for (const b of t) {
+                out.push(b)
+            }
+        }
+    }
+    while (out.length < 4) {
+        out.push(0)
+    }
+    return out
+}
+
+function parseCell(p: Pager, kind: integer, page: u8[], off: integer): Cell {
+    const us = p.usable
+    let child = 0
+    let o = off
+    if (kind == 5) {
+        child = rd32(page, o)
+        const (rowid, n) = getVarint(page, o + 4)
+        return new Cell(child, rowid, 0, [], 0)
+    }
+    if (kind == 2) {
+        child = rd32(page, o)
+        o += 4
+    }
+    const (plen, n1) = getVarint(page, o)
+    o += n1
+    // A payload is never longer than the pages of the file can hold (this also refuses a negative length)
+    if (plen < 0 || plen > p.count() * us) {
+        throw malformed()
+    }
+    let rowid = 0
+    if (kind == 13) {
+        const (r, n2) = getVarint(page, o)
+        rowid = r
+        o += n2
+    }
+    const ls = localSize(plen, us, kind == 10 || kind == 2)
+    if (o + ls > page.length) {
+        throw malformed()
+    }
+    const local = page.slice(o, o + ls)
+    const ovfl = if (ls < plen) { rd32(page, o + ls) } else { 0 }
+    return new Cell(child, rowid, plen, local, ovfl)
+}
+
+function loadNode(p: Pager, pgno: integer): Node {
+    const page = p.read(pgno)
+    const hoff = if (pgno == 1) { 100 } else { 0 }
+    const kind = integer(page[hoff])
+    if (kind != 13 && kind != 5 && kind != 10 && kind != 2) {
+        throw malformed()
+    }
+    const n = rd16(page, hoff + 3)
+    const hsz = if (isLeaf(kind)) { 8 } else { 12 }
+    const right = if (isLeaf(kind)) { 0 } else { rd32(page, hoff + 8) }
+    const cells: Cell[] = []
+    for (const i of 0..n) {
+        const off = rd16(page, hoff + hsz + 2 * i)
+        if (off >= page.length || off < hoff + hsz) {
+            throw malformed()
+        }
+        cells.push(parseCell(p, kind, page, off))
+    }
+    return new Node(pgno, kind, cells, right)
+}
+
+function storeNode(p: Pager, node: Node) {
+    const page = p.write(node.pgno)
+    const hoff = if (node.pgno == 1) { 100 } else { 0 }
+    for (const i of hoff..page.length) {
+        page[i] = 0
+    }
+    const hsz = if (isLeaf(node.kind)) { 8 } else { 12 }
+    page[hoff] = u8(node.kind)
+    wr16(page, hoff + 3, node.cells.length)
+    let end = p.usable
+    let i = 0
+    for (const c of node.cells) {
+        const b = cellBytes(node.kind, c)
+        end -= b.length
+        if (end < hoff + hsz + 2 * node.cells.length) {
+            throw new EngineError("internal error: a b-tree page overflowed", 2)
+        }
+        for (const q of 0..b.length) {
+            page[end + q] = b[q]
+        }
+        wr16(page, hoff + hsz + 2 * i, end)
+        i += 1
+    }
+    wr16(page, hoff + 5, if (end == 65536) { 0 } else { end })
+    if (!isLeaf(node.kind)) {
+        wr32(page, hoff + 8, node.right)
+    }
+}
+
+function fits(p: Pager, pgno: integer, kind: integer, cells: Cell[]): boolean {
+    const hoff = if (pgno == 1) { 100 } else { 0 }
+    const hsz = if (isLeaf(kind)) { 8 } else { 12 }
+    let used = 0
+    for (const c of cells) {
+        used += cellSize(kind, c) + 2
+    }
+    return used <= p.usable - hoff - hsz
+}
+
+/** The whole payload of a cell: its local part and the overflow pages. */
+export function cellPayload(p: Pager, c: Cell): u8[] {
+    if (c.ovfl == 0) {
+        return c.local
+    }
+    const out = c.local.copy()
+    let left = c.plen - out.length
+    let pg = c.ovfl
+    const chunk = p.usable - 4
+    // A page met twice is a cycle (and a chain longer than the file has pages meets one)
+    const seen: Set<integer> = new Set()
+    while (left > 0 && pg != 0) {
+        if (seen.has(pg)) {
+            throw malformed()
+        }
+        seen.add(pg)
+        const buf = p.read(pg)
+        const n = if (left < chunk) { left } else { chunk }
+        for (const i of 0..n) {
+            out.push(buf[4 + i])
+        }
+        left -= n
+        pg = rd32(buf, 0)
+    }
+    if (left > 0) {
+        throw malformed()
+    }
+    return out
+}
+
+function freeOverflow(p: Pager, c: Cell) {
+    let pg = c.ovfl
+    const seen: Set<integer> = new Set()
+    while (pg != 0) {
+        if (seen.has(pg)) {
+            throw malformed()
+        }
+        seen.add(pg)
+        const next = rd32(p.read(pg), 0)
+        p.free(pg)
+        pg = next
+    }
+}
+
+/** A leaf cell for `payload`: its overflow pages are written now. */
+function makeCell(p: Pager, kind: integer, rowid: integer, payload: u8[]): Cell {
+    const plen = payload.length
+    const ls = localSize(plen, p.usable, kind == 10)
+    const local = payload.slice(0, ls)
+    let first = 0
+    let prev = 0
+    let pos = ls
+    const chunk = p.usable - 4
+    while (pos < plen) {
+        const pg = p.alloc()
+        if (prev != 0) {
+            wr32(p.write(prev), 0, pg)
+        } else {
+            first = pg
+        }
+        const buf = p.write(pg)
+        const n = if (plen - pos < chunk) { plen - pos } else { chunk }
+        for (const i of 0..n) {
+            buf[4 + i] = payload[pos + i]
+        }
+        pos += n
+        prev = pg
+    }
+    return new Cell(0, rowid, plen, local, first)
+}
+
+/** A new empty tree: its root page. */
+export function treeCreate(p: Pager, index: boolean): integer {
+    const pg = p.alloc()
+    storeNode(p, new Node(pg, if (index) { 10 } else { 13 }, [], 0))
+    return pg
+}
+
+class Step {
+    declare {
+        node: Node
+        idx: integer
+    }
+
+    constructor(node: Node, idx: integer) {
+        this.node = node
+        this.idx = idx
+    }
+}
+
+class Split {
+    declare {
+        parts: Cell[][]
+        divs: Cell[]
+        rights: integer[]
+    }
+
+    constructor() {
+        this.parts = []
+        this.divs = []
+        this.rights = []
+    }
+}
+
+function splitCells(p: Pager, pgno: integer, kind: integer, cells: Cell[], tail: boolean, out: Split) {
+    if (fits(p, pgno, kind, cells)) {
+        out.parts.push(cells)
+        return
+    }
+    const n = cells.length
+    let total = 0
+    for (const c of cells) {
+        total += cellSize(kind, c) + 2
+    }
+    // The position m of the cut: leaf tables cut before cell m, the others take cell m up
+    let m = 0
+    if (kind == 13 && tail) {
+        m = n - 1
+    } else {
+        let acc = 0
+        m = 0
+        while (m < n - 1 && acc * 2 < total) {
+            acc += cellSize(kind, cells[m]) + 2
+            m += 1
+        }
+        if (kind != 13) {
+            if (m > n - 2) {
+                m = n - 2
+            }
+            if (m < 1) {
+                m = 1
+            }
+        } else if (m < 1) {
+            m = 1
+        }
+    }
+    if (kind == 13) {
+        const left = cells.slice(0, m)
+        const right = cells.slice(m)
+        splitCells(p, pgno, kind, left, false, out)
+        out.divs.push(new Cell(0, cells[m - 1].rowid, 0, [], 0))
+        out.rights.push(0)
+        splitCells(p, pgno, kind, right, false, out)
+        return
+    }
+    const left = cells.slice(0, m)
+    const div = cells[m]
+    const right = cells.slice(m + 1)
+    splitCells(p, pgno, kind, left, false, out)
+    out.divs.push(div)
+    out.rights.push(div.child)
+    splitCells(p, pgno, kind, right, false, out)
+}
+
+/**
+ * The node at `level` of `steps` has changed: store it, splitting it (and its parents) when it no longer
+ * fits.
+ */
+function settle(p: Pager, steps: Step[], level: integer, tail: boolean) {
+    const node = steps[level].node
+    if (fits(p, node.pgno, node.kind, node.cells)) {
+        storeNode(p, node)
+        return
+    }
+    const sp = new Split()
+    splitCells(p, node.pgno, node.kind, node.cells, tail, sp)
+    const k = sp.parts.length
+    const interior = !isLeaf(node.kind)
+    const pages: integer[] = []
+    if (level == 0) {
+        for (const i of 0..k) {
+            pages.push(p.alloc())
+        }
+    } else {
+        pages.push(node.pgno)
+        for (const i of 1..k) {
+            pages.push(p.alloc())
+        }
+    }
+    for (const i of 0..k) {
+        const rt = if (!interior) { 0 } else if (i < k - 1) { sp.rights[i] } else { node.right }
+        const part = new Node(pages[i], node.kind, sp.parts[i], rt)
+        if (level == 0 || i > 0) {
+            storeNode(p, part)
+        } else {
+            // The first part keeps this page: stored with the parent's change below
+            storeNode(p, part)
+        }
+    }
+    for (const i of 0..k - 1) {
+        sp.divs[i].child = pages[i]
+    }
+    if (level == 0) {
+        const kind = if (isIndex(node.kind)) { 2 } else { 5 }
+        const root = new Node(node.pgno, kind, sp.divs, pages[k - 1])
+        const st: Step[] = [new Step(root, 0)]
+        settle(p, st, 0, false)
+        return
+    }
+    const parent = steps[level - 1].node
+    const ci = steps[level - 1].idx
+    for (const i of 0..k - 1) {
+        parent.cells.insert(ci + i, sp.divs[i])
+    }
+    if (ci + k - 1 < parent.cells.length) {
+        parent.cells[ci + k - 1].child = pages[k - 1]
+    } else {
+        parent.right = pages[k - 1]
+    }
+    settle(p, steps, level - 1, false)
+}
+
+function childOf(node: Node, i: integer): integer => if (i < node.cells.length) { node.cells[i].child } else { node.right }
+
+function pathTable(p: Pager, root: integer, rowid: integer): Step[] {
+    const steps: Step[] = []
+    let pg = root
+    let depth = 0
+    while (true) {
+        const node = loadNode(p, pg)
+        if (node.kind != 13 && node.kind != 5) {
+            throw malformed()
+        }
+        if (node.kind == 13) {
+            steps.push(new Step(node, 0))
+            return steps
+        }
+        let i = 0
+        let hi = node.cells.length
+        while (i < hi) {
+            const mid = (i + hi) / 2
+            if (node.cells[mid].rowid < rowid) {
+                i = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        steps.push(new Step(node, i))
+        pg = childOf(node, i)
+        depth += 1
+        if (depth > 40) {
+            throw malformed()
+        }
+    }
+    return steps
+}
+
+/** The leaf cell for `rowid` of the table tree, or null. */
+export function tableGet(p: Pager, root: integer, rowid: integer): Cell || null {
+    const steps = pathTable(p, root, rowid)
+    const leaf = steps[steps.length - 1].node
+    for (const c of leaf.cells) {
+        if (c.rowid == rowid) {
+            return c
+        }
+    }
+    return null
+}
+
+/** The largest row id of the table tree (0 when empty). */
+export function tableLastRowid(p: Pager, root: integer): integer {
+    let pg = root
+    let depth = 0
+    while (true) {
+        const node = loadNode(p, pg)
+        if (node.kind == 13) {
+            return if (node.cells.length == 0) { 0 } else { node.cells[node.cells.length - 1].rowid }
+        }
+        if (node.kind != 5) {
+            throw malformed()
+        }
+        pg = node.right
+        depth += 1
+        if (depth > 40) {
+            throw malformed()
+        }
+    }
+    return 0
+}
+
+function putCellTable(p: Pager, root: integer, cell: Cell) {
+    const steps = pathTable(p, root, cell.rowid)
+    const leaf = steps[steps.length - 1].node
+    let i = 0
+    while (i < leaf.cells.length && leaf.cells[i].rowid < cell.rowid) {
+        i += 1
+    }
+    let tail = false
+    if (i < leaf.cells.length && leaf.cells[i].rowid == cell.rowid) {
+        freeOverflow(p, leaf.cells[i])
+        leaf.cells[i] = cell
+    } else {
+        tail = i == leaf.cells.length
+        leaf.cells.insert(i, cell)
+    }
+    settle(p, steps, steps.length - 1, tail)
+}
+
+/** Stores `payload` under `rowid` in the table tree (replacing what was there). */
+export function tablePut(p: Pager, root: integer, rowid: integer, payload: u8[]) {
+    putCellTable(p, root, makeCell(p, 13, rowid, payload))
+}
+
+/** All the leaf cells of a table tree, in row id order. */
+export function tableCells(p: Pager, root: integer): Cell[] {
+    const out: Cell[] = []
+    collectLeaves(p, root, out, 0, new Set())
+    return out
+}
+
+function collectLeaves(p: Pager, pg: integer, out: Cell[], depth: integer, seen: Set<integer>) {
+    if (depth > 40) {
+        throw malformed()
+    }
+    // Every page of a tree has one parent: a page met twice is a shared child or a cycle
+    if (seen.has(pg)) {
+        throw malformed()
+    }
+    seen.add(pg)
+    const node = loadNode(p, pg)
+    if (node.kind == 13) {
+        for (const c of node.cells) {
+            out.push(c)
+        }
+        return
+    }
+    if (node.kind != 5) {
+        throw malformed()
+    }
+    for (const c of node.cells) {
+        collectLeaves(p, c.child, out, depth + 1, seen)
+    }
+    collectLeaves(p, node.right, out, depth + 1, seen)
+}
+
+/**
+ * Frees every page of the tree except the root, which becomes an empty leaf (overflow pages of the cells
+ * stay: the cells are expected to be put back or freed by the caller).
+ */
+function treeReset(p: Pager, root: integer) {
+    const node = loadNode(p, root)
+    const seen: Set<integer> = new Set()
+    seen.add(root)
+    freeChildren(p, node, 0, seen)
+    storeNode(p, new Node(root, if (isIndex(node.kind)) { 10 } else { 13 }, [], 0))
+}
+
+function freeChildren(p: Pager, node: Node, depth: integer, seen: Set<integer>) {
+    if (isLeaf(node.kind)) {
+        return
+    }
+    if (depth > 40) {
+        throw malformed()
+    }
+    const kids: integer[] = []
+    for (const c of node.cells) {
+        kids.push(c.child)
+    }
+    kids.push(node.right)
+    for (const k of kids) {
+        if (seen.has(k)) {
+            throw malformed()
+        }
+        seen.add(k)
+        const sub = loadNode(p, k)
+        freeChildren(p, sub, depth + 1, seen)
+        p.free(k)
+    }
+}
+
+/** Removes the row `rowid`; false when it is not there. */
+export function tableRemove(p: Pager, root: integer, rowid: integer): boolean {
+    const steps = pathTable(p, root, rowid)
+    const leaf = steps[steps.length - 1].node
+    let i = 0
+    while (i < leaf.cells.length && leaf.cells[i].rowid != rowid) {
+        i += 1
+    }
+    if (i == leaf.cells.length) {
+        return false
+    }
+    if (leaf.cells.length > 1 || steps.length == 1) {
+        freeOverflow(p, leaf.cells[i])
+        leaf.cells.remove(i)
+        storeNode(p, leaf)
+        return true
+    }
+    // The leaf would become empty: rebuild the tree without the row
+    const all = tableCells(p, root)
+    freeOverflow(p, leaf.cells[i])
+    treeReset(p, root)
+    for (const c of all) {
+        if (c.rowid != rowid) {
+            putCellTable(p, root, c)
+        }
+    }
+    return true
+}
+
+/** Removes every row (and index entry) of a tree, keeping its root. */
+export function treeClear(p: Pager, root: integer) {
+    const node = loadNode(p, root)
+    const all: Cell[] = []
+    if (isIndex(node.kind)) {
+        collectIndex(p, root, all, 0, new Set())
+    } else {
+        collectLeaves(p, root, all, 0, new Set())
+    }
+    for (const c of all) {
+        freeOverflow(p, c)
+    }
+    treeReset(p, root)
+}
+
+/** Frees a whole tree, root included. */
+export function treeDrop(p: Pager, root: integer) {
+    treeClear(p, root)
+    p.free(root)
+}
+
+function pathIndex(p: Pager, root: integer, key: u8[], cmp: (a: u8[], b: u8[]) => integer): Step[] {
+    const steps: Step[] = []
+    let pg = root
+    let depth = 0
+    while (true) {
+        const node = loadNode(p, pg)
+        if (node.kind != 10 && node.kind != 2) {
+            throw malformed()
+        }
+        let i = 0
+        let hi = node.cells.length
+        while (i < hi) {
+            const mid = (i + hi) / 2
+            if (cmp(key, cellPayload(p, node.cells[mid])) > 0) {
+                i = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        steps.push(new Step(node, i))
+        if (node.kind == 10) {
+            return steps
+        }
+        pg = childOf(node, i)
+        depth += 1
+        if (depth > 40) {
+            throw malformed()
+        }
+    }
+    return steps
+}
+
+function putCellIndex(p: Pager, root: integer, cell: Cell, key: u8[], cmp: (a: u8[], b: u8[]) => integer) {
+    const steps = pathIndex(p, root, key, cmp)
+    const leaf = steps[steps.length - 1].node
+    leaf.cells.insert(steps[steps.length - 1].idx, cell)
+    settle(p, steps, steps.length - 1, false)
+}
+
+/** Adds the entry `payload` to the index tree (ordered by `cmp`). */
+export function indexPut(p: Pager, root: integer, payload: u8[], cmp: (a: u8[], b: u8[]) => integer) {
+    putCellIndex(p, root, makeCell(p, 10, 0, payload), payload, cmp)
+}
+
+/** All the entries of an index tree, in order. */
+export function indexCells(p: Pager, root: integer): Cell[] {
+    const out: Cell[] = []
+    collectIndex(p, root, out, 0, new Set())
+    return out
+}
+
+function collectIndex(p: Pager, pg: integer, out: Cell[], depth: integer, seen: Set<integer>) {
+    if (depth > 40) {
+        throw malformed()
+    }
+    if (seen.has(pg)) {
+        throw malformed()
+    }
+    seen.add(pg)
+    const node = loadNode(p, pg)
+    if (node.kind == 10) {
+        for (const c of node.cells) {
+            out.push(c)
+        }
+        return
+    }
+    if (node.kind != 2) {
+        throw malformed()
+    }
+    for (const c of node.cells) {
+        collectIndex(p, c.child, out, depth + 1, seen)
+        out.push(c)
+    }
+    collectIndex(p, node.right, out, depth + 1, seen)
+}
+
+/**
+ * The entries `probe` calls 0, in order: `probe` gives a negative number for an entry before the wanted ones,
+ * 0 inside, positive after.
+ */
+export function indexFind(p: Pager, root: integer, probe: (a: u8[]) => integer): Cell[] {
+    const out: Cell[] = []
+    findIn(p, root, probe, out, 0, new Set())
+    return out
+}
+
+function findIn(p: Pager, pg: integer, probe: (a: u8[]) => integer, out: Cell[], depth: integer, seen: Set<integer>): boolean {
+    if (depth > 40) {
+        throw malformed()
+    }
+    if (seen.has(pg)) {
+        throw malformed()
+    }
+    seen.add(pg)
+    const node = loadNode(p, pg)
+    let lo = 0
+    let hi = node.cells.length
+    while (lo < hi) {
+        const mid = (lo + hi) / 2
+        if (probe(cellPayload(p, node.cells[mid])) < 0) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let i = lo
+    while (i < node.cells.length) {
+        const c = node.cells[i]
+        const r = probe(cellPayload(p, c))
+        if (node.kind == 2) {
+            if (findIn(p, c.child, probe, out, depth + 1, seen)) {
+                return true
+            }
+        }
+        if (r == 0) {
+            out.push(c)
+        }
+        if (r > 0) {
+            return true
+        }
+        i += 1
+    }
+    if (node.kind == 2) {
+        return findIn(p, node.right, probe, out, depth + 1, seen)
+    }
+    return false
+}
+
+/** Removes the entry equal to `payload` (by `cmp`); false when there is none. */
+export function indexRemove(p: Pager, root: integer, payload: u8[], cmp: (a: u8[], b: u8[]) => integer): boolean {
+    // Fast path: the entry is in a leaf that keeps another entry
+    const steps = pathIndex(p, root, payload, cmp)
+    let interiorHit = false
+    let ihit = -1
+    for (const k of 0..steps.length) {
+        const s = steps[k]
+        if (s.node.kind == 2 && s.idx < s.node.cells.length && cmp(payload, cellPayload(p, s.node.cells[s.idx])) == 0) {
+            interiorHit = true
+            ihit = k
+        }
+    }
+    const lf = steps[steps.length - 1]
+    if (!interiorHit && lf.idx < lf.node.cells.length && cmp(payload, cellPayload(p, lf.node.cells[lf.idx])) == 0) {
+        if (lf.node.cells.length > 1 || steps.length == 1) {
+            freeOverflow(p, lf.node.cells[lf.idx])
+            lf.node.cells.remove(lf.idx)
+            storeNode(p, lf.node)
+            return true
+        }
+    }
+    if (interiorHit && lf.node.cells.length > 1) {
+        // An entry of an interior page: the last entry of the left subtree takes its place
+        const pred = lf.node.cells.pop()!
+        const target = steps[ihit].node.cells[steps[ihit].idx]
+        pred.child = target.child
+        freeOverflow(p, target)
+        steps[ihit].node.cells[steps[ihit].idx] = pred
+        storeNode(p, lf.node)
+        settle(p, steps, ihit, false)
+        return true
+    }
+    if (!interiorHit && !(lf.idx < lf.node.cells.length && cmp(payload, cellPayload(p, lf.node.cells[lf.idx])) == 0)) {
+        return false
+    }
+    const all = indexCells(p, root)
+    let at = -1
+    for (const i of 0..all.length) {
+        if (cmp(payload, cellPayload(p, all[i])) == 0) {
+            at = i
+            break
+        }
+    }
+    if (at < 0) {
+        return false
+    }
+    // The entries are kept in the order they are in; the tree is built again without this one
+    freeOverflow(p, all[at])
+    treeReset(p, root)
+    for (const i of 0..all.length) {
+        if (i != at) {
+            const c = all[i]
+            c.child = 0
+            putCellIndex(p, root, c, cellPayload(p, c), cmp)
+        }
+    }
+    return true
+}

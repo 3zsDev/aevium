@@ -1,0 +1,2879 @@
+// `av lsp`: a Language Server Protocol server over stdin/stdout, for any editor that speaks it. It serves the
+// same analysis as the VS Code extension.
+
+import * as fs from internal.fs
+import * as process from internal.process
+import * as strings from internal.strings
+import { toBytes, fromBytes } from internal.text
+import { Json, jsonObject, jsonText, jsonParse } from "./json.av"
+import { Span, Sources, sourceFile } from "./source.av"
+import { Diagnostic, Level } from "./diag.av"
+import { analyzeModule, isLibraryName, outline } from "./ide.av"
+import { Refs, Result, Target, textSum, ROW, rowRange, rangeOf as rangeJson, smallestAt } from "./ide_result.av"
+import { chainSwaps, Swap } from "./ide_hints.av"
+import { Kind, Role, Site, SiteFile, Tok, isWeb, declaration, renameRefusal, position, siteFile } from "./ide_web.av"
+import * as ideWeb from "./ide_web.av"
+import { analyzeWeb, appProject, browserProblems, isScript } from "./web.av"
+import { completeSource } from "./main_shared.av"
+import { findManifest, codeFiles, formatTextWith } from "./tools.av"
+import { readAsProjectOf, AV_VERSION } from "./fix.av"
+import { KEYWORDS, lex, Tk, Token } from "./lexer.av"
+import { parseChains } from "./parser.av"
+import { isAlphabetic, isAlphanumeric } from "./chars.av"
+import * as modules from "./modules.av"
+import * as modes from "./modes.av"
+import * as check from "./check.av"
+import * as comptime from "./check_comptime.av"
+import * as pathbuf from "./pathbuf.av"
+import * as lowlevel from "./check_lowlevel.av"
+import * as parseCache from "./parse_cache.av"
+import * as tasks from "./check_tasks.av"
+import * as genifaces from "./check_genifaces.av"
+import * as constgen from "./check_constgen.av"
+import { Program, Item, FnDecl } from "./ast.av"
+import * as stdlib from "./stdlib.av"
+import * as heapRelease from "./heap_release.av"
+import * as time from internal.time
+
+const TOKEN_TYPES: string[] = ["namespace", "type", "class", "enum", "interface", "typeParameter", "parameter", "variable", "property", "enumMember", "function", "method"]
+const TOKEN_MODIFIERS: string[] = ["declaration", "readonly", "defaultLibrary", "static", "annotation"]
+
+// `j["key"]` (`Null` when missing or `j` is no object).
+function jget(j: Json, key: string): Json {
+    if (j is Json.Object(o)) {
+        const v = o.get(key)
+        if (v != null) { return v! }
+    }
+    return Json.Null
+}
+
+function jat(j: Json, i: integer): Json {
+    if (j is Json.Array(xs)) {
+        if (i >= 0 && i < xs.length) { return xs[i] }
+    }
+    return Json.Null
+}
+
+function jhas(j: Json, key: string): boolean {
+    if (j is Json.Object(o)) { return o.has(key) }
+    return false
+}
+
+function jstr(j: Json): string || null {
+    if (j is Json.Str(s)) { return s }
+    return null
+}
+
+function ju64(j: Json): integer || null {
+    if (j is Json.Int(i)) { return if (i >= 0) { i } else { null } }
+    return null
+}
+
+function jbool(j: Json): boolean || null {
+    if (j is Json.Bool(b)) { return b }
+    return null
+}
+
+function jarr(j: Json): Json[] {
+    if (j is Json.Array(xs)) { return xs }
+    return []
+}
+
+function jobj(pairs: (string, Json)[]): Json => Json.Object(jsonObject(pairs))
+function jstring(s: string): Json => Json.Str(s)
+function jint(n: integer): Json => Json.Int(n)
+
+function isStr(j: Json, s: string): boolean {
+    const v = jstr(j)
+    return v != null && v! == s
+}
+
+class Doc {
+    declare {
+        text: string
+        // Its `refs` are the find-all-uses entries of every file of the program, shared with `Kept` and the
+        // other documents: never changed in place
+        result: Result
+        // A newer text of the document is waiting in the queue: `result` is that of an older text, and no
+        // request about the document is answered from it.
+        stale: boolean = false
+    }
+}
+
+function pctHex(c: u8): integer || null {
+    if (c >= u8(48) && c <= u8(57)) { return integer(c) - 48 }
+    if (c >= u8(65) && c <= u8(70)) { return integer(c) - 55 }
+    if (c >= u8(97) && c <= u8(102)) { return integer(c) - 87 }
+    return null
+}
+
+function uriToPath(uri: string): string {
+    const rest = if (uri.startsWith("file://")) { uri.slice(7) } else { uri }
+    // Percent-decode.
+    const bytes = toBytes(rest)
+    const out: u8[] = []
+    let i = 0
+    while (i < bytes.length) {
+        if (bytes[i] == u8(37) && i + 2 < bytes.length) {
+            const h = pctHex(bytes[i + 1])
+            const l = pctHex(bytes[i + 2])
+            if (h != null && l != null) {
+                out.push(u8(h! * 16 + l!))
+                i += 3
+                continue
+            }
+        }
+        out.push(bytes[i])
+        i += 1
+    }
+    const s = fromBytes(out)
+    // `/c:/Users/...` -> `c:/Users/...` on Windows.
+    const b = toBytes(s)
+    if (b.length > 2 && b[0] == u8(47) && b[2] == u8(58)) { return fromBytes(b.slice(1, b.length)) }
+    return s
+}
+
+function pathToUri(path: string): string {
+    const p = path.replaceAll("\\", "/").replaceAll(" ", "%20")
+    return if (p.startsWith("/")) { `file://${p}` } else { `file:///${p}` }
+}
+
+function normPath(s0: string): string {
+    const s = s0.replaceAll("\\", "/")
+    if (s.startsWith("//?/")) { return s.slice(4).toLowerCase() }
+    return s.toLowerCase()
+}
+
+function sameFile(a: string, b: string): boolean => normPath(a) == normPath(b)
+
+function send(msg: Json) { sendText(jsonText(msg)) }
+
+function sendText(body: string) {
+    process.write(`Content-Length: ${toBytes(body).length}\r\n\r\n${body}`)
+    process.flush()
+}
+
+function rangeOf(r: Json): Json {
+    return jobj([
+        ("start", jobj([("line", jat(r, 0)), ("character", jat(r, 1))])),
+        ("end", jobj([("line", jat(r, 2)), ("character", jat(r, 3))])),
+    ])
+}
+
+function nums(r: Json): integer[] {
+    return [ju64(jat(r, 0)) ?? 0, ju64(jat(r, 1)) ?? 0, ju64(jat(r, 2)) ?? 0, ju64(jat(r, 3)) ?? 0]
+}
+
+// An LSP range from [line, column, end line, end column].
+function lspRange(r: integer[]): Json => rangeOf(rangeJson(r))
+
+function publish(uri: string, doc: Doc) {
+    const path = uriToPath(uri)
+    const diags: Json[] = []
+    for (const d of doc.result.diagnostics) {
+        const f = jstr(jget(d, "file"))
+        if (f != null && sameFile(f!, path)) {
+            diags.push(jobj([
+                ("range", rangeOf(jget(d, "range"))),
+                ("severity", jint(if (isStr(jget(d, "severity"), "error")) { 1 } else { 2 })),
+                ("code", jget(d, "code")),
+                ("source", jstring("aevium")),
+                ("message", jget(d, "message")),
+            ]))
+        }
+    }
+    send(jobj([("jsonrpc", jstring("2.0")), ("method", jstring("textDocument/publishDiagnostics")), ("params", jobj([("uri", jstring(uri)), ("diagnostics", Json.Array(diags))]))]))
+}
+
+function pathExt(path: string): string => pathbuf.extension(path) ?? ""
+
+// The editor analysis of one document (as `av analyze`), plus `refs` and `symbols`: a whole analysis, nothing
+// kept.
+function analyze(uri: string, text: string): Result => analyzeDoc(uri, text, false)
+
+// `analyze`; `keep`: with the kept results of modules (`Kept`, the documents being edited).
+function analyzeDoc(uri: string, text: string, keep: boolean): Result {
+    const path = uriToPath(uri)
+    // A page or a style: what `av analyze` reports for it.
+    const e = pathExt(path)
+    if (e == "avp" || e == "avs") {
+        const r = Result {}
+        try {
+            r.diagnostics = jarr(jget(jsonParse(analyzeWeb(path, text)) ?? Json.Null, "diagnostics"))
+        } catch (err) {
+            r.failed = true
+        }
+        return r
+    }
+    // The same reading as `av analyze` and `av run`: the project's language version and settings, static
+    // typing and memory rules included
+    const readAs = readAsProjectOf(path)
+    const cached = analyzeCode(path, text, keep)
+    // `AEVIUM_LSP_COMPARE=1`: the same analysis once more without the kept files and without the kept results
+    // of unchanged modules.
+    if (lspCompare()) {
+        const off = parseCache.suspend()
+        const fresh = analyzeCode(path, text, false)
+        off.drop()
+        compare(uri, cached, fresh)
+    }
+    readAs.drop()
+    if (cached == null) { return Result { failed: true } }
+    return cached!.result
+}
+
+// The most the server's heap may take, in MiB (`AEVIUM_LSP_MEMORY`; 0: no limit).
+const LIMIT_MB = 4096
+// Over this after an analysis, what is free is given back at once instead of when the editor is quiet.
+const HIGH_MB = 1536
+// Less than this is not worth a collection.
+const LOW_MB = 48
+// How long no message comes before the memory is given back.
+const QUIET_MS = 1500
+
+let LIMIT_READ: integer || null = null
+// The last analysis stopped because the memory was full.
+let FULL = false
+// The largest heap seen, in MiB (`lsp-memory:`; seen between the steps of the work).
+let LARGEST = 0
+
+function limitMb(): integer {
+    if (LIMIT_READ == null) {
+        const v = process.env("AEVIUM_LSP_MEMORY")
+        LIMIT_READ = LIMIT_MB
+        if (v != null && v! != "") {
+            try { LIMIT_READ = integer(v!) } catch (e) { LIMIT_READ = LIMIT_MB }
+        }
+    }
+    return LIMIT_READ!
+}
+
+// The heap now, in MiB.
+function heapMb(): integer {
+    const n = div(heapRelease.size(), 1048576)
+    if (n > LARGEST) { LARGEST = n }
+    return n
+}
+
+function isFull(e: any): boolean => `${e}`.includes("out of memory")
+
+// Every file kept for the next analysis goes: it is read and checked again when it is needed.
+function dropCaches() {
+    KEPT = []
+    parseCache.keepOnly(new Set())
+    check.forget()
+    heapRelease.release()
+}
+
+// The memory was full twice: the server ends, with the reason for the editor and the user.
+function giveUp(what: string) {
+    const m = `the Aevium language server stopped: ${what} needs more than ${limitMb()} MB of memory (the limit; the variable AEVIUM_LSP_MEMORY sets it, in MB)`
+    process.printErr(m)
+    send(jobj([("jsonrpc", jstring("2.0")), ("method", jstring("window/showMessage")), ("params", jobj([("type", jint(1)), ("message", jstring(m))]))]))
+    process.exit(3)
+}
+
+// The parsed trees and kept results of files that no open document uses any more go, and what is free goes
+// back to the system.
+function settle(srv: Server) {
+    const used: Set<string> = new Set()
+    for (const k of KEPT) {
+        for (const f of k.files) { used.add(f.path) }
+    }
+    for (const (_, d) of srv.docs) {
+        for (const r of d.result.refs) { used.add(r.path) }
+    }
+    parseCache.keepOnly(used)
+    if (heapMb() >= LOW_MB) { heapRelease.release() }
+    memoryLine("settled")
+}
+
+// `AEVIUM_LSP_TIMING=1`.
+let TIMING_ON: boolean || null = null
+function timing(): boolean {
+    if (TIMING_ON == null) { TIMING_ON = (process.env("AEVIUM_LSP_TIMING") ?? "0") == "1" }
+    return TIMING_ON!
+}
+
+function memoryLine(when: string) {
+    if (!timing()) { return }
+    const now = heapMb()
+    const (held, _) = heapRelease.inUse()
+    process.printErr(`lsp-memory: ${when}: in use ${div(held, 1048576)} MB, heap ${now} MB, largest ${LARGEST} MB`)
+}
+
+// What a full analysis of a document leaves for the next one: for each file of its program (in load order),
+// the path, the text, the text without its function bodies (`shape`), and the results that belong to the
+// file.
+class Kept {
+    declare {
+        // The document's path.
+        path: string
+        files: KeptFile[]
+        // The program needs a whole check.
+        whole: boolean
+        // The copies of generic interfaces the check made (`genifaces.liveCopies`): a check of the changed
+        // files that makes others is done again whole.
+        live: Set<string>
+    }
+}
+
+class KeptFile {
+    declare {
+        path: string
+        // The text (`parseCache.withoutBodies` takes the text itself).
+        text: string
+        // The text without its function bodies (`shapes`), and its pieces.
+        shape: string
+        pieces: Piece[]
+        diagnostics: Json[] = []
+        // Shared with `Doc.result`: replaced, never changed in place
+        refs: Refs || null = null
+        // Variables (declarations) that this file's code assigns again.
+        assigns: Span[] = []
+        // What its bodies give the task rules (calls, uses of top-level variables, tasks).
+        tasks: tasks.TaskFacts = tasks.TaskFacts {}
+        // The types its code reads from JSON, with what they hold: their fields are exempt from W0018 in
+        // whatever file they are declared.
+        json: Set<string> = new Set()
+        // The `<const N>` copies its code asks for (`constgen.collectAsks`)
+        copies: constgen.Ask[] = []
+        // The other files its find-all-uses entries lead to (`dfile`): when one of them changes, the places
+        // kept here move with it.
+        points: Set<string> = new Set()
+    }
+}
+
+// The other files that the find-all-uses entries of a file lead to.
+function pointsOf(refs: Refs): Set<string> {
+    const out: Set<string> = new Set()
+    for (const t of refs.targets) {
+        if (t.file != "" && t.file != refs.path) { out.add(t.file) }
+    }
+    return out
+}
+
+// Diagnostics of the task rules that follow calls across files (`finishTasks`): the check of the changed
+// files makes them for every file, from the kept facts of the others.
+function acrossFiles(e: Json): boolean => isStr(jget(e, "code"), "E0483")
+
+// By document path; only the documents analysed last (a kept program is large).
+let KEPT: Kept[] = []
+// How many files' results the last analysis took from `KEPT` (0: it checked everything).
+let LAST_KEPT = 0
+// Those files (by index), for the comparison's fresh analysis.
+let LAST_SAME: Set<integer> = new Set()
+
+const KEPT_DOCUMENTS = 4
+
+function keptOf(path: string): Kept || null {
+    for (const k of KEPT) {
+        if (k.path == path) { return k }
+    }
+    return null
+}
+
+function dropKept(path: string) {
+    const rest: Kept[] = []
+    for (const k of KEPT) {
+        if (k.path != path) { rest.push(k) }
+    }
+    KEPT = rest
+}
+
+// A file's text without its function bodies, and where its pieces stand in the file: the pieces of two texts
+// with the same shape are the same one after the other, so a place in one gives the place in the other.
+class Shape {
+    declare {
+        text: string
+        pieces: Piece[]
+    }
+}
+
+// A piece of text outside the function bodies: its bytes, and where it starts (line, column; from 1).
+class Piece {
+    declare {
+        lo: integer
+        hi: integer
+        line: integer
+        col: integer
+    }
+}
+
+// Where the byte `at` of the text with the pieces `from` is in the text with the pieces `to`; -1: in a body.
+function movedByte(from: Piece[], to: Piece[], at: integer): integer {
+    for (let i = 0; i < from.length && i < to.length; i++) {
+        if (from[i].lo <= at && at <= from[i].hi) { return to[i].lo + at - from[i].lo }
+    }
+    return -1
+}
+
+// The same for a line and column (from 0, as in `Target`); `null`: in a body.
+function movedPlace(from: Piece[], to: Piece[], ends: (integer, integer)[], line: integer, col: integer): (integer, integer) || null {
+    const l = line + 1
+    const c = col + 1
+    for (let i = 0; i < from.length && i < to.length; i++) {
+        const a = from[i]
+        const starts = a.line < l || (a.line == l && a.col <= c)
+        const stops = l < ends[i].0 || (l == ends[i].0 && c <= ends[i].1)
+        if (starts && stops) {
+            const b = to[i]
+            return if (l == a.line) { (b.line - 1, b.col + c - a.col - 1) } else { (b.line + l - a.line - 1, col) }
+        }
+    }
+    return null
+}
+
+// A changed file that others' kept results lead into: its pieces then and now.
+class Moved {
+    declare {
+        from: Piece[]
+        // Where each piece of `from` ends (line, column; from 1).
+        ends: (integer, integer)[]
+        to: Piece[]
+    }
+}
+
+// `refs` with the declarations in the files of `moved` where they are now; `null`: one is in a body.
+function movedRefs(refs: Refs, moved: Map<string, Moved>): Refs || null {
+    const targets: Target[] = []
+    for (const t of refs.targets) {
+        const m = moved.get(t.file)
+        if (m == null || t.lib != null) {
+            targets.push(t)
+            continue
+        }
+        const a = movedPlace(m!.from, m!.to, m!.ends, t.line, t.col)
+        const b = movedPlace(m!.from, m!.to, m!.ends, t.endLine, t.endCol)
+        if (a == null || b == null) { return null }
+        targets.push(Target { file: t.file, line: a!.0, col: a!.1, endLine: b!.0, endCol: b!.1, local: t.local, fixed: t.fixed, lib: t.lib })
+    }
+    return Refs { path: refs.path, sum: refs.sum, rows: refs.rows, targets: targets }
+}
+
+// The text of each file without its function bodies: two texts with the same shape declare the same things.
+function shapes(prog: Program, sources: Sources, only: (integer) => boolean): Map<integer, Shape> {
+    const cuts: Map<integer, (integer, integer)[]> = new Map()
+    const fns: FnDecl[] = []
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Fn(f):
+                fns.push(f)
+                break
+            case Item.Impl(im):
+                for (const m of im.methods) { fns.push(m) }
+                break
+            default:
+                break
+        }
+    }
+    for (const f of fns) {
+        const n = f.name.span
+        const b = f.body.span
+        if (f.mods.generator || n.file != b.file || !only(n.file) || n.hi > b.lo || b.hi <= b.lo) { continue }
+        const bytes = sources.get(b.file).bytes
+        if (b.lo + 1 > bytes.length || b.hi > bytes.length) { continue }
+        const braces = bytes[b.lo] == u8(123) && bytes[b.hi - 1] == u8(125)
+        // The type of `=> value` is that of the value unless it is written
+        if (!braces && f.ret == null) { continue }
+        const cut = if (braces) { (b.lo + 1, b.hi - 1) } else { (b.lo, b.hi) }
+        const have = cuts.get(b.file)
+        if (have == null) { cuts.set(b.file, [cut]) } else { have!.push(cut) }
+    }
+    const out: Map<integer, Shape> = new Map()
+    for (let i = 0; i < sources.files.length; i++) {
+        if (!only(i)) { continue }
+        const pieces: Piece[] = []
+        const piece = (lo: integer, hi: integer) => {
+            const (line, col) = sources.files[i].lineCol(lo)
+            pieces.push(Piece { lo: lo, hi: hi, line: line, col: col })
+        }
+        const bytes = sources.files[i].bytes
+        const ranges = cuts.get(i) ?? []
+        ranges.sort((x, y) => if (x.0 != y.0) { x.0 - y.0 } else { x.1 - y.1 })
+        const parts: string[] = []
+        let at = 0
+        for (const (lo, hi) of ranges) {
+            if (lo >= at && hi >= lo) {
+                parts.push(fromBytes(bytes.slice(at, lo)))
+                piece(at, lo)
+                at = hi
+            }
+        }
+        parts.push(fromBytes(bytes.slice(at, bytes.length)))
+        piece(at, bytes.length)
+        out.set(i, Shape { text: parts.join(""), pieces: pieces })
+    }
+    return out
+}
+
+// The files a check can leave the bodies of out (`same`), with the texts of all files.
+class Part {
+    declare {
+        same: Set<integer>
+        texts: string[]
+        // The pieces of the changed files.
+        shapes: Map<integer, Shape>
+        // Kept results of files that did not change, with the places in changed files as they are now.
+        refs: Map<integer, Refs> = new Map()
+        assigns: Map<integer, Span[]> = new Map()
+    }
+}
+
+// Says why the kept results cannot be used (`lsp-timing:`).
+function checkAll(why: string): Part || null {
+    if (timing()) { process.printErr(`lsp-timing: every file is checked again: ${why}`) }
+    return null
+}
+
+// The files whose bodies a check of `prog` can leave out, using the kept results of an earlier analysis of
+// the same document: every file declares the same as then and nothing in the program needs a whole check.
+// `null`: check it all.
+function unchangedFiles(path: string, prog: Program, sources: Sources, diags: Diagnostic[]): Part || null {
+    if (diags.some((d) => d.level == Level.Error)) { return null }
+    const texts: string[] = []
+    for (const f of sources.files) { texts.push(f.text) }
+    const kept = keptOf(path)
+    if (kept == null) { return null }
+    const k = kept!
+    if (k.whole || k.files.length != sources.files.length) { return null }
+    for (let i = 0; i < k.files.length; i++) {
+        if (k.files[i].path != sources.files[i].path) { return null }
+    }
+    const changed = (i: integer): boolean => i == 0 || texts[i] != k.files[i].text
+    const now = shapes(prog, sources, changed)
+    for (const (i, s) of now) {
+        if (k.files[i].shape != s.text && !(i == 0 && unused(k))) { return checkAll(`the declarations of ${pathbuf.fileName(k.files[i].path) ?? ""} changed`) }
+    }
+    const same: Set<integer> = new Set()
+    for (let i = 0; i < sources.files.length; i++) {
+        if (!changed(i)) { same.add(i) }
+    }
+    // A kept file whose uses lead into a changed file, as in a circle of imports: their places have moved
+    const part = Part { same: same, texts: texts, shapes: now }
+    const moved: Map<string, Moved> = new Map()
+    const movedFiles: Map<integer, Moved> = new Map()
+    for (const (i, s) of now) {
+        const old = k.files[i]
+        const text = sourceFile(old.path, old.path, old.text)
+        const m = Moved { from: old.pieces, ends: old.pieces.map((p) => text.lineCol(p.hi)), to: s.pieces }
+        moved.set(old.path, m)
+        movedFiles.set(i, m)
+    }
+    for (const i of same.values()) {
+        const f = k.files[i]
+        if (f.refs != null && [...f.points.values()].some((p) => moved.has(p))) {
+            const r = movedRefs(f.refs!, moved)
+            if (r == null) { return checkAll(`uses in ${pathbuf.fileName(f.path) ?? ""} lead into a changed body`) }
+            part.refs.set(i, r!)
+        }
+        if (f.assigns.some((a) => movedFiles.has(a.file))) {
+            const now2: Span[] = []
+            for (const a of f.assigns) {
+                const m = movedFiles.get(a.file)
+                if (m == null) {
+                    now2.push(a)
+                    continue
+                }
+                const lo = movedByte(m!.from, m!.to, a.lo)
+                const hi = movedByte(m!.from, m!.to, a.hi)
+                if (lo < 0 || hi < 0) { return checkAll(`an assignment in ${pathbuf.fileName(f.path) ?? ""} leads into a changed body`) }
+                now2.push(Span { file: a.file, lo: lo, hi: hi })
+            }
+            part.assigns.set(i, now2)
+        }
+        // A kept diagnostic that shows a place there too
+        for (const d of f.diagnostics) {
+            if ((jarr(jget(d, "related"))).some((x) => moved.has(jstr(jget(x, "file")) ?? ""))) { return checkAll(`a diagnostic of ${pathbuf.fileName(f.path) ?? ""} shows a place in a changed file`) }
+        }
+    }
+    return part
+}
+
+// Is the document a web script whose names no other file of its program uses? Its declarations may then change
+// without a new look at the others.
+function unused(k: Kept): boolean {
+    if (!isScript(k.files[0].path)) { return false }
+    for (let i = 1; i < k.files.length; i++) {
+        if (k.files[i].points.has(k.files[0].path)) { return false }
+    }
+    return true
+}
+
+// The file an item belongs to (`null`: top-level statements and imports).
+function itemFile(it: Item): integer || null {
+    switch (it) {
+        case Item.Fn(f): return f.name.span.file
+        case Item.Impl(im): return im.target.span.file
+        case Item.Struct(s): return s.name.span.file
+        case Item.Enum(e): return e.name.span.file
+        case Item.Interface(i): return i.name.span.file
+        default: return null
+    }
+}
+
+// Does the code of the files other than `same` need a whole check (`check.needsWholeProgram`)? And the library
+// files whose constants need one: worked out once, they stay (`comptime.libraryKept`).
+function needWhole(prog: Program, sources: Sources, same: Set<integer>): (boolean, string[]) {
+    const rest = Program {}
+    if (same.size == 0) { rest.aliases = prog.aliases }
+    const library: Map<string, Program> = new Map()
+    for (const it of prog.items) {
+        const f = itemFile(it)
+        if (f != null && same.has(f!)) { continue }
+        if (it is Item.Stmt(s) && s.span().file < sources.files.length) {
+            const path = sources.files[s.span().file].path
+            if (stdlib.avModuleOf(path) != null) {
+                const p = library.get(path) ?? Program {}
+                p.items.push(it)
+                library.set(path, p)
+                continue
+            }
+        }
+        rest.items.push(it)
+    }
+    const far: string[] = []
+    for (const (path, p) of library) {
+        if (check.needsWholeProgram(p)) { far.push(path) }
+    }
+    return (check.needsWholeProgram(rest), far)
+}
+
+function changedNeedWhole(prog: Program, sources: Sources, same: Set<integer>): boolean {
+    const (rest, far) = needWhole(prog, sources, same)
+    return rest || !far.every((p) => comptime.libraryKept(p))
+}
+
+// The files whose code needs a whole check (for the `lsp-timing:` line).
+function filesOfWhole(prog: Program, sources: Sources): string {
+    const byFile: Map<integer, Program> = new Map()
+    for (const it of prog.items) {
+        const f = itemFile(it) ?? -1
+        let p = byFile.get(f)
+        if (p == null) {
+            p = Program {}
+            byFile.set(f, p!)
+        }
+        p!.items.push(it)
+    }
+    const names: string[] = []
+    for (const (f, p) of byFile) {
+        if (check.needsWholeProgram(p)) { names.push(if (f < 0) { "top-level statements" } else { pathbuf.fileName(sources.files[f].path) ?? "" }) }
+    }
+    const more = if (names.length > 5) { ` and ${names.length - 5} more` } else { "" }
+    return `compile-time code in ${names.slice(0, 5).join(", ")}${more}`
+}
+
+function askKey(a: constgen.Ask): string => `${a.0}|${a.1.join(",")}`
+
+function compareAsks(a: constgen.Ask, b: constgen.Ask): integer {
+    if (a.0 < b.0) { return -1 }
+    if (a.0 > b.0) { return 1 }
+    for (let k = 0; k < a.1.length && k < b.1.length; k++) {
+        if (a.1[k] != b.1[k]) { return if (a.1[k] < b.1[k]) { -1 } else { 1 } }
+    }
+    return a.1.length - b.1.length
+}
+
+// Two lists of copies, as sets.
+function sameAsks(a: constgen.Ask[], b: constgen.Ask[]): boolean {
+    const x: Set<string> = new Set()
+    for (const c of a) { x.add(askKey(c)) }
+    const y: Set<string> = new Set()
+    for (const c of b) { y.add(askKey(c)) }
+    return sameSet(x, y)
+}
+
+function sameSet(a: Set<string>, b: Set<string>): boolean {
+    if (a.size != b.size) { return false }
+    for (const x of a.values()) {
+        if (!b.has(x)) { return false }
+    }
+    return true
+}
+
+// The `<const N>` copies that the code of the files `same` asks for (kept from the last analysis), in a fixed
+// order.
+function keptCopies(path: string, same: Set<integer>): constgen.Ask[] {
+    const kept = keptOf(path)
+    if (kept == null) { return [] }
+    const all: Map<string, constgen.Ask> = new Map()
+    for (const i of same.values()) {
+        if (i < kept!.files.length) {
+            for (const a of kept!.files[i].copies) { all.set(askKey(a), a) }
+        }
+    }
+    const out: constgen.Ask[] = []
+    for (const (_, a) of all) { out.push(a) }
+    out.sort((a, b) => compareAsks(a, b))
+    return out
+}
+
+// The declarations that the code of the files `same` assigns again (kept from the last analysis).
+function keptAssigns(path: string, part: Part): Span[] {
+    const kept = keptOf(path)
+    if (kept == null) { return [] }
+    const out: Span[] = []
+    for (const i of part.same.values()) {
+        if (i < kept!.files.length) {
+            for (const d of part.assigns.get(i) ?? kept!.files[i].assigns) { out.push(d) }
+        }
+    }
+    return out
+}
+
+// The index of a result's `file` in the program (`null`: none of its files).
+function fileIn(index: Map<string, integer>, e: Json): integer || null {
+    const f = jstr(jget(e, "file"))
+    if (f == null) { return null }
+    return index.get(f!)
+}
+
+// After a check of the changed files only: their new results replace the kept ones, and the answer gets the
+// kept diagnostics and find-all-uses entries of the others.
+function mergeKept(path: string, r: Result, part: Part, assigns: (integer, Span)[], index: Map<string, integer>, facts: Map<integer, tasks.TaskFacts>, json: Map<integer, Set<string>>) {
+    const kept0 = keptOf(path)
+    if (kept0 == null) { return }
+    const kept = kept0!
+    const same = part.same
+    // The comparison: a diagnostic the check gives for an unchanged file that its kept ones do not have came
+    // from leaving its bodies out
+    if (lspCompare()) {
+        for (const e of r.diagnostics) {
+            const f = fileIn(index, e)
+            if (f != null && same.has(f!) && !acrossFiles(e)) {
+                const t = jsonText(e)
+                if (!kept.files[f!].diagnostics.some((x) => jsonText(x) == t)) {
+                    process.printErr(`lsp-compare: MISMATCH ${path}: the check without bodies gave a diagnostic the kept ones lack: ${t}`)
+                }
+            }
+        }
+    }
+    // What the check says about an unchanged file is left out: its bodies were not checked
+    const diags: Json[] = []
+    for (const e of r.diagnostics) {
+        const f = fileIn(index, e)
+        if (acrossFiles(e) || f == null || !same.has(f!)) { diags.push(e) }
+    }
+    for (let i = 0; i < kept.files.length; i++) {
+        const f = kept.files[i]
+        if (same.has(i)) {
+            for (const e of f.diagnostics) {
+                if (!acrossFiles(e)) { diags.push(e) }
+            }
+            f.refs = part.refs.get(i) ?? f.refs
+            f.assigns = part.assigns.get(i) ?? f.assigns
+            if (f.refs != null) { r.refs[i] = f.refs! }
+        } else if (i != 0) {
+            const ds: Json[] = []
+            for (const e of diags) {
+                if (fileIn(index, e) == i) { ds.push(e) }
+            }
+            f.diagnostics = ds
+            f.refs = r.refs[i]
+            f.points = pointsOf(r.refs[i])
+            f.tasks = facts.get(i) ?? tasks.TaskFacts {}
+        }
+    }
+    r.diagnostics = diags
+    for (let i = 0; i < kept.files.length; i++) {
+        const f = kept.files[i]
+        if (!same.has(i)) {
+            f.text = part.texts[i]
+            const shape = part.shapes.get(i)
+            if (shape != null) { f.pieces = shape!.pieces }
+            const mine: Span[] = []
+            for (const (af, d) of assigns) {
+                if (af == i) { mine.push(d) }
+            }
+            f.assigns = mine
+            f.json = json.get(i) ?? new Set()
+        }
+    }
+}
+
+// After a full analysis: what each file of it leaves for the next one. Of a program that is always checked
+// `whole` nothing: the next analysis could not use it.
+function storeKept(path: string, r: Result, shapesOf: Map<integer, Shape>, sources: Sources, assigns: (integer, Span)[], index: Map<string, integer>, whole: boolean, facts: Map<integer, tasks.TaskFacts>, json: Map<integer, Set<string>>, copies: Map<integer, constgen.Ask[]>) {
+    dropKept(path)
+    if (whole) { return }
+    const files: KeptFile[] = []
+    for (let i = 0; i < sources.files.length; i++) {
+        const f = sources.files[i]
+        files.push(KeptFile {
+            path: f.path,
+            text: f.text,
+            shape: shapesOf.get(i)?.text ?? "",
+            pieces: shapesOf.get(i)?.pieces ?? [],
+            tasks: facts.get(i) ?? tasks.TaskFacts {},
+            json: json.get(i) ?? new Set(),
+            copies: copies.get(i) ?? [],
+        })
+    }
+    for (const e of r.diagnostics) {
+        const f = fileIn(index, e)
+        if (f != null && f! != 0) { files[f!].diagnostics.push(e) }
+    }
+    for (let i = 1; i < files.length; i++) {
+        files[i].points = pointsOf(r.refs[i])
+        files[i].refs = r.refs[i]
+    }
+    for (const (af, d) of assigns) {
+        if (af >= 0 && af < files.length) { files[af].assigns.push(d) }
+    }
+    if (KEPT.length >= KEPT_DOCUMENTS) {
+        const rest: Kept[] = []
+        for (let i = 1; i < KEPT.length; i++) { rest.push(KEPT[i]) }
+        KEPT = rest
+    }
+    KEPT.push(Kept { path: path, files: files, whole: whole, live: genifaces.liveCopies() })
+}
+
+// What completion loads (`loadForCompletion`): the program, and the functions left without a body (for
+// `check.checkSkipping`; `null`: the program is loaded whole).
+export class ForCompletion {
+    declare {
+        loaded: modules.Loaded
+        skipped: Set<string> || null
+    }
+}
+
+// Loads `path` (as `text`) with the files of `files` (path -> text) read without bodies; how many trees came
+// so.
+function loadBare(path: string, text: string, files: Map<string, string>): (modules.Loaded, integer) {
+    parseCache.withoutBodies(files)
+    try {
+        const loaded = modules.loadWith(path, text)
+        const bare = parseCache.withoutBodies(new Map())
+        return (loaded, bare)
+    } catch (e) {
+        parseCache.withoutBodies(new Map())
+        throw e
+    }
+}
+
+// The files of the document's kept analysis besides its own (path -> text), whose trees the parse cache hands
+// out without bodies; empty when none fits.
+function bareFiles(path: string, partOk: boolean): Map<string, string> {
+    const files: Map<string, string> = new Map()
+    const kept = keptOf(path)
+    if (kept == null || !partOk || kept!.whole) { return files }
+    for (let i = 1; i < kept!.files.length; i++) { files.set(kept!.files[i].path, kept!.files[i].text) }
+    return files
+}
+
+// For completion: the document (as `text`) loaded with the files that did not change since its kept analysis
+// read without bodies, and the functions left without one.
+export function loadForCompletion(path: string, text: string): ForCompletion {
+    const files = bareFiles(path, true)
+    if (files.size == 0) {
+        return ForCompletion { loaded: modules.loadWith(path, text), skipped: null }
+    }
+    const (loaded, bare) = loadBare(path, text, files)
+    let part = unchangedFiles(path, loaded.prog, loaded.sources, loaded.diags)
+    if (part != null && changedNeedWhole(loaded.prog, loaded.sources, part!.same)) { part = null }
+    if (part != null) {
+        const skipped = check.emptyBodies(loaded.prog, part!.same)
+        // The `<const N>` copies the bodies left out ask for: made by the check that follows
+        constgen.moreCopies(keptCopies(path, part!.same))
+        return ForCompletion { loaded: loaded, skipped: skipped }
+    }
+    if (bare > 0) {
+        return ForCompletion { loaded: modules.loadWith(path, text), skipped: null }
+    }
+    return ForCompletion { loaded: loaded, skipped: null }
+}
+
+// `AEVIUM_LSP_COMPARE=1`.
+export function comparing(): boolean => lspCompare()
+
+// The bytes `at - by .. at + by` of `s` as text.
+function around(s: string, at: integer, by: integer): string {
+    const b = toBytes(s)
+    const lo = if (at > by) { at - by } else { 0 }
+    const hi = if (at + by < b.length) { at + by } else { b.length }
+    if (lo > hi || lo > b.length) { return "" }
+    const boundary = (i: integer): boolean => i == 0 || i >= b.length || (integer(b[i]) & 192) != 128
+    if (!boundary(lo) || !boundary(hi)) { return "" }
+    return fromBytes(b.slice(lo, hi))
+}
+
+// The first byte where two texts differ (the shorter one's length when one starts the other).
+function firstDiff(a: string, b: string): integer {
+    const x = toBytes(a)
+    const y = toBytes(b)
+    const n = if (x.length < y.length) { x.length } else { y.length }
+    for (let i = 0; i < n; i++) {
+        if (x[i] != y[i]) { return i }
+    }
+    return n
+}
+
+function sameStrings(a: string[], b: string[]): boolean {
+    if (a.length != b.length) { return false }
+    for (let i = 0; i < a.length; i++) {
+        if (a[i] != b[i]) { return false }
+    }
+    return true
+}
+
+// The items of a JSON array as texts, sorted (a text that is no array: itself).
+function itemSet(s: string): string[] {
+    const v: string[] = []
+    const j = jsonParse(s)
+    let isArray = false
+    if (j != null) {
+        if (j! is Json.Array(xs)) {
+            isArray = true
+            for (const i of xs) { v.push(jsonText(i)) }
+        }
+    }
+    if (!isArray) { v.push(s) }
+    v.sort()
+    return v
+}
+
+// `AEVIUM_LSP_COMPARE` for completion: says on stderr whether the lists of the two ways agree.
+export function compareCompletion(path: string, kept: string, fresh: string) {
+    if (!lspCompare()) { return }
+    // As sets, like the other results: items of one rank come in hash order, e.g. interfaces
+    if (kept == fresh || sameStrings(itemSet(kept), itemSet(fresh))) {
+        process.printErr(`lsp-compare: completion agrees ${path} (bodies of unchanged files left out)`)
+    } else {
+        const at = firstDiff(kept, fresh)
+        process.printErr(`lsp-compare: MISMATCH completion ${path}: kept ${toBytes(kept).length} fresh ${toBytes(fresh).length}, at byte ${at}: kept \`${around(kept, at, 80)}\` fresh \`${around(fresh, at, 80)}\``)
+    }
+}
+
+// What one analysis of a code document made, and, with `AEVIUM_LSP_COMPARE`, a text of the loaded program.
+class Analysis {
+    declare {
+        result: Result
+        fingerprint: string
+    }
+}
+
+// `analyzeOnce`'s answer; `a` null: a check of the changed modules was tried, and the program needs a whole
+// check.
+class Once {
+    declare {
+        a: Analysis || null
+    }
+}
+
+// Loads, checks and describes the code document at `path` (as the entry). `null` if it threw.
+function analyzeCode(path: string, text: string, keep: boolean): Analysis || null {
+    FULL = false
+    let r = analyzeParts(path, text, keep)
+    if (FULL) {
+        // The memory is full: once more with nothing kept
+        r = null
+        dropCaches()
+        FULL = false
+        r = analyzeParts(path, text, keep)
+        if (FULL) { giveUp(`checking \`${pathbuf.fileName(path) ?? path}\``) }
+    }
+    if (heapMb() > HIGH_MB) { heapRelease.release() }
+    return r
+}
+
+function analyzeParts(path: string, text: string, keep: boolean): Analysis || null {
+    const r = analyzeOnce(path, text, keep, keep)
+    if (r != null && r!.a == null) {
+        // The changed code needs a whole check after all: tasks, typed `json.parse`
+        const again = analyzeOnce(path, text, keep, false)
+        return if (again == null) { null } else { again!.a }
+    }
+    return if (r == null) { null } else { r!.a }
+}
+
+// `analyzeCode`; `partOk`: a check of the changed modules only may be tried (`Kept`). `null`: it threw.
+function analyzeOnce(path: string, text: string, keep: boolean, partOk: boolean): Once || null {
+    try {
+        return analyzeOnceIn(path, text, keep, partOk)
+    } catch (err) {
+        FULL = FULL || isFull(err)
+        return null
+    }
+}
+
+function analyzeOnceIn(path: string, text: string, keep: boolean, partOk: boolean): Once {
+    // The files that did not change since the kept analysis are read without their bodies
+    const t0 = time.clock()
+    const (loaded, bare) = loadBare(path, text, bareFiles(path, partOk))
+    heapMb()
+    const t1 = time.clock()
+    const sources = loaded.sources
+    const prog = loaded.prog
+    const ctx = loaded.ctx
+    const diags = loaded.diags
+    const (hits, misses) = parseCache.takeCounts()
+    // A check of the changed modules only, against the declarations of the others
+    let part: Part || null = if (partOk) { unchangedFiles(path, prog, sources, diags) } else { null }
+    if (part != null && changedNeedWhole(prog, sources, part!.same)) { part = null }
+    // The shapes are taken before the check changes the program
+    const fullShapes: Map<integer, Shape> = if (keep && part == null) { shapes(prog, sources, (_i: integer): boolean => true) } else { new Map() }
+    if (part == null && bare > 0) {
+        // Trees came without bodies, and the program needs them: read it again
+        checkAll("the files are read again, with their bodies")
+        return Once { a: null }
+    }
+    const (wholeRest, wholeLibrary) = if (keep && part == null) { needWhole(prog, sources, new Set()) } else { (false, []) }
+    const wholeProgram = wholeRest || !wholeLibrary.every((p) => comptime.libraryKept(p))
+    const wholeFiles = if (wholeProgram && timing()) { filesOfWhole(prog, sources) } else { "" }
+    const skipped: Set<string> || null = if (part != null) { check.emptyBodies(prog, part!.same) } else { null }
+    // For the comparison: the loaded program, without the bodies this analysis left out
+    let fingerprint = ""
+    if (lspCompare()) {
+        let same: Set<integer> = LAST_SAME
+        if (keep) {
+            same = if (part != null) { part!.same } else { new Set() }
+            LAST_SAME = same
+        }
+        let t = ""
+        if (!keep && same.size > 0) {
+            const bareProg = prog.copy()
+            check.emptyBodies(bareProg, same)
+            t = parseCache.fingerprint(bareProg)
+        } else {
+            t = parseCache.fingerprint(prog)
+        }
+        fingerprint = `${t}|[${parseCache.diagText(diags).join(", ")}]`
+    }
+    const m = modes.take(sources, prog, ctx)
+    // What the kept files' bodies give the task rules, and what this check's give: `TaskFacts`
+    tasks.collectTaskFacts(keep)
+    const kept = keptOf(path)
+    if (part != null) {
+        const f: tasks.TaskFacts[] = []
+        if (kept != null) {
+            for (const i of part!.same.values()) { f.push(kept!.files[i].tasks) }
+        }
+        tasks.taskFactsIn(f)
+    }
+    // The types the kept files' bodies read from JSON: their fields keep W0018 away;
+    const keptJson: Set<string> = new Set()
+    const allJson: Set<string> = new Set()
+    if (part != null && kept != null) {
+        for (const i of part!.same.values()) {
+            for (const n of kept!.files[i].json.values()) { keptJson.add(n) }
+        }
+        for (const f of kept!.files) {
+            for (const n of f.json.values()) { allJson.add(n) }
+        }
+    }
+    check.moreJsonTypes(keptJson)
+    // The `<const N>` copies the kept files' bodies ask for are made as well
+    constgen.collectAsks(keep)
+    constgen.moreCopies(if (part != null) { keptCopies(path, part!.same) } else { [] })
+    const checked = if (skipped != null) { check.checkSkipping(prog, m.strict, ctx, skipped!) } else { check.check(prog, m.strict, ctx) }
+    const (info, cdiags) = checked
+    heapMb()
+    const t2 = time.clock()
+    const copiesGot = constgen.collectAsks(false)
+    check.moreJsonTypes(new Set())
+    tasks.taskFactsIn([])
+    const facts: Map<integer, tasks.TaskFacts> = if (keep) { check.taskFactsByFile(info) } else { new Map() }
+    const jsonGot: Map<integer, (Set<string>, string[])> || null = if (keep) { check.jsonTypesByFile(prog, info) } else { new Map() }
+    // The types read from JSON are also types the task rules see made: kept with the task facts of the file
+    // of the call, `TaskFacts.json`
+    let json: Map<integer, Set<string>> || null = null
+    if (jsonGot != null) {
+        const byFile: Map<integer, Set<string>> = new Map()
+        for (const (f, got) of jsonGot!) {
+            const (names, made) = got
+            let tf = facts.get(f)
+            if (tf == null) {
+                tf = tasks.TaskFacts {}
+                facts.set(f, tf!)
+            }
+            tf!.json = made
+            byFile.set(f, names)
+        }
+        json = byFile
+    }
+    // Copies of generic interfaces that no text writes: they may be asked for by bodies left out
+    let whole = wholeRest || !wholeLibrary.every((p) => comptime.libraryKept(p)) || json == null || (keep && genifaces.copiesAsked())
+    // The types read from JSON changed: the kept W0018 lists of the other files may be wrong
+    if (part != null && json != null) {
+        const now: Set<string> = new Set()
+        for (const n of keptJson.values()) { now.add(n) }
+        for (const (_, names) of json!) {
+            for (const n of names.values()) { now.add(n) }
+        }
+        if (!sameSet(now, allJson)) { whole = true; checkAll("the types read from JSON changed") }
+    }
+    // `<const N>`: the copy limit, or a number refused while copies for left-out bodies were made
+    if (keep && copiesGot == null) { whole = true; checkAll("too many copies for numbers as type arguments") }
+    const copies: Map<integer, constgen.Ask[]> = copiesGot ?? new Map()
+    if (part != null) {
+        const live = genifaces.liveCopies()
+        const k = keptOf(path)
+        if (k == null) {
+            whole = true
+        } else if (!sameSet(k!.live, live)) {
+            whole = true
+            checkAll(`other copies of generic interfaces: ${k!.live.size} before, ${live.size} now`)
+        } else {
+            for (let i = 0; i < k!.files.length; i++) {
+                if (!part!.same.has(i) && !sameAsks(copies.get(i) ?? [], k!.files[i].copies)) { whole = true; checkAll("other copies for numbers as type arguments") }
+            }
+        }
+    }
+    const jsonByFile: Map<integer, Set<string>> = json ?? new Map()
+    if (part != null && whole) {
+        check.forget()
+        dropKept(path)
+        return Once { a: null }
+    }
+    // With syntax errors, checker errors are mostly follow-on noise: show only the syntax ones.
+    const all: Diagnostic[] = []
+    for (const d of diags) { all.push(d) }
+    if (!diags.some((d) => d.level == Level.Error)) {
+        for (const d of cdiags) { all.push(d) }
+        for (const d of modes.checkStatic(prog, info, m)) { all.push(d) }
+        for (const d of modes.checkMemory(prog, info, m)) { all.push(d) }
+        if (isScript(path) && !appProject(path)) {
+            for (const d of browserProblems(prog, sources)) { all.push(d) }
+        }
+    }
+    const elsewhere: Span[] = if (part != null) { keptAssigns(path, part!) } else { [] }
+    // The find-all-uses entries of unchanged files are the kept ones
+    let refsOf: Set<integer> || null = null
+    if (part != null) {
+        const r: Set<integer> = new Set()
+        for (let i = 0; i < sources.files.length; i++) {
+            if (!part!.same.has(i)) { r.add(i) }
+        }
+        refsOf = r
+    }
+    const (r, assigns) = analyzeModule(prog, info, sources, 0, all, true, elsewhere, refsOf)
+    r.complete = !diags.some((d) => d.level == Level.Error)
+    if (keep) {
+        const index: Map<string, integer> = new Map()
+        for (let i = 0; i < sources.files.length; i++) { index.set(sources.files[i].path, i) }
+        LAST_KEPT = if (part != null) { part!.same.size } else { 0 }
+        if (part != null) {
+            mergeKept(path, r, part!, assigns, index, facts, jsonByFile)
+        } else {
+            storeKept(path, r, fullShapes, sources, assigns, index, whole, facts, jsonByFile, copies)
+        }
+    }
+    const heap = heapMb()
+    if (timing()) {
+        const ms = (a: number, b: number): integer => integer(Math.round(b - a))
+        const same = if (part != null) { part!.same.size } else { 0 }
+        process.printErr(`lsp-timing: ${pathbuf.fileName(path) ?? path}: load ${ms(t0, t1)} ms (${misses} files read, ${hits} kept), check ${ms(t1, t2)} ms, editor ${ms(t2, time.clock())} ms; ${sources.files.length} files, ${same} not checked again${if (keep && whole) { ` (always checked whole: ${if (wholeProgram) { wholeFiles } else if (json == null) { "types read from JSON" } else if (genifaces.copiesAsked()) { "copies of generic interfaces" } else { "numbers as type arguments" }})` } else { "" }}; heap ${heap} MB`)
+    }
+    check.forget()
+    return Once { a: Analysis { result: r, fingerprint: fingerprint } }
+}
+
+let COMPARE_ON: boolean || null = null
+
+// `AEVIUM_LSP_COMPARE=1` (read once).
+function lspCompare(): boolean {
+    if (COMPARE_ON == null) {
+        const v = process.env("AEVIUM_LSP_COMPARE")
+        let on = false
+        if (v != null) {
+            const t = v!.trim()
+            on = !(t == "" || t == "0" || t == "off" || t == "no" || t == "false")
+        }
+        COMPARE_ON = on
+    }
+    return COMPARE_ON!
+}
+
+// The results of one kind as a sorted list of texts.
+function resultSet(a: Analysis, key: string): string[] {
+    const v = a.result.items(key)
+    v.sort()
+    return v
+}
+
+// Says on stderr whether two analyses of one document are the same: the loaded program (with its node ids)
+// and, for each kind of result, the set of results.
+function compare(uri: string, cached: Analysis || null, fresh: Analysis || null) {
+    if (cached == null || fresh == null) {
+        if ((cached == null) != (fresh == null)) {
+            process.printErr(`lsp-compare: MISMATCH ${uri}: one analysis panicked`)
+        }
+        return
+    }
+    const a = cached!
+    const b = fresh!
+    const bad: string[] = []
+    if (a.fingerprint != b.fingerprint) {
+        const at = firstDiff(a.fingerprint, b.fingerprint)
+        bad.push(`loaded program differs at byte ${at}: cached \`${around(a.fingerprint, at, 60)}\` fresh \`${around(b.fingerprint, at, 60)}\``)
+    }
+    for (const key of ["diagnostics", "hovers", "hints", "defs", "tokens", "refs", "symbols"]) {
+        // The order of equal-ranked results can differ between two runs: compare as sets
+        const x = resultSet(a, key)
+        const y = resultSet(b, key)
+        if (!sameStrings(x, y)) {
+            const xs: Set<string> = new Set()
+            for (const i of x) { xs.add(i) }
+            const ys: Set<string> = new Set()
+            for (const i of y) { ys.add(i) }
+            let extra = ""
+            let found = false
+            for (const i of x) {
+                if (!ys.has(i)) {
+                    extra = i
+                    found = true
+                    break
+                }
+            }
+            if (!found) {
+                for (const i of y) {
+                    if (!xs.has(i)) {
+                        extra = i
+                        break
+                    }
+                }
+            }
+            bad.push(`${key}: ${x.length} cached, ${y.length} fresh, e.g. ${extra}`)
+        }
+    }
+    if (bad.length == 0) {
+        // How many files' results were kept: the editor tests check that the shortcut was taken
+        const kept = LAST_KEPT
+        const note = if (kept > 0) { ` (${kept} files kept)` } else { "" }
+        process.printErr(`lsp-compare: ok ${uri}${note}`)
+    } else {
+        process.printErr(`lsp-compare: MISMATCH ${uri}: ${bad.join("; ")}`)
+    }
+}
+
+// Byte offset of an LSP position (line, UTF-16 column) in `text`.
+function offsetAt(text: string, line: integer, ch: integer): integer {
+    const b = toBytes(text)
+    let offset = 0
+    let i = 0
+    let lineNo = 0
+    while (true) {
+        let e = i
+        while (e < b.length && b[e] != u8(10)) { e += 1 }
+        if (lineNo == line) {
+            let units = 0
+            let p = i
+            while (p < e) {
+                if (units >= ch || b[p] == u8(13)) { break }
+                const c = decodeCharAt(b, p)
+                units += if (c.0 > 65535) { 2 } else { 1 }
+                offset += c.1
+                p += c.1
+            }
+            return if (offset < b.length) { offset } else { b.length }
+        }
+        offset += (e - i) + 1
+        if (e >= b.length) { break }
+        i = e + 1
+        lineNo += 1
+    }
+    return b.length
+}
+
+// (code point, byte length) of the character at `p`.
+function decodeCharAt(b: u8[], p: integer): (integer, integer) {
+    const c0 = integer(b[p])
+    if (c0 < 128) { return (c0, 1) }
+    if (c0 < 224 && p + 1 < b.length) { return (((c0 & 31) << 6) | (integer(b[p + 1]) & 63), 2) }
+    if (c0 < 240 && p + 2 < b.length) { return (((c0 & 15) << 12) | ((integer(b[p + 1]) & 63) << 6) | (integer(b[p + 2]) & 63), 3) }
+    if (p + 3 < b.length) { return (((c0 & 7) << 18) | ((integer(b[p + 1]) & 63) << 12) | ((integer(b[p + 2]) & 63) << 6) | (integer(b[p + 3]) & 63), 4) }
+    return (c0, 1)
+}
+
+// The text a `[line, col, line, col]` range covers.
+function rangeText(text: string, r: integer[]): string {
+    const a = offsetAt(text, r[0], r[1])
+    const b = offsetAt(text, r[2], r[3])
+    const bytes = toBytes(text)
+    if (a > b || b > bytes.length) { return "" }
+    return fromBytes(bytes.slice(a, b))
+}
+
+// Letters, digits and `_`, not starting with a digit.
+function nameShape(s: string): boolean {
+    const cs = s.chars()
+    if (cs.length == 0) { return false }
+    const f = cs[0].codePointAt(0)
+    if (!(f == 95 || isAlphabetic(f))) { return false }
+    for (let i = 1; i < cs.length; i++) {
+        const c = cs[i].codePointAt(0)
+        if (!(c == 95 || isAlphanumeric(c))) { return false }
+    }
+    return true
+}
+
+function isName(s: string): boolean => nameShape(s) && !KEYWORDS.includes(s) && s != "and" && s != "or" && s != "not"
+
+// A declaration: (file, range of the declared name) as one text; a library name is `lib:text.isDigit`.
+function declOf(t: Target): string {
+    if (t.lib != null) { return `lib:${t.lib!}\u{0}0,0,0,0` }
+    return placeKey(t.file, t.range())
+}
+
+function placeKey(file: string, rg: integer[]): string => `${normPath(file)}\u{0}${rg[0]},${rg[1]},${rg[2]},${rg[3]}`
+
+// The reference under the cursor: the name written there and what it refers to.
+class RefHere {
+    declare {
+        range: integer[]
+        target: Target
+    }
+}
+
+function refAt(doc: Doc, uri: string, line: integer, ch: integer): RefHere || null {
+    const path = uriToPath(uri)
+    for (const list of doc.result.refs) {
+        if (!sameFile(list.path, path)) { continue }
+        const i = smallestAt(list.rows, line, ch)
+        if (i >= 0) { return RefHere { range: list.range(i), target: list.target(i) } }
+    }
+    return null
+}
+
+// Everywhere a declaration is used.
+class Uses {
+    declare {
+        // (file, range) of every use, the declaration included.
+        places: (string, integer[])[] = []
+        seen: Set<string> = new Set()
+        // Those places where some other name is written too (one token can stand for two names).
+        others: Set<string> = new Set()
+        // The programs that were read from the workspace to find them (not open): (path, text).
+        scanned: (string, string)[] = []
+        // The request was cancelled meanwhile.
+        stopped: boolean = false
+    }
+
+    // Adds the uses of `decl` (`declOf`) among the names written in some files.
+    function collect(lists: Refs[], decl: string) {
+        for (const list of lists) {
+            const wanted: Set<integer> = new Set()
+            for (let t = 0; t < list.targets.length; t++) {
+                if (declOf(list.targets[t]) == decl) { wanted.add(t) }
+            }
+            if (wanted.size == 0) { continue }
+            const here: Set<string> = new Set()
+            for (let i = 0; i < list.count(); i++) {
+                if (!wanted.has(integer(list.rows[i * ROW + 4]))) { continue }
+                const rg = list.range(i)
+                const key = placeKey(list.path, rg)
+                here.add(key)
+                if (!self.seen.has(key)) {
+                    self.seen.add(key)
+                    self.places.push((list.path, rg))
+                }
+            }
+            for (let i = 0; i < list.count(); i++) {
+                if (wanted.has(integer(list.rows[i * ROW + 4]))) { continue }
+                const key = placeKey(list.path, list.range(i))
+                if (here.has(key)) { self.others.add(key) }
+            }
+        }
+    }
+}
+
+class Server {
+    declare {
+        docs: Map<string, Doc> = new Map()
+        root: string || null = null
+        box: Inbox = Inbox {}
+        // Pages, styles and web scripts already read, by path
+        site: Map<string, SiteKept> = new Map()
+        folders: Map<string, Folder> = new Map()
+    }
+}
+
+// A file of the site, with the time and size it was read at (`""` for an open document).
+class SiteKept {
+    declare {
+        stamp: string
+        file: SiteFile
+    }
+}
+
+// What a folder holds for the site, with the folder's time when it was listed.
+class Folder {
+    declare {
+        stamp: integer
+        dirs: string[]
+        files: string[]
+    }
+}
+
+// The pages, styles and web scripts under `dir`; a folder is listed again only when its entries changed.
+function siteFiles(srv: Server, dir: string, out: string[]) {
+    let stamp = 0
+    try { stamp = fs.modified(dir) } catch (e) { return }
+    let kept = srv.folders.get(dir)
+    if (kept == null || kept!.stamp != stamp) {
+        const f = Folder { stamp: stamp, dirs: [], files: [] }
+        let names: string[] = []
+        try { names = fs.readDir(dir) } catch (e) { return }
+        for (const name of names) {
+            const p = pathbuf.join(dir, name)
+            if (fs.isDir(p)) {
+                if (!(name == "node_modules" || name == "dist" || name == "target" || name.startsWith("."))) { f.dirs.push(p) }
+            } else if (isWeb(p)) {
+                f.files.push(p)
+            }
+        }
+        // A folder changed this second may change again without a new time
+        if (time.now() - stamp < 1000) { f.stamp = -1 }
+        srv.folders.set(dir, f)
+        kept = f
+    }
+    for (const p of kept!.files) { out.push(p) }
+    for (const d of kept!.dirs) { siteFiles(srv, d, out) }
+}
+
+// When a file was last changed and its size; `""` when it cannot be read.
+function stampOf(path: string): string {
+    try {
+        return `${fs.modified(path)}:${fs.size(path)}`
+    } catch (e) {
+        return ""
+    }
+}
+
+// The folders whose code files can use a name: the workspace folder and the project of an open document, so
+// the other entry files of the project are found too.
+function searchRoots(srv: Server): string[] {
+    const roots: string[] = []
+    if (srv.root != null) { roots.push(srv.root!) }
+    for (const (u, _) of srv.docs) {
+        const dir = pathbuf.parent(uriToPath(u))
+        if (dir == null) { continue }
+        const m = findManifest(dir!)
+        let r: string || null = null
+        if (m != null) {
+            r = m!.root
+        } else if (srv.root == null) {
+            r = dir!
+        }
+        if (r == null) { continue }
+        let have = false
+        for (const x of roots) { if (normPath(x) == normPath(r!)) { have = true } }
+        if (!have) { roots.push(r!) }
+    }
+    return roots
+}
+
+// A code file of the workspace, while find-all-uses looks for the files that can use a name.
+class CodeFile {
+    declare {
+        path: string
+        // The text, when it has the name (`null`: not a candidate).
+        text: string || null
+        // The files it may import: every relative path of a code file written in a string.
+        imports: string[]
+        // It imports a package: what that leads to is not known here.
+        outside: boolean
+    }
+}
+
+// The relative paths of code files written in strings of `text` (`"./lib.av"`), from the folder `dir`: its
+// imports, and at worst some more.
+function relativePaths(text: string, dir: string): string[] {
+    const out: string[] = []
+    for (const line of text.split("\n")) {
+        if (!line.includes(".av") || !line.includes("\"")) { continue }
+        for (const p of line.split("\"")) {
+            if (p.startsWith(".") && (p.endsWith(".av") || p.endsWith(".avw"))) {
+                out.push(normPath(modules.canonical(pathbuf.join(dir, p))))
+            }
+        }
+    }
+    return out
+}
+
+// The programs to analyse to see every use of `name` in the files of the workspace that are not open, in the
+// order to take them: the files that mention it and import `dfile`, directly or not.
+function programsFor(srv: Server, name: string, dfile: string): CodeFile[] {
+    const paths: string[] = []
+    for (const r of searchRoots(srv)) { codeFiles(r, paths) }
+    const files: Map<string, CodeFile> = new Map()
+    for (const p of paths) {
+        const key = normPath(p)
+        if (files.has(key)) { continue }
+        let text = ""
+        try { text = fs.readFile(p) } catch (e) { continue }
+        files.set(key, CodeFile { path: p, text: if (text.includes(name)) { text } else { null }, imports: relativePaths(text, pathbuf.parent(p) ?? "."), outside: text.includes("from pkg") })
+    }
+    const open: Set<string> = new Set()
+    for (const (u, d) of srv.docs) {
+        const p = uriToPath(u)
+        open.add(normPath(p))
+        const f = files.get(normPath(p))
+        if (f != null) { f!.imports = relativePaths(d.text, pathbuf.parent(p) ?? ".") }
+    }
+    const wanted = normPath(dfile)
+    // A library module is imported by its name
+    const anyFile = dfile == "" || stdlib.avModuleOf(dfile) != null
+    const found: (CodeFile, integer)[] = []
+    for (const (key, f) of files) {
+        if (f.text == null || open.has(key)) { continue }
+        const reached: Set<string> = new Set()
+        reached.add(key)
+        const todo: string[] = [key]
+        let leads = anyFile
+        for (let n = 0; n < todo.length; n++) {
+            const k = todo[n]
+            if (k == wanted) { leads = true }
+            const x = files.get(k)
+            if (x == null) { continue }
+            leads = leads || x!.outside
+            for (const i of x!.imports) {
+                if (!reached.has(i)) {
+                    reached.add(i)
+                    todo.push(i)
+                }
+            }
+        }
+        if (leads) { found.push((f, reached.size)) }
+    }
+    found.sort((a, b) => b.1 - a.1)
+    const out: CodeFile[] = []
+    for (const (f, _) of found) { out.push(f) }
+    return out
+}
+
+// Analyses an open document again when a file it imports has changed on the disk since: its places in that
+// file would be old ones.
+function refresh(srv: Server) {
+    const now: Map<string, string> = new Map()
+    for (const (u, d) of srv.docs) {
+        const own = normPath(uriToPath(u))
+        let old = false
+        for (const r of d.result.refs) {
+            const key = normPath(r.path)
+            if (key == own || r.sum == "" || stdlib.avModuleOf(r.path) != null) { continue }
+            if (!now.has(key)) {
+                let sum = ""
+                try { sum = textSum(toBytes(fs.readFile(r.path))) } catch (e) { sum = "" }
+                now.set(key, sum)
+            }
+            const s = now.get(key) ?? ""
+            if (s != "" && s != r.sum) { old = true; break }
+        }
+        if (old) { d.result = analyzeDoc(u, d.text, true) }
+    }
+}
+
+// Looks through the open documents and, for names other files can use, through the code files (`.av`, `.avw`)
+// of the workspace and of the project that mention `name`, one program at a time.
+function usesOf(srv: Server, decl: Target, name: string): Uses {
+    const uses = Uses {}
+    const key = declOf(decl)
+    for (const (_, doc) of srv.docs) { uses.collect(doc.result.refs, key) }
+    if (decl.local) { return uses }
+    const done: Set<string> = new Set()
+    const covers = (r: Result) => {
+        if (!r.complete) { return }
+        for (const l of r.refs) { done.add(normPath(l.path)) }
+    }
+    for (const (_, doc) of srv.docs) { covers(doc.result) }
+    for (const f of programsFor(srv, name, decl.file)) {
+        if (done.has(normPath(f.path))) { continue }
+        if (srv.box.cancelled()) {
+            uses.stopped = true
+            return uses
+        }
+        done.add(normPath(f.path))
+        const r = analyze(pathToUri(f.path), f.text!)
+        uses.collect(r.refs, key)
+        covers(r)
+        uses.scanned.push((f.path, f.text!))
+    }
+    return uses
+}
+
+// The URI and current text of a file: the open document if there is one, else the file on disk.
+function fileText(srv: Server, file: string): (string, string) || null {
+    const wanted = normPath(file)
+    for (const (u, d) of srv.docs) {
+        if (normPath(uriToPath(u)) == wanted) { return (u, d.text) }
+    }
+    const clean = if (file.startsWith("\\\\?\\")) { file.slice(4) } else { file }
+    try {
+        const t = fs.readFile(clean)
+        return (pathToUri(clean), t)
+    } catch (e) {
+        return null
+    }
+}
+
+// The name as its declaration spells it (a use can be an alias: `import { clamp as limit }`).
+function declaredName(srv: Server, t: Target): string || null {
+    if (t.file == "") { return null }
+    const ft = fileText(srv, t.file)
+    if (ft == null) { return null }
+    const n = rangeText(ft!.1, t.range())
+    return if (n.length == 0) { null } else { n }
+}
+
+function uriForFile(srv: Server, file: string): string {
+    for (const (u, _) of srv.docs) {
+        if (normPath(uriToPath(u)) == normPath(file)) { return u }
+    }
+    return pathToUri(if (file.startsWith("\\\\?\\")) { file.slice(4) } else { file })
+}
+
+// `null`: cancelled.
+function references(srv: Server, uri: string, line: integer, ch: integer, withDecl: boolean): Json || null {
+    refresh(srv)
+    const doc = srv.docs.get(uri)
+    if (doc == null) { return Json.Array([]) }
+    const r0 = refAt(doc!, uri, line, ch)
+    if (r0 == null) { return Json.Array([]) }
+    const r = r0!
+    const written = rangeText(doc!.text, r.range)
+    const name = declaredName(srv, r.target) ?? written
+    const decl = declOf(r.target)
+    const uses = usesOf(srv, r.target, name)
+    if (uses.stopped) { return null }
+    const out: Json[] = []
+    for (const (file, rg) of uses.places) {
+        if (!withDecl && placeKey(file, rg) == decl) { continue }
+        out.push(jobj([("uri", jstring(uriForFile(srv, file))), ("range", lspRange(rg))]))
+    }
+    return Json.Array(out)
+}
+
+class RenameTarget {
+    declare {
+        r: RefHere
+        old: string
+    }
+}
+
+class RenameFail extends Error {
+    constructor(message: string) {
+        super(message)
+    }
+}
+
+// What can be renamed at a position: the reference there and the name written.
+function renameTarget(srv: Server, uri: string, line: integer, ch: integer): RenameTarget || RenameFail {
+    const doc = srv.docs.get(uri)
+    if (doc == null) { return new RenameFail("this file is not open") }
+    const r0 = refAt(doc!, uri, line, ch)
+    if (r0 == null) { return new RenameFail("there is no name here that can be renamed (only names declared in Aevium code can)") }
+    const r = r0!
+    const old = rangeText(doc!.text, r.range)
+    if (r.target.lib != null) {
+        return new RenameFail(`\`${old}\` is a library name (it is declared by the language, not by your code), so it cannot be renamed`)
+    }
+    if (!isName(old)) { return new RenameFail("there is no name here that can be renamed") }
+    if (r.target.fixed) {
+        return new RenameFail(`\`${old}\` is tied to other declarations (an interface asks for it, or a parent or child class has it too), so it cannot be renamed on its own`)
+    }
+    return RenameTarget { r: r, old: old }
+}
+
+// How far each edit moves what comes after it on its line: per file, (line, column, change).
+function shifted(shifts: Map<string, (integer, integer, integer)[]>, file: string, line: integer, col: integer): integer {
+    let moved = 0
+    const v = shifts.get(normPath(file))
+    if (v != null) {
+        for (const (l, c, d) of v!) {
+            if (l == line && c < col) { moved += d }
+        }
+    }
+    const r = col + moved
+    return if (r > 0) { r } else { 0 }
+}
+
+class Binding {
+    declare {
+        file: string
+        r: integer[]
+        what: string
+    }
+}
+
+// `r` moved as the edits will move it.
+function moved(shifts: Map<string, (integer, integer, integer)[]>, file: string, r: integer[]): integer[] {
+    return [r[0], shifted(shifts, file, r[0], r[1]), r[2], shifted(shifts, file, r[2], r[3])]
+}
+
+// Every name written in one file with what it stands for, as (file, range, declaration); with `shifts` the
+// places are moved as the edits will move them.
+function bindings(list: Refs || null, shifts: Map<string, (integer, integer, integer)[]> || null): Map<string, Binding> {
+    const out: Map<string, Binding> = new Map()
+    if (list == null) { return out }
+    const whats: string[] = []
+    for (const t of list!.targets) {
+        if (t.lib != null) {
+            whats.push(`lib:${t.lib!}`)
+        } else {
+            const d = if (shifts == null) { t.range() } else { moved(shifts!, t.file, t.range()) }
+            whats.push(`${normPath(t.file)}:[${d[0]}, ${d[1]}, ${d[2]}, ${d[3]}]`)
+        }
+    }
+    const file = normPath(list!.path)
+    for (let i = 0; i < list!.count(); i++) {
+        const what = whats[integer(list!.rows[i * ROW + 4])]
+        const r = list!.range(i)
+        const rg = if (shifts == null) { r } else { moved(shifts!, list!.path, r) }
+        out.set(`${rg[0]},${rg[1]},${rg[2]},${rg[3]}\u{0}${what}`, Binding { file: file, r: rg, what: what })
+    }
+    return out
+}
+
+// The first (by place) name of a program that stands for something else after the edits; `null`: none. File
+// by file: only a file that an edit moves, or whose names changed, is looked at name by name.
+function changedBinding(before: Result, after: Result, shifts: Map<string, (integer, integer, integer)[]>): Binding || null {
+    const was: Map<string, Refs> = new Map()
+    for (const r of before.refs) { was.set(normPath(r.path), r) }
+    const now: Map<string, Refs> = new Map()
+    for (const r of after.refs) { now.set(normPath(r.path), r) }
+    const keys: string[] = []
+    for (const (k, _) of was) { keys.push(k) }
+    for (const (k, _) of now) { if (!was.has(k)) { keys.push(k) } }
+    let min: Binding || null = null
+    for (const k of keys) {
+        const x = was.get(k)
+        const y = now.get(k)
+        if (x != null && y != null && !shifts.has(k) && !x!.targets.some((t) => shifts.has(normPath(t.file))) && x!.equals(y!)) { continue }
+        const a = bindings(x, shifts)
+        const b = bindings(y, null)
+        for (const (key, v) of a) {
+            if (!b.has(key) && (min == null || compareBinding(v, min!) < 0)) { min = v }
+        }
+        for (const (key, v) of b) {
+            if (!a.has(key) && (min == null || compareBinding(v, min!) < 0)) { min = v }
+        }
+    }
+    return min
+}
+
+function compareRanges(a: integer[], b: integer[]): integer {
+    for (let i = 0; i < 4; i++) {
+        if (a[i] != b[i]) { return if (a[i] < b[i]) { -1 } else { 1 } }
+    }
+    return 0
+}
+
+// Renames in memory and checks the program again: refuses when a new error or a new naming warning (W0018)
+// appears, or when any name would stand for something else than before.
+function verifyRename(srv: Server, entries: (string, string, Result || null)[], newTexts: Map<string, string>, shifts: Map<string, (integer, integer, integer)[]>, old: string, nw: string): string || null {
+    let err: string || null = null
+    for (const (uri, text, known) of entries) {
+        if (srv.box.cancelled()) { err = CANCELLED; break }
+        const before = known ?? analyze(uri, text)
+        const path = uriToPath(uri)
+        let newText = text
+        for (const (p, t) of newTexts) {
+            if (sameFile(p, path)) { newText = t; break }
+        }
+        const instead = modules.readInstead(newTexts)
+        const after = analyze(uri, newText)
+        instead.drop()
+        if (after.failed || before.failed) { continue }
+        const was = countCodes(before)
+        const now = countCodes(after)
+        for (const d of after.diagnostics) {
+            const key = `${normPath(jstr(jget(d, "file")) ?? "")}\u{0}${jstr(jget(d, "code")) ?? ""}`
+            if ((now.get(key) ?? 0) > (was.get(key) ?? 0)) {
+                const code = jstr(jget(d, "code")) ?? ""
+                const head = jstr(jget(d, "headline")) ?? ""
+                const file = jstr(jget(d, "file")) ?? ""
+                const base = baseName(file)
+                const at = `${base}:${(ju64(jat(jget(d, "range"), 0)) ?? 0) + 1}`
+                if (code == "W0018") {
+                    err = `\`${nw}\` does not follow the naming rule (${code}: ${head}); write names in camelCase`
+                } else {
+                    err = `renaming \`${old}\` to \`${nw}\` would break the program: ${code} ${head} (${at})`
+                }
+                break
+            }
+        }
+        if (err != null) { break }
+        const min = changedBinding(before, after, shifts)
+        if (min != null) {
+            const m = min!
+            const shortFile = lastAfter(m.file, "/")
+            err = `\`${nw}\` is already used for another name where \`${old}\` is seen (near ${shortFile}:${m.r[0] + 1}): the rename would make two names one, or one name capture the other`
+            break
+        }
+    }
+    return err
+}
+
+// How many diagnostics of each (file, code) an analysis has.
+function countCodes(a: Result): Map<string, integer> {
+    const m: Map<string, integer> = new Map()
+    for (const d of a.diagnostics) {
+        const k = normPath(jstr(jget(d, "file")) ?? "") + "\u{0}" + (jstr(jget(d, "code")) ?? "")
+        m.set(k, (m.get(k) ?? 0) + 1)
+    }
+    return m
+}
+
+// The part of `s` after its last `sep` (one character).
+function lastAfter(s: string, sep: string): string {
+    const cut = s.lastIndexOf(sep)
+    return if (cut < 0) { s } else { s.slice(cut + 1) }
+}
+
+// The part after the last `/` or `\`.
+function baseName(path: string): string {
+    const a = path.lastIndexOf("/")
+    const b = path.lastIndexOf("\\")
+    const cut = if (a > b) { a } else { b }
+    return if (cut < 0) { path } else { path.slice(cut + 1) }
+}
+
+function compareBinding(a: Binding, b: Binding): integer {
+    if (a.file != b.file) { return if (a.file < b.file) { -1 } else { 1 } }
+    return compareRanges(a.r, b.r)
+}
+
+// Replace bytes `a..b` of `text` with `nw`.
+function replaceBytes(text: string, a: integer, b: integer, nw: string): string {
+    const bytes = toBytes(text)
+    const head = fromBytes(bytes.slice(0, a))
+    const tail = fromBytes(bytes.slice(b, bytes.length))
+    return head + nw + tail
+}
+
+// Why a request that was cancelled meanwhile gave nothing.
+const CANCELLED = "cancelled"
+
+// The edits of a rename, or why it cannot be done.
+function rename(srv: Server, uri: string, line: integer, ch: integer, newName: string): Json || RenameFail {
+    refresh(srv)
+    const tg = renameTarget(srv, uri, line, ch)
+    switch (tg) {
+        case f: RenameFail:
+            return f
+        case ok: RenameTarget:
+            return renameWith(srv, ok, newName)
+    }
+}
+
+function renameWith(srv: Server, tg: RenameTarget, newName: string): Json || RenameFail {
+    const r = tg.r
+    const old = tg.old
+    if (!nameShape(newName)) {
+        return new RenameFail(`\`${newName}\` is not a name (letters, digits and \`_\`, not starting with a digit)`)
+    }
+    if (KEYWORDS.includes(newName) || newName == "and" || newName == "or" || newName == "not") {
+        return new RenameFail(`\`${newName}\` is a keyword, so it cannot be a name`)
+    }
+    if (isLibraryName(newName)) {
+        return new RenameFail(`\`${newName}\` is a library name (a built-in function, type or global): a name of yours must not take it`)
+    }
+    const uses = usesOf(srv, r.target, old)
+    if (uses.stopped) { return new RenameFail(CANCELLED) }
+    const changes: Map<string, Json[]> = new Map()
+    const texts: Map<string, (string, string) || null> = new Map()
+    const textSeen: Set<string> = new Set()
+    const shifts: Map<string, (integer, integer, integer)[]> = new Map()
+    const delta = newName.chars().length - old.chars().length
+    const edited: (string, integer[])[] = []
+    for (const (file, rg) of uses.places) {
+        const nk = normPath(file)
+        if (!textSeen.has(nk)) {
+            textSeen.add(nk)
+            texts.set(nk, fileText(srv, file))
+        }
+        const got = texts.get(nk)
+        if (got == null) { return new RenameFail(`cannot read \`${file}\``) }
+        const (target, text) = got!
+        // Other spellings of the same thing stay: `limit` in `import { clamp as limit }`.
+        if (rangeText(text, rg) != old) { continue }
+        if (uses.others.has(placeKey(file, rg))) {
+            return new RenameFail(`\`${old}\` on line ${rg[0] + 1} of \`${file}\` stands for two names at once (a shorthand), so it cannot be renamed automatically`)
+        }
+        const edit = jobj([("range", lspRange(rg)), ("newText", jstring(newName))])
+        const have = changes.get(target)
+        if (have == null) { changes.set(target, [edit]) } else { have!.push(edit) }
+        const sh = shifts.get(nk)
+        if (sh == null) { shifts.set(nk, [(rg[0], rg[1], delta)]) } else { sh!.push((rg[0], rg[1], delta)) }
+        edited.push((file, rg))
+    }
+    const changesJson = (): Json => {
+        const pairs: (string, Json)[] = []
+        for (const (k, v) of changes) { pairs.push((k, Json.Array(v))) }
+        return jobj(pairs)
+    }
+    if (newName == old) { return jobj([("changes", jobj([]))]) }
+    // The files as they will be (bottom to top, so earlier places stay where they are).
+    const newTexts: Map<string, string> = new Map()
+    edited.sort((a, b) => compareRanges(b.1, a.1))
+    for (const (file, rg) of edited) {
+        const got = texts.get(normPath(file))
+        if (got == null) { continue }
+        const key = if (file.startsWith("\\\\?\\")) { file.slice(4) } else { file }
+        const cur = newTexts.get(key) ?? got!.1
+        const a = offsetAt(cur, rg[0], rg[1])
+        const b = offsetAt(cur, rg[2], rg[3])
+        newTexts.set(key, replaceBytes(cur, a, b, newName))
+    }
+    // Everything that was analyzed to find the uses is analyzed again with the edits.
+    const entries: (string, string, Result || null)[] = []
+    for (const (u, d) of srv.docs) { entries.push((u, d.text, d.result)) }
+    for (const (p, t) of uses.scanned) { entries.push((pathToUri(p), t, null)) }
+    const why = verifyRename(srv, entries, newTexts, shifts, old, newName)
+    if (why != null) { return new RenameFail(why!) }
+    return jobj([("changes", changesJson())])
+}
+
+// The most files of a site that are looked through.
+const SITE_FILES = 20000
+
+// The pages, styles and web scripts of the workspace and of the project, as they are now: the open documents
+// win over the files on disk, and a file is read again only when its time or size changed.
+function webSite(srv: Server): Site {
+    const began = time.clock()
+    const site = Site {}
+    const have: Set<string> = new Set()
+    for (const (u, d) of srv.docs) {
+        const path = uriToPath(u)
+        if (!isWeb(path)) { continue }
+        const key = normPath(path)
+        let kept = srv.site.get(key)
+        if (kept == null || kept!.stamp != "" || kept!.file.text != d.text) {
+            kept = SiteKept { stamp: "", file: siteFile(path, d.text) }
+            srv.site.set(key, kept!)
+        }
+        have.add(key)
+        site.files.push(kept!.file)
+    }
+    const files: string[] = []
+    for (const r of searchRoots(srv)) { siteFiles(srv, r, files) }
+    const listed = time.clock()
+    for (let k = 0; k < files.length && site.files.length < SITE_FILES; k++) {
+        const shown = files[k]
+        const key = normPath(shown)
+        if (have.has(key)) { continue }
+        const stamp = stampOf(shown)
+        if (stamp == "") { continue }
+        let kept = srv.site.get(key)
+        if (kept == null || kept!.stamp != stamp) {
+            let text = ""
+            try { text = fs.readFile(shown) } catch (e) { continue }
+            kept = SiteKept { stamp: stamp, file: siteFile(shown, text) }
+            srv.site.set(key, kept!)
+        }
+        have.add(key)
+        site.files.push(kept!.file)
+    }
+    if (timing()) { process.printErr(`lsp-timing: site: ${site.files.length} files, list ${integer(Math.round(listed - began))} ms, read ${integer(Math.round(time.clock() - listed))} ms`) }
+    return site
+}
+
+class WebName {
+    declare {
+        site: Site
+        tok: Tok
+    }
+}
+
+// The class or id written at a position of an open page, style or web script, with the site it belongs to.
+// `null` for anything else (the code analysis answers those).
+function webName(srv: Server, uri: string, line: integer, ch: integer): WebName || null {
+    const doc = srv.docs.get(uri)
+    if (doc == null) { return null }
+    const path = uriToPath(uri)
+    if (!isWeb(path)) { return null }
+    const offset = offsetAt(doc!.text, line, ch)
+    const own = Site {}
+    own.add(path, doc!.text)
+    if (own.at(path, offset) == null) { return null }
+    const site = webSite(srv)
+    const t = site.at(path, offset)
+    if (t == null) { return null }
+    return WebName { site: site, tok: t! }
+}
+
+function webRange(text: string, t: Tok): Json {
+    const a = position(text, t.lo)
+    const b = position(text, t.hi)
+    return jobj([("start", jobj([("line", jint(a.0)), ("character", jint(a.1))])), ("end", jobj([("line", jint(b.0)), ("character", jint(b.1))]))])
+}
+
+// The URI an editor knows a file of the site by: the open document's, else the file's.
+function webUri(srv: Server, path: string): string {
+    for (const (u, _) of srv.docs) {
+        if (sameFile(path, uriToPath(u))) { return u }
+    }
+    return pathToUri(if (path.startsWith("\\\\?\\")) { path.slice(4) } else { path })
+}
+
+function webHover(site: Site, t: Tok, docText: string): Json {
+    return jobj([("contents", jobj([("kind", jstring("markdown")), ("value", jstring(ideWeb.hover(site, t)))])), ("range", webRange(docText, t))])
+}
+
+function pluralDecls(n: integer): string => `${n} top-level declaration${if (n == 1) { "" } else { "s" }}`
+
+// What a name written where a page names a web script (`<script src="shop.avw">`) is: the declarations of
+// that script, as its own outline lists them.
+function scriptLinkHover(doc: Doc, uri: string, line: integer, ch: integer): Json || null {
+    const path = uriToPath(uri)
+    if (pathExt(path) != "avp") { return null }
+    const own = Site {}
+    own.add(path, doc.text)
+    const link = own.scriptLinkAt(path, offsetAt(doc.text, line, ch))
+    if (link == null) { return null }
+    const dir = pathbuf.parent(path)
+    if (dir == null) { return null }
+    const target = pathbuf.join(dir!, link!.replaceAll("/", pathbuf.SEP))
+    let text = ""
+    try { text = fs.readFile(target) } catch (e) { return null }
+    const analysis = analyze(pathToUri(target), text)
+    const syms = analysis.symbols
+    const names: string[] = []
+    for (let k = 0; k < syms.length && k < 12; k++) {
+        const s = syms[k]
+        names.push(`- \`${jstr(jget(s, "name")) ?? ""}\` ${jstr(jget(s, "detail")) ?? ""}`.trimEnd())
+    }
+    let md = `\`\`\`\nweb script ${link!}\n\`\`\`\nthe code of this page (${pluralDecls(syms.length)}).`
+    if (names.length > 0) { md += `\n\n${names.join("\n")}` }
+    return jobj([("contents", jobj([("kind", jstring("markdown")), ("value", jstring(md))]))])
+}
+
+function webReferences(srv: Server, site: Site, t: Tok, withDecl: boolean): Json {
+    const d = declaration(site, t)
+    let declKey: (string, integer) || null = null
+    if (d != null) { declKey = (normPath(d!.0.path), d!.1.lo) }
+    const out: Json[] = []
+    for (const (i, x) of site.uses(t.kind, t.name)) {
+        const f = site.files[i]
+        if (!withDecl && declKey != null && declKey!.0 == normPath(f.path) && declKey!.1 == x.lo) { continue }
+        out.push(jobj([("uri", jstring(webUri(srv, f.path))), ("range", webRange(f.text, x))]))
+    }
+    return Json.Array(out)
+}
+
+function webRename(srv: Server, site: Site, t: Tok, newName: string): Json || RenameFail {
+    const why = renameRefusal(site, t.kind, t.name, newName)
+    if (why != null) { return new RenameFail(why!) }
+    const changes: Map<string, Json[]> = new Map()
+    if (newName != t.name) {
+        for (const (i, x) of site.uses(t.kind, t.name)) {
+            const f = site.files[i]
+            const u = webUri(srv, f.path)
+            const edit = jobj([("range", webRange(f.text, x)), ("newText", jstring(newName))])
+            const have = changes.get(u)
+            if (have == null) { changes.set(u, [edit]) } else { have!.push(edit) }
+        }
+    }
+    const pairs: (string, Json)[] = []
+    for (const (k, v) of changes) { pairs.push((k, Json.Array(v))) }
+    return jobj([("changes", jobj(pairs))])
+}
+
+function documentSymbols(symbols: Json[]): Json {
+    const list: Json[] = []
+    for (const s of symbols) {
+        list.push(jobj([
+            ("name", jget(s, "name")),
+            ("detail", jget(s, "detail")),
+            ("kind", jget(s, "kind")),
+            ("range", rangeOf(jget(s, "range"))),
+            ("selectionRange", rangeOf(jget(s, "sel"))),
+            ("children", documentSymbols(jarr(jget(s, "children")))),
+        ]))
+    }
+    return Json.Array(list)
+}
+
+// Workspace symbols: the outline names that contain `query` (any case), in the open documents and in the code
+// files of the workspace whose text mentions it.
+function walkSymbols(list: Json[], uri: string, q: string, container: string, out: Json[]) {
+    for (const s of list) {
+        const name = jstr(jget(s, "name")) ?? ""
+        if (out.length < 300 && name.toLowerCase().includes(q)) {
+            out.push(jobj([
+                ("name", jstring(name)), ("kind", jget(s, "kind")), ("containerName", jstring(container)),
+                ("location", jobj([("uri", jstring(uri)), ("range", rangeOf(jget(s, "sel")))])),
+            ]))
+        }
+        walkSymbols(jarr(jget(s, "children")), uri, q, name, out)
+    }
+}
+
+// The outline of a file that is not open, from its syntax alone (the programs of 100 files were checked for
+// it before).
+function outlineOf(path: string, text: string): Json[] {
+    const readAs = readAsProjectOf(path)
+    let out: Json[] = []
+    try {
+        const sources = Sources {}
+        sources.add(sourceFile(path, path, text))
+        const sink: Diagnostic[] = []
+        const (prog, _) = parseChains(lex(text, 0, sink), 0)
+        out = outline(prog, sources, 0)
+    } catch (e) {
+        out = []
+    }
+    readAs.drop()
+    return out
+}
+
+// `null`: cancelled.
+function workspaceSymbols(srv: Server, query: string): Json || null {
+    const q = query.toLowerCase()
+    const out: Json[] = []
+    for (const (uri, d) of srv.docs) { walkSymbols(d.result.symbols, uri, q, "", out) }
+    const open: Set<string> = new Set()
+    for (const (u, _) of srv.docs) { open.add(normPath(uriToPath(u))) }
+    const files: string[] = []
+    for (const r of searchRoots(srv)) { codeFiles(r, files) }
+    const done: Set<string> = new Set()
+    let read = 0
+    for (const f of files) {
+        const shown = f
+        if (q.length == 0 || open.has(normPath(shown)) || done.has(normPath(shown)) || read >= 400 || out.length >= 300) { continue }
+        if (srv.box.cancelled()) { return null }
+        done.add(normPath(shown))
+        let text = ""
+        try { text = fs.readFile(f) } catch (e) { continue }
+        if (text.toLowerCase().includes(q)) {
+            read += 1
+            const uri = pathToUri(shown)
+            walkSymbols(outlineOf(f, text), uri, q, "", out)
+        }
+    }
+    return Json.Array(out)
+}
+
+// The parameters in a signature such as `function add(a: integer, b: integer): integer`, as written there (a
+// method's own `self` is not an argument and is left out).
+function signatureParams(label: string): string[] {
+    const b = toBytes(label)
+    let open = -1
+    for (let k = 0; k < b.length; k++) {
+        if (b[k] == u8(40)) { open = k; break }
+    }
+    const params: string[] = []
+    if (open < 0) { return params }
+    let depth = 0
+    let start = open + 1
+    let i = open
+    while (i < b.length) {
+        const c = b[i]
+        if (c == u8(61) && i + 1 < b.length && b[i + 1] == u8(62)) {
+            i += 1
+        } else if (c == u8(40) || c == u8(91) || c == u8(123) || c == u8(60)) {
+            depth += 1
+        } else if (c == u8(41) || c == u8(93) || c == u8(125) || c == u8(62)) {
+            depth -= 1
+            if (depth == 0) {
+                params.push(fromBytes(b.slice(start, i)).trim())
+                break
+            }
+        } else if (c == u8(44) && depth == 1) {
+            params.push(fromBytes(b.slice(start, i)).trim())
+            start = i + 1
+        }
+        i += 1
+    }
+    const kept: string[] = []
+    for (const p of params) {
+        if (p.length > 0 && p != "self") { kept.push(p) }
+    }
+    return kept
+}
+
+// The call the cursor is in.
+class CallAt {
+    declare {
+        // Position of the called name
+        line: integer
+        col: integer
+        // How many arguments come before the cursor
+        commas: integer
+        // The name of the argument being written if it is a named one
+        named: string || null
+    }
+}
+
+function punct(t: Token): string || null {
+    if (t.kind is Tk.P(p)) { return p }
+    return null
+}
+
+function isIdentTok(t: Token): boolean => t.kind is Tk.Ident
+
+// The call the cursor is in: (position of the called name, how many arguments come before the cursor, the
+// name of the argument being written if it is a named one).
+function callAt(text: string, offset: integer): CallAt || null {
+    const b = toBytes(text)
+    if (offset > b.length) { return null }
+    const diags: Diagnostic[] = []
+    const all = lex(fromBytes(b.slice(0, offset)), 0, diags)
+    const toks = all.slice(0, if (all.length > 0) { all.length - 1 } else { 0 })
+    let depth = 0
+    let commas = 0
+    // Index of the first token of the argument being written.
+    let argStart = toks.length
+    let i = toks.length
+    while (i > 0) {
+        i -= 1
+        const p = punct(toks[i])
+        if (p != null && (p! == ")" || p! == "]" || p! == "}")) {
+            depth += 1
+        } else if (p != null && (p! == "(" || p! == "[" || p! == "{") && depth > 0) {
+            depth -= 1
+        } else if (p != null && p! == "," && depth == 0) {
+            if (commas == 0) { argStart = i + 1 }
+            commas += 1
+        } else if (p != null && p! == "(") {
+            if (commas == 0) { argStart = i + 1 }
+            if (i == 0) { return null }
+            const callee = toks[i - 1]
+            if (!isIdentTok(callee)) { return null }
+            let named: string || null = null
+            if (argStart < toks.length && argStart + 1 < toks.length) {
+                if (toks[argStart].kind is Tk.Ident(n)) {
+                    const nx = punct(toks[argStart + 1])
+                    if (nx != null && nx! == ":") { named = n }
+                }
+            }
+            const pos = position(text, callee.span.lo)
+            return CallAt { line: pos.0, col: pos.1, commas: commas, named: named }
+        } else if (p != null && p! == "[") {
+            // Inside `[1, 2` or `Point { x: 1,` within the arguments: keep looking outwards.
+            commas = 0
+            argStart = toks.length
+        } else if (p != null && p! == "{" && i > 0 && isIdentTok(toks[i - 1])) {
+            commas = 0
+            argStart = toks.length
+        } else if (p != null && p! == "{") {
+            // Inside the body of a function or block: not in a call's arguments.
+            return null
+        }
+    }
+    return null
+}
+
+// The hover markdown whose range starts at (l, c): the smallest of them.
+function hoverAt(r: Result, l: integer, c: integer): string || null {
+    const here: i32[] = []
+    for (let k = 0; k < r.hovers.length; k += ROW) {
+        if (integer(r.hovers[k]) == l && integer(r.hovers[k + 1]) == c) {
+            for (let n = 0; n < ROW; n++) { here.push(r.hovers[k + n]) }
+        }
+    }
+    const i = smallestAt(here, l, c)
+    if (i < 0) { return null }
+    return r.texts[integer(here[i * ROW + 4])]
+}
+
+function signatureHelp(doc: Doc, uri: string, line: integer, ch: integer): Json {
+    const offset = offsetAt(doc.text, line, ch)
+    const call = callAt(doc.text, offset)
+    if (call == null) { return Json.Null }
+    const l = call!.line
+    const c = call!.col
+    const before = call!.commas
+    const named = call!.named
+    const tb = toBytes(doc.text)
+    const upto = fromBytes(tb.slice(0, offset))
+    const rest = fromBytes(tb.slice(offset, tb.length))
+    // While the call is being typed the text often does not parse: try again with it closed.
+    const diags: Diagnostic[] = []
+    const beforeCursor = lex(upto, 0, diags)
+    // `f(a, by: ` and `f(a + ` still need a value before the call can be closed.
+    let value = ""
+    if (beforeCursor.length >= 2) {
+        const pp = punct(beforeCursor[beforeCursor.length - 2])
+        if (pp != null && !(pp! == "(" || pp! == "," || pp! == ")" || pp! == "]" || pp! == "}")) { value = "null" }
+    }
+    let md = hoverAt(doc.result, l, c)
+    if (md == null) {
+        const closed = `${upto}${value})${rest}`
+        md = hoverAt(analyzeDoc(uri, closed, true), l, c)
+    }
+    if (md == null) {
+        // Last try: only the text up to here, with every open bracket closed.
+        const open: string[] = []
+        for (const t of beforeCursor) {
+            const p = punct(t)
+            if (p == null) { continue }
+            if (p! == "(") { open.push(")") } else if (p! == "[") { open.push("]") } else if (p! == "{") { open.push("}") } else if (p! == ")" || p! == "]" || p! == "}") {
+                if (open.length > 0) { open.pop() }
+            }
+        }
+        let closers = ""
+        for (let k = open.length - 1; k >= 0; k--) { closers += `${open[k]}\n` }
+        md = hoverAt(analyzeDoc(uri, `${upto}${value}${closers}`, true), l, c)
+    }
+    if (md == null) { return Json.Null }
+    const mdText = md!
+    const mlines = splitLines(mdText)
+    if (mlines.length == 0 || !mlines[0].startsWith("```")) { return Json.Null }
+    const label = if (mlines.length > 1) { mlines[1] } else { "" }
+    const params = signatureParams(label)
+    if (!label.includes("(")) { return Json.Null }
+    let docText = ""
+    const at = mdText.indexOf("\n```")
+    if (at >= 0) {
+        docText = mdText.slice(at + 4).trim()
+        while (docText.startsWith("---")) { docText = docText.slice(3) }
+        docText = docText.trim()
+    }
+    // The hover's last line says where the name is declared: not part of its documentation
+    const cut = docText.lastIndexOf("\n\n")
+    if (cut >= 0) {
+        const head = docText.slice(0, cut)
+        const tail = docText.slice(cut + 2)
+        if (tail.startsWith("*") && tail.includes("declared in")) { docText = head.trim() }
+    } else if (docText.startsWith("*") && docText.includes("declared in")) {
+        docText = ""
+    }
+    let active = if (params.length > 0) { params.length - 1 } else { 0 }
+    if (before < active) { active = before }
+    if (named != null) {
+        for (let k = 0; k < params.length; k++) {
+            if (params[k].split(":")[0].trim() == named!) { active = k; break }
+        }
+    }
+    const plist: Json[] = []
+    for (const p of params) { plist.push(jobj([("label", jstring(p))])) }
+    return jobj([
+        ("signatures", Json.Array([jobj([
+            ("label", jstring(label)),
+            ("documentation", jobj([("kind", jstring("markdown")), ("value", jstring(docText))])),
+            ("parameters", Json.Array(plist)),
+            ("activeParameter", jint(active)),
+        ])])),
+        ("activeSignature", jint(0)),
+        ("activeParameter", jint(active)),
+    ])
+}
+
+function splitLines(s: string): string[] {
+    const out: string[] = []
+    if (s.length == 0) { return out }
+    const parts = s.split("\n")
+    for (let i = 0; i < parts.length; i++) {
+        if (i == parts.length - 1 && parts[i].length == 0) { break }
+        let p = parts[i]
+        if (p.endsWith("\r")) { p = p.slice(0, p.length - 1) }
+        out.push(p)
+    }
+    return out
+}
+
+function sendError(id: Json, code: integer, message: string) {
+    send(jobj([("jsonrpc", jstring("2.0")), ("id", id), ("error", jobj([("code", jint(code)), ("message", jstring(message))]))]))
+}
+
+function reply(id: Json || null, result: Json) {
+    if (id != null) {
+        send(jobj([("jsonrpc", jstring("2.0")), ("id", id!), ("result", result)]))
+    }
+}
+
+// `reply`; `null`: the request was cancelled while it was worked on.
+function answer(id: Json || null, result: Json || null) {
+    if (result != null) {
+        reply(id, result!)
+    } else if (id != null) {
+        sendError(id!, REQUEST_CANCELLED, CANCELLED)
+    }
+}
+
+function completionKind(k: string): integer {
+    switch (k) {
+        case "method": return 2
+        case "function": return 3
+        case "field": return 5
+        case "variable": return 6
+        case "parameter": return 6
+        case "class": return 7
+        case "interface": return 8
+        case "module": return 9
+        case "enum": return 13
+        case "keyword": return 14
+        case "enumMember": return 20
+        case "constant": return 21
+        default: return 1
+    }
+}
+
+function strList(xs: string[]): Json {
+    const out: Json[] = []
+    for (const x of xs) { out.push(jstring(x)) }
+    return Json.Array(out)
+}
+
+// LSP: the request was cancelled; the text it was about has changed meanwhile.
+const REQUEST_CANCELLED = -32800
+const CONTENT_MODIFIED = -32801
+
+// The messages that came, read ahead: of several changes of one document only the newest text is analysed, a
+// cancelled request is not worked on.
+class Inbox {
+    declare {
+        bytes: u8[] = []
+        queue: Json[] = []
+        ended: boolean = false
+        // The id (as JSON) of the request being worked on ("": none), and whether it was cancelled.
+        working: string = ""
+        stop: boolean = false
+    }
+
+    // Takes in what has come, waiting at most `ms` for the first of it; false: nothing came.
+    function fill(ms: integer): boolean {
+        if (self.ended) { return false }
+        const got = process.readBytes(1048576, ms)
+        if (got == null) { return false }
+        if (got!.length == 0) {
+            self.ended = true
+            return false
+        }
+        self.bytes = if (self.bytes.length == 0) { got! } else { self.bytes.concat(got!) }
+        let at = 0
+        while (true) {
+            const next = self.message(at)
+            if (next == null) { break }
+            at = next!.1
+            if (next!.0 != null) { self.admit(next!.0!) }
+        }
+        if (at > 0) { self.bytes = self.bytes.slice(at, self.bytes.length) }
+        return true
+    }
+
+    // The message that starts at `at` and where the next one does; `null`: it is not whole yet. No message:
+    // not JSON.
+    function message(at: integer): (Json || null, integer) || null {
+        const b = self.bytes
+        let len = 0
+        let i = at
+        while (true) {
+            let e = i
+            while (e < b.length && b[e] != u8(10)) { e += 1 }
+            if (e >= b.length) { return null }
+            const line = fromBytes(b.slice(i, e)).trim().toLowerCase()
+            i = e + 1
+            if (line.length == 0) { break }
+            if (line.startsWith("content-length:")) {
+                const v = line.slice(15).trim()
+                let n = 0
+                let ok = v.length > 0 && v.length < 12
+                for (const c of v.chars()) {
+                    if (c >= "0" && c <= "9") { n = n * 10 + (c.codePointAt(0) - 48) } else { ok = false; break }
+                }
+                len = if (ok) { n } else { 0 }
+            }
+        }
+        if (i + len > b.length) { return null }
+        return (jsonParse(fromBytes(b.slice(i, i + len))), i + len)
+    }
+
+    function admit(msg: Json) {
+        if (!isStr(jget(msg, "method"), "$/cancelRequest")) {
+            self.queue.push(msg)
+            return
+        }
+        const id = jget(jget(msg, "params"), "id")
+        const key = jsonText(id)
+        if (key == self.working) { self.stop = true }
+        for (let i = 0; i < self.queue.length; i++) {
+            if (jhas(self.queue[i], "id") && jsonText(jget(self.queue[i], "id")) == key) {
+                self.queue.remove(i)
+                sendError(id, REQUEST_CANCELLED, CANCELLED)
+                return
+            }
+        }
+    }
+
+    // Was the request being worked on cancelled?
+    function cancelled(): boolean {
+        while (!self.stop && self.fill(0)) { }
+        return self.stop
+    }
+
+    // Is there a newer text of the document in the queue, or its end?
+    function newer(uri: string): boolean {
+        for (const m of self.queue) {
+            const method = jstr(jget(m, "method")) ?? ""
+            if ((method == "textDocument/didChange" || method == "textDocument/didClose") && isStr(jget(jget(jget(m, "params"), "textDocument"), "uri"), uri)) { return true }
+        }
+        return false
+    }
+}
+
+// The next message; waits for it, and gives memory back when none comes for a while. `null`: the end.
+function nextMessage(srv: Server): Json || null {
+    const box = srv.box
+    // The rest of a message that has begun is on its way
+    while (box.fill(if (box.bytes.length > 0) { 200 } else { 0 })) { }
+    let settled = false
+    while (box.queue.length == 0) {
+        if (box.ended) { return null }
+        if (!box.fill(if (settled) { 3600000 } else { QUIET_MS }) && !settled && !box.ended) {
+            settle(srv)
+            settled = true
+        }
+    }
+    const m = box.queue[0]
+    box.queue.remove(0)
+    return m
+}
+
+// The lists of `r` that another open document has already: those are taken, so the documents of one program
+// share them.
+function shareLists(srv: Server, r: Result) {
+    const have: Map<string, Refs> = new Map()
+    for (const (_, d) of srv.docs) {
+        for (const l of d.result.refs) { have.set(l.path, l) }
+    }
+    for (let i = 0; i < r.refs.length; i++) {
+        const h = have.get(r.refs[i].path)
+        if (h != null && h!.equals(r.refs[i])) { r.refs[i] = h! }
+    }
+}
+
+// `av lsp`.
+export function run(): integer {
+    if (limitMb() > 0) { heapRelease.limit(limitMb() * 1048576) }
+    const srv = Server {}
+    try {
+        return serve(srv)
+    } catch (e) {
+        if (!isFull(e)) { throw e }
+        srv.docs = new Map()
+        dropCaches()
+        giveUp("the last request")
+        return 3
+    }
+}
+
+function serve(srv: Server): integer {
+    lowlevel.keepPointerTypes()
+    // A file that did not change is not lexed and parsed again: `parse_cache.av`
+    parseCache.enable(true)
+    modules.setEditor()
+    while (true) {
+        const next = nextMessage(srv)
+        if (next == null) { return 0 }
+        const msg = next!
+        const method = jstr(jget(msg, "method")) ?? ""
+        const id: Json || null = if (jhas(msg, "id")) { jget(msg, "id") } else { null }
+        const p = jget(msg, "params")
+        const uri = jstr(jget(jget(p, "textDocument"), "uri")) ?? ""
+        const line = ju64(jget(jget(p, "position"), "line")) ?? 0
+        const ch = ju64(jget(jget(p, "position"), "character")) ?? 0
+        srv.box.working = if (id == null) { "" } else { jsonText(id!) }
+        srv.box.stop = false
+        const about = srv.docs.get(uri)
+        if (id != null && about != null && about!.stale) {
+            sendError(id!, CONTENT_MODIFIED, "the text has changed meanwhile")
+            continue
+        }
+        const began = time.clock()
+        switch (method) {
+            case "initialize":
+                let rootPath: string || null = null
+                const wf = jstr(jget(jat(jget(p, "workspaceFolders"), 0), "uri")) ?? jstr(jget(p, "rootUri"))
+                if (wf != null) {
+                    rootPath = uriToPath(wf!)
+                } else {
+                    rootPath = jstr(jget(p, "rootPath"))
+                }
+                if (rootPath != null && !fs.isDir(rootPath!)) { rootPath = null }
+                srv.root = rootPath
+                reply(id, jobj([
+                    ("capabilities", jobj([
+                        ("experimental", jobj([("analysis", Json.Bool(true))])),
+                        ("textDocumentSync", jint(1)),
+                        ("hoverProvider", Json.Bool(true)),
+                        ("definitionProvider", Json.Bool(true)),
+                        ("referencesProvider", Json.Bool(true)),
+                        ("renameProvider", jobj([("prepareProvider", Json.Bool(true))])),
+                        ("documentSymbolProvider", Json.Bool(true)),
+                        ("workspaceSymbolProvider", Json.Bool(true)),
+                        ("signatureHelpProvider", jobj([("triggerCharacters", strList(["(", ","]))])),
+                        ("inlayHintProvider", Json.Bool(true)),
+                        ("documentFormattingProvider", Json.Bool(true)),
+                        ("codeActionProvider", Json.Bool(true)),
+                        ("completionProvider", jobj([("triggerCharacters", strList(["."]))])),
+                        ("semanticTokensProvider", jobj([
+                            ("legend", jobj([("tokenTypes", strList(TOKEN_TYPES)), ("tokenModifiers", strList(TOKEN_MODIFIERS))])),
+                            ("full", Json.Bool(true)),
+                        ])),
+                    ])),
+                    ("serverInfo", jobj([("name", jstring("aevium")), ("version", jstring(AV_VERSION))])),
+                ]))
+                break
+            case "textDocument/references":
+                const withDecl = jbool(jget(jget(p, "context"), "includeDeclaration")) ?? true
+                const wn = webName(srv, uri, line, ch)
+                if (wn != null) {
+                    reply(id, webReferences(srv, wn!.site, wn!.tok, withDecl))
+                } else {
+                    answer(id, references(srv, uri, line, ch, withDecl))
+                }
+                break
+            case "textDocument/prepareRename":
+                const wn2 = webName(srv, uri, line, ch)
+                if (wn2 != null) {
+                    const dd = srv.docs.get(uri)
+                    reply(id, jobj([("range", webRange(if (dd == null) { "" } else { dd!.text }, wn2!.tok)), ("placeholder", jstring(wn2!.tok.name))]))
+                    break
+                }
+                const tg = renameTarget(srv, uri, line, ch)
+                switch (tg) {
+                    case why: RenameFail:
+                        // The reason is shown to the user: a library name, a tied member
+                        if (why.message.startsWith("`")) {
+                            if (id != null) { sendError(id!, -32803, why.message) }
+                        } else {
+                            reply(id, Json.Null)
+                        }
+                        break
+                    case ok: RenameTarget:
+                        reply(id, jobj([("range", lspRange(ok.r.range)), ("placeholder", jstring(ok.old))]))
+                        break
+                }
+                break
+            case "textDocument/rename":
+                const newName = jstr(jget(p, "newName")) ?? ""
+                const wn3 = webName(srv, uri, line, ch)
+                const res = if (wn3 != null) { webRename(srv, wn3!.site, wn3!.tok, newName) } else { rename(srv, uri, line, ch, newName) }
+                switch (res) {
+                    case why: RenameFail:
+                        if (id != null && why.message == CANCELLED) {
+                            sendError(id!, REQUEST_CANCELLED, CANCELLED)
+                        } else if (id != null) {
+                            // -32803: the request failed for a reason the user should see
+                            sendError(id!, -32803, why.message)
+                        }
+                        break
+                    case edit: Json:
+                        reply(id, edit)
+                        break
+                }
+                break
+            case "textDocument/documentSymbol":
+                const dsd = srv.docs.get(uri)
+                reply(id, if (dsd == null) { Json.Array([]) } else { documentSymbols(dsd!.result.symbols) })
+                break
+            case "workspace/symbol":
+                answer(id, workspaceSymbols(srv, jstr(jget(p, "query")) ?? ""))
+                break
+            case "textDocument/signatureHelp":
+                const shd = srv.docs.get(uri)
+                reply(id, if (shd == null) { Json.Null } else { signatureHelp(shd!, uri, line, ch) })
+                break
+            case "textDocument/didOpen":
+            case "textDocument/didChange":
+                let text = ""
+                if (method.endsWith("didOpen")) {
+                    text = jstr(jget(jget(p, "textDocument"), "text")) ?? ""
+                } else {
+                    const cs = jarr(jget(p, "contentChanges"))
+                    if (cs.length > 0) { text = jstr(jget(cs[cs.length - 1], "text")) ?? "" }
+                }
+                if (srv.box.newer(uri)) {
+                    const old = srv.docs.get(uri)
+                    srv.docs.set(uri, Doc { text: text, result: if (old == null) { Result {} } else { old!.result }, stale: true })
+                    break
+                }
+                const result = analyzeDoc(uri, text, true)
+                shareLists(srv, result)
+                const doc = Doc { text: text, result: result }
+                publish(uri, doc)
+                srv.docs.set(uri, doc)
+                break
+            case "textDocument/didClose":
+                srv.docs.delete(uri)
+                dropKept(uriToPath(uri))
+                send(jobj([("jsonrpc", jstring("2.0")), ("method", jstring("textDocument/publishDiagnostics")), ("params", jobj([("uri", jstring(uri)), ("diagnostics", Json.Array([]))]))]))
+                break
+            case "textDocument/hover":
+                const wn4 = webName(srv, uri, line, ch)
+                if (wn4 != null) {
+                    reply(id, webHover(wn4!.site, wn4!.tok, srv.docs.get(uri)!.text))
+                    break
+                }
+                const hd = srv.docs.get(uri)
+                if (hd != null) {
+                    const sl = scriptLinkHover(hd!, uri, line, ch)
+                    if (sl != null) {
+                        reply(id, sl!)
+                        break
+                    }
+                }
+                const bestHover = if (hd == null) { -1 } else { smallestAt(hd!.result.hovers, line, ch) }
+                if (bestHover >= 0) {
+                    const r = hd!.result
+                    reply(id, jobj([("contents", jobj([("kind", jstring("markdown")), ("value", jstring(r.texts[integer(r.hovers[bestHover * ROW + 4])]))])), ("range", lspRange(rowRange(r.hovers, bestHover)))]))
+                } else {
+                    reply(id, Json.Null)
+                }
+                break
+            case "textDocument/definition":
+                const wn5 = webName(srv, uri, line, ch)
+                if (wn5 != null) {
+                    const at = declaration(wn5!.site, wn5!.tok)
+                    if (at == null) {
+                        reply(id, Json.Null)
+                    } else {
+                        reply(id, jobj([("uri", jstring(webUri(srv, at!.0.path))), ("range", webRange(at!.0.text, at!.1))]))
+                    }
+                    break
+                }
+                const dd2 = srv.docs.get(uri)
+                const bestDef = if (dd2 == null) { -1 } else { smallestAt(dd2!.result.defs, line, ch) }
+                if (bestDef >= 0) {
+                    const tgt = dd2!.result.targets[integer(dd2!.result.defs[bestDef * ROW + 4])]
+                    reply(id, jobj([("uri", jstring(pathToUri(tgt.file))), ("range", lspRange(tgt.range()))]))
+                } else {
+                    reply(id, Json.Null)
+                }
+                break
+            case "textDocument/completion":
+                const items: Json[] = []
+                const cd = srv.docs.get(uri)
+                if (cd != null) {
+                    const raw = jsonParse(completeSource(uriToPath(uri), cd!.text, line, ch))
+                    if (raw != null) {
+                        for (const it of jarr(raw!)) {
+                            items.push(jobj([
+                                ("label", jget(it, "label")), ("kind", jint(completionKind(jstr(jget(it, "kind")) ?? ""))), ("detail", jget(it, "detail")),
+                                ("documentation", jobj([("kind", jstring("markdown")), ("value", jget(it, "doc"))])),
+                            ]))
+                        }
+                    }
+                }
+                reply(id, Json.Array(items))
+                break
+            case "textDocument/inlayHint":
+                const hints: Json[] = []
+                const ih = srv.docs.get(uri)
+                if (ih != null) {
+                    for (const h of ih!.result.hints) {
+                        const kind = jstr(jget(h, "kind"))
+                        if (kind != null && kind! == "blockEnd" && (ju64(jget(h, "lines")) ?? 0) < 20) { continue }
+                        const pos = jobj([("line", jget(h, "line")), ("character", jget(h, "col"))])
+                        const param = kind != null && kind! == "parameter"
+                        // A `digits` hint, the `_` of `10_000` in `10000`, has no kind and no padding
+                        if (kind != null && (kind! == "digits" || kind! == "blockEnd" || kind! == "value")) {
+                            hints.push(jobj([("position", pos), ("label", jget(h, "label"))]))
+                            continue
+                        }
+                        // A `chain` hint: the other way to write a comparison; the edit is what it says
+                        if (kind != null && kind! == "chain") {
+                            const r = nums(jget(h, "range"))
+                            hints.push(jobj([
+                                ("position", pos),
+                                ("label", jget(h, "label")),
+                                ("textEdits", Json.Array([jobj([
+                                    ("range", jobj([("start", jobj([("line", jint(r[0])), ("character", jint(r[1]))])), ("end", jobj([("line", jint(r[2])), ("character", jint(r[3]))]))])),
+                                    ("newText", jget(h, "text")),
+                                ])])),
+                            ]))
+                            continue
+                        }
+                        hints.push(jobj([("position", pos), ("label", jget(h, "label")), ("kind", jint(if (param) { 2 } else { 1 })), ("paddingRight", Json.Bool(param))]))
+                    }
+                }
+                reply(id, Json.Array(hints))
+                break
+            case "textDocument/codeAction":
+                // "Write as a chained comparison" / "Write as two comparisons"
+                const actions: Json[] = []
+                const ca = srv.docs.get(uri)
+                if (ca != null) {
+                    const rg = jget(p, "range")
+                    const a = offsetAt(ca!.text, ju64(jget(jget(rg, "start"), "line")) ?? 0, ju64(jget(jget(rg, "start"), "character")) ?? 0)
+                    const b = offsetAt(ca!.text, ju64(jget(jget(rg, "end"), "line")) ?? 0, ju64(jget(jget(rg, "end"), "character")) ?? 0)
+                    for (const s of chainSwaps(ca!.text)) {
+                        if (!(s.whole.0 <= b && a <= s.whole.1)) { continue }
+                        const start = position(ca!.text, s.range.0)
+                        const end = position(ca!.text, s.range.1)
+                        const range = jobj([("start", jobj([("line", jint(start.0)), ("character", jint(start.1))])), ("end", jobj([("line", jint(end.0)), ("character", jint(end.1))]))])
+                        actions.push(jobj([
+                            ("title", jstring(if (s.toChain) { "Write as a chained comparison" } else { "Write as two comparisons" })),
+                            ("kind", jstring("refactor.rewrite")),
+                            ("edit", jobj([("changes", jobj([(uri, Json.Array([jobj([("range", range), ("newText", jstring(s.text))])]))]))])),
+                        ]))
+                    }
+                }
+                reply(id, Json.Array(actions))
+                break
+            // The whole analysis of an open document, as `av analyze` writes it
+            case "aevium/analysis":
+                const whole = srv.docs.get(uri)
+                if (id != null) {
+                    const all = if (whole == null || whole!.result.failed) { "null" } else { whole!.result.text() }
+                    sendText(`{"jsonrpc":"2.0","id":${jsonText(id!)},"result":${all}}`)
+                }
+                break
+            case "textDocument/semanticTokens/full":
+                const data: Json[] = []
+                let pl = 0
+                let pc = 0
+                const sd = srv.docs.get(uri)
+                if (sd != null) {
+                    const ts = sd!.result.tokens
+                    for (let k = 0; k < ts.length; k += 5) {
+                        const l = integer(ts[k])
+                        const c = integer(ts[k + 1])
+                        data.push(jint(l - pl))
+                        data.push(jint(if (l == pl) { c - pc } else { c }))
+                        data.push(jint(integer(ts[k + 2])))
+                        data.push(jint(integer(ts[k + 3])))
+                        data.push(jint(integer(ts[k + 4])))
+                        pl = l
+                        pc = c
+                    }
+                }
+                reply(id, jobj([("data", Json.Array(data))]))
+                break
+            case "textDocument/formatting":
+                let edits: Json = Json.Array([])
+                const fd = srv.docs.get(uri)
+                if (fd != null) {
+                    const o = jget(p, "options")
+                    let unit = "\t"
+                    if (jbool(jget(o, "insertSpaces")) ?? true) { unit = " ".repeat(ju64(jget(o, "tabSize")) ?? 4) }
+                    // `_` in long numbers: the editor asks, or the project's `[format] number_separators`
+                    // does.
+                    let separators = jbool(jget(o, "numberSeparators")) ?? false
+                    if (!separators) {
+                        const dir = pathbuf.parent(uriToPath(uri))
+                        if (dir != null) {
+                            const m = findManifest(dir!)
+                            if (m != null && m!.fmtSeparators) { separators = true }
+                        }
+                    }
+                    const nw = formatTextWith(fd!.text, unit, separators)
+                    if (nw != fd!.text) {
+                        const lines = fd!.text.split("\n").length
+                        edits = Json.Array([jobj([
+                            ("range", jobj([("start", jobj([("line", jint(0)), ("character", jint(0))])), ("end", jobj([("line", jint(lines)), ("character", jint(0))]))])),
+                            ("newText", jstring(nw)),
+                        ])])
+                    }
+                }
+                reply(id, edits)
+                break
+            case "shutdown":
+                memoryLine("shutdown")
+                reply(id, Json.Null)
+                break
+            case "exit":
+                return 0
+            default:
+                // Unknown requests get an error; unknown notifications are ignored.
+                if (id != null) { sendError(id!, -32601, `method not supported: ${method}`) }
+                break
+        }
+        if (timing() && id != null) { process.printErr(`lsp-timing: ${method} ${integer(Math.round(time.clock() - began))} ms; heap ${heapMb()} MB`) }
+    }
+    return 0
+}

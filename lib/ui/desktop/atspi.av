@@ -1,0 +1,1147 @@
+//! Screen readers on Linux (Orca): the page's accessibility tree served over AT-SPI2, the D-Bus interfaces of
+//! at-spi2-core, from the X11 window.
+
+import * as process from internal.process
+import * as dbus from internal.dbus
+import * as page from internal.uiPage
+import { Value, BusInterface, BusMethod, BusProperty, BusSignal, Message } from internal.dbus
+import { A11yNode, accessibilityTree, a11yNavigate, a11yIndex, a11yFocused, a11yViewBox, a11yAt, a11yElementId, a11yPassword, a11yChanges, a11yAct, a11yIsTextField, a11yFieldChars, a11yFieldText, a11yTextUnit, a11yTextSelection, a11yTextBoxes, a11yTextAt, a11yTextLook, a11yRange, a11yMultiple, atspiRole, atspiRoleName, atspiStates, atspiActions, atspiActionName, atspiInterfaces, atspiAttributes, ATSPI_ROLE_APPLICATION, ATSPI_ROLE_FRAME, appDirty, appRenders, appTitle } from internal.web
+
+const PREFIX = "/org/a11y/atspi/accessible"
+const ROOT = "/org/a11y/atspi/accessible/root"
+const FRAME = "/org/a11y/atspi/accessible/frame"
+const NULL_PATH = "/org/a11y/atspi/null"
+const REGISTRY = "org.a11y.atspi.Registry"
+const IFACE = "org.a11y.atspi."
+const EVENT_OBJECT = "org.a11y.atspi.Event.Object"
+
+// The object a call is for, set by `find` just before the server runs the call: a node's index in `tree`, or
+// one of these.
+const CUR_APP = -1
+const CUR_FRAME = -2
+const CUR_GONE = -3
+
+let session: dbus.Connection || null = null
+let sessionFd = -1
+let bus: dbus.Connection || null = null
+let busSocket = -1
+let server: dbus.Server || null = null
+let started = false
+let desktop: Value = Value.Struct([Value.Str(""), Value.ObjectPath(NULL_PATH)])
+let appId = 0
+let debug = false
+let window: () => number[] = noWindow
+
+function noWindow(): number[] => [0.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+
+function say(s: string) {
+    if (debug) { process.printErr(`atspi: ${s}`) }
+}
+
+/** Starts watching for a screen reader: `where` gives the window's place, read when a screen reader asks. */
+export function atspiStart(where: () => number[]) {
+    if (started) { return }
+    started = true
+    window = where
+    debug = (process.env("AEVIUM_ATSPI_DEBUG") ?? "") != ""
+    try {
+        for (const a of dbus.sessionAddresses()) {
+            if (a.transport != "unix") { continue }
+            try {
+                const t = dbus.connectUnix(a)
+                const c = dbus.connectOver(t, dbus.currentUid())
+                c.timeout = 3000
+                session = c
+                if (t is dbus.UnixTransport) { sessionFd = t.fd }
+                break
+            } catch (e) {
+                say(`no session bus at ${a.transport}: ${e.message}`)
+            }
+        }
+    } catch (e) {
+        say(`no session bus: ${e.message}`)
+    }
+    const s = session
+    if (s == null) { return }
+    try {
+        s.addMatch("type='signal',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/a11y/bus',arg0='org.a11y.Status'")
+        // The bus launcher of at-spi2-core is only asked when it runs: a desktop starts it, and so does a
+        // screen reader
+        s.addMatch("type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.a11y.Bus'")
+        const r = s.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner", "s", [Value.Str("org.a11y.Bus")])
+        if (r.length == 1 && truthOf(r[0])) {
+            checkStatus()
+        } else {
+            say("no accessibility bus launcher yet")
+        }
+    } catch (e) {
+        say(`the session bus refused: ${e.message}`)
+        dropSession()
+    }
+}
+
+/** Reads `org.a11y.Status` and joins the accessibility bus when a screen reader is on. */
+function checkStatus() {
+    const s = session
+    if (s == null || bus != null) { return }
+    try {
+        const on = statusOn(s, "IsEnabled") || statusOn(s, "ScreenReaderEnabled")
+        say(`screen reader ${if (on) { "on" } else { "off" }}`)
+        if (on) { connect() }
+    } catch (e) {
+        say(`no org.a11y.Status: ${e.message}`)
+    }
+}
+
+function statusOn(s: dbus.Connection, name: string): boolean {
+    const r = s.call("org.a11y.Bus", "/org/a11y/bus", "org.freedesktop.DBus.Properties", "Get", "ss", [Value.Str("org.a11y.Status"), Value.Str(name)])
+    return r.length == 1 && truthOf(r[0])
+}
+
+function truthOf(v: Value): boolean {
+    switch (v) {
+        case Value.Bool(b): return b
+        case Value.Variant(inner): return truthOf(inner)
+        default: return false
+    }
+}
+
+function dropSession() {
+    const s = session
+    if (s != null) {
+        try {
+            s.close()
+        } catch (e) {
+        }
+    }
+    session = null
+    sessionFd = -1
+}
+
+function dropBus() {
+    const c = bus
+    if (c != null) {
+        try {
+            c.close()
+        } catch (e) {
+        }
+    }
+    bus = null
+    server = null
+    busSocket = -1
+    told = []
+}
+
+/** Connects to the accessibility bus and joins the desktop; gives whether it worked. */
+function connect(): boolean {
+    if (bus != null) { return true }
+    const s = session
+    if (s == null) { return false }
+    try {
+        const r = s.call("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress", "", [])
+        const address = if (r.length == 1) { strOf(r[0]) } else { "" }
+        say(`accessibility bus at ${address}`)
+        for (const a of dbus.parseAddress(address)) {
+            if (a.transport != "unix") { continue }
+            const t = dbus.connectUnix(a)
+            const c = dbus.connectOver(t, dbus.currentUid())
+            c.timeout = 3000
+            bus = c
+            if (t is dbus.UnixTransport) { busSocket = t.fd }
+            const sv = new dbus.Server(c)
+            sv.addTree(PREFIX, find, kidsOf)
+            // Libatspi asks every app for its cache of objects
+            sv.add("/org/a11y/atspi/cache", [BusInterface { name: `${IFACE}Cache`, methods: [
+                method("GetItems", "", "a((so)(so)(so)iiassusau)", m => [Value.List("((so)(so)(so)iiassusau)", [])]),
+            ], signals: [
+                BusSignal { name: "AddAccessible", sig: "((so)(so)(so)iiassusau)" },
+                BusSignal { name: "RemoveAccessible", sig: "(so)" },
+            ] }])
+            server = sv
+            break
+        }
+        const c = bus
+        if (c == null) { return false }
+        say(`connected as ${c.uniqueName}`)
+        tree = []
+        fresh = false
+        const parent = c.call(REGISTRY, ROOT, `${IFACE}Socket`, "Embed", "(so)", [Value.Struct([Value.Str(c.uniqueName), Value.ObjectPath(ROOT)])])
+        if (parent.length == 1) { desktop = parent[0] }
+        say("embedded in the desktop")
+        // The tree as it is now is what the screen reader reads first: changes are told from here on
+        told = now()
+        toldRenders = appRenders()
+        noteFields(told)
+        noteCaret(told)
+        activeTold = active
+        return true
+    } catch (e) {
+        say(`could not join the accessibility bus: ${e.message}`)
+        dropBus()
+        return false
+    }
+}
+
+/** Stops: the window closes (the registry sees the app leave the bus). */
+export function atspiStop() {
+    dropBus()
+    dropSession()
+}
+
+/** The sockets the window's loop waits on besides the X server's (none while no screen reader is on). */
+export function atspiFds(): integer[] {
+    const out: integer[] = []
+    if (sessionFd >= 0 && session != null) { out.push(sessionFd) }
+    if (busSocket >= 0 && bus != null) { out.push(busSocket) }
+    return out
+}
+
+/**
+ * How long the loop may wait (ms) given that it would wait `wait` (-1: no limit): 0 while asked actions wait
+ * to be done.
+ */
+export function atspiWait(wait: integer): integer => if (askNode.length > 0) { 0 } else { wait }
+
+/** The window got (true) or lost the keyboard: the frame is told `ACTIVE` (Orca follows the active window). */
+export function atspiWindowActive(on: boolean) {
+    active = on
+}
+
+let tree: A11yNode[] = []
+let fresh = false
+let told: A11yNode[] = []
+let changed = false
+// `appRenders()` when `told` was built: a page worked out again since then may have changed, also when
+// something laid it out before `atspiPass` asked `appDirty()`, or between the pass and the tree a bus call
+// builds.
+let toldRenders = -1
+let active = false
+let activeTold = false
+const where: Map<integer, integer> = new Map()
+const askNode: integer[] = []
+const askWhat: string[] = []
+const askText: string[] = []
+
+/** The page as it is now (built at most once per pass of the loop, after the paint). */
+function now(): A11yNode[] {
+    if (!fresh) {
+        tree = accessibilityTree()
+        where.clear()
+        for (const i of 0..tree.length) { where.set(tree[i].node, i) }
+        fresh = true
+    }
+    return tree
+}
+
+function ask(node: integer, what: string, text: string): boolean {
+    askNode.push(node)
+    askWhat.push(what)
+    askText.push(text)
+    return true
+}
+
+/** Before the window paints: does what the screen reader asked, and notes whether the page may have changed. */
+export function atspiPass() {
+    if (bus == null) { return }
+    for (const k of 0..askNode.length) {
+        try {
+            a11yAct(askNode[k], askWhat[k], askText[k])
+        } catch (e) {
+            process.printErr(`app: ${e.message}`)
+        }
+    }
+    const asked = askNode.length > 0
+    askNode.clear()
+    askWhat.clear()
+    askText.clear()
+    if (asked || appDirty() || appRenders() != toldRenders) {
+        changed = true
+        fresh = false
+    }
+}
+
+/**
+ * After the window painted: a screen reader that came is joined, what changed is told, the bus's calls are
+ * answered.
+ */
+export function atspiTell() {
+    const s = session
+    if (s != null) {
+        try {
+            while (true) {
+                const sig = s.nextSignal(0)
+                if (sig == null) { break }
+                // The bus launcher started, or started again
+                if (sig.member == "NameOwnerChanged" && sig.body.length == 3 && strOf(sig.body[0]) == "org.a11y.Bus" && strOf(sig.body[2]) != "") {
+                    say("the accessibility bus launcher came")
+                    dropBus()
+                    checkStatus()
+                }
+                if (sig.member == "PropertiesChanged" && sig.body.length >= 2 && strOf(sig.body[0]) == "org.a11y.Status") {
+                    for (const e of listOf(sig.body[1])) {
+                        switch (e) {
+                            case Value.Entry(k, v):
+                                if ((strOf(k) == "IsEnabled" || strOf(k) == "ScreenReaderEnabled") && truthOf(v)) {
+                                    say("a screen reader came")
+                                    connect()
+                                }
+                                break
+                            default:
+                                break
+                        }
+                    }
+                }
+            }
+        } catch (e) {
+            say(`the session bus went away: ${e.message}`)
+            dropSession()
+        }
+    }
+    const c = bus
+    const sv = server
+    if (c == null || sv == null) { return }
+    try {
+        if (changed || appRenders() != toldRenders || active != activeTold) {
+            changed = false
+            sendChanges()
+        }
+        sv.pump(0)
+        // Signals of the accessibility bus are not listened to: dropped
+        while (c.nextSignal(0) != null) { }
+    } catch (e) {
+        say(`the accessibility bus went away: ${e.message}`)
+        dropBus()
+    }
+}
+
+function ref(path: string): Value {
+    const c = bus
+    return Value.Struct([Value.Str(if (c != null) { c.uniqueName } else { "" }), Value.ObjectPath(path)])
+}
+
+function nullRef(): Value => ref(NULL_PATH)
+
+function pathOf(i: integer): string => if (i == CUR_APP) { ROOT } else if (i == CUR_FRAME) { FRAME } else { `${PREFIX}/${tree[i].node}` }
+
+function refOf(i: integer): Value => ref(pathOf(i))
+
+/** The children of an object: tree indexes (the frame's is the page, 0), or the frame for the application. */
+function children(i: integer): integer[] {
+    const out: integer[] = []
+    if (i == CUR_APP) {
+        out.push(CUR_FRAME)
+        return out
+    }
+    if (i == CUR_FRAME) {
+        if (tree.length > 0) { out.push(0) }
+        return out
+    }
+    if (i < 0) { return out }
+    let k = a11yNavigate(tree, i, "first")
+    while (k >= 0) {
+        out.push(k)
+        k = a11yNavigate(tree, k, "next")
+    }
+    return out
+}
+
+function parentOf(i: integer): integer {
+    if (i == 0) { return CUR_FRAME }
+    if (i == CUR_FRAME) { return CUR_APP }
+    if (i > 0) { return a11yNavigate(tree, i, "parent") }
+    return CUR_GONE
+}
+
+/** The object at `path` and its interfaces (`Server.addTree`'s `find`); sets `cur`. */
+let cur = CUR_GONE
+
+function find(path: string): BusInterface[] {
+    const name = if (path.length > PREFIX.length + 1) { path.slice(PREFIX.length + 1) } else { "" }
+    const out: BusInterface[] = []
+    if (name == "root") {
+        cur = CUR_APP
+        out.push(accessibleIface())
+        out.push(applicationIface())
+        return out
+    }
+    now()
+    if (name == "frame") {
+        cur = CUR_FRAME
+        out.push(accessibleIface())
+        out.push(componentIface())
+        return out
+    }
+    // Numbers of ours have at most 15 digits; a longer one is no object, and `integer` would not take it
+    if (name == "" || name.length > 15 || !isDigits(name)) { return out }
+    const at = where.get(integer(name))
+    if (at == null) {
+        // A node that left the page: `DEFUNCT`, nothing else
+        cur = CUR_GONE
+        out.push(accessibleIface())
+        return out
+    }
+    cur = at!
+    out.push(accessibleIface())
+    out.push(componentIface())
+    for (const f of atspiInterfaces(tree[cur])) {
+        if (f == "Action") { out.push(actionIface()) }
+        if (f == "Text") { out.push(textIface()) }
+        if (f == "EditableText") { out.push(editableIface()) }
+        if (f == "Value") { out.push(valueIface()) }
+        if (f == "Selection") { out.push(selectionIface()) }
+    }
+    return out
+}
+
+function isDigits(s: string): boolean {
+    for (const c of s.chars()) {
+        if (!"0123456789".includes(c)) { return false }
+    }
+    return true
+}
+
+function kidsOf(path: string): string[] {
+    if (path == PREFIX) { return ["root", "frame"] }
+    return []
+}
+
+function strOf(v: Value): string {
+    switch (v) {
+        case Value.Str(s): return s
+        case Value.ObjectPath(s): return s
+        case Value.Variant(inner): return strOf(inner)
+        default: return ""
+    }
+}
+
+function intOf(v: Value): integer {
+    switch (v) {
+        case Value.Int32(n): return n
+        case Value.Uint32(n): return n
+        case Value.Int16(n): return n
+        case Value.Uint16(n): return n
+        case Value.Int64(n): return n
+        case Value.Byte(n): return n
+        case Value.Double(d): return integer(Math.round(d))
+        case Value.Variant(inner): return intOf(inner)
+        default: return 0
+    }
+}
+
+function numOf(v: Value): number {
+    switch (v) {
+        case Value.Double(d): return d
+        case Value.Variant(inner): return numOf(inner)
+        default: return number(intOf(v))
+    }
+}
+
+function listOf(v: Value): Value[] {
+    switch (v) {
+        case Value.List(elem, items): return items
+        default: return []
+    }
+}
+
+function arg(m: Message, k: integer): integer => if (k < m.body.length) { intOf(m.body[k]) } else { 0 }
+
+function gone(): dbus.DbusError => new dbus.DbusError("the object left the page", "org.freedesktop.DBus.Error.Failed")
+
+function node(): A11yNode {
+    if (cur < 0 || cur >= tree.length) { throw gone() }
+    return tree[cur]
+}
+
+function sv(s: string): Value => Value.Str(s)
+
+function b(v: boolean): Value[] => [Value.Bool(v)]
+
+function prop(name: string, sig: string, get: () => Value): BusProperty => BusProperty { name: name, sig: sig, get: get }
+
+function method(name: string, inSig: string, outSig: string, run: (Message) => Value[]): BusMethod => BusMethod { name: name, inSig: inSig, outSig: outSig, run: run }
+
+function nameOf(i: integer): string {
+    if (i == CUR_APP) { return page.PAGE_NAME }
+    if (i == CUR_FRAME) { return appTitle() }
+    if (i >= 0 && i < tree.length) { return tree[i].name }
+    return ""
+}
+
+function roleOf(i: integer): integer {
+    if (i == CUR_APP) { return ATSPI_ROLE_APPLICATION }
+    if (i == CUR_FRAME) { return ATSPI_ROLE_FRAME }
+    if (i >= 0 && i < tree.length) { return atspiRole(tree[i]) }
+    return 0
+}
+
+function statesOf(i: integer): integer[] {
+    if (i == CUR_APP) { return [] }
+    // Active, enabled, resizable, sensitive, showing, visible
+    if (i == CUR_FRAME) { return if (active) { [1, 8, 21, 24, 25, 30] } else { [8, 21, 24, 25, 30] } }
+    if (i >= 0 && i < tree.length) { return atspiStates(tree[i], i == 0) }
+    // Defunct
+    return [6]
+}
+
+function stateSet(states: integer[]): Value {
+    let lo = 0
+    let hi = 0
+    for (const s of states) {
+        if (s < 32) { lo = lo | (1 << s) } else { hi = hi | (1 << (s - 32)) }
+    }
+    return Value.List("u", [Value.Uint32(lo), Value.Uint32(hi)])
+}
+
+function interfacesOf(i: integer): string[] {
+    const out = [`${IFACE}Accessible`]
+    if (i == CUR_APP) {
+        out.push(`${IFACE}Application`)
+        return out
+    }
+    if (i == CUR_GONE) { return out }
+    out.push(`${IFACE}Component`)
+    if (i >= 0) {
+        for (const f of atspiInterfaces(tree[i])) { out.push(`${IFACE}${f}`) }
+    }
+    return out
+}
+
+function locale(): string {
+    const l = process.env("LC_ALL") ?? process.env("LC_MESSAGES") ?? process.env("LANG") ?? ""
+    return if (l == "") { "C" } else { l }
+}
+
+function accessibleIface(): BusInterface => BusInterface {
+    name: `${IFACE}Accessible`,
+    properties: [
+        prop("Name", "s", () => sv(nameOf(cur))),
+        prop("Description", "s", () => sv("")),
+        prop("Parent", "(so)", () => if (cur == CUR_APP) { desktop } else if (cur == CUR_GONE) { nullRef() } else { refOf(parentOf(cur)) }),
+        prop("ChildCount", "i", () => Value.Int32(children(cur).length)),
+        prop("Locale", "s", () => sv(locale())),
+        prop("AccessibleId", "s", () => sv(if (cur >= 0) { a11yElementId(tree[cur].node) } else { "" })),
+        prop("HelpText", "s", () => sv("")),
+    ],
+    methods: [
+        method("GetChildAtIndex", "i", "(so)", m => {
+            const kids = children(cur)
+            const k = arg(m, 0)
+            return [if (k >= 0 && k < kids.length) { refOf(kids[k]) } else { nullRef() }]
+        }),
+        method("GetChildren", "", "a(so)", m => {
+            const out: Value[] = []
+            for (const k of children(cur)) { out.push(refOf(k)) }
+            return [Value.List("(so)", out)]
+        }),
+        method("GetIndexInParent", "", "i", m => {
+            if (cur == CUR_APP || cur == CUR_GONE) { return [Value.Int32(-1)] }
+            return [Value.Int32(children(parentOf(cur)).indexOf(cur))]
+        }),
+        method("GetRelationSet", "", "a(ua(so))", m => [Value.List("(ua(so))", [])]),
+        method("GetRole", "", "u", m => [Value.Uint32(roleOf(cur))]),
+        method("GetRoleName", "", "s", m => [sv(atspiRoleName(roleOf(cur)))]),
+        method("GetLocalizedRoleName", "", "s", m => [sv(atspiRoleName(roleOf(cur)))]),
+        method("GetState", "", "au", m => [stateSet(statesOf(cur))]),
+        method("GetAttributes", "", "a{ss}", m => {
+            const out: Value[] = []
+            if (cur >= 0) {
+                const a = atspiAttributes(tree[cur])
+                for (const k of 0..a.length / 2) { out.push(Value.Entry(sv(a[2 * k]), sv(a[2 * k + 1]))) }
+            }
+            if (cur == CUR_APP) { out.push(Value.Entry(sv("toolkit"), sv("Aevium"))) }
+            return [Value.List("{ss}", out)]
+        }),
+        method("GetApplication", "", "(so)", m => [ref(ROOT)]),
+        method("GetInterfaces", "", "as", m => {
+            const out: Value[] = []
+            for (const f of interfacesOf(cur)) { out.push(sv(f)) }
+            return [Value.List("s", out)]
+        }),
+    ],
+}
+
+function applicationIface(): BusInterface => BusInterface {
+    name: `${IFACE}Application`,
+    properties: [
+        prop("ToolkitName", "s", () => sv("Aevium")),
+        prop("Version", "s", () => sv("1.0")),
+        prop("AtspiVersion", "s", () => sv("2.1")),
+        BusProperty { name: "Id", sig: "i", get: () => Value.Int32(appId), writable: true, set: v => {
+            appId = intOf(v)
+        } },
+    ],
+    methods: [
+        method("GetLocale", "u", "s", m => [sv(locale())]),
+        method("GetApplicationBusAddress", "", "s", m => [sv("")]),
+    ],
+}
+
+const COORD_SCREEN = 0
+const COORD_WINDOW = 1
+
+/**
+ * An object's box in device pixels: x, y, width, height, on the screen (0), in the window (1) or in its
+ * parent (2).
+ */
+function boxOf(i: integer, coords: integer): integer[] {
+    const w = window()
+    const k = if (w[3] > 0.0) { w[3] } else { 1.0 }
+    let x = 0.0
+    let y = 0.0
+    let width = w[4]
+    let height = w[5] + w[2]
+    if (i == 0) {
+        y = w[2]
+        height = w[5]
+    } else if (i > 0) {
+        const v = a11yViewBox(tree[i])
+        x = v[0] * k
+        y = w[2] + v[1] * k
+        width = v[2] * k
+        height = v[3] * k
+    }
+    if (coords == COORD_SCREEN) {
+        x = x + w[0]
+        y = y + w[1]
+    } else if (coords != COORD_WINDOW && i != CUR_FRAME) {
+        const p = boxOf(parentOf(i), COORD_WINDOW)
+        x = x - number(p[0])
+        y = y - number(p[1])
+    }
+    return [integer(Math.round(x)), integer(Math.round(y)), integer(Math.round(width)), integer(Math.round(height))]
+}
+
+/** A point given in `coords` as a point of the page in CSS pixels of the window's inside. */
+function pagePoint(i: integer, x: integer, y: integer, coords: integer): number[] {
+    const w = window()
+    const k = if (w[3] > 0.0) { w[3] } else { 1.0 }
+    let px = number(x)
+    let py = number(y)
+    if (coords == COORD_SCREEN) {
+        px = px - w[0]
+        py = py - w[1]
+    } else if (coords != COORD_WINDOW) {
+        const p = boxOf(i, COORD_WINDOW)
+        px = px + number(p[0])
+        py = py + number(p[1])
+    }
+    return [px / k, (py - w[2]) / k]
+}
+
+function inside(i: integer, x: integer, y: integer, coords: integer): boolean {
+    const bx = boxOf(i, coords)
+    return x >= bx[0] && y >= bx[1] && x < bx[0] + bx[2] && y < bx[1] + bx[3]
+}
+
+function isInside(i: integer, outer: integer): boolean {
+    if (outer == CUR_FRAME || outer == CUR_APP) { return true }
+    let k = i
+    while (k > 0) {
+        if (k == outer) { return true }
+        k = a11yNavigate(tree, k, "parent")
+    }
+    return k == outer
+}
+
+function ints(vs: integer[]): Value[] {
+    const out: Value[] = []
+    for (const v of vs) { out.push(Value.Int32(v)) }
+    return out
+}
+
+function componentIface(): BusInterface => BusInterface {
+    name: `${IFACE}Component`,
+    methods: [
+        method("Contains", "iiu", "b", m => b(inside(cur, arg(m, 0), arg(m, 1), arg(m, 2)))),
+        method("GetAccessibleAtPoint", "iiu", "(so)", m => {
+            if (!inside(cur, arg(m, 0), arg(m, 1), arg(m, 2))) { return [nullRef()] }
+            const p = pagePoint(cur, arg(m, 0), arg(m, 1), arg(m, 2))
+            const at = a11yAt(tree, p[0], p[1])
+            if (at == cur || !isInside(at, cur)) { return [if (cur == CUR_FRAME) { refOf(0) } else { nullRef() }] }
+            return [refOf(at)]
+        }),
+        method("GetExtents", "u", "(iiii)", m => [Value.Struct(ints(boxOf(cur, arg(m, 0))))]),
+        method("GetPosition", "u", "ii", m => {
+            const bx = boxOf(cur, arg(m, 0))
+            return ints([bx[0], bx[1]])
+        }),
+        method("GetSize", "", "ii", m => {
+            const bx = boxOf(cur, COORD_WINDOW)
+            return ints([bx[2], bx[3]])
+        }),
+        // ATSPI_LAYER_WINDOW 7 for the frame, ATSPI_LAYER_WIDGET 3
+        method("GetLayer", "", "u", m => [Value.Uint32(if (cur == CUR_FRAME) { 7 } else { 3 })]),
+        method("GetMDIZOrder", "", "n", m => [Value.Int16(0)]),
+        method("GrabFocus", "", "b", m => {
+            if (cur < 0 || !atspiStates(tree[cur], cur == 0).includes(11)) { return b(false) }
+            return b(ask(tree[cur].node, "focus", ""))
+        }),
+        method("GetAlpha", "", "d", m => [Value.Double(1.0)]),
+        method("SetExtents", "iiiiu", "b", m => b(false)),
+        method("SetPosition", "iiu", "b", m => b(false)),
+        method("SetSize", "ii", "b", m => b(false)),
+        method("ScrollTo", "u", "b", m => b(false)),
+        method("ScrollToPoint", "uii", "b", m => b(false)),
+    ],
+}
+
+function actionIface(): BusInterface => BusInterface {
+    name: `${IFACE}Action`,
+    properties: [prop("NActions", "i", () => Value.Int32(if (cur >= 0) { atspiActions(tree[cur]).length } else { 0 }))],
+    methods: [
+        method("GetDescription", "i", "s", m => [sv("")]),
+        method("GetName", "i", "s", m => [sv(actionAt(arg(m, 0)))]),
+        method("GetLocalizedName", "i", "s", m => [sv(actionAt(arg(m, 0)))]),
+        method("GetKeyBinding", "i", "s", m => [sv("")]),
+        method("GetActions", "", "a(sss)", m => {
+            const out: Value[] = []
+            for (const a of atspiActions(node())) { out.push(Value.Struct([sv(atspiActionName(a)), sv(""), sv("")])) }
+            return [Value.List("(sss)", out)]
+        }),
+        method("DoAction", "i", "b", m => {
+            const acts = atspiActions(node())
+            const k = arg(m, 0)
+            if (k < 0 || k >= acts.length) { return b(false) }
+            return b(ask(node().node, acts[k], ""))
+        }),
+    ],
+}
+
+function actionAt(k: integer): string {
+    const acts = atspiActions(node())
+    return if (k >= 0 && k < acts.length) { atspiActionName(acts[k]) } else { "" }
+}
+
+function fieldLength(): integer => a11yFieldChars(node().node).length
+
+function caretOf(id: integer): integer {
+    const sel = a11yTextSelection(id)
+    return sel[1]
+}
+
+// AT-SPI's boundaries and granularities as `a11yTextUnit` units: char, word, sentence (paragraphs here),
+// line.
+function boundaryUnit(t: integer): string {
+    if (t == 0) { return "char" }
+    if (t == 1 || t == 2) { return "word" }
+    if (t == 3 || t == 4) { return "paragraph" }
+    return "line"
+}
+
+function granularityUnit(g: integer): string {
+    if (g == 0) { return "char" }
+    if (g == 1) { return "word" }
+    if (g == 3) { return "line" }
+    return "paragraph"
+}
+
+function piece(id: integer, from: integer, to: integer): Value[] => [sv(a11yFieldText(id, from, to)), Value.Int32(from), Value.Int32(to)]
+
+function unitAt(id: integer, at: integer, unit: string): integer[] {
+    const len = a11yFieldChars(id).length
+    if (at >= len) { return if (unit == "char" || len == 0) { [len, len] } else { a11yTextUnit(id, len - 1, unit) } }
+    return a11yTextUnit(id, Math.max(0, at), unit)
+}
+
+function textAt(m: Message, way: integer): Value[] {
+    const id = node().node
+    const len = a11yFieldChars(id).length
+    const unit = boundaryUnit(arg(m, 1))
+    const here = unitAt(id, arg(m, 0), unit)
+    if (way < 0) {
+        if (here[0] <= 0) { return piece(id, 0, 0) }
+        const p = unitAt(id, here[0] - 1, unit)
+        return piece(id, p[0], p[1])
+    }
+    if (way > 0) {
+        if (here[1] >= len) { return piece(id, len, len) }
+        const p = unitAt(id, here[1], unit)
+        return piece(id, p[0], p[1])
+    }
+    return piece(id, here[0], here[1])
+}
+
+function lookAttrs(id: integer): Value {
+    const look = a11yTextLook(id)
+    const out: Value[] = []
+    if (look.length == 5) {
+        const c = integer(look[3])
+        out.push(Value.Entry(sv("size"), sv(`${Math.round(look[0] * 0.75 * 10.0) / 10.0}`)))
+        out.push(Value.Entry(sv("weight"), sv(`${integer(look[1])}`)))
+        out.push(Value.Entry(sv("style"), sv(if (look[2] > 0.0) { "italic" } else { "normal" })))
+        out.push(Value.Entry(sv("fg-color"), sv(`${(c >> 16) & 255},${(c >> 8) & 255},${c & 255}`)))
+        out.push(Value.Entry(sv("editable"), sv(if (look[4] > 0.0) { "false" } else { "true" })))
+    }
+    return Value.List("{ss}", out)
+}
+
+function attrValue(id: integer, name: string): string {
+    for (const e of listOf(lookAttrs(id))) {
+        switch (e) {
+            case Value.Entry(k, v):
+                if (strOf(k) == name) { return strOf(v) }
+                break
+            default:
+                break
+        }
+    }
+    return ""
+}
+
+/** The box around characters `from` . */
+function rangeBox(from: integer, to: integer, coords: integer): integer[] {
+    const id = node().node
+    const boxes = a11yTextBoxes(id, from, to)
+    if (boxes.length < 4) { return [0, 0, 0, 0] }
+    let x0 = boxes[0]
+    let y0 = boxes[1]
+    let x1 = boxes[0] + boxes[2]
+    let y1 = boxes[1] + boxes[3]
+    for (const k of 1..boxes.length / 4) {
+        x0 = Math.min(x0, boxes[4 * k])
+        y0 = Math.min(y0, boxes[4 * k + 1])
+        x1 = Math.max(x1, boxes[4 * k] + boxes[4 * k + 2])
+        y1 = Math.max(y1, boxes[4 * k + 1] + boxes[4 * k + 3])
+    }
+    const w = window()
+    const k = if (w[3] > 0.0) { w[3] } else { 1.0 }
+    let x = x0 * k
+    let y = w[2] + y0 * k
+    if (coords == COORD_SCREEN) {
+        x = x + w[0]
+        y = y + w[1]
+    } else if (coords != COORD_WINDOW) {
+        const p = boxOf(cur, COORD_WINDOW)
+        x = x - number(p[0])
+        y = y - number(p[1])
+    }
+    return [integer(Math.round(x)), integer(Math.round(y)), integer(Math.round((x1 - x0) * k)), integer(Math.round((y1 - y0) * k))]
+}
+
+function textIface(): BusInterface => BusInterface {
+    name: `${IFACE}Text`,
+    properties: [
+        prop("CharacterCount", "i", () => Value.Int32(if (cur >= 0) { a11yFieldChars(tree[cur].node).length } else { 0 })),
+        prop("CaretOffset", "i", () => Value.Int32(if (cur >= 0) { caretOf(tree[cur].node) } else { 0 })),
+    ],
+    methods: [
+        method("GetStringAtOffset", "iu", "sii", m => {
+            const id = node().node
+            const g = arg(m, 1)
+            const u = unitAt(id, arg(m, 0), granularityUnit(g))
+            let e = u[1]
+            if (g == 1) {
+                // A word without the blanks after it
+                const chars = a11yFieldChars(id)
+                while (e > u[0] && " \t\n\r".includes(chars[e - 1])) { e -= 1 }
+            }
+            return piece(id, u[0], e)
+        }),
+        method("GetText", "ii", "s", m => {
+            const len = fieldLength()
+            const to = if (arg(m, 1) < 0) { len } else { arg(m, 1) }
+            return [sv(a11yFieldText(node().node, arg(m, 0), to))]
+        }),
+        method("SetCaretOffset", "i", "b", m => {
+            const at = Math.max(0, Math.min(arg(m, 0), fieldLength()))
+            return b(ask(node().node, "select-text", `${at},${at}`))
+        }),
+        method("GetTextBeforeOffset", "iu", "sii", m => textAt(m, -1)),
+        method("GetTextAtOffset", "iu", "sii", m => textAt(m, 0)),
+        method("GetTextAfterOffset", "iu", "sii", m => textAt(m, 1)),
+        method("GetCharacterAtOffset", "i", "i", m => {
+            const chars = a11yFieldChars(node().node)
+            const k = arg(m, 0)
+            return [Value.Int32(if (k >= 0 && k < chars.length) { chars[k].codePointAt(0) } else { 0 })]
+        }),
+        method("GetAttributeValue", "is", "s", m => [sv(attrValue(node().node, strOf(m.body[1])))]),
+        method("GetAttributes", "i", "a{ss}ii", m => [lookAttrs(node().node), Value.Int32(0), Value.Int32(fieldLength())]),
+        method("GetDefaultAttributes", "", "a{ss}", m => [lookAttrs(node().node)]),
+        method("GetCharacterExtents", "iu", "iiii", m => {
+            const k = arg(m, 0)
+            return ints(rangeBox(k, Math.min(k + 1, fieldLength()), arg(m, 1)))
+        }),
+        method("GetOffsetAtPoint", "iiu", "i", m => {
+            const p = pagePoint(cur, arg(m, 0), arg(m, 1), arg(m, 2))
+            return [Value.Int32(a11yTextAt(node().node, p[0], p[1]))]
+        }),
+        method("GetNSelections", "", "i", m => {
+            const sel = a11yTextSelection(node().node)
+            return [Value.Int32(if (sel[0] != sel[1]) { 1 } else { 0 })]
+        }),
+        method("GetSelection", "i", "ii", m => {
+            const sel = a11yTextSelection(node().node)
+            return if (arg(m, 0) == 0 && sel[0] != sel[1]) { ints(sel) } else { ints([0, 0]) }
+        }),
+        method("AddSelection", "ii", "b", m => b(ask(node().node, "select-text", `${arg(m, 0)},${arg(m, 1)}`))),
+        method("RemoveSelection", "i", "b", m => {
+            const at = caretOf(node().node)
+            return b(ask(node().node, "select-text", `${at},${at}`))
+        }),
+        method("SetSelection", "iii", "b", m => b(arg(m, 0) == 0 && ask(node().node, "select-text", `${arg(m, 1)},${arg(m, 2)}`))),
+        method("GetRangeExtents", "iiu", "iiii", m => ints(rangeBox(arg(m, 0), arg(m, 1), arg(m, 2)))),
+        method("GetBoundedRanges", "iiiiuuu", "a(iiiisv)", m => [Value.List("(iiiisv)", [])]),
+        method("GetAttributeRun", "ib", "a{ss}ii", m => [lookAttrs(node().node), Value.Int32(0), Value.Int32(fieldLength())]),
+        method("GetDefaultAttributeSet", "", "a{ss}", m => [lookAttrs(node().node)]),
+        method("ScrollSubstringTo", "iiu", "b", m => b(false)),
+        method("ScrollSubstringToPoint", "iiuii", "b", m => b(false)),
+    ],
+}
+
+/**
+ * The text field's text with characters `from` .. `to` replaced by `put` (a password's real text is not known
+ * here: refused).
+ */
+function edit(from: integer, to: integer, put: string): boolean {
+    const id = node().node
+    if (a11yPassword(id)) { return false }
+    const len = fieldLength()
+    const a = Math.max(0, Math.min(from, len))
+    const z = Math.max(a, Math.min(to, len))
+    return ask(id, "value", a11yFieldText(id, 0, a) + put + a11yFieldText(id, z, len))
+}
+
+function editableIface(): BusInterface => BusInterface {
+    name: `${IFACE}EditableText`,
+    methods: [
+        method("SetTextContents", "s", "b", m => b(ask(node().node, "value", strOf(m.body[0])))),
+        method("InsertText", "isi", "b", m => {
+            const chars = strOf(m.body[1]).chars()
+            const n = Math.max(0, Math.min(arg(m, 2), chars.length))
+            return b(edit(arg(m, 0), arg(m, 0), chars.slice(0, n).join("")))
+        }),
+        method("CopyText", "ii", "", m => []),
+        method("CutText", "ii", "b", m => b(false)),
+        method("DeleteText", "ii", "b", m => b(edit(arg(m, 0), arg(m, 1), ""))),
+        method("PasteText", "i", "b", m => b(false)),
+    ],
+}
+
+function rangeOf(): number[] {
+    if (cur < 0) { return [0.0, 0.0, 0.0, 0.0, 0.0] }
+    const v = a11yRange(tree[cur].node)
+    return if (v.length == 5) { v } else { [0.0, 0.0, 0.0, 0.0, 0.0] }
+}
+
+function valueIface(): BusInterface => BusInterface {
+    name: `${IFACE}Value`,
+    properties: [
+        prop("MinimumValue", "d", () => Value.Double(rangeOf()[1])),
+        prop("MaximumValue", "d", () => Value.Double(rangeOf()[2])),
+        prop("MinimumIncrement", "d", () => Value.Double(rangeOf()[3])),
+        BusProperty { name: "CurrentValue", sig: "d", get: () => Value.Double(rangeOf()[0]), writable: true, set: v => {
+            ask(node().node, "range", `${numOf(v)}`)
+        } },
+        prop("Text", "s", () => sv("")),
+    ],
+}
+
+/** The options of the current list box (tree indexes) and which of them are picked. */
+function options(): integer[] => children(cur)
+
+function picked(): integer[] {
+    const out: integer[] = []
+    for (const k of options()) {
+        if (tree[k].states.includes("selected")) { out.push(k) }
+    }
+    return out
+}
+
+function selectionIface(): BusInterface => BusInterface {
+    name: `${IFACE}Selection`,
+    properties: [prop("NSelectedChildren", "i", () => Value.Int32(if (cur >= 0) { picked().length } else { 0 }))],
+    methods: [
+        method("GetSelectedChild", "i", "(so)", m => {
+            const p = picked()
+            const k = arg(m, 0)
+            return [if (k >= 0 && k < p.length) { refOf(p[k]) } else { nullRef() }]
+        }),
+        method("SelectChild", "i", "b", m => {
+            const os = options()
+            const k = arg(m, 0)
+            return b(k >= 0 && k < os.length && ask(tree[os[k]].node, "select", ""))
+        }),
+        method("DeselectSelectedChild", "i", "b", m => b(false)),
+        method("IsChildSelected", "i", "b", m => {
+            const os = options()
+            const k = arg(m, 0)
+            return b(k >= 0 && k < os.length && tree[os[k]].states.includes("selected"))
+        }),
+        method("SelectAll", "", "b", m => b(false)),
+        method("ClearSelection", "", "b", m => b(false)),
+        method("DeselectChild", "i", "b", m => b(false)),
+    ],
+}
+
+// The text of each text field as last told, for TextChanged; the focused field's caret and selection.
+const fieldWas: Map<integer, string> = new Map()
+let caretNode = -1
+let caretFrom = 0
+let caretTo = 0
+
+function noteFields(t: A11yNode[]) {
+    fieldWas.clear()
+    for (const n of t) {
+        if (a11yIsTextField(n.node)) { fieldWas.set(n.node, a11yFieldText(n.node, 0, a11yFieldChars(n.node).length)) }
+    }
+}
+
+function noteCaret(t: A11yNode[]) {
+    const f = a11yFocused(t)
+    caretNode = if (f > 0 && a11yIsTextField(t[f].node)) { t[f].node } else { -1 }
+    if (caretNode >= 0) {
+        const sel = a11yTextSelection(caretNode)
+        caretFrom = sel[0]
+        caretTo = sel[1]
+    }
+}
+
+function emit(i: integer, member: string, detail: string, one: integer, two: integer, data: Value) {
+    const s = server
+    if (s == null) { return }
+    s.emit(pathOf(i), EVENT_OBJECT, member, [sv(detail), Value.Int32(one), Value.Int32(two), Value.Variant(data), Value.List("{sv}", [])])
+}
+
+function stateEvent(i: integer, state: string, on: boolean) {
+    emit(i, "StateChanged", state, if (on) { 1 } else { 0 }, 0, Value.Int32(0))
+}
+
+/** The children of each node of a tree, by page node id. */
+function kidsByNode(t: A11yNode[]): Map<integer, integer[]> {
+    const out: Map<integer, integer[]> = new Map()
+    const stack: integer[] = []
+    for (const i of 0..t.length) {
+        while (stack.length > 0 && t[stack[stack.length - 1]].depth >= t[i].depth) { stack.pop() }
+        out.set(t[i].node, [])
+        if (stack.length > 0) { out.get(t[stack[stack.length - 1]].node)!.push(t[i].node) }
+        stack.push(i)
+    }
+    return out
+}
+
+/**
+ * `ChildrenChanged` for each node whose children changed between `before` and `tree`: the ones gone (last
+ * first), then the new ones (first first), each with its place.
+ */
+function childEvents(before: A11yNode[]) {
+    const was = kidsByNode(before)
+    const is = kidsByNode(tree)
+    for (const i of 0..tree.length) {
+        const old = was.get(tree[i].node)
+        if (old == null) { continue }
+        const olds = old!
+        const nows = is.get(tree[i].node)!
+        if (olds.length == nows.length && olds.join(",") == nows.join(",")) { continue }
+        const keptOld: integer[] = []
+        for (const k of olds) { if (nows.includes(k)) { keptOld.push(k) } }
+        const keptNow: integer[] = []
+        for (const k of nows) { if (olds.includes(k)) { keptNow.push(k) } }
+        const moved = keptOld.join(",") != keptNow.join(",")
+        let k = olds.length - 1
+        while (k >= 0) {
+            if (moved || !nows.includes(olds[k])) { emit(i, "ChildrenChanged", "remove", k, 0, ref(`${PREFIX}/${olds[k]}`)) }
+            k -= 1
+        }
+        for (const j of 0..nows.length) {
+            if (moved || !olds.includes(nows[j])) { emit(i, "ChildrenChanged", "add", j, 0, ref(`${PREFIX}/${nows[j]}`)) }
+        }
+    }
+}
+
+/**
+ * `TextChanged` delete and insert for each text field whose text changed (the part between what stayed at
+ * both ends).
+ */
+function textEvents() {
+    for (const i of 0..tree.length) {
+        const id = tree[i].node
+        if (!a11yIsTextField(id)) { continue }
+        const chars = a11yFieldChars(id)
+        const was = fieldWas.get(id)
+        if (was == null) { continue }
+        const old = was!.chars()
+        if (old.join("") == chars.join("")) { continue }
+        let p = 0
+        while (p < old.length && p < chars.length && old[p] == chars[p]) { p += 1 }
+        let q = 0
+        while (q < old.length - p && q < chars.length - p && old[old.length - 1 - q] == chars[chars.length - 1 - q]) { q += 1 }
+        const gone = old.slice(p, old.length - q).join("")
+        const put = chars.slice(p, chars.length - q).join("")
+        if (gone != "") { emit(i, "TextChanged", "delete", p, old.length - q - p, sv(gone)) }
+        if (put != "") { emit(i, "TextChanged", "insert", p, chars.length - q - p, sv(put)) }
+    }
+}
+
+/**
+ * Tells what changed since the screen reader was last told: the window's activation, the shape, text, names,
+ * values and states, the caret, the focus last.
+ */
+function sendChanges() {
+    const s = server
+    if (s == null) { return }
+    if (active != activeTold) {
+        activeTold = active
+        s.emit(FRAME, "org.a11y.atspi.Event.Window", if (active) { "Activate" } else { "Deactivate" }, [sv(""), Value.Int32(0), Value.Int32(0), Value.Variant(sv(appTitle())), Value.List("{sv}", [])])
+        stateEvent(CUR_FRAME, "active", active)
+    }
+    const before = told
+    fresh = false
+    const t = now()
+    told = t
+    toldRenders = appRenders()
+    if (before.length == 0 || t.length == 0) {
+        noteFields(t)
+        noteCaret(t)
+        return
+    }
+    childEvents(before)
+    textEvents()
+    noteFields(t)
+    const oldFocus = a11yFocused(before)
+    for (const c of a11yChanges(before, t)) {
+        const at = where.get(c.node)
+        if (at == null) { continue }
+        const i = at!
+        const n = t[i]
+        if (c.kind == "name") {
+            emit(i, "PropertyChange", "accessible-name", 0, 0, sv(n.name))
+        } else if (c.kind == "value") {
+            if (a11yIsTextField(c.node)) { continue }
+            const v = a11yRange(c.node)
+            emit(i, "PropertyChange", "accessible-value", 0, 0, if (v.length == 5) { Value.Double(v[0]) } else { sv(n.value) })
+        } else if (c.kind == "checked") {
+            stateEvent(i, "checked", n.states.includes("checked"))
+            stateEvent(i, "indeterminate", n.states.includes("mixed"))
+        } else if (c.kind == "selected") {
+            stateEvent(i, "selected", n.states.includes("selected"))
+        } else if (c.kind == "expanded") {
+            stateEvent(i, "expanded", n.states.includes("expanded"))
+            stateEvent(i, "collapsed", n.states.includes("collapsed"))
+        } else if (c.kind == "disabled") {
+            stateEvent(i, "enabled", !n.states.includes("disabled"))
+            stateEvent(i, "sensitive", !n.states.includes("disabled"))
+        }
+    }
+    // The caret or the selection of the focused text field moved
+    const f = a11yFocused(t)
+    const field = if (f > 0 && a11yIsTextField(t[f].node)) { t[f].node } else { -1 }
+    if (field >= 0) {
+        const sel = a11yTextSelection(field)
+        if (field != caretNode || sel[0] != caretFrom || sel[1] != caretTo) {
+            if (sel[0] != sel[1] || caretFrom != caretTo) { emit(f, "TextSelectionChanged", "", 0, 0, sv("")) }
+            emit(f, "TextCaretMoved", "", sel[1], 0, sv(""))
+        }
+    }
+    noteCaret(t)
+    // The focus: the one that had it loses it, the new one gets it; the page when nothing has it
+    const oldIndex = if (oldFocus < 0) { 0 } else { oldFocus }
+    const newIndex = if (f < 0) { 0 } else { f }
+    if (before[oldIndex].node != t[newIndex].node) {
+        if (oldFocus >= 0) {
+            const was = where.get(before[oldFocus].node)
+            if (was != null) { stateEvent(was!, "focused", false) }
+        }
+        stateEvent(newIndex, "focused", true)
+        s.emit(pathOf(newIndex), "org.a11y.atspi.Event.Focus", "Focus", [sv(""), Value.Int32(0), Value.Int32(0), Value.Variant(Value.Int32(0)), Value.List("{sv}", [])])
+    }
+}

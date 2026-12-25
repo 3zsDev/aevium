@@ -1,0 +1,781 @@
+// Calling C from x86 code: the layout of `raw` types on a 32-bit machine (`layout`), and calls to functions
+// of C libraries (`extern "library" function`, `mem.callback`; see `cCall`).
+
+import { toBytes } from internal.text
+import { Info, Ty, NumKind, linux32, pairKey, cVarargs, CVarargs, isNumKind } from "../check.av"
+import { snake } from "../names07.av"
+import * as tasks from "./tasks.av"
+import { Span, demangle } from "../source.av"
+import { Diagnostic } from "../diag.av"
+import * as lay from "../layout.av"
+import { Layout } from "../layout.av"
+import * as m64 from "./m64.av"
+import * as m64Win from "./m64_win.av"
+import * as os from "./os.av"
+import * as shared from "./shared.av"
+import { FnDecl, Expr, ExprKind, Arg } from "../ast.av"
+import { Gen, Os, Recv, sym } from "../x86.av"
+
+// What was made for C libraries.
+export class State {
+    declare {
+        // The functions declared `extern "library" function` (each has a wrapper `f_<name>`).
+        functions: Set<string> = new Set()
+        // The C names of `extern` functions declared with one (`= "CName"`), by Aevium name.
+        cNames: Map<string, string> = new Map()
+        // How many wrappers were made (their labels are numbered).
+        count: integer = 0
+        // The callback routines made so far.
+        callbacks: Set<string> = new Set()
+        // C libraries (or `internal.sqlite`) were refused already.
+        refused: boolean = false
+        // Where the first C function of a Linux program was declared.
+        first: Span || null = null
+        // `av_dl_open` / `av_dl_sym` (what `os_ffi_find` opens libraries with on Linux) were made.
+        dl: boolean = false
+        // A callback entry that a thread C made can reach was made.
+        foreign: boolean = false
+        // A callback that uses top-level variables runs as the main task on a thread C made.
+        mainLock: boolean = false
+    }
+}
+
+// How a value of this type crosses into C on a 32-bit machine: 8 bytes or 4.
+export function cWide(t: Ty): boolean {
+    if (t is Ty.Int || t is Ty.Float) { return true }
+    if (t is Ty.Num(k)) { return k == NumKind.U64 }
+    return false
+}
+
+// The bytes of a text with a 0 after them, as `.byte` operands.
+export function cText(s: string): string {
+    const v: string[] = []
+    for (const b of toBytes(s)) {
+        v.push(`${b}`)
+    }
+    v.push("0")
+    return v.join(", ")
+}
+
+
+// The lines that stop a callback `name` that C calls on a thread it made itself when the callback uses
+// top-level variables, however far down.
+export function foreignStop(g: Gen, name: string, label: string): string {
+    const why = g.info.globalUsers.get(name)
+    if (why == null) { return "" }
+    // 32-bit code stops it only in a shared library: a program runs it as the main task, `av_ml_in`
+    const here = if (m64.on()) { "in this program such a callback runs apart from the main task (64-bit Linux and Windows programs run it as the main task)" } else { "in a shared library such a callback runs apart from the main task (a Linux or Windows program runs it as the main task)" }
+    const msg = `\`${demangle(name)}\` cannot run on a thread made by C: ${why!}; ${here}: send what it makes through a top-level \`const\` channel, or give it the values as parameters`
+    g.rodata.push(`av_cbstop_${label}: .byte ${cText(msg)}`)
+    return `    pushl $0\n    pushl $0\n    pushl $${toBytes(msg).length}\n    pushl $av_cbstop_${label}\n    call av_panic\n`
+}
+
+// `extern "library" function name(...)`: a wrapper `f_<name>` that Aevium code calls as it calls any
+// function.
+export function dlStubs(g: Gen) {
+    if (g.ffi.dl) {
+        return
+    }
+    g.ffi.dl = true
+    os.noteNeeded("c", "dlopen", false)
+    os.noteNeeded("c", "dlsym", false)
+    g.eqRoutines.push(("av_dl_open", dlCall32("open", "    subl $8, %esp\n    pushl $0x102\n    pushl 8(%ebp)\n")))
+    g.eqRoutines.push(("av_dl_sym", dlCall32("sym", "    subl $8, %esp\n    pushl 12(%ebp)\n    pushl 8(%ebp)\n")))
+}
+
+function dlCall32(name: string, args: string): string {
+    return `av_dl_${name}:\n    pushl %ebp\n    movl %esp, %ebp\n    movl __imp_dl${name}, %eax\n    testl %eax, %eax\n    jz 1f\n    andl $-16, %esp\n${args}    call *%eax\n1:  movl %ebp, %esp\n    popl %ebp\n    ret\n`
+}
+
+// The name C knows an `extern` function by: its `= "CName"`, else its own name.
+export function cNameOf(g: Gen, name: string): string {
+    return g.ffi.cNames.get(name) ?? demangle(name)
+}
+
+export function cFunction(g: Gen, f: FnDecl) {
+    if (m64.on()) {
+        m64Win.realCFunction(g, f)
+        return
+    }
+    // Each refusal is said once
+    if (g.opts.os == Os.Freestanding) {
+        if (!g.ffi.refused) {
+            g.ffi.refused = true
+            g.unsupported(f.name.span, "a function of a C library (`extern \"library\" function`) in a freestanding program: nothing loads libraries there")
+        }
+        return
+    }
+    const name = f.name.name
+    const sig = g.info.fns.get(name)
+    if (sig == null) { return }
+    // A C function with `...`: a wrapper for each list of argument types it is called with, `cVarargCall`
+    if (sig!.variadic) {
+        return
+    }
+    const params: Ty[] = []
+    for (const (_, t) of sig!.params) { params.push(g.norm(t)) }
+    const ret = g.norm(sig!.ret)
+    cWrapper(g, f, params, ret, `f_${sym(name)}`)
+}
+
+// A call of `extern "lib" function f(fixed..., ...args: any[])`: the arguments one by one, through the
+// wrapper `f_<name>__v<types>` made for this list of types.
+export function cVarargCall(g: Gen, e: Expr, decl: FnDecl, args: Arg[]) {
+    if (g.opts.os == Os.Freestanding) {
+        cFunction(g, decl)
+        return
+    }
+    const name = decl.name.name
+    const sig0 = g.info.fns.get(name)
+    if (sig0 == null) { return }
+    const sig = sig0!
+    const got = cVarargs(g.info, sig, args, e.span, (x: Expr) => g.norm(g.ty(x)))
+    if (got is Diagnostic) {
+        g.diags.push(got)
+        return
+    }
+    const v = got as CVarargs
+    const params: (string, Ty)[] = []
+    for (const (n, t) of v.params) { params.push((n, g.norm(t))) }
+    const label = `f_${sym(name)}__v${v.code}`
+    if (!g.ffi.callbacks.has(label)) {
+        g.ffi.callbacks.add(label)
+        const ret = g.norm(sig.ret)
+        const types: Ty[] = []
+        for (const (_, t) of params) { types.push(t) }
+        if (m64.on()) {
+            m64Win.realCWrapper(g, decl, types, ret, label, sig.params.length - 1)
+        } else {
+            cWrapper(g, decl, types, ret, label)
+        }
+    }
+    const bytes = g.pushArgs(Recv.None, v.args, params, [], new Map(), e.span)
+    g.at(e.span)
+    g.emit(`call ${label}`)
+    if (bytes > 0) {
+        g.emit(`addl $${bytes}, %esp`)
+    }
+}
+
+// The routine `label` that calls the C function `f` with arguments of these types (Aevium's convention in,
+// cdecl out; the 32-bit code).
+function cWrapper(g: Gen, f: FnDecl, params: Ty[], ret: Ty, label: string) {
+    const name = f.name.name
+    const cstr0 = g.libNames.get("os_cstr")
+    const find0 = g.libNames.get("os_ffi_find")
+    if (cstr0 == null || find0 == null) {
+        g.unsupported(f.name.span, "C libraries (the x86 library code is missing `os_ffi_find`)")
+        return
+    }
+    const cstr = cstr0!
+    const find = find0!
+    g.libUse(cstr)
+    g.libUse(find)
+    for (const t of params) {
+        g.words(t, f.name.span)
+    }
+    const n = g.ffi.count
+    g.ffi.count += 1
+    const lib = f.mods.library ?? ""
+    // Linux: the dynamic linker puts the address in a GOT slot of the program, `__imp_<name>`:
+    // `av link --needed`
+    const linux = g.opts.os == Os.Linux && os.isLibc(lib)
+    const slot = if (linux) { `__imp_${cNameOf(g, name)}` } else { `cf_${n}` }
+    if (g.opts.os == Os.Linux) {
+        if (g.ffi.first == null) { g.ffi.first = f.name.span }
+        // `os_ffi_find` is in every program that calls C: it says a name is missing
+        dlStubs(g)
+    }
+    if (linux) {
+        os.noteNeeded(lib, cNameOf(g, name), false)
+    }
+    g.rodata.push(`cl_${n}: .byte ${cText(lib)}`)
+    g.rodata.push(`cn_${n}: .byte ${cText(cNameOf(g, name))}`)
+    g.bss.push(`cf_${n}:\n    .skip 4`)
+    // A program with tasks: the main thread lets go of being the main task while C runs, when the program has
+    // callbacks that run as the main task (`av_tk_ml`, `av_ml_in`)
+    const lock = g.tasks && !shared.on()
+    const first = if (lock) { -24 } else { -16 }
+    // Where each argument is in the wrapper's frame, and where each string's copy is kept
+    let at = 8
+    const places: (integer, integer || null)[] = []
+    const copies: integer[] = []
+    for (const t of params) {
+        const w = g.wordsOf(t) ?? 1
+        let copy: integer || null = null
+        if (t is Ty.Str) {
+            copies.push(at)
+            copy = first - 4 * (copies.length - 1)
+        }
+        places.push((at, copy))
+        at += w * 4
+    }
+    let s = `${label}:\n    pushl %ebp\n    movl %esp, %ebp\n    pushl %ebx\n    pushl %esi\n    pushl %edi\n`
+    if (lock) {
+        s += "    subl $8, %esp\n"
+    }
+    if (copies.length > 0) {
+        s += `    subl $${4 * copies.length}, %esp\n`
+    }
+    for (let k = 0; k < copies.length; k++) {
+        const o = copies[k]
+        s += `    pushl ${o + 4}(%ebp)\n    pushl ${o}(%ebp)\n    call f_${sym(cstr)}\n    addl $8, %esp\n    movl %eax, ${first - 4 * k}(%ebp)\n`
+    }
+    // The system's C library: a missing name makes `os_ffi_find` panic, nothing to keep
+    const keep = if (linux) { "" } else { `movl %eax, cf_${n}\n` }
+    s += `    movl ${slot}, %eax\n    testl %eax, %eax\n    jnz 1f\n    pushl $0\n    pushl $cn_${n}\n    pushl $0\n    pushl $cl_${n}\n    call f_${sym(find)}\n    addl $16, %esp\n    ${keep}1:  movl %eax, %edi\n    movl %esp, %esi\n`
+    if (g.opts.os == Os.Linux) {
+        // 16-byte aligned at the call, as the C libraries expect
+        let bytes = 0
+        for (let k = 0; k < params.length; k++) {
+            const (_, copy) = places[k]
+            bytes += if (copy == null && cWide(params[k])) { 8 } else { 4 }
+        }
+        s += `    subl $${bytes}, %esp\n    andl $-16, %esp\n    addl $${bytes}, %esp\n`
+    }
+    let k = params.length - 1
+    while (k >= 0) {
+        const t = params[k]
+        const (o, copy) = places[k]
+        if (copy != null) {
+            s += `    pushl ${copy!}(%ebp)\n`
+        } else if (cWide(t)) {
+            s += `    pushl ${o + 4}(%ebp)\n    pushl ${o}(%ebp)\n`
+        } else {
+            s += `    pushl ${o}(%ebp)\n`
+        }
+        k -= 1
+    }
+    // A program with tasks on Windows: a callback on a thread C made whose word held a block of another
+    // runtime puts it back while C runs, its own block after the call
+    const hooks = g.tasks && g.opts.os == Os.Windows
+    if (hooks) {
+        s += "    xorl %ebx, %ebx\n    movl av_ctx_prev, %eax\n    testl %eax, %eax\n    jz 7f\n    movl %fs:0x14, %ebx\n    movl %eax, %fs:0x14\n7:\n"
+    }
+    // The main thread, still the main task (av_ml_lock 0), lets go
+    if (lock) {
+        s += "    movl $0, -16(%ebp)\n    cmpl $0, av_tk_ml\n    je 6f\n    cmpl $av_ctx_main, av_ctx_self\n    jne 6f\n    cmpl $0, av_ml_lock\n    jne 6f\n    movl av_ml_lo, %ecx\n    movl %ecx, -20(%ebp)\n    movl $1, -16(%ebp)\n    movl %esp, av_ml_lo\n    call av_ml_give\n6:\n"
+    }
+    s += "    call *%edi\n    movl %esi, %esp\n"
+    if (hooks) {
+        s += "    testl %ebx, %ebx\n    jz 7f\n    movl %ebx, %fs:0x14\n7:\n"
+    }
+    s += retFix32(ret)
+    // After the result left the x87 stack: the wait may call the system
+    if (lock) {
+        s += "    cmpl $0, -16(%ebp)\n    je 6f\n    xorl %edi, %edi\n    call av_ml_take\n    movl -20(%ebp), %ecx\n    movl %ecx, av_ml_lo\n6:\n"
+    }
+    if (copies.length > 0) {
+        s += "    movl %eax, %ebx\n    movl %edx, %edi\n"
+        for (let j = 0; j < copies.length; j++) {
+            s += `    pushl ${first - 4 * j}(%ebp)\n    call av_free\n    addl $4, %esp\n`
+        }
+        s += "    movl %ebx, %eax\n    movl %edi, %edx\n"
+    }
+    s += "    leal -12(%ebp), %esp\n    popl %edi\n    popl %esi\n    popl %ebx\n    popl %ebp\n    ret\n"
+    g.eqRoutines.push((label, s))
+}
+
+// The result as Aevium keeps it, `cWrapper`'s `match &ret`.
+function retFix32(ret: Ty): string {
+    if (ret is Ty.Float) { return "    subl $8, %esp\n    fstpl (%esp)\n    popl %eax\n    popl %edx\n" }
+    if (ret is Ty.Bool) { return "    movzbl %al, %eax\n" }
+    if (ret is Ty.Num(k)) {
+        switch (k) {
+            case NumKind.F32: return "    subl $4, %esp\n    fstps (%esp)\n    popl %eax\n"
+            case NumKind.U8: return "    movzbl %al, %eax\n"
+            case NumKind.I8: return "    movsbl %al, %eax\n"
+            case NumKind.U16: return "    movzwl %ax, %eax\n"
+            case NumKind.I16: return "    movswl %ax, %eax\n"
+            default: return ""
+        }
+    }
+    return ""
+}
+// `mem.callback(f)` / `mem.stdcallCallback(f)`: the address of a routine C can call, which calls the
+// top-level function `f` with C's arguments and gives back its result as C takes it.
+export function cCallback(g: Gen, args: Arg[], stdcall: boolean) {
+    g.emit("xorl %edx, %edx")
+    if (args.length == 0) { return }
+    const arg = args[0]
+    let name = ""
+    const k = arg.value.kind
+    if (k is ExprKind.Ident(n) && g.lookup(n) == null && g.info.fns.has(n)) {
+        name = n
+    } else if (k is ExprKind.Lambda) {
+        cbFail(g, arg.value.span, "a lambda")
+        return
+    } else {
+        cbFail(g, arg.value.span, "not the name of a top-level function")
+        return
+    }
+    const sig = g.info.fns.get(name)!
+    if (sig.tparams.length > 0) {
+        cbFail(g, arg.value.span, "a generic function")
+        return
+    }
+    if (sig.refs.some((r) => r)) {
+        cbFail(g, arg.value.span, "it has a `ref` parameter")
+        return
+    }
+    for (const (n, t) of sig.params) {
+        if (!(cbSimple(t) && !(t is Ty.Void)) && !cbRaw(g, t)) {
+            cbFail(g, arg.value.span, `its parameter \`${n}\` has the type \`${t.show()}\``)
+            return
+        }
+    }
+    if (!cbSimple(sig.ret)) {
+        cbFail(g, arg.value.span, `it gives back \`${sig.ret.show()}\``)
+        return
+    }
+    const label = `cb_${if (stdcall) { "s_" } else { "" }}${sym(name)}`
+    if (!g.ffi.callbacks.has(label)) {
+        g.ffi.callbacks.add(label)
+        const params: Ty[] = []
+        for (const (_, t) of sig.params) { params.push(g.norm(t)) }
+        const ret = g.norm(sig.ret)
+        let at = 8
+        const places: integer[] = []
+        for (const t of params) {
+            places.push(at)
+            at += if (cWide(t)) { 8 } else { 4 }
+        }
+        const cBytes = at - 8
+        let s = `${label}:\n    pushl %ebp\n    movl %esp, %ebp\n    pushl %ebx\n    pushl %esi\n    pushl %edi\n`
+        // A 32-bit Linux `.so` with tasks: a thread of the host that C sends here has 0 in the library's own
+        // TLS word
+        const so32 = g.tasks && g.opts.os == Os.Linux && shared.on() && !m64.on()
+        if (so32) {
+            s += "    call avsh_enter\n"
+        }
+        let bytes = 0
+        // A dynamic Linux program with tasks: C may call this on a thread the C library made, which has no
+        // block of its own yet
+        if (g.tasks && g.opts.os == Os.Linux && g.lazyC.size > 0 && !os.dynamic()) {
+            os.noteNeeded("c", "dlopen", false)
+        }
+        const foreign = g.tasks && g.opts.os == Os.Linux && !shared.on() && tasks.gsIsC()
+        // Windows: a thread the C library made has 0 in the TEB word the context block is named in
+        const winForeign = g.tasks && g.opts.os == Os.Windows
+        g.ffi.foreign = g.ffi.foreign || foreign || winForeign
+        // A program, not a shared library: a callback that uses top-level variables runs as the main task,
+        // `av_ml_in`
+        const asMain = (foreign || winForeign) && !shared.on()
+        const mainEntry = if (g.info.globalUsers.has(name)) { "av_ml_in" } else { "av_ml_own" }
+        if (asMain && mainEntry == "av_ml_in") {
+            g.ffi.mainLock = true
+        }
+        if (foreign) {
+            s += "    call av_tk_fenter\n    pushl %eax\n"
+            if (asMain) {
+                s += `    call ${mainEntry}\n    pushl %eax\n`
+            } else {
+                const stop = foreignStop(g, name, label)
+                if (stop.length > 0) {
+                    s += `    testl %eax, %eax\n    jz ${label}_g\n${stop}${label}_g:\n`
+                }
+            }
+        }
+        const ctx = tasks.contextSize()
+        if (winForeign) {
+            const h = `${label}_h`
+            // A block of this program: the main one, or one whose `av_ctx_tag` names it
+            const tag = tasks.contextTagOffset()
+            const mine = if (asMain) { `${label}_m` } else { h }
+            s += `    pushl $0\n    movl %fs:0x14, %eax\n    testl %eax, %eax\n    jz ${label}_n\n    cmpl $av_ctx_main, %eax\n    je ${mine}\n    cmpl $av_ctx_main, ${tag}(%eax)\n    je ${mine}\n${label}_n:\n    subl $${ctx}, %esp\n    movl %esp, %eax\n    call av_tk_fsetup\n    movl %eax, ${ctx}(%esp)\n`
+            if (asMain) {
+                s += `    jmp ${h}\n${label}_m:\n    xorl %eax, %eax\n${h}:\n    call ${mainEntry}\n    pushl %eax\n`
+            } else {
+                s += foreignStop(g, name, label)
+                s += `${h}:\n`
+            }
+        }
+        let j = params.length - 1
+        while (j >= 0) {
+            const t = params[j]
+            const o = places[j]
+            j -= 1
+            if (cWide(t)) {
+                s += `    pushl ${o + 4}(%ebp)\n    pushl ${o}(%ebp)\n`
+                bytes += 8
+                continue
+            }
+            // C hands a small number or a `bool` in a whole word whose upper bytes may be anything: brought
+            // into the type's range first
+            s += `    movl ${o}(%ebp), %eax\n${widenOf(t)}    pushl %eax\n`
+            bytes += 4
+        }
+        s += `    call f_${sym(name)}\n`
+        if (bytes > 0) {
+            s += `    addl $${bytes}, %esp\n`
+        }
+        if (asMain) {
+            s += "    popl %ecx\n    call av_ml_out\n"
+        }
+        if (foreign) {
+            s += "    popl %ecx\n    call av_tk_fleave\n"
+        }
+        if (winForeign) {
+            const d = `${label}_d`
+            s += `    movl -16(%ebp), %ecx\n    testl %ecx, %ecx\n    jz ${d}\n    call av_tk_fend\n    leal -16(%ebp), %esp\n${d}:\n    addl $4, %esp\n`
+        }
+        if (so32) {
+            s += "    call avsh_leave\n"
+        }
+        if (ret is Ty.Float) {
+            s += "    pushl %edx\n    pushl %eax\n    fldl (%esp)\n    addl $8, %esp\n"
+        } else if (ret is Ty.Num(nk) && nk == NumKind.F32) {
+            s += "    pushl %eax\n    flds (%esp)\n    addl $4, %esp\n"
+        }
+        s += "    popl %edi\n    popl %esi\n    popl %ebx\n    popl %ebp\n"
+        if (stdcall && cBytes > 0) {
+            s += `    ret $${cBytes}\n`
+        } else {
+            s += "    ret\n"
+        }
+        g.eqRoutines.push((label, s))
+    }
+    g.emit(`movl $${label}, %eax`)
+}
+
+function cbFail(g: Gen, sp: Span, why: string) {
+    g.diags.push(
+        Diagnostic.error("E0941", `this cannot be passed to C as a function: ${why}`)
+            .primary(sp, "C can only call a top-level function by its name")
+            .help("write a top-level `function` whose parameters and result are numbers or booleans (C `int` is `i32`; a pointer is a `usize`), and pass its name"),
+    )
+}
+
+function cbSimple(t: Ty): boolean {
+    return t is Ty.Int || t is Ty.Float || t is Ty.Bool || t is Ty.Num || t is Ty.Void || t is Ty.FnPtr
+}
+
+function cbRaw(g: Gen, t: Ty): boolean {
+    if (t is Ty.Struct(s)) { return g.info.rawTypes.has(s) }
+    return false
+}
+
+// `cCallback`'s `widen`: a small number or a `bool` C handed in a whole word.
+function widenOf(t: Ty): string {
+    if (t is Ty.Bool) { return "    movzbl %al, %eax\n" }
+    if (t is Ty.Num(k)) {
+        switch (k) {
+            case NumKind.U8: return "    movzbl %al, %eax\n"
+            case NumKind.I8: return "    movsbl %al, %eax\n"
+            case NumKind.U16: return "    movzwl %ax, %eax\n"
+            case NumKind.I16: return "    movswl %ax, %eax\n"
+            default: return ""
+        }
+    }
+    return ""
+}
+
+// `mem.interruptEntry(handler)` (freestanding programs): the address of entry code for the processor's
+// interrupt table.
+export function interruptEntry(g: Gen, e: Expr, args: Arg[]) {
+    g.emit("xorl %edx, %edx")
+    if (g.opts.os != Os.Freestanding) {
+        g.unsupported(e.span, "`mem.interruptEntry` in a program for Windows or Linux (only a `--freestanding` program has interrupts of its own)")
+        return
+    }
+    if (args.length == 0) { return }
+    const arg = args[0]
+    let name = ""
+    const k = arg.value.kind
+    if (k is ExprKind.Ident(n) && g.lookup(n) == null && g.info.fns.has(n)) {
+        name = n
+    } else if (k is ExprKind.Lambda) {
+        ieFail(g, arg.value.span, "a lambda")
+        return
+    } else {
+        ieFail(g, arg.value.span, "not the name of a top-level function")
+        return
+    }
+    const sig = g.info.fns.get(name)!
+    if (sig.tparams.length > 0) {
+        ieFail(g, arg.value.span, "a generic function")
+        return
+    }
+    if (!(sig.ret is Ty.Void)) {
+        ieFail(g, arg.value.span, `it gives back \`${sig.ret.show()}\` (nothing takes the result)`)
+        return
+    }
+    let code: Ty || null = null
+    if (sig.params.length == 1) {
+        const (pn, pt) = sig.params[0]
+        const nt = g.norm(pt)
+        const whole = nt is Ty.Int || isNumKind(nt, NumKind.U32) || isNumKind(nt, NumKind.I32) || isNumKind(nt, NumKind.U64)
+        if (whole && !sig.refs.some((r) => r)) {
+            code = g.norm(pt)
+        } else {
+            ieFail(g, arg.value.span, `its parameter \`${pn}\` has the type \`${pt.show()}\` (an error code is a \`u32\`)`)
+            return
+        }
+    } else if (sig.params.length > 1) {
+        ieFail(g, arg.value.span, "it has more than one parameter (the processor gives at most an error code)")
+        return
+    }
+    const label = `ie_${if (code != null) { "c_" } else { "" }}${sym(name)}`
+    if (!g.ffi.callbacks.has(label)) {
+        g.ffi.callbacks.add(label)
+        let s = `${label}:\n    pushal\n    cld\n`
+        if (code == null) {
+            s += `    call f_${sym(name)}\n`
+        } else {
+            // The error code is above the eight registers `pushal` saved
+            const t = code!
+            const two = t is Ty.Int || isNumKind(t, NumKind.U64)
+            if (two) {
+                s += "    pushl $0\n    pushl 36(%esp)\n"
+            } else {
+                s += "    pushl 32(%esp)\n"
+            }
+            s += `    call f_${sym(name)}\n    addl $${if (two) { 8 } else { 4 }}, %esp\n`
+        }
+        s += "    popal\n"
+        if (code != null) {
+            s += "    addl $4, %esp\n"
+        }
+        s += "    iret\n"
+        g.eqRoutines.push((label, s))
+    }
+    g.emit(`movl $${label}, %eax`)
+}
+
+function ieFail(g: Gen, sp: Span, why: string) {
+    g.diags.push(
+        Diagnostic.error("E0935", `this cannot be an interrupt handler: ${why}`)
+            .primary(sp, "an interrupt handler is a top-level function, given by its name")
+            .help("write a top-level `function name()` (or `function name(code: u32)` for an exception with an error code) that gives back nothing, and pass its name"),
+    )
+}
+
+// The atomic functions of `internal.mem`: `lock`-prefixed instructions; the 64-bit forms with
+// `lock cmpxchg8b`.
+export function atomic(g: Gen, e: Expr, name0: string, args: Arg[]) {
+    const name = snake(name0)
+    if (name == "atomic_fence") {
+        g.emit("mfence")
+        return
+    }
+    const tail = name.slice(7)
+    const cut = tail.lastIndexOf("_")
+    const op = if (cut < 0) { "" } else { tail.slice(0, cut) }
+    const kind = if (cut < 0) { "" } else { tail.slice(cut + 1) }
+    // 32-bit code: a `usize` is 32 bits; the 64-bit model's atomics: `m64_gen.realAtomic`
+    const wide = kind == "u64"
+    const want = if (wide) { Ty.Num(NumKind.U64) } else { Ty.Num(NumKind.U32) }
+    // The address, then the values: pushed (the last one stays in the registers)
+    g.expr(args[0].value)
+    const rest = args.length - 1
+    if (rest > 0) {
+        g.emit("pushl %eax")
+        for (let k = 1; k <= rest; k++) {
+            g.expr(args[k].value)
+            const t = g.ty(args[k].value)
+            g.convert(t, want)
+            if (k < rest) {
+                g.pushValue(if (wide) { 2 } else { 1 })
+            }
+        }
+    }
+    if (!wide) {
+        // One word; the value in %eax, the address at (%esp), `expected` above it
+        if (op == "load") {
+            g.emit("movl (%eax), %eax")
+        } else if (op == "store" || op == "exchange") {
+            g.emit("popl %ecx")
+            g.emit("xchgl %eax, (%ecx)")
+        } else if (op == "add") {
+            g.emit("popl %ecx")
+            g.emit("lock xaddl %eax, (%ecx)")
+        } else {
+            // compare_exchange: [expected, address] on the stack
+            g.emit("movl %eax, %edx")
+            g.emit("popl %eax")
+            g.emit("popl %ecx")
+            g.emit("lock cmpxchgl %edx, (%ecx)")
+            g.emit("sete %al")
+            g.emit("movzbl %al, %eax")
+        }
+        if (op != "compare_exchange") {
+            g.emit("xorl %edx, %edx")
+        }
+        return
+    }
+    // Two words: `cmpxchg8b` compares %edx:%eax with the memory and, when equal, stores %ecx:%ebx, else loads
+    // the memory into %edx:%eax.
+    if (op == "load") {
+        g.emit("movl %eax, %esi")
+        g.emit("xorl %eax, %eax")
+        g.emit("xorl %edx, %edx")
+        g.emit("xorl %ebx, %ebx")
+        g.emit("xorl %ecx, %ecx")
+        g.emit("lock cmpxchg8b (%esi)")
+    } else if (op == "store" || op == "exchange" || op == "add") {
+        // The value at (%esp) and 4(%esp), the address at 8(%esp)
+        g.emit("pushl %edx")
+        g.emit("pushl %eax")
+        g.emit("movl 8(%esp), %esi")
+        g.emit("movl (%esi), %eax")
+        g.emit("movl 4(%esi), %edx")
+        const again = g.label()
+        g.placeLabel(again)
+        g.emit("movl (%esp), %ebx")
+        g.emit("movl 4(%esp), %ecx")
+        if (op == "add") {
+            g.emit("addl %eax, %ebx")
+            g.emit("adcl %edx, %ecx")
+        }
+        g.emit("lock cmpxchg8b (%esi)")
+        g.emit(`jne ${again}`)
+        g.emit("addl $12, %esp")
+        if (op == "store") {
+            g.emit("xorl %eax, %eax")
+            g.emit("xorl %edx, %edx")
+        }
+    } else {
+        // compare_exchange: expected at (%esp) and 4(%esp), the address at 8(%esp)
+        g.emit("movl %eax, %ebx")
+        g.emit("movl %edx, %ecx")
+        g.emit("popl %eax")
+        g.emit("popl %edx")
+        g.emit("popl %esi")
+        g.emit("lock cmpxchg8b (%esi)")
+        g.emit("sete %al")
+        g.emit("movzbl %al, %eax")
+        g.emit("xorl %edx, %edx")
+    }
+}
+
+function divCeil(a: integer, b: integer): integer {
+    const q = div(a, b)
+    return if (q * b == a) { q } else { q + 1 }
+}
+
+// `usize`, `fnptr<..>`, `ptr<..>`: 4 bytes in 32-bit code.
+function isWord(t: Ty): boolean {
+    if (t is Ty.FnPtr || t is Ty.Ptr) { return true }
+    if (t is Ty.Num(k)) { return k == NumKind.USize }
+    return false
+}
+
+// Everything else keeps the layout of the 64-bit targets, which is also what 32-bit Windows' C compilers use
+// for `int64_t` and `double` fields.
+function sizeAlign(info: Info, t: Ty, depth: integer): (integer, integer) {
+    if (isWord(t)) { return (4, 4) }
+    if (t is Ty.Struct(n) && info.valueTypes.has(n) && depth < 32) {
+        const l = layoutAt(info, n, depth + 1)
+        if (l == null) { return (8, 8) }
+        return (l!.size, l!.align)
+    }
+    return lay.sizeAlign(t)
+}
+
+// The layout of a data type in x86 code: as `layout.layout`, with `usize` fields of 4 bytes.
+export function layout(info: Info, name: string): Layout || null {
+    // 64-bit code: the layout of the 64-bit targets
+    if (m64.on()) {
+        return lay.layout(info, name)
+    }
+    return layout32(info, name)
+}
+
+function hasUsize(t: Ty): boolean {
+    if (isWord(t)) { return true }
+    if (t is Ty.Array(x)) { return isWord(x) }
+    return false
+}
+
+// The layout in 32-bit code, whatever is being compiled (for the checker).
+export function layout32(info: Info, name: string): Layout || null {
+    const si = info.structs.get(name)
+    if (si == null) { return null }
+    let simple = !(linux32() && info.rawTypes.has(name))
+    if (simple) {
+        for (const (f, t) of si!.fields) {
+            if (hasUsize(t)) { simple = false; break }
+            if (t is Ty.Struct(n) && info.valueTypes.has(n)) { simple = false; break }
+            if (lay.fieldExtra(info, name, f).0) { simple = false; break }
+        }
+    }
+    if (simple || si!.variants != null) {
+        return lay.layout(info, name)
+    }
+    return layoutAt(info, name, 0)
+}
+
+// An 8-byte number: `integer`, `number`, `u64`.
+function eight(t: Ty): boolean {
+    if (t is Ty.Int || t is Ty.Float) { return true }
+    if (t is Ty.Num(k)) { return k == NumKind.U64 }
+    return false
+}
+
+function layoutAt(info: Info, name: string, depth: integer): Layout || null {
+    const si = info.structs.get(name)
+    if (si == null) { return null }
+    const s = si!
+    if (s.tparams.length > 0 || s.variants != null) {
+        return lay.layout(info, name)
+    }
+    const raw = info.rawTypes.get(name)
+    const packed = raw != null && raw!
+    const isUnion = info.unionTypes.has(name)
+    const fields: (string, integer, integer)[] = []
+    let maxAlign = 1
+    let at = 0
+    if (raw == null) {
+        maxAlign = 8
+        at = 8
+    }
+    let size = 0
+    for (const (f, t) of s.fields) {
+        const count = info.fixedFields.get(pairKey(name, f))
+        const (inline, wanted) = lay.fieldExtra(info, name, f)
+        // `hdr: inline Header`: the other `raw` object itself
+        const inside = (x: Ty): (integer, integer) || null => {
+            if (inline && depth < 32 && x is Ty.Struct(n)) {
+                const l = layout(info, n)
+                if (l == null) { return null }
+                return (l!.size, l!.align)
+            }
+            return null
+        }
+        let sz = 0
+        let a = 1
+        let done = false
+        if (count != null && t is Ty.Array(inner)) {
+            let sa = inside(inner)
+            if (sa == null) { sa = sizeAlign(info, inner, depth) }
+            sz = sa!.0 * count!
+            a = sa!.1
+            done = true
+        }
+        if (!done) {
+            let sa = inside(t)
+            if (sa == null) { sa = sizeAlign(info, t, depth) }
+            sz = sa!.0
+            a = sa!.1
+        }
+        if (packed && !isUnion) { a = 1 }
+        // (the i386 System V ABI of Linux: an 8-byte number inside a `raw` structure is aligned to 4, where Windows aligns it to 8)
+        let eightWide = eight(t)
+        if (t is Ty.Array(x)) { eightWide = eight(x) }
+        if (raw != null && !packed && linux32() && eightWide && wanted == null) { a = 4 }
+        const want = wanted ?? 1
+        if (want > a) { a = want }
+        if (isUnion) {
+            at = 0
+        }
+        at = divCeil(at, a) * a
+        fields.push((f, at, sz))
+        at += sz
+        if (at > size) { size = at }
+        if (a > maxAlign) { maxAlign = a }
+    }
+    if (raw != null && size == 0) { size = 1 }
+    const wantAlign = info.aligns.get(name) ?? 1
+    if (wantAlign > maxAlign) { maxAlign = wantAlign }
+    return Layout { fields: fields, size: divCeil(size, maxAlign) * maxAlign, align: maxAlign }
+}

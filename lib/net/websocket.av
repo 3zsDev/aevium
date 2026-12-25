@@ -1,0 +1,713 @@
+//! WebSockets (RFC 6455) over `internal.net`: `connect(host, port, path)` opens one as a client,
+//! `accept(connection)` turns a connection from `net.accept` into one on the server side. Then both sides
+//! `sendText`, `sendBytes` and `receive` messages (`Message.Text`, `Message.Bytes`, `Message.Close`), and
+//! `close`.
+
+import * as net from internal.net
+import * as text from internal.text
+import * as digest from internal.digest
+import * as random from internal.random
+import * as time from internal.time
+
+const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+const OP_CONTINUATION = 0
+const OP_TEXT = 1
+const OP_BINARY = 2
+const OP_CLOSE = 8
+const OP_PING = 9
+const OP_PONG = 10
+
+/**
+ * The largest message (or frame) `receive` takes, as the largest body of internal.http: a larger one ends the
+ * conversation with close code 1009.
+ */
+const MAX_MESSAGE = 67108864
+
+/**
+ * Time limits, in milliseconds: how long the other side may take nothing of what is sent (`writeFully`), how
+ * long it may take for its part of the handshake, and for its answer to a close message.
+ */
+const WRITE_MS = 60000
+const HANDSHAKE_MS = 30000
+const CLOSE_MS = 5000
+const WRITE_PIECE = 262144
+
+/**
+ * Sends all of `data` on an internal.net socket. An Error when the other side does not take it: less than a
+ * byte for each millisecond of a wait of `ms` (0: no limit, as `net.writeBytes`). A peer that stops reading
+ * holds a plain `net.writeBytes` for ever.
+ */
+export function writeFully(socket: integer, data: u8[], ms: integer) {
+    if (ms <= 0) {
+        net.writeBytes(socket, data)
+        return
+    }
+    let at = 0
+    while (at < data.length) {
+        // In pieces: the system may take a large one whole into its own memory
+        const end = if (data.length - at > WRITE_PIECE) { at + WRITE_PIECE } else { data.length }
+        const piece = if (at == 0 && end == data.length) { data } else { data.slice(at, end) }
+        const n = net.writeWithin(socket, piece, ms)
+        at += n
+        if (n < piece.length && n < ms) {
+            throw new Error(`the other side does not read: no room to send within ${ms} ms`)
+        }
+    }
+}
+
+/** The bytes of `parts` one after the other (`total` of them), copied once. */
+function joinPieces(parts: u8[][], total: integer): u8[] {
+    if (parts.length == 1) {
+        return parts[0]
+    }
+    const out: u8[] = []
+    out.reserve(total)
+    for (const part of parts) {
+        for (const b of part) {
+            out.push(b)
+        }
+    }
+    return out
+}
+
+/** Whether `b` is well-formed UTF-8 (no overlong form, no surrogate, nothing above U+10FFFF). */
+function validUtf8(b: u8[]): boolean {
+    let i = 0
+    const n = b.length
+    while (i < n) {
+        const c = integer(b[i])
+        if (c < 0x80) {
+            i += 1
+            continue
+        }
+        let more = 0
+        let low = 0x80
+        let high = 0xBF
+        if (c >= 0xC2 && c <= 0xDF) {
+            more = 1
+        } else if (c >= 0xE0 && c <= 0xEF) {
+            more = 2
+            if (c == 0xE0) { low = 0xA0 }
+            if (c == 0xED) { high = 0x9F }
+        } else if (c >= 0xF0 && c <= 0xF4) {
+            more = 3
+            if (c == 0xF0) { low = 0x90 }
+            if (c == 0xF4) { high = 0x8F }
+        } else {
+            return false
+        }
+        if (i + more >= n) {
+            return false
+        }
+        const c1 = integer(b[i + 1])
+        if (c1 < low || c1 > high) {
+            return false
+        }
+        for (const k of 2..more + 1) {
+            const ck = integer(b[i + k])
+            if (ck < 0x80 || ck > 0xBF) {
+                return false
+            }
+        }
+        i += more + 1
+    }
+    return true
+}
+
+/**
+ * One message received: text, bytes, or the end of the conversation (`code` 1000 is a normal close; 1006
+ * means the connection ended without a close message).
+ */
+export enum Message {
+    Text(text: string),
+    Bytes(data: u8[]),
+    Close(code: integer, reason: string),
+}
+
+/**
+ * The `Sec-WebSocket-Accept` answer to a client's `Sec-WebSocket-Key` (the SHA-1 of the key and a fixed text,
+ * in Base64): `acceptKey("dGhlIHNhbXBsZSBub25jZQ==")` is `"s3pPLMBiTxaQ9kYGzzhZRbK+xOo="`.
+ */
+export function acceptKey(key: string): string => text.toBase64(digest.sha1(digest.utf8(key + GUID)))
+
+/**
+ * What a WebSocket talks over: an internal.net socket (`SocketStream`), or anything with these methods, such
+ * as an internal.tls `Connection` (for `wss://`, see `connectOver`).
+ */
+export interface Stream {
+    function streamReadBytes(max: integer): u8[]
+    function streamReadLine(): string || null
+    /** Sends all of `data`; an Error when the other side stops taking it. */
+    function streamWriteBytes(data: u8[])
+    function streamClose()
+    /**
+     * `streamReadBytes`, but `null` when nothing has arrived within `ms` (for `tls.Connection`: no whole
+     * record; the part that has is kept).
+     */
+    function streamReadWithin(max: integer, ms: integer): u8[] || null
+}
+
+/**
+ * A `Stream` on a socket of its own, as `internal.webserver` needs it to wait for many connections and to
+ * send to slow ones without a task each. `streamProtocol()` is the application protocol agreed with ALPN (""
+ * when none, or not TLS).
+ */
+export interface PollStream {
+    function streamReadBytes(max: integer): u8[]
+    function streamReadLine(): string || null
+    function streamWriteBytes(data: u8[])
+    function streamClose()
+    function streamReadWithin(max: integer, ms: integer): u8[] || null
+    function streamProtocol(): string
+    function streamWire(data: u8[]): u8[]
+    function streamEnd(): u8[]
+}
+
+/** An internal.net socket as a `Stream`. */
+export class SocketStream {
+    declare {
+        socket: integer
+        /** The most milliseconds the other side may take nothing of what is sent (default 60000; 0: no limit). */
+        writeTimeout: integer
+    }
+
+    constructor(socket: integer) {
+        this.socket = socket
+        this.writeTimeout = WRITE_MS
+    }
+    function streamReadBytes(max: integer): u8[] => net.readBytes(this.socket, max)
+    function streamReadLine(): string || null => net.readLine(this.socket)
+    function streamReadWithin(max: integer, ms: integer): u8[] || null => net.readWithin(this.socket, max, ms)
+    function streamWriteBytes(data: u8[]) {
+        writeFully(this.socket, data, this.writeTimeout)
+    }
+    function streamClose() {
+        net.close(this.socket)
+    }
+}
+
+/**
+ * The head of an HTTP request or response: its first line, the headers (names in lowercase), and the bytes
+ * that came after the empty line (the first frames).
+ */
+class Head {
+    declare {
+        first: string
+        headers: Map<string, string>
+        rest: u8[]
+    }
+}
+
+/** The most bytes of a handshake's head, and of its header lines. */
+const MAX_HEAD = 65536
+const MAX_HEADERS = 200
+
+/**
+ * Reads the head of an HTTP request or response up to the empty line (lines end with CR LF or LF). A head
+ * over 64 KiB or 200 headers is an Error: a peer that never ends its head must not fill the memory (each line
+ * has a limit too); and it must come within HANDSHAKE_MS in all.
+ */
+function readHead(stream: Stream): Head {
+    const started = time.clock()
+    let buf: u8[] = []
+    let end = -1
+    let skip = 0
+    while (end < 0) {
+        const left = HANDSHAKE_MS - integer(time.clock() - started)
+        const more = stream.streamReadWithin(4096, if (left < 1) { 1 } else { left }) ?? throw new Error(`no whole handshake within ${HANDSHAKE_MS / 1000} s`)
+        if (more.length == 0) {
+            break
+        }
+        const from = if (buf.length > 2) { buf.length - 2 } else { 0 }
+        buf = buf.concat(more)
+        for (const i of from..buf.length) {
+            if (buf[i] == 10 && i + 1 < buf.length && buf[i + 1] == 10) {
+                end = i
+                skip = 2
+                break
+            }
+            if (buf[i] == 10 && i + 2 < buf.length && buf[i + 1] == 13 && buf[i + 2] == 10) {
+                end = i
+                skip = 3
+                break
+            }
+        }
+        if (end < 0 && buf.length > MAX_HEAD) {
+            throw new Error("the handshake's head is longer than 64 KiB")
+        }
+    }
+    if (end > MAX_HEAD) {
+        throw new Error("the handshake's head is longer than 64 KiB")
+    }
+    const head = if (end < 0) { buf } else { buf.slice(0, end) }
+    const rest: u8[] = if (end < 0) { [] } else { buf.slice(end + skip) }
+    const lines = text.fromBytes(head).split("\n").map((l: string) => if (l.endsWith("\r")) { l.slice(0, l.length - 1) } else { l })
+    if (lines.length > MAX_HEADERS + 1) {
+        throw new Error(`the handshake has more than ${MAX_HEADERS} headers`)
+    }
+    const headers: Map<string, string> = new Map()
+    for (const line of lines.slice(1)) {
+        const colon = line.indexOf(":")
+        if (colon > 0) {
+            headers.set(line.slice(0, colon).trim().toLowerCase(), line.slice(colon + 1).trim())
+        }
+    }
+    return Head { first: if (lines.length > 0) { lines[0] } else { "" }, headers: headers, rest: rest }
+}
+
+/**
+ * Opens a WebSocket to `host` and `port` (as client), asking for `path` (`"/"`, `"/chat"`). Error if nobody
+ * listens there or the server does not agree to a WebSocket.
+ */
+export function connect(host: string, port: integer, path: string = "/"): WebSocket {
+    const socket = net.connect(host, port)
+    return handshakeClient(new SocketStream(socket), socket, `${host}:${port}`, path)
+}
+
+/**
+ * The client side over a stream that is already open, such as a TLS connection: `wss://` is
+ * `connectOver(tls.connect(host, 443), host, path)`. `host` is sent as the Host header.
+ */
+export function connectOver(stream: Stream, host: string, path: string = "/"): WebSocket => handshakeClient(stream, -1, host, path)
+
+function handshakeClient(stream: Stream, socket: integer, host: string, path: string): WebSocket {
+    // The path and host go into the request as they are: a line break would add headers of its own
+    for (const c of text.toBytes(path + host)) {
+        if (c <= 32 || c == 127) {
+            stream.streamClose()
+            throw new Error("websocket.connect: the path or host has a space or control character")
+        }
+    }
+    const key = text.toBase64(random.bytes(16))
+    stream.streamWriteBytes(text.toBytes(`GET ${path} HTTP/1.1\r\nHost: ${host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`))
+    let h = Head { first: "", headers: new Map(), rest: [] }
+    try {
+        h = readHead(stream)
+    } catch (e) {
+        stream.streamClose()
+        throw new Error(`websocket.connect: the server at \`${host}${path}\` did not agree to a WebSocket (${e.message})`)
+    }
+    const status = h.first
+    const parts = status.split(" ")
+    if (parts.length < 2 || parts[1] != "101") {
+        stream.streamClose()
+        throw new Error(`websocket.connect: the server at \`${host}${path}\` did not agree to a WebSocket (it answered \`${status}\`)`)
+    }
+    if ((h.headers.get("sec-websocket-accept") ?? "") != acceptKey(key)) {
+        stream.streamClose()
+        throw new Error(`websocket.connect: the server at \`${host}${path}\` answered the handshake with the wrong key`)
+    }
+    return new WebSocket(socket, true, path, h.headers, stream, h.rest)
+}
+
+/**
+ * The server side: reads the handshake request from a connection (from `net.accept`) and agrees to a
+ * WebSocket.
+ */
+export function accept(connection: integer, allowedOrigins: string[] = []): WebSocket => handshakeServer(new SocketStream(connection), connection, allowedOrigins)
+
+/** The server side over a stream, such as a connection from `tls.accept` (`wss://`). */
+export function acceptOver(stream: Stream, allowedOrigins: string[] = []): WebSocket => handshakeServer(stream, -1, allowedOrigins)
+
+/** Whether a WebSocket asked for with these `headers` (names in lowercase) may be opened. */
+export function originAllowed(headers: Map<string, string>, allowed: string[]): boolean {
+    const origin = (headers.get("origin") ?? "").toLowerCase()
+    if (!headers.has("origin") || allowed.includes("*")) {
+        return true
+    }
+    for (const a of allowed) {
+        const l = a.toLowerCase()
+        if (l == origin || l == origin + "/") {
+            return true
+        }
+    }
+    const sep = origin.indexOf("://")
+    if (sep < 0) {
+        // `null`: a sandboxed frame, a file
+        return false
+    }
+    const port = if (origin.startsWith("https://")) { ":443" } else { ":80" }
+    const own = withoutPort((headers.get("host") ?? "").toLowerCase(), port)
+    return own != "" && withoutPort(origin.slice(sep + 3), port) == own
+}
+
+function withoutPort(host: string, port: string): string => if (host.endsWith(port)) { host.slice(0, host.length - port.length) } else { host }
+
+function handshakeServer(stream: Stream, connection: integer, allowedOrigins: string[]): WebSocket {
+    let h = Head { first: "", headers: new Map(), rest: [] }
+    try {
+        h = readHead(stream)
+    } catch (e) {
+        stream.streamWriteBytes(text.toBytes("HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+        stream.streamClose()
+        throw new Error(`websocket.accept: ${e.message}`)
+    }
+    const request = h.first
+    const headers = h.headers
+    const parts = request.split(" ")
+    const key = headers.get("sec-websocket-key") ?? ""
+    const upgrade = (headers.get("upgrade") ?? "").toLowerCase()
+    if (parts.length < 3 || parts[0] != "GET" || key == "" || upgrade != "websocket") {
+        stream.streamWriteBytes(text.toBytes("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+        stream.streamClose()
+        throw new Error(`websocket.accept: not a WebSocket handshake: \`${request}\``)
+    }
+    if (!originAllowed(headers, allowedOrigins)) {
+        stream.streamWriteBytes(text.toBytes("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+        stream.streamClose()
+        throw new Error(`websocket.accept: a page of another site asked (\`Origin: ${headers.get("origin") ?? ""}\`, \`Host: ${headers.get("host") ?? ""}\`)`)
+    }
+    stream.streamWriteBytes(text.toBytes(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acceptKey(key)}\r\n\r\n`))
+    return new WebSocket(connection, false, parts[1], headers, stream, h.rest)
+}
+
+/** An open WebSocket, made by `connect` or `accept`. */
+export class WebSocket {
+    declare {
+        /** The connection's socket (an `internal.net` handle; -1 over another stream). */
+        socket: integer
+        /** What the WebSocket talks over (the socket, or a TLS connection). */
+        stream: Stream
+        /** Whether this side is the client (a client masks what it sends, as the protocol asks). */
+        isClient: boolean
+        /** The path of the handshake request, such as `"/chat"`. */
+        path: string
+        /**
+         * The headers of the handshake: the request's on the server side, the response's on the client side;
+         * names in lowercase.
+         */
+        headers: Map<string, string>
+        /**
+         * The largest message `receive` takes, in bytes (default 64 MiB): a frame or a message in pieces that
+         * says or grows to more ends the conversation with close code 1009 before its bytes are kept.
+         */
+        maxMessage: integer
+        /**
+         * How long the other side may be silent while `receive` waits, in milliseconds (default 0: for ever):
+         * then it gets a ping, and when nothing comes for as long again, the connection counts as lost (close
+         * code 1006). `internal.webserver` sets it to its `router.idleTimeout`.
+         */
+        idleTimeout: integer
+        /** Whether this side has sent its close message. */
+        private closeSent: boolean
+        /** Whether the connection is closed (after a close message or the end of the connection). */
+        private ended: boolean
+        /** Bytes read from the connection; those from `pos` on are not used yet. */
+        private buffer: u8[]
+        private pos: integer
+        /** The `Message.Close` that ended the conversation (given again by later `receive` calls). */
+        private closeCode: integer
+        private closeReason: string
+        // (`close`: the `time.clock()` reading until which the other side's answer is waited for; 0: no `close` runs)
+        private closeBy: number
+    }
+
+    // The stream is not `Stream || null`: the x86 backend cannot compile a nullable interface yet
+    constructor(socket: integer, isClient: boolean, path: string, headers: Map<string, string>, stream: Stream, rest: u8[] = []) {
+        this.socket = socket
+        this.stream = stream
+        this.isClient = isClient
+        this.path = path
+        this.headers = headers
+        this.maxMessage = MAX_MESSAGE
+        this.idleTimeout = 0
+        this.closeBy = 0.0
+        this.closeSent = false
+        this.ended = false
+        this.buffer = rest
+        this.pos = 0
+        this.closeCode = 1006
+        this.closeReason = ""
+    }
+
+    /** Sends a text message. */
+    function sendText(message: string) {
+        this.sendFrame(OP_TEXT, text.toBytes(message))
+    }
+
+    /** Sends a binary message. */
+    function sendBytes(data: u8[]) {
+        this.sendFrame(OP_BINARY, data)
+    }
+
+    /** Sends a ping; the other side answers with a pong, which `receive` skips. */
+    function ping(data: string = "") {
+        this.sendFrame(OP_PING, text.toBytes(data))
+    }
+
+    /**
+     * Waits for the next message. Pings are answered and pongs skipped on the way; a message in pieces comes
+     * back whole. When the other side closes, the close is answered, the connection is closed, and this gives
+     * `Message.Close` (also on every later call).
+     */
+    function receive(): Message {
+        // A message in pieces is kept as its pieces and joined once at the end: joining at each piece cost
+        // the square of the message's size
+        let pieces: u8[][] = []
+        let total = 0
+        let firstOp = -1
+        while (true) {
+            if (this.ended) {
+                return Message.Close(this.closeCode, this.closeReason)
+            }
+            if (!this.fill(2)) {
+                return this.lost()
+            }
+            const p = this.pos
+            const b0 = integer(this.buffer[p])
+            const b1 = integer(this.buffer[p + 1])
+            const fin = (b0 & 0x80) != 0
+            const op = b0 & 0x0F
+            const masked = (b1 & 0x80) != 0
+            let size = b1 & 0x7F
+            let at = 2
+            // `fill` may move the unread bytes to the start: `pos` is read again after it
+            if (size == 126) {
+                if (!this.fill(4)) {
+                    return this.lost()
+                }
+                const q = this.pos
+                size = (integer(this.buffer[q + 2]) << 8) | integer(this.buffer[q + 3])
+                at = 4
+            } else if (size == 127) {
+                if (!this.fill(10)) {
+                    return this.lost()
+                }
+                const q = this.pos
+                // The top byte first: a size of 2^56 or more is refused before it is shifted in
+                if (this.buffer[q + 2] != 0) {
+                    return this.refuse(1009, "a frame is too large")
+                }
+                size = 0
+                for (const i of 3..10) {
+                    size = (size << 8) | integer(this.buffer[q + i])
+                }
+                at = 10
+            }
+            if (size > this.maxMessage || total + size > this.maxMessage) {
+                return this.refuse(1009, "a message is too large")
+            }
+            // RFC 6455, 5.2 and 5.5: what a peer must not send ends the conversation with 1002 (protocol
+            // error)
+            if ((b0 & 0x70) != 0) {
+                return this.refuse(1002, "a frame has reserved bits set")
+            }
+            if ((op > 2 && op < 8) || op > 10) {
+                return this.refuse(1002, `a frame has the unknown opcode ${op}`)
+            }
+            if (op >= 8 && !fin) {
+                return this.refuse(1002, "a control frame is fragmented")
+            }
+            if (op >= 8 && size > 125) {
+                return this.refuse(1002, "a control frame is longer than 125 bytes")
+            }
+            if (!this.isClient && !masked) {
+                return this.refuse(1002, "a frame from a client is not masked")
+            }
+            if (this.isClient && masked) {
+                return this.refuse(1002, "a frame from a server is masked")
+            }
+            if (op == OP_CONTINUATION && firstOp == -1) {
+                return this.refuse(1002, "a continuation frame with no message started")
+            }
+            if ((op == OP_TEXT || op == OP_BINARY) && firstOp != -1) {
+                return this.refuse(1002, "a new message started inside an unfinished one")
+            }
+            const maskAt = at
+            if (masked) {
+                at += 4
+            }
+            if (!this.fill(at + size)) {
+                return this.lost()
+            }
+            const p2 = this.pos
+            const payload = this.buffer.slice(p2 + at, p2 + at + size)
+            if (masked) {
+                for (const i of 0..size) {
+                    payload[i] = payload[i] ^ this.buffer[p2 + maskAt + i % 4]
+                }
+            }
+            this.pos = p2 + at + size
+            if (op == OP_PING) {
+                if (!this.closeSent) {
+                    this.sendFrame(OP_PONG, payload)
+                }
+            } else if (op == OP_PONG) {
+                // An answer to our ping: nothing to do
+            } else if (op == OP_CLOSE) {
+                if (payload.length == 1) {
+                    return this.refuse(1002, "a close frame has a body of one byte")
+                }
+                const code = if (payload.length >= 2) { (integer(payload[0]) << 8) | integer(payload[1]) } else { 1005 }
+                if (payload.length >= 2 && (code < 1000 || (code >= 1004 && code <= 1006) || (code >= 1016 && code <= 2999) || code == 1015 || code > 4999)) {
+                    return this.refuse(1002, `a close frame has the code ${code}`)
+                }
+                if (payload.length > 2 && !validUtf8(payload.slice(2))) {
+                    return this.refuse(1007, "the reason of a close frame is not UTF-8")
+                }
+                const reason = if (payload.length > 2) { text.fromBytes(payload.slice(2)) } else { "" }
+                if (!this.closeSent) {
+                    this.sendFrame(OP_CLOSE, payload.slice(0, 2))
+                    this.closeSent = true
+                }
+                this.closeCode = code
+                this.closeReason = reason
+                this.finish()
+                return Message.Close(code, reason)
+            } else {
+                if (op != OP_CONTINUATION) {
+                    firstOp = op
+                    pieces = []
+                    total = 0
+                }
+                pieces.push(payload)
+                total += payload.length
+                if (fin) {
+                    const whole = joinPieces(pieces, total)
+                    if (firstOp == OP_TEXT) {
+                        if (!validUtf8(whole)) {
+                            return this.refuse(1007, "a text message is not UTF-8")
+                        }
+                        return Message.Text(text.fromBytes(whole))
+                    }
+                    return Message.Bytes(whole)
+                }
+            }
+        }
+        return Message.Close(1006, "")
+    }
+
+    /**
+     * Ends the conversation because of what the other side sent: a close message with `code` (1009: too
+     * large), the connection closed; gives `Message.Close(code, why)`.
+     */
+    private function refuse(code: integer, why: string): Message {
+        if (!this.closeSent) {
+            try {
+                this.sendFrame(OP_CLOSE, [u8(code >> 8), u8(code & 0xFF)])
+            } catch (e) {
+                // The connection may be gone already
+            }
+            this.closeSent = true
+        }
+        this.closeCode = code
+        this.closeReason = why
+        this.finish()
+        return Message.Close(code, why)
+    }
+
+    /**
+     * Ends the conversation: sends a close message (`code` 1000 is a normal close), waits for the other
+     * side's answer (skipping messages still on the way; 5 seconds at most), and closes the connection.
+     */
+    function close(code: integer = 1000, reason: string = "") {
+        if (this.ended) {
+            return
+        }
+        if (!this.closeSent) {
+            const payload: u8[] = [u8(code >> 8), u8(code & 0xFF)]
+            this.sendFrame(OP_CLOSE, payload.concat(text.toBytes(reason)))
+            this.closeSent = true
+        }
+        this.closeBy = time.clock() + number(CLOSE_MS)
+        while (!this.ended && time.clock() < this.closeBy) {
+            this.receive()
+        }
+        this.finish()
+    }
+
+    /** Whether the conversation is over. */
+    function isClosed(): boolean => this.ended
+
+    /** Sends one whole frame (a client masks it with 4 random bytes). */
+    private function sendFrame(op: integer, payload: u8[]) {
+        if (this.closeSent) {
+            throw new Error("websocket: cannot send after the WebSocket was closed")
+        }
+        const out: u8[] = [u8(0x80 | op)]
+        const maskBit = if (this.isClient) { 0x80 } else { 0 }
+        const n = payload.length
+        if (n < 126) {
+            out.push(u8(maskBit | n))
+        } else if (n < 65536) {
+            out.push(u8(maskBit | 126))
+            out.push(u8(n >> 8))
+            out.push(u8(n & 0xFF))
+        } else {
+            out.push(u8(maskBit | 127))
+            for (const i of 0..8) {
+                out.push(u8((n >> (56 - 8 * i)) & 0xFF))
+            }
+        }
+        if (this.isClient) {
+            const mask = random.bytes(4)
+            const body = payload.copy()
+            for (const i of 0..n) {
+                body[i] = body[i] ^ mask[i % 4]
+            }
+            this.stream.streamWriteBytes(out.concat(mask).concat(body))
+        } else {
+            this.stream.streamWriteBytes(out.concat(payload))
+        }
+    }
+
+    /** Reads until at least `n` bytes are buffered; false if the connection ended first. */
+    private function fill(n: integer): boolean {
+        let have = this.buffer.length - this.pos
+        if (have >= n) {
+            return true
+        }
+        // The reads are kept as pieces and joined once: a large frame costs one copy, not one per read
+        const parts: u8[][] = [this.buffer.slice(this.pos)]
+        let ok = true
+        while (have < n) {
+            const more = this.nextBytes()
+            if (more.length == 0) {
+                ok = false
+                break
+            }
+            parts.push(more)
+            have += more.length
+        }
+        this.buffer = joinPieces(parts, have)
+        this.pos = 0
+        return ok
+    }
+
+    /**
+     * The next bytes of the connection; empty at its end, when the other side stays silent too long
+     * (`idleTimeout`, with a ping in between), or when a `close` has waited long enough.
+     */
+    private function nextBytes(): u8[] {
+        if (this.closeBy > 0.0) {
+            const left = integer(this.closeBy - time.clock())
+            return this.stream.streamReadWithin(65536, if (left < 1) { 1 } else { left }) ?? []
+        }
+        if (this.idleTimeout <= 0) {
+            return this.stream.streamReadBytes(65536)
+        }
+        const got = this.stream.streamReadWithin(65536, this.idleTimeout)
+        if (got != null) {
+            return got
+        }
+        if (!this.closeSent) {
+            this.sendFrame(OP_PING, [])
+        }
+        return this.stream.streamReadWithin(65536, this.idleTimeout) ?? []
+    }
+
+    /** The connection ended without a close message. */
+    private function lost(): Message {
+        this.closeSent = true
+        this.finish()
+        return Message.Close(1006, "")
+    }
+
+    private function finish() {
+        if (!this.ended) {
+            this.ended = true
+            this.stream.streamClose()
+        }
+    }
+}

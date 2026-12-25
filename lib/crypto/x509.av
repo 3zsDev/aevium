@@ -1,0 +1,1915 @@
+//! X.509 certificates (RFC 5280): `parse` and `parsePem` read certificates, `cert.verifySignature(issuer)`
+//! checks a signature, `verifyChain` checks a chain up to a set of trusted roots, `cert.matchesHost(host)`
+//! matches a name against the subject alternative names (with wildcards).
+
+import * as asn1 from internal.asn1
+import * as bi from internal.bigint
+import * as crypto from internal.crypto
+import * as text from internal.text
+import * as time from internal.time
+
+/** What `parse` and `verifyChain` give back for a broken certificate or a chain that does not hold. */
+export class CertError extends Error {
+    constructor(message: string) {
+        super(`x509: ${message}`)
+    }
+}
+
+/**
+ * A distinguished name: its attributes in order, as (type, value) pairs with the short type names of
+ * `asn1.OIDS` (`"CN"`, `"O"`, `"C"`, ...; dotted for unknown ones), and its DER.
+ */
+export class Name {
+    declare {
+        attributes: (string, string)[]
+        der: u8[]
+    }
+
+    /** The first value of an attribute type (`name.get("CN")`), or "". */
+    function get(type: string): string {
+        for (const (t, v) of this.attributes) {
+            if (t == type) {
+                return v
+            }
+        }
+        return ""
+    }
+
+    /**
+     * The name as text, in the order of the certificate: `"C=US, O=Example, CN=example.com"`, with `\` before
+     * a `,`, `+`, `;`, `"`, `<`, `>` or `\` in a value (RFC 4514).
+     */
+    function toString(): string => this.attributes.map((a: (string, string)) => `${a.0}=${escapeValue(a.1)}`).join(", ")
+}
+
+function escapeValue(v: string): string {
+    let out = ""
+    for (const ch of v.chars()) {
+        if (",+;\"<>\\".includes(ch)) {
+            out += "\\"
+        }
+        out += ch
+    }
+    return out
+}
+
+/**
+ * One extension: its object identifier (dotted and named), whether it is critical, and the DER inside its
+ * OCTET STRING.
+ */
+export class Extension {
+    declare {
+        oid: string
+        name: string
+        critical: boolean
+        value: u8[]
+    }
+}
+
+/**
+ * One subtree of a name constraint (RFC 5280, 4.2.1.10): the kind of name and the base: `value` for text
+ * kinds, `bytes` for an IP address (address then mask), `name` for a directory name.
+ */
+export class Subtree {
+    declare {
+        kind: integer
+        value: string
+        bytes: u8[]
+        name: Name
+    }
+}
+
+/** The names of the key usage bits (RFC 5280, 4.2.1.3), in bit order. */
+export const KEY_USAGES: string[] = ["digitalSignature", "contentCommitment", "keyEncipherment", "dataEncipherment", "keyAgreement", "keyCertSign", "cRLSign", "encipherOnly", "decipherOnly"]
+
+/** A parsed certificate. `der` is the whole certificate, `tbs` the part the signature covers. */
+export class Certificate {
+    declare {
+        der: u8[]
+        tbs: u8[]
+        version: integer
+        serial: bi.Big
+        signatureAlgorithm: string
+        signatureParams: u8[]
+        signature: u8[]
+        issuer: Name
+        subject: Name
+        notBefore: integer
+        notAfter: integer
+        publicKeyAlgorithm: string
+        publicKeyCurve: string
+        publicKeyDer: u8[]
+        extensions: Extension[]
+        hasBasicConstraints: boolean
+        isCa: boolean
+        pathLength: integer
+        keyUsage: string[]
+        extendedKeyUsage: string[]
+        dnsNames: string[]
+        ipAddresses: string[]
+        emails: string[]
+        uris: string[]
+        dirNames: Name[]
+        permitted: Subtree[]
+        excluded: Subtree[]
+        subjectKeyId: u8[]
+        authorityKeyId: u8[]
+        unknownCritical: string[]
+        /** The addresses of OCSP responders (authority information access). */
+        ocspUrls: string[]
+        /** The addresses where the issuer's certificate can be fetched (authority information access). */
+        caIssuerUrls: string[]
+        /** The CRL distribution points (RFC 5280 4.2.1.13). */
+        crlPoints: CrlPoint[]
+        /** The delta CRL distribution points (freshest CRL, RFC 5280 4.2.1.15). */
+        freshestCrl: CrlPoint[]
+        /**
+         * The TLS features the certificate requires (RFC 7633): 5 is status_request ("OCSP must-staple"): a
+         * TLS client must get a stapled OCSP response with it.
+         */
+        tlsFeatures: integer[]
+    }
+
+    constructor(der: u8[]) {
+        this.der = der
+        const root = asn1.parse(der).expect(asn1.SEQUENCE)
+        if (root.length != 3) {
+            throw new CertError("a certificate is a SEQUENCE of three parts")
+        }
+        const tbs = root.get(0).expect(asn1.SEQUENCE)
+        this.tbs = tbs.der
+        const (alg, params) = algorithm(root.get(1))
+        this.signatureAlgorithm = alg
+        this.signatureParams = params
+        this.signature = root.get(2).asBits()
+        let i = 0
+        this.version = 1
+        if (tbs.get(0).isContext(0)) {
+            this.version = tbs.get(0).get(0).asInt() + 1
+            i = 1
+        }
+        if (this.version < 1 || this.version > 3) {
+            throw new CertError(`unknown version ${this.version}`)
+        }
+        // Serial numbers are read as they are: some issuers write them negative or too long
+        this.serial = bi.fromBytesSigned(tbs.get(i).expect(asn1.INTEGER).content)
+        const (innerAlg, innerParams) = algorithm(tbs.get(i + 1))
+        if (innerAlg != alg || !same(innerParams, params)) {
+            throw new CertError("the two signature algorithms of the certificate differ")
+        }
+        this.issuer = readName(tbs.get(i + 2))
+        const validity = tbs.get(i + 3).expect(asn1.SEQUENCE)
+        this.notBefore = validity.get(0).asTime()
+        this.notAfter = validity.get(1).asTime()
+        this.subject = readName(tbs.get(i + 4))
+        const spki = tbs.get(i + 5).expect(asn1.SEQUENCE)
+        this.publicKeyDer = spki.der
+        const (keyAlg, keyParams) = algorithm(spki.get(0))
+        this.publicKeyAlgorithm = keyAlg
+        this.publicKeyCurve = ""
+        if (keyAlg == "ecPublicKey" && keyParams.length > 0) {
+            this.publicKeyCurve = asn1.oidName(asn1.parse(keyParams).asOid())
+        }
+        this.extensions = []
+        this.hasBasicConstraints = false
+        this.isCa = false
+        this.pathLength = -1
+        this.keyUsage = []
+        this.extendedKeyUsage = []
+        this.dnsNames = []
+        this.ipAddresses = []
+        this.emails = []
+        this.uris = []
+        this.dirNames = []
+        this.permitted = []
+        this.excluded = []
+        this.subjectKeyId = []
+        this.authorityKeyId = []
+        this.unknownCritical = []
+        this.ocspUrls = []
+        this.caIssuerUrls = []
+        this.crlPoints = []
+        this.freshestCrl = []
+        this.tlsFeatures = []
+        for (const part of tbs.children.slice(i + 6)) {
+            if (part.isContext(3)) {
+                if (this.version != 3) {
+                    throw new CertError("extensions in a certificate that is not version 3")
+                }
+                for (const e of part.get(0).expect(asn1.SEQUENCE).children) {
+                    this.readExtension(e)
+                }
+            }
+        }
+    }
+
+    function readExtension(e: asn1.Node) {
+        e.expect(asn1.SEQUENCE)
+        const oid = e.get(0).asOid()
+        let critical = false
+        let k = 1
+        if (e.get(1).tag == asn1.BOOLEAN) {
+            critical = e.get(1).asBool()
+            k = 2
+        }
+        const value = e.get(k).asBytes()
+        const name = asn1.oidName(oid)
+        for (const old of this.extensions) {
+            if (old.oid == oid) {
+                throw new CertError(`the extension ${name} is there twice`)
+            }
+        }
+        this.extensions.push(Extension { oid, name, critical, value })
+        // Only the extensions read here are decoded: others may hold anything, even non-DER bytes
+        if (!READ_EXTENSIONS.includes(name)) {
+            if (critical && !KNOWN_CRITICAL.includes(name)) {
+                this.unknownCritical.push(name)
+            }
+            return
+        }
+        if (STATUS_EXTENSIONS.includes(name)) {
+            // Where to learn the certificate's status: a broken one is skipped unless it is critical, so a
+            // certificate that parsed before still does
+            try {
+                this.readStatusExtension(name, asn1.parse(value))
+            } catch (e: Error) {
+                if (critical) {
+                    throw e
+                }
+            }
+            return
+        }
+        const v = asn1.parse(value)
+        if (name == "basicConstraints") {
+            this.hasBasicConstraints = true
+            v.expect(asn1.SEQUENCE)
+            for (const c of v.children) {
+                if (c.tag == asn1.BOOLEAN) {
+                    this.isCa = c.asBool()
+                } else if (c.tag == asn1.INTEGER) {
+                    this.pathLength = c.asInt()
+                }
+            }
+        } else if (name == "keyUsage") {
+            const flags = v.asFlags()
+            for (const j of 0..flags.length) {
+                if (flags[j] && j < KEY_USAGES.length) {
+                    this.keyUsage.push(KEY_USAGES[j])
+                }
+            }
+        } else if (name == "extKeyUsage") {
+            for (const c of v.expect(asn1.SEQUENCE).children) {
+                this.extendedKeyUsage.push(asn1.oidName(c.asOid()))
+            }
+        } else if (name == "subjectAltName") {
+            for (const g of v.expect(asn1.SEQUENCE).children) {
+                if (g.isContext(1)) {
+                    this.emails.push(text.fromBytes(g.content))
+                } else if (g.isContext(2)) {
+                    this.dnsNames.push(text.fromBytes(g.content))
+                } else if (g.isContext(4)) {
+                    this.dirNames.push(readName(g.get(0)))
+                } else if (g.isContext(6)) {
+                    this.uris.push(text.fromBytes(g.content))
+                } else if (g.isContext(7)) {
+                    this.ipAddresses.push(ipText(g.content))
+                }
+            }
+        } else if (name == "nameConstraints") {
+            this.readNameConstraints(v, critical)
+        } else if (name == "subjectKeyIdentifier") {
+            this.subjectKeyId = v.asBytes()
+        } else if (name == "authorityKeyIdentifier") {
+            const id = v.context(0)
+            if (id != null) {
+                this.authorityKeyId = id.content
+            }
+        } else if (critical && !KNOWN_CRITICAL.includes(name)) {
+            this.unknownCritical.push(name)
+        }
+    }
+
+    function readStatusExtension(name: string, v: asn1.Node) {
+        if (name == "authorityInfoAccess") {
+            for (const ad of v.expect(asn1.SEQUENCE).children) {
+                const method = ad.get(0).asOid()
+                const where = ad.get(1)
+                if (where.isContext(6)) {
+                    const url = text.fromBytes(where.content)
+                    if (method == OID_AD_OCSP) {
+                        this.ocspUrls.push(url)
+                    } else if (method == OID_AD_CA_ISSUERS) {
+                        this.caIssuerUrls.push(url)
+                    }
+                }
+            }
+        } else if (name == "cRLDistributionPoints") {
+            this.crlPoints = readCrlPoints(v)
+        } else if (name == OID_FRESHEST_CRL) {
+            this.freshestCrl = readCrlPoints(v)
+        } else if (name == OID_TLS_FEATURE) {
+            for (const f of v.expect(asn1.SEQUENCE).children) {
+                this.tlsFeatures.push(f.asInt())
+            }
+        }
+    }
+
+    /**
+     * Whether the certificate requires a stapled OCSP response (TLS Feature status_request, RFC 7633,
+     * "must-staple").
+     */
+    function mustStaple(): boolean => this.tlsFeatures.includes(5)
+
+    // The permitted and excluded subtrees of a name constraints extension.
+    function readNameConstraints(v: asn1.Node, critical: boolean) {
+        v.expect(asn1.SEQUENCE)
+        for (const part of v.children) {
+            const isPermitted = part.isContext(0)
+            if (!isPermitted && !part.isContext(1)) {
+                throw new CertError("a name constraints extension holds something else than permitted and excluded subtrees")
+            }
+            for (const tree of part.children) {
+                const base = tree.get(0)
+                let supported = tree.children.length == 1
+                const sub = Subtree { kind: base.number, value: "", bytes: [], name: Name { attributes: [], der: [] } }
+                if (base.cls != 2) {
+                    supported = false
+                } else if (base.number == 1 || base.number == 2 || base.number == 6) {
+                    sub.value = text.fromBytes(base.content)
+                } else if (base.number == 4) {
+                    sub.name = readName(base.get(0))
+                } else if (base.number == 7) {
+                    sub.bytes = base.content
+                    if (sub.bytes.length != 8 && sub.bytes.length != 32) {
+                        throw new CertError("an IP address in a name constraint is 8 or 32 bytes (address and mask)")
+                    }
+                } else {
+                    supported = false
+                }
+                if (!supported) {
+                    if (critical && !this.unknownCritical.includes("nameConstraints")) {
+                        this.unknownCritical.push("nameConstraints")
+                    }
+                } else if (isPermitted) {
+                    this.permitted.push(sub)
+                } else {
+                    this.excluded.push(sub)
+                }
+            }
+        }
+    }
+
+    /** The certificate as `CERTIFICATE` PEM. */
+    function toPem(): string => asn1.pemEncode("CERTIFICATE", this.der)
+
+    /** The hash of the whole certificate (`"sha256"` by default), as browsers show it. */
+    function fingerprint(hash: string = "sha256"): u8[] => crypto.digest(hash, this.der)
+
+    /** Whether the subject and the issuer are the same name (a root, or a self-issued CA). */
+    function isSelfIssued(): boolean => same(this.subject.der, this.issuer.der)
+
+    /** Whether `ms` (milliseconds since 1970) is from `notBefore` to `notAfter`. */
+    function validAt(ms: integer): boolean => this.notBefore <= ms && ms <= this.notAfter
+
+    /**
+     * Whether the signature of this certificate was made with the key of `issuer` (RSA PKCS #1 v1.5 or PSS,
+     * ECDSA, Ed25519; MD5 signatures are refused).
+     */
+    function verifySignature(issuer: Certificate): boolean => verifyWith(issuer.publicKeyDer, this.signatureAlgorithm, this.signatureParams, this.tbs, this.signature)
+
+    /**
+     * The hash of the certificate's signature algorithm: `"sha256"`, `"sha384"`, ..., or "" for one without a
+     * hash of its own (Ed25519, ML-DSA) or one this module does not know. TLS channel binding
+     * (`tls-server-end-point`, RFC 5929) is made with it.
+     */
+    function signatureHash(): string => hashOf(this.signatureAlgorithm, this.signatureParams)
+
+    /**
+     * Whether `host` (a DNS name or an IP address) is one this certificate is for: one of its subject
+     * alternative names, a `*.` wildcard standing for exactly one leftmost label. As browsers do, the
+     * subject's CN is not used.
+     */
+    function matchesHost(host: string): boolean {
+        const h = plainName(host)
+        const ip = parseIp(h)
+        if (ip.length > 0) {
+            for (const a of this.ipAddresses) {
+                if (same(parseIp(a), ip)) {
+                    return true
+                }
+            }
+            return false
+        }
+        if (h.length == 0) {
+            return false
+        }
+        for (const pattern of this.dnsNames) {
+            if (dnsMatch(plainName(pattern), h)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /** The public key as an RSA key (an error when it is not one). */
+    function rsaPublicKey(): crypto.RsaPublicKey || Error => crypto.rsaPublicKeyDer(this.publicKeyDer)
+
+    /** The public key as an EC key (an error when it is not one). */
+    function ecPublicKey(): crypto.EcPublicKey || Error => crypto.ecPublicKeyDer(this.publicKeyDer)
+}
+
+const READ_EXTENSIONS: string[] = ["basicConstraints", "keyUsage", "extKeyUsage", "subjectAltName", "subjectKeyIdentifier", "authorityKeyIdentifier", "nameConstraints", "authorityInfoAccess", "cRLDistributionPoints", "2.5.29.46", "1.3.6.1.5.5.7.1.24"]
+
+const KNOWN_CRITICAL: string[] = ["basicConstraints", "keyUsage", "extKeyUsage", "subjectAltName", "subjectKeyIdentifier", "authorityKeyIdentifier", "certificatePolicies", "issuerAltName", "nameConstraints", "authorityInfoAccess", "cRLDistributionPoints", "1.3.6.1.5.5.7.1.24", "2.5.29.46"]
+
+// The status extensions: authority information access, CRL distribution points, freshest CRL, TLS Feature.
+const OID_TLS_FEATURE = "1.3.6.1.5.5.7.1.24"
+const OID_FRESHEST_CRL = "2.5.29.46"
+const OID_AD_OCSP = "1.3.6.1.5.5.7.48.1"
+const OID_AD_CA_ISSUERS = "1.3.6.1.5.5.7.48.2"
+const STATUS_EXTENSIONS: string[] = ["authorityInfoAccess", "cRLDistributionPoints", "2.5.29.46", "1.3.6.1.5.5.7.1.24"]
+
+/**
+ * One CRL distribution point (RFC 5280 4.2.1.13): its full names, whether it covers only some revocation
+ * reasons (`partial`), and whether its CRL comes from another issuer than the certificate's or is named
+ * relative to one (`indirect`). Only complete, direct points are used.
+ */
+export class CrlPoint {
+    declare {
+        uris: string[]
+        dirNames: u8[][]
+        partial: boolean
+        indirect: boolean
+    }
+}
+
+function readCrlPoints(v: asn1.Node): CrlPoint[] {
+    const out: CrlPoint[] = []
+    for (const dp of v.expect(asn1.SEQUENCE).children) {
+        const p = CrlPoint { uris: [], dirNames: [], partial: false, indirect: false }
+        for (const part of dp.expect(asn1.SEQUENCE).children) {
+            if (part.isContext(0)) {
+                readPointName(part.get(0), p)
+            } else if (part.isContext(1)) {
+                p.partial = true
+            } else if (part.isContext(2)) {
+                p.indirect = true
+            }
+        }
+        out.push(p)
+    }
+    return out
+}
+
+// A DistributionPointName: fullName [0] GeneralNames, or nameRelativeToCRLIssuer [1], which this module does
+// not match: such a point counts as indirect.
+function readPointName(n: asn1.Node, p: CrlPoint) {
+    if (n.isContext(0)) {
+        for (const g of n.children) {
+            if (g.isContext(6)) {
+                p.uris.push(text.fromBytes(g.content))
+            } else if (g.isContext(4)) {
+                p.dirNames.push(g.get(0).der)
+            }
+        }
+    } else if (n.isContext(1)) {
+        p.indirect = true
+    }
+}
+
+/** The certificate in `der`, or a `CertError`. */
+export function parse(der: u8[]): Certificate || Error {
+    try {
+        return new Certificate(der)
+    } catch (e: Error) {
+        return new CertError(`not a certificate: ${e.message}`)
+    }
+}
+
+/**
+ * Every `CERTIFICATE` block of PEM text (a bundle such as `ca-certificates.crt`), or the first error.
+ * `skip_broken` leaves out blocks that do not parse instead.
+ */
+export function parsePem(s: string, skipBroken: boolean = false): Certificate[] || Error {
+    const out: Certificate[] = []
+    for (const b of asn1.pemDecode(s)?) {
+        if (b.label == "CERTIFICATE" || b.label == "TRUSTED CERTIFICATE" || b.label == "X509 CERTIFICATE") {
+            const c = parse(b.der) else null
+            if (c != null) {
+                out.push(c)
+            } else if (!skipBroken) {
+                return errorOf(b.der)
+            }
+        }
+    }
+    return out
+}
+
+function errorOf(der: u8[]): CertError {
+    try {
+        new Certificate(der)
+    } catch (e: Error) {
+        return new CertError(`not a certificate: ${e.message}`)
+    }
+    return new CertError("not a certificate")
+}
+
+// (name, parameters DER) of an AlgorithmIdentifier.
+function algorithm(node: asn1.Node): (string, u8[]) {
+    node.expect(asn1.SEQUENCE)
+    const name = asn1.oidName(node.get(0).asOid())
+    if (node.length > 1) {
+        const p = node.get(1)
+        // NULL is no parameters, but for ML-DSA, whose parameters must be absent: kept, so refused
+        if (p.tag == asn1.NULL && !name.startsWith("ML-DSA")) {
+            return (name, [])
+        }
+        return (name, p.der)
+    }
+    return (name, [])
+}
+
+function readName(node: asn1.Node): Name {
+    node.expect(asn1.SEQUENCE)
+    const attrs: (string, string)[] = []
+    for (const rdn of node.children) {
+        rdn.expect(asn1.SET)
+        for (const atv of rdn.children) {
+            const t = asn1.oidName(atv.get(0).asOid())
+            const v = atv.get(1)
+            let value = ""
+            try {
+                value = v.asText()
+            } catch (e: Error) {
+                value = "#" + text.toHex(v.der)
+            }
+            attrs.push((t, value))
+        }
+    }
+    return Name { attributes: attrs, der: node.der }
+}
+
+function same(a: u8[], b: u8[]): boolean {
+    if (a.length != b.length) {
+        return false
+    }
+    for (const i of 0..a.length) {
+        if (a[i] != b[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+// The hash a signature algorithm names (`sha256`, ...), or "" when it has none of its own (Ed25519, ML-DSA)
+// or it is not known here.
+function hashOf(alg: string, params: u8[]): string {
+    if (alg.endsWith("WithRSAEncryption")) {
+        const name = alg.slice(0, alg.length - 17)
+        return if (["sha1", "sha224", "sha256", "sha384", "sha512"].includes(name)) { name } else { "" }
+    }
+    if (alg == "rsassaPss") {
+        return (pssParams(params) ?? ("", 0)).0
+    }
+    if (alg.startsWith("ecdsa-with-SHA")) {
+        const bits = alg.slice(14)
+        return if (bits == "1") { "sha1" } else { "sha" + bits }
+    }
+    ""
+}
+
+function verifyWith(spki: u8[], alg: string, params: u8[], data: u8[], sig: u8[]): boolean {
+    if (alg.endsWith("WithRSAEncryption")) {
+        const hash = hashOf(alg, params)
+        if (hash == "") {
+            return false
+        }
+        const k = crypto.rsaPublicKeyDer(spki) else null
+        return k != null && crypto.rsaVerify(k, data, sig, hash)
+    }
+    if (alg == "rsassaPss") {
+        const (hash, salt) = pssParams(params) ?? ("", 0)
+        if (hash == "") {
+            return false
+        }
+        const k = crypto.rsaPublicKeyDer(spki) else null
+        return k != null && crypto.rsaVerifyPss(k, data, sig, hash, salt)
+    }
+    if (alg.startsWith("ecdsa-with-SHA")) {
+        const k = crypto.ecPublicKeyDer(spki) else null
+        return k != null && crypto.ecdsaVerify(k, data, sig, hashOf(alg, params), "der")
+    }
+    if (alg == "ML-DSA-44" || alg == "ML-DSA-65" || alg == "ML-DSA-87") {
+        // Pure ML-DSA with an empty context; no parameters; the issuer's key of the same set
+        if (params.length > 0) {
+            return false
+        }
+        const k = crypto.pqPublicKeyDer(spki) else null
+        return k != null && k.name == alg && crypto.mldsaVerify(alg, k.key, data, sig)
+    }
+    if (alg == "Ed25519") {
+        try {
+            const node = asn1.parse(spki)
+            if (asn1.oidName(node.get(0).get(0).asOid()) != "Ed25519") {
+                return false
+            }
+            return crypto.ed25519Verify(node.get(1).asBits(), data, sig)
+        } catch (e: Error) {
+            return false
+        }
+    }
+    return false
+}
+
+// (hash, salt length) of RSASSA-PSS-params (RFC 4055), or null when they are not supported (an MGF1 hash
+// other than the signature's).
+function pssParams(params: u8[]): (string, integer) || null {
+    let hash = "sha1"
+    let mgfHash = "sha1"
+    let salt = 20
+    if (params.length > 0) {
+        try {
+            const p = asn1.parse(params).expect(asn1.SEQUENCE)
+            const h0 = p.context(0)
+            if (h0 != null) {
+                hash = asn1.oidName(h0.get(0).get(0).asOid())
+            }
+            const m1 = p.context(1)
+            if (m1 != null) {
+                const m = m1.get(0)
+                if (asn1.oidName(m.get(0).asOid()) != "mgf1") {
+                    return null
+                }
+                mgfHash = asn1.oidName(m.get(1).get(0).asOid())
+            }
+            const s2 = p.context(2)
+            if (s2 != null) {
+                salt = s2.get(0).asInt()
+            }
+        } catch (e: Error) {
+            return null
+        }
+    }
+    if (hash != mgfHash || !["sha1", "sha224", "sha256", "sha384", "sha512"].includes(hash)) {
+        return null
+    }
+    return (hash, salt)
+}
+
+// A host name as every comparison here takes it: lower case, without the dot at its end. The name constraints
+// and `matchesHost` must see the same name: a CA barred from `bank.example` could else give out
+// `www.bank.example.`.
+function plainName(n: string): string {
+    const l = n.toLowerCase()
+    return if (l.endsWith(".")) { l.slice(0, l.length - 1) } else { l }
+}
+
+// Both as `plainName` gives them.
+function dnsMatch(pattern: string, host: string): boolean {
+    if (pattern == host) {
+        return true
+    }
+    if (!pattern.startsWith("*.")) {
+        return false
+    }
+    const rest = pattern.slice(2)
+    // The wildcard needs two labels after it (no "*.com"), and stands for one whole label
+    if (!rest.includes(".") || rest.includes("*")) {
+        return false
+    }
+    const dot = host.indexOf(".")
+    if (dot <= 0) {
+        return false
+    }
+    return host.slice(dot + 1) == rest
+}
+
+function ipText(b: u8[]): string {
+    if (b.length == 4) {
+        return b.map((x: u8) => `${x}`).join(".")
+    }
+    if (b.length == 16) {
+        const groups: string[] = []
+        for (const i of 0..8) {
+            groups.push(text.toBase(integer(b[2 * i]) * 256 + integer(b[2 * i + 1]), 16))
+        }
+        return groups.join(":")
+    }
+    return "#" + text.toHex(b)
+}
+
+// The bytes of an IPv4 or IPv6 address written as text, or [] for anything else.
+function parseIp(s: string): u8[] {
+    const none: u8[] = []
+    if (s.includes(":")) {
+        let t = s
+        if (t.startsWith("[") && t.endsWith("]")) {
+            t = t.slice(1, t.length - 1)
+        }
+        const halves = t.split("::")
+        if (halves.length > 2) {
+            return none
+        }
+        const empty: string[] = []
+        const head = if (halves[0] == "") { empty } else { halves[0].split(":") }
+        const tail = if (halves.length == 1 || halves[1] == "") { empty } else { halves[1].split(":") }
+        const missing = 8 - head.length - tail.length
+        if ((halves.length == 1 && missing != 0) || (halves.length == 2 && missing < 1)) {
+            return none
+        }
+        const parts = head.copy()
+        if (halves.length == 2) {
+            for (const i of 0..missing) {
+                parts.push("0")
+            }
+        }
+        const out: u8[] = []
+        for (const part of parts.concat(tail)) {
+            if (part.length == 0 || part.length > 4) {
+                return none
+            }
+            let v = 0
+            for (const i of 0..part.length) {
+                const c = part.codePointAt(i)
+                const d = if (c >= 48 && c <= 57) { c - 48 } else if (c >= 97 && c <= 102) { c - 87 } else { -1 }
+                if (d < 0) {
+                    return none
+                }
+                v = v * 16 + d
+            }
+            out.push(u8(v / 256))
+            out.push(u8(v % 256))
+        }
+        return out
+    }
+    const parts = s.split(".")
+    if (parts.length != 4) {
+        return none
+    }
+    const out: u8[] = []
+    for (const p of parts) {
+        // No leading zero: "10.0.0.010" is 10.0.0.8 to inet_aton and 10.0.0.10 to this parser
+        if (!text.isDigit(p) || p.length > 3 || (p.length > 1 && p.startsWith("0"))) {
+            return none
+        }
+        const v = integer(p)
+        if (v > 255) {
+            return none
+        }
+        out.push(u8(v))
+    }
+    return out
+}
+
+/**
+ * Checks that `leaf` leads, through some of `intermediates`, to one of the trusted `roots` SHA-1 and MD5
+ * signatures are refused in the chain (a root's own signature is not checked). The result is the chain from
+ * the leaf to the root, or a `CertError` that says what failed.
+ */
+export function verifyChain(leaf: Certificate, intermediates: Certificate[], roots: Certificate[], host: string = "", timeMs: integer = 0, purpose: string = "serverAuth"): Certificate[] || Error {
+    const now = if (timeMs == 0) { time.now() } else { timeMs }
+    if (host != "" && !leaf.matchesHost(host)) {
+        return new CertError(`the certificate is not for \`${host}\` (it is for ${leaf.dnsNames.concat(leaf.ipAddresses).join(", ")})`)
+    }
+    if (!usableFor(leaf, purpose)) {
+        return new CertError(`the certificate may not be used for ${purpose} (only ${leaf.extendedKeyUsage.join(", ")})`)
+    }
+    const reasons: string[] = []
+    const found = buildPath(leaf, [leaf], intermediates, roots, now, reasons, Budget { checks: 0 }, purpose)
+    if (found != null) {
+        return found
+    }
+    return new CertError(if (reasons.length == 0) { "no chain leads to a trusted root" } else { `no chain leads to a trusted root: ${reasons.join("; ")}` })
+}
+
+// Whether the extended key usages of `c` allow `purpose` ("": any; a certificate without them is for
+// everything).
+function usableFor(c: Certificate, purpose: string): boolean => purpose == "" || c.extendedKeyUsage.length == 0 || c.extendedKeyUsage.includes(purpose) || c.extendedKeyUsage.includes("anyExtendedKeyUsage")
+
+/**
+ * The signature checks one `verifyChain` may make. The peer chooses the intermediates: many CAs with one name
+ * and one key (each "signed" each other) make the search try every order of them, 12 of them about 10^8 paths.
+ * Go's crypto/x509 has the same limit (100).
+ */
+const MAX_SIGNATURE_CHECKS = 100
+
+// RSA moduli of certificates in a chain above this are refused (browsers stop at 8192).
+const MAX_CHAIN_RSA_BITS = 8192
+
+// RSA moduli of certificates that sign in a chain below this are refused.
+const MIN_CHAIN_RSA_BITS = 2048
+
+// The size of `c`'s RSA key when it is under `MIN_CHAIN_RSA_BITS`, else 0 (also for other key types).
+function smallRsaBits(c: Certificate): integer {
+    if (c.publicKeyAlgorithm == "rsaEncryption" || c.publicKeyAlgorithm == "rsassaPss") {
+        const k = c.rsaPublicKey() else null
+        if (k != null && k.bits < MIN_CHAIN_RSA_BITS) {
+            return k.bits
+        }
+    }
+    return 0
+}
+
+// What one signature check against `issuer`'s key costs in budget units (one unit is about one RSA-2048 /
+// P-256 check, 2-20 ms); 0 means the key is refused.
+function signatureCost(issuer: Certificate): integer {
+    if (issuer.publicKeyAlgorithm == "rsaEncryption") {
+        const k = issuer.rsaPublicKey() else null
+        if (k == null) {
+            return 1
+        }
+        if (k.bits > MAX_CHAIN_RSA_BITS) {
+            return 0
+        }
+        return if (k.bits > 4096) { 8 } else if (k.bits > 2048) { 2 } else { 1 }
+    }
+    return if (issuer.publicKeyCurve == "P-521") { 4 } else if (issuer.publicKeyCurve == "P-384") { 2 } else { 1 }
+}
+
+class Budget {
+    declare {
+        checks: integer
+    }
+}
+
+function buildPath(cert: Certificate, path: Certificate[], pool: Certificate[], roots: Certificate[], now: integer, reasons: string[], budget: Budget, purpose: string): Certificate[] || null {
+    if (!cert.validAt(now)) {
+        addReason(reasons, `\`${cert.subject.toString()}\` is not valid at that time`)
+        return null
+    }
+    if (cert.unknownCritical.length > 0) {
+        addReason(reasons, `\`${cert.subject.toString()}\` has an unknown critical extension (${cert.unknownCritical.join(", ")})`)
+        return null
+    }
+    for (const r of roots) {
+        if (same(r.der, cert.der)) {
+            return path
+        }
+    }
+    if (path.length > 10) {
+        addReason(reasons, "the chain is longer than 10")
+        return null
+    }
+    for (const r of roots) {
+        if (same(r.subject.der, cert.issuer.der) && canIssue(r, cert, path, now, reasons, true, budget, purpose)) {
+            return path.concat([r])
+        }
+    }
+    for (const ic of pool) {
+        let used = false
+        for (const p of path) {
+            if (same(p.der, ic.der)) {
+                used = true
+            }
+        }
+        if (!used && same(ic.subject.der, cert.issuer.der) && canIssue(ic, cert, path, now, reasons, false, budget, purpose)) {
+            const found = buildPath(ic, path.concat([ic]), pool, roots, now, reasons, budget, purpose)
+            if (found != null) {
+                return found
+            }
+        }
+    }
+    if (reasons.length == 0) {
+        addReason(reasons, `no issuer \`${cert.issuer.toString()}\` of \`${cert.subject.toString()}\` is known`)
+    }
+    return null
+}
+
+// Whether `issuer` may have signed `cert`, the last certificate of `path`.
+function canIssue(issuer: Certificate, cert: Certificate, path: Certificate[], now: integer, reasons: string[], isRoot: boolean, budget: Budget, purpose: string): boolean {
+    const who = `\`${issuer.subject.toString()}\``
+    if (!(issuer.isCa || (isRoot && issuer.version == 1 && !issuer.hasBasicConstraints))) {
+        addReason(reasons, `${who} is not a CA`)
+        return false
+    }
+    if (issuer.keyUsage.length > 0 && !issuer.keyUsage.includes("keyCertSign")) {
+        addReason(reasons, `${who} may not sign certificates (key usage)`)
+        return false
+    }
+    // (a CA with extended key usages gives out certificates for those only: one for e-mail cannot make a web server's)
+    if (!usableFor(issuer, purpose)) {
+        addReason(reasons, `${who} may not issue certificates for ${purpose} (only ${issuer.extendedKeyUsage.join(", ")})`)
+        return false
+    }
+    // The CAs below this one (self-issued ones not counted) against its path length constraint
+    if (issuer.pathLength >= 0) {
+        let below = 0
+        for (const i of 1..path.length) {
+            if (!path[i].isSelfIssued()) {
+                below += 1
+            }
+        }
+        if (below > issuer.pathLength) {
+            addReason(reasons, `${who} allows ${issuer.pathLength} CAs below it, not ${below}`)
+            return false
+        }
+    }
+    if (!issuer.validAt(now)) {
+        addReason(reasons, `${who} is not valid at that time`)
+        return false
+    }
+    if (issuer.permitted.length > 0 || issuer.excluded.length > 0) {
+        const why = constraintViolation(issuer, path)
+        if (why != "") {
+            addReason(reasons, `${why} (name constraints of ${who})`)
+            return false
+        }
+    }
+    const pssSha1 = cert.signatureAlgorithm == "rsassaPss" && (pssParams(cert.signatureParams) ?? ("sha1", 0)).0 == "sha1"
+    if (cert.signatureAlgorithm.startsWith("sha1") || cert.signatureAlgorithm.startsWith("md5") || cert.signatureAlgorithm == "ecdsa-with-SHA1" || pssSha1) {
+        addReason(reasons, `\`${cert.subject.toString()}\` is signed with ${cert.signatureAlgorithm}, which is no longer safe`)
+        return false
+    }
+    // An RSA issuer key under 2048 bits is refused here, in the chain check
+    const small = smallRsaBits(issuer)
+    if (small > 0) {
+        addReason(reasons, `${who} has an RSA key of ${small} bits, under ${MIN_CHAIN_RSA_BITS} (refused)`)
+        return false
+    }
+    const cost = signatureCost(issuer)
+    if (cost == 0) {
+        addReason(reasons, `${who} has an RSA key of more than ${MAX_CHAIN_RSA_BITS} bits (refused)`)
+        return false
+    }
+    budget.checks += cost
+    if (budget.checks > MAX_SIGNATURE_CHECKS) {
+        addReason(reasons, `more than ${MAX_SIGNATURE_CHECKS} signatures would have to be checked (too many certificates to try)`)
+        return false
+    }
+    if (!cert.verifySignature(issuer)) {
+        addReason(reasons, `the signature of \`${cert.subject.toString()}\` does not match the key of ${who}`)
+        return false
+    }
+    return true
+}
+
+// Name constraints (RFC 5280, 4.2.1.10).
+
+// "" when every name of every certificate of `path` is inside the permitted subtrees and outside the excluded
+// ones of `ca`, else what is wrong.
+function constraintViolation(ca: Certificate, path: Certificate[]): string {
+    for (const i of 0..path.length) {
+        const c = path[i]
+        if (i > 0 && c.isSelfIssued()) {
+            continue
+        }
+        const who = `\`${c.subject.toString()}\``
+        for (const d of c.dnsNames) {
+            if (!nameAllowed(ca, 2, plainName(d), [], Name { attributes: [], der: [] })) { return `${who} has the DNS name \`${d}\`, which is not allowed` }
+        }
+        for (const e of c.emails) {
+            if (!nameAllowed(ca, 1, e, [], Name { attributes: [], der: [] })) { return `${who} has the e-mail address \`${e}\`, which is not allowed` }
+        }
+        for (const (t, v) of c.subject.attributes) {
+            if (t == "emailAddress" && !nameAllowed(ca, 1, v, [], Name { attributes: [], der: [] })) { return `${who} has the e-mail address \`${v}\`, which is not allowed` }
+        }
+        for (const u of c.uris) {
+            if (!nameAllowed(ca, 6, u, [], Name { attributes: [], der: [] })) { return `${who} has the URI \`${u}\`, which is not allowed` }
+        }
+        for (const a of c.ipAddresses) {
+            if (!nameAllowed(ca, 7, a, parseIp(a), Name { attributes: [], der: [] })) { return `${who} has the IP address ${a}, which is not allowed` }
+        }
+        for (const n of c.dirNames) {
+            if (!nameAllowed(ca, 4, "", [], n)) { return `${who} has the directory name \`${n.toString()}\`, which is not allowed` }
+        }
+        if (c.subject.attributes.length > 0 && !nameAllowed(ca, 4, "", [], c.subject)) {
+            return `${who} has a subject name that is not allowed`
+        }
+    }
+    return ""
+}
+
+// Whether one name passes the permitted subtrees of its kind and the excluded ones (none).
+function nameAllowed(ca: Certificate, kind: integer, v: string, ip: u8[], dn: Name): boolean {
+    if (kind == 7 && ip.length == 0) {
+        // An address this module cannot read, under a constraint on addresses
+        for (const s of ca.permitted.concat(ca.excluded)) {
+            if (s.kind == 7) { return false }
+        }
+        return true
+    }
+    if (kind == 6 && uriHost(v) == "") {
+        // No host name, or an address: no URI constraint can say it is fine
+        for (const s of ca.permitted.concat(ca.excluded)) {
+            if (s.kind == 6) { return false }
+        }
+        return true
+    }
+    let anyPermitted = false
+    let inPermitted = false
+    for (const s of ca.permitted) {
+        if (s.kind == kind) {
+            anyPermitted = true
+            if (subtreeHas(s, v, ip, dn, false)) { inPermitted = true }
+        }
+    }
+    if (anyPermitted && !inPermitted) {
+        return false
+    }
+    for (const s of ca.excluded) {
+        if (s.kind == kind && subtreeHas(s, v, ip, dn, true)) { return false }
+    }
+    return true
+}
+
+// `wide`: a wildcard name counts as inside when any of the names it stands for is (for excluded subtrees).
+function subtreeHas(s: Subtree, v: string, ip: u8[], dn: Name, wide: boolean): boolean {
+    if (s.kind == 2) {
+        return dnsInside(v, plainName(s.value), wide)
+    }
+    if (s.kind == 1) {
+        return emailInside(v, s.value)
+    }
+    if (s.kind == 6) {
+        // RFC 5280: a base without a leading dot is exactly one host, `.domain` is the hosts below it
+        const host = uriHost(v)
+        const b = plainName(s.value)
+        return b == "" || (if (b.startsWith(".")) { host.endsWith(b) } else { host == b })
+    }
+    if (s.kind == 7) {
+        const half = s.bytes.length / 2
+        if (ip.length != half) {
+            return false
+        }
+        for (const i of 0..half) {
+            if (((integer(ip[i]) ^ integer(s.bytes[i])) & integer(s.bytes[half + i])) != 0) {
+                return false
+            }
+        }
+        return true
+    }
+    // A directory name: the subtree's attributes are the first ones of the name
+    const base = s.name.attributes
+    if (base.length > dn.attributes.length) {
+        return false
+    }
+    for (const i of 0..base.length) {
+        if (base[i].0 != dn.attributes[i].0 || foldValue(base[i].1) != foldValue(dn.attributes[i].1)) {
+            return false
+        }
+    }
+    return true
+}
+
+// A text value compared as RFC 5280 asks in practice: case folded, white space trimmed and collapsed.
+function foldValue(v: string): string => v.toLowerCase().trim().split(" ").filter((p: string) => p.length > 0).join(" ")
+
+// A DNS name is inside `base` when it is the base or has labels added on the left. A base with a leading dot
+// is only for names with labels added.
+function dnsInside(name: string, base0: string, wide: boolean): boolean {
+    let base = base0
+    let strict = false
+    if (base.startsWith(".")) {
+        base = base.slice(1)
+        strict = true
+    }
+    if (base == "") {
+        return true
+    }
+    if (name == base && !strict) {
+        return true
+    }
+    if (name.endsWith("." + base)) {
+        return true
+    }
+    if (wide && name.startsWith("*.")) {
+        // "*.example.com" can also stand for "a.example.com", which is inside "a.example.com" or "x.a.example.com"
+        const parent = name.slice(2)
+        return base == parent || base.endsWith("." + parent)
+    }
+    return false
+}
+
+// An e-mail address is inside a base that is a whole address, a host (exactly that host) or `.domain` (any
+// host below it).
+function emailInside(addr: string, base: string): boolean {
+    const at = addr.lastIndexOf("@")
+    if (at < 0) {
+        return false
+    }
+    const host = plainName(addr.slice(at + 1))
+    if (base.includes("@")) {
+        const baseAt = base.lastIndexOf("@")
+        return addr.slice(0, at) == base.slice(0, baseAt) && host == plainName(base.slice(baseAt + 1))
+    }
+    const b = plainName(base)
+    if (b.startsWith(".")) {
+        return host.endsWith(b)
+    }
+    return host == b
+}
+
+// The host of a URI (`scheme://user@host:port/path`), lower case; "" when there is none or it is an IP
+// address.
+function uriHost(u: string): string {
+    const sep = u.indexOf("://")
+    if (sep < 0) {
+        return ""
+    }
+    let rest = u.slice(sep + 3)
+    for (const stop of ["/", "?", "#"]) {
+        const k = rest.indexOf(stop)
+        if (k >= 0) {
+            rest = rest.slice(0, k)
+        }
+    }
+    const at = rest.lastIndexOf("@")
+    if (at >= 0) {
+        rest = rest.slice(at + 1)
+    }
+    if (rest.startsWith("[")) {
+        return ""
+    }
+    const colon = rest.indexOf(":")
+    if (colon >= 0) {
+        rest = rest.slice(0, colon)
+    }
+    const host = plainName(rest)
+    return if (parseIp(host).length > 0) { "" } else { host }
+}
+
+function addReason(reasons: string[], r: string) {
+    if (!reasons.includes(r)) {
+        reasons.push(r)
+    }
+}
+
+// OCSP responses (RFC 6960).
+
+/**
+ * The most a responder's clock and ours may differ when `checkOcsp` looks at thisUpdate and nextUpdate (5
+ * minutes).
+ */
+const OCSP_SKEW_MS = 300000
+const OCSP_BASIC = "1.3.6.1.5.5.7.48.1.1"
+// Certificates in one response a delegated responder is looked for among, at most.
+const OCSP_MAX_CERTS = 4
+
+/**
+ * What `checkOcsp` read from a response it checked: the certificate's `status`, `revokedAt`, the times of the
+ * response, whether a delegated responder signed it, and whether it carried the request's nonce back.
+ */
+export class OcspStatus {
+    declare {
+        status: string
+        revokedAt: integer
+        producedAt: integer
+        thisUpdate: integer
+        nextUpdate: integer
+        delegated: boolean
+        nonce: string
+    }
+}
+
+// The nonce extension of OCSP, RFC 6960 4.4.1 / RFC 8954.
+const OID_OCSP_NONCE = "1.3.6.1.5.5.7.48.1.2"
+const OID_SHA1 = "1.3.14.3.2.26"
+
+/**
+ * An OCSP request (RFC 6960 4.1.1, DER) for `cert`, issued by `issuer`: one CertID with SHA-1 hashes of the
+ * issuer's name and key (the hash every responder answers, RFC 5019), no signature. A `nonce` (1 to 32 bytes;
+ * [] for none) goes into a nonce extension: a responder that keeps it gives it back, which `checkOcsp` then
+ * compares.
+ */
+export function ocspRequest(cert: Certificate, issuer: Certificate, nonce: u8[] = []): u8[] {
+    if (nonce.length > 32) {
+        throw new CertError("an OCSP nonce is at most 32 bytes (RFC 8954)")
+    }
+    const issuerKey = asn1.parse(issuer.publicKeyDer).get(1).asBits()
+    const certId = asn1.sequence([
+        asn1.sequence([asn1.oid(OID_SHA1), asn1.nullValue()]),
+        asn1.octetString(crypto.digest("sha1", issuer.subject.der)),
+        asn1.octetString(crypto.digest("sha1", issuerKey)),
+        asn1.integerValue(cert.serial),
+    ])
+    const parts: u8[][] = [asn1.sequence([asn1.sequence([certId])])]
+    if (nonce.length > 0) {
+        const ext = asn1.sequence([asn1.oid(OID_OCSP_NONCE), asn1.octetString(asn1.octetString(nonce))])
+        parts.push(asn1.explicit(2, asn1.sequence([ext])))
+    }
+    return asn1.sequence([asn1.sequence(parts)])
+}
+
+/**
+ * Checks a DER OCSPResponse (RFC 6960) about `leaf`, issued by `issuer`, at `timeMs` (0: now): the
+ * responseStatus is successful, the type is id-pkix-ocsp-basic, the signature is the issuer's or a delegated
+ * responder's, a SingleResponse has the leaf's CertID, and thisUpdate <= time <= nextUpdate.
+ */
+export function checkOcsp(response: u8[], leaf: Certificate, issuer: Certificate, timeMs: integer = 0, nonce: u8[] = []): OcspStatus || Error {
+    const now = if (timeMs > 0) { timeMs } else { time.now() }
+    try {
+        return readOcsp(response, leaf, issuer, now, nonce)
+    } catch (e: Error) {
+        return new CertError(`ocsp: ${e.message.replaceAll("x509: ", "").replaceAll("ocsp: ", "")}`)
+    }
+    return new CertError("ocsp: unreachable")
+}
+
+/**
+ * The status and times an OCSP response gives about `cert`, at `timeMs` (0: now), WITHOUT checking who signed
+ * it: for a server deciding whether the response it staples is still fresh. A client checks with `checkOcsp`.
+ */
+export function ocspTimes(response: u8[], cert: Certificate, timeMs: integer = 0): OcspStatus || Error {
+    const now = if (timeMs > 0) { timeMs } else { time.now() }
+    try {
+        return readOcsp(response, cert, null, now, [])
+    } catch (e: Error) {
+        return new CertError(`ocsp: ${e.message.replaceAll("x509: ", "").replaceAll("ocsp: ", "")}`)
+    }
+    return new CertError("ocsp: unreachable")
+}
+
+function readOcsp(response: u8[], leaf: Certificate, issuerOrNull: Certificate || null, now: integer, nonce: u8[]): OcspStatus {
+    const root = asn1.parse(response).expect(asn1.SEQUENCE)
+    const status = root.get(0).expect(asn1.ENUMERATED).asInt()
+    if (status != 0) {
+        const names = ["successful", "malformedRequest", "internalError", "tryLater", "4", "sigRequired", "unauthorized"]
+        throw new CertError(`the response status is ${if (status >= 0 && status < names.length) { names[status] } else { `${status}` }}`)
+    }
+    const bytesNode = root.context(0) ?? throw new CertError("a successful response without responseBytes")
+    const rb = bytesNode.get(0).expect(asn1.SEQUENCE)
+    if (rb.get(0).asOid() != OCSP_BASIC) {
+        throw new CertError("not a basic OCSP response")
+    }
+    const basic = asn1.parse(rb.get(1).expect(asn1.OCTET_STRING).content).expect(asn1.SEQUENCE)
+    const tbs = basic.get(0).expect(asn1.SEQUENCE)
+    const (sigAlg, sigParams) = algorithm(basic.get(1))
+    const sig = basic.get(2).asBits()
+    let delegated = false
+    if (issuerOrNull != null) {
+        const issuer: Certificate = issuerOrNull
+        // The signer: the issuer itself, or a delegated responder certificate in `certs`
+        const smallIssuer = smallRsaBits(issuer)
+        if (smallIssuer > 0) {
+            throw new CertError(`the issuer has an RSA key of ${smallIssuer} bits, under ${MIN_CHAIN_RSA_BITS} (refused)`)
+        }
+        if (!verifyWith(issuer.publicKeyDer, sigAlg, sigParams, tbs.der, sig)) {
+            let found = false
+            const certsNode = basic.context(0)
+            if (certsNode != null) {
+                const list = certsNode.get(0).expect(asn1.SEQUENCE)
+                for (const i of 0..list.length) {
+                    if (!found && i < OCSP_MAX_CERTS) {
+                        const c = new Certificate(list.get(i).der)
+                        if (same(c.issuer.der, issuer.subject.der) && smallRsaBits(c) == 0 && c.verifySignature(issuer) && c.extendedKeyUsage.includes("OCSPSigning") && c.validAt(now) && verifyWith(c.publicKeyDer, sigAlg, sigParams, tbs.der, sig)) {
+                            found = true
+                        }
+                    }
+                }
+            }
+            if (!found) {
+                throw new CertError("the response is not signed by the issuer or by a responder the issuer named (OCSPSigning)")
+            }
+            delegated = true
+        }
+    }
+    // ResponseData: version?, responderID, producedAt, responses, responseExtensions?
+    let i = 0
+    if (tbs.get(0).isContext(0)) {
+        if (tbs.get(0).get(0).asInt() != 0) {
+            throw new CertError("an unknown ResponseData version")
+        }
+        i = 1
+    }
+    const producedAt = tbs.get(i + 1).asTime()
+    const responses = tbs.get(i + 2).expect(asn1.SEQUENCE)
+    let nonceState = ""
+    if (nonce.length > 0) {
+        nonceState = "absent"
+        for (const k of i + 3..tbs.length) {
+            if (tbs.get(k).isContext(1)) {
+                for (const ext of tbs.get(k).get(0).expect(asn1.SEQUENCE).children) {
+                    if (ext.get(0).asOid() == OID_OCSP_NONCE) {
+                        const value = ext.get(ext.length - 1).asBytes()
+                        // (RFC 8954: the value is the DER of an OCTET STRING; some responders put the bare bytes)
+                        const inner = asn1.decode(value) else null
+                        const got = if (inner != null && inner.tag == asn1.OCTET_STRING && inner.der.length == value.length) { inner.content } else { value }
+                        if (!same(got, nonce)) {
+                            throw new CertError("the response carries another nonce than the request's (a replayed answer?)")
+                        }
+                        nonceState = "matched"
+                    }
+                }
+            }
+        }
+    }
+    for (const r of responses.children) {
+        r.expect(asn1.SEQUENCE)
+        const id = r.get(0).expect(asn1.SEQUENCE)
+        const (hashAlg, hashParams) = algorithm(id.get(0))
+        if (hashAlg != "sha1" && hashAlg != "sha256") {
+            continue
+        }
+        const nameHash = id.get(1).expect(asn1.OCTET_STRING).content
+        const keyHash = id.get(2).expect(asn1.OCTET_STRING).content
+        const serial = bi.fromBytesSigned(id.get(3).expect(asn1.INTEGER).content)
+        if (serial.compare(leaf.serial) != 0) {
+            continue
+        }
+        if (issuerOrNull != null) {
+            const issuer: Certificate = issuerOrNull
+            const issuerKey = asn1.parse(issuer.publicKeyDer).get(1).asBits()
+            if (!same(nameHash, crypto.digest(hashAlg, issuer.subject.der)) || !same(keyHash, crypto.digest(hashAlg, issuerKey)) || !same(leaf.issuer.der, issuer.subject.der)) {
+                continue
+            }
+        } else if (!same(nameHash, crypto.digest(hashAlg, leaf.issuer.der))) {
+            continue
+        }
+        const st = r.get(1)
+        const thisUpdate = r.get(2).asTime()
+        // nextUpdate is [0] after thisUpdate; certStatus good is a [0] too, so look past it
+        let nextUpdate = -1
+        for (const k of 3..r.length) {
+            if (r.get(k).isContext(0)) {
+                nextUpdate = r.get(k).get(0).asTime()
+            }
+        }
+        if (nextUpdate < 0) {
+            throw new CertError("the response has no nextUpdate")
+        }
+        if (now + OCSP_SKEW_MS < thisUpdate) {
+            throw new CertError("the response is not valid yet (thisUpdate is in the future)")
+        }
+        if (now - OCSP_SKEW_MS > nextUpdate) {
+            throw new CertError("the response has expired (nextUpdate has passed)")
+        }
+        let status = ""
+        let revokedAt = 0
+        if (st.isContext(0)) {
+            status = "good"
+        } else if (st.isContext(1)) {
+            status = "revoked"
+            revokedAt = st.get(0).asTime()
+        } else if (st.isContext(2)) {
+            status = "unknown"
+        } else {
+            throw new CertError("an unknown certStatus")
+        }
+        return OcspStatus { status: status, revokedAt: revokedAt, producedAt: producedAt, thisUpdate: thisUpdate, nextUpdate: nextUpdate, delegated: delegated, nonce: nonceState }
+    }
+    throw new CertError("the response says nothing about this certificate (no matching CertID)")
+}
+
+// CRLs (RFC 5280 5, 6.3).
+
+const OID_CRL_NUMBER = "2.5.29.20"
+const OID_DELTA_CRL = "2.5.29.27"
+const OID_IDP = "2.5.29.28"
+const OID_REASON = "2.5.29.21"
+const OID_INVALIDITY_DATE = "2.5.29.24"
+const OID_CERTIFICATE_ISSUER = "2.5.29.29"
+// The CRL extensions this module reads or may ignore; any other critical one makes the CRL unusable.
+const CRL_KNOWN: string[] = ["2.5.29.35", "2.5.29.18", OID_CRL_NUMBER, OID_DELTA_CRL, OID_IDP, "2.5.29.46", "1.3.6.1.5.5.7.1.1"]
+
+/** The revocation reasons of RFC 5280 5.3.1, by code (7 is not used). */
+export const CRL_REASONS: string[] = ["unspecified", "keyCompromise", "cACompromise", "affiliationChanged", "superseded", "cessationOfOperation", "certificateHold", "7", "removeFromCRL", "privilegeWithdrawn", "aACompromise"]
+
+/**
+ * One revoked certificate of a CRL: when, and why (`reason`, a name of `CRL_REASONS`; "unspecified" when the
+ * entry gives none).
+ */
+export class CrlEntry {
+    declare {
+        revokedAt: integer
+        reason: string
+    }
+}
+
+/**
+ * A parsed certificate revocation list (RFC 5280 5.1). `revoked` maps a serial number (lowercase hex of its
+ * bytes, as `serialKey` gives) to its entry. `number` and `baseNumber` are the CRL number and, for a delta
+ * CRL, the number of the complete CRL it builds on (`isDelta`); null when absent.
+ */
+export class Crl {
+    declare {
+        der: u8[]
+        tbs: u8[]
+        signatureAlgorithm: string
+        signatureParams: u8[]
+        signature: u8[]
+        issuer: Name
+        thisUpdate: integer
+        nextUpdate: integer
+        revoked: Map<string, CrlEntry>
+        number: bi.Big || null
+        baseNumber: bi.Big || null
+        isDelta: boolean
+        hasIdp: boolean
+        idpUris: string[]
+        idpDirNames: u8[][]
+        onlyUser: boolean
+        onlyCa: boolean
+        onlyAttribute: boolean
+        onlySomeReasons: boolean
+        indirect: boolean
+        unknownCritical: string[]
+    }
+}
+
+/** The key of a serial number in `Crl.revoked`. */
+export function serialKey(serial: bi.Big): string => text.toHex(serial.toBytesSigned())
+
+/**
+ * A DER certificate revocation list, or a `CertError` when it is not one. Nothing is checked here but the
+ * form: `checkCrl` checks its signature, times and scope.
+ */
+export function parseCrl(der: u8[], issuer: Certificate || null = null): Crl || Error {
+    try {
+        return readCrl(der, issuer)
+    } catch (e: Error) {
+        const why = e.message.replaceAll("x509: ", "")
+        return new CertError(if (why.startsWith("the CRL's signature")) { why } else { `not a CRL: ${why}` })
+    }
+    return new CertError("not a CRL")
+}
+
+// The values directly inside `der`, at most `most` (a forged CRL must not become a list of millions).
+function itemsOf(der: u8[], most: integer): u8[][] {
+    const out: u8[][] = []
+    asn1.eachItem(der, (item: u8[]) => {
+        if (out.length >= most) {
+            throw new CertError("too many parts")
+        }
+        out.push(item)
+    })
+    return out
+}
+
+function readCrl(der: u8[], signer: Certificate || null): Crl {
+    const root = itemsOf(der, 3)
+    if (root.length != 3) {
+        throw new CertError("a CRL is a SEQUENCE of three parts")
+    }
+    const (alg, params) = algorithm(asn1.parse(root[1]))
+    const signature = asn1.parse(root[2]).asBits()
+    if (signer != null && !verifyWith(signer.publicKeyDer, alg, params, root[0], signature)) {
+        throw new CertError("the CRL's signature does not hold")
+    }
+    // Version, signature, issuer, thisUpdate, nextUpdate, revokedCertificates, extensions
+    const tbs = itemsOf(root[0], 7)
+    let i = 0
+    if (tbs.length > 0 && integer(tbs[0][0]) == asn1.INTEGER) {
+        if (asn1.parse(tbs[0]).asInt() != 1) {
+            throw new CertError("an unknown CRL version")
+        }
+        i = 1
+    }
+    if (tbs.length < i + 3) {
+        throw new CertError("a part of the CRL is missing")
+    }
+    const (innerAlg, innerParams) = algorithm(asn1.parse(tbs[i]))
+    if (innerAlg != alg || !same(innerParams, params)) {
+        throw new CertError("the two signature algorithms of the CRL differ")
+    }
+    const c = Crl { der: der, tbs: root[0], signatureAlgorithm: alg, signatureParams: params, signature: signature, issuer: readName(asn1.parse(tbs[i + 1])), thisUpdate: asn1.parse(tbs[i + 2]).asTime(), nextUpdate: -1, revoked: new Map(), number: null, baseNumber: null, isDelta: false, hasIdp: false, idpUris: [], idpDirNames: [], onlyUser: false, onlyCa: false, onlyAttribute: false, onlySomeReasons: false, indirect: false, unknownCritical: [] }
+    let k = i + 3
+    const tagAt = (at: integer): integer => if (at < tbs.length) { integer(tbs[at][0]) } else { -1 }
+    if (tagAt(k) == asn1.UTC_TIME || tagAt(k) == asn1.GENERALIZED_TIME) {
+        c.nextUpdate = asn1.parse(tbs[k]).asTime()
+        k += 1
+    }
+    if (tagAt(k) == asn1.SEQUENCE) {
+        // One entry at a time
+        asn1.eachItem(tbs[k], (one: u8[]) => {
+            const e = asn1.parse(one).expect(asn1.SEQUENCE)
+            const key = serialKey(bi.fromBytesSigned(e.get(0).expect(asn1.INTEGER).content))
+            const entry = CrlEntry { revokedAt: e.get(1).asTime(), reason: "unspecified" }
+            if (e.length > 2) {
+                for (const x of e.get(2).expect(asn1.SEQUENCE).children) {
+                    const oid = x.get(0).asOid()
+                    const critical = x.length > 2 && x.get(1).tag == asn1.BOOLEAN && x.get(1).asBool()
+                    const value = x.get(x.length - 1).asBytes()
+                    if (oid == OID_REASON) {
+                        const code = asn1.parse(value).expect(asn1.ENUMERATED).asInt()
+                        if (code < 0 || code >= CRL_REASONS.length || code == 7) {
+                            throw new CertError(`an unknown revocation reason ${code}`)
+                        }
+                        entry.reason = CRL_REASONS[code]
+                    } else if (oid == OID_CERTIFICATE_ISSUER) {
+                        // An entry about a certificate of another issuer: an indirect CRL, not used here
+                        c.indirect = true
+                    } else if (critical && oid != OID_INVALIDITY_DATE) {
+                        c.unknownCritical.push(`entry ${oid}`)
+                    }
+                }
+            }
+            c.revoked.set(key, entry)
+        })
+        k += 1
+    }
+    if (tagAt(k) == 0xA0) {
+        const seen: string[] = []
+        for (const x of asn1.parse(tbs[k]).get(0).expect(asn1.SEQUENCE).children) {
+            const oid = x.get(0).asOid()
+            if (seen.includes(oid)) {
+                throw new CertError(`the CRL extension ${oid} is there twice`)
+            }
+            seen.push(oid)
+            const critical = x.length > 2 && x.get(1).tag == asn1.BOOLEAN && x.get(1).asBool()
+            const v = asn1.parse(x.get(x.length - 1).asBytes())
+            if (oid == OID_CRL_NUMBER) {
+                c.number = v.expect(asn1.INTEGER).asBig()
+            } else if (oid == OID_DELTA_CRL) {
+                c.isDelta = true
+                c.baseNumber = v.expect(asn1.INTEGER).asBig()
+            } else if (oid == OID_IDP) {
+                c.hasIdp = true
+                readIdp(v, c)
+            } else if (critical && !CRL_KNOWN.includes(oid)) {
+                c.unknownCritical.push(oid)
+            }
+        }
+    }
+    return c
+}
+
+// IssuingDistributionPoint ::= SEQUENCE { distributionPoint [0], onlyContainsUserCerts [1],
+// onlyContainsCACerts [2], onlySomeReasons [3], indirectCRL [4], onlyContainsAttributeCerts [5] }.
+function readIdp(v: asn1.Node, c: Crl) {
+    for (const part of v.expect(asn1.SEQUENCE).children) {
+        if (part.isContext(0)) {
+            const p = CrlPoint { uris: [], dirNames: [], partial: false, indirect: false }
+            readPointName(part.get(0), p)
+            c.idpUris = p.uris
+            c.idpDirNames = p.dirNames
+            if (p.indirect) {
+                c.indirect = true
+            }
+        } else if (part.isContext(1)) {
+            c.onlyUser = part.content.length > 0 && part.content[0] != 0
+        } else if (part.isContext(2)) {
+            c.onlyCa = part.content.length > 0 && part.content[0] != 0
+        } else if (part.isContext(3)) {
+            c.onlySomeReasons = true
+        } else if (part.isContext(4)) {
+            c.indirect = part.content.length > 0 && part.content[0] != 0
+        } else if (part.isContext(5)) {
+            c.onlyAttribute = part.content.length > 0 && part.content[0] != 0
+        }
+    }
+}
+
+/**
+ * What `checkCrl` found: the certificate's `status` ("good" or "revoked"), when and why it was revoked
+ * (`revokedAt`, `reason`; "certificateHold" counts as revoked), the CRL's times, and whether a delta CRL was
+ * used.
+ */
+export class CrlStatus {
+    declare {
+        status: string
+        revokedAt: integer
+        reason: string
+        thisUpdate: integer
+        nextUpdate: integer
+        usedDelta: boolean
+    }
+}
+
+/**
+ * The status of `cert` (issued by `issuer`) in the complete CRL `crl`, at `timeMs` (0: now), as RFC 5280 6.3
+ * asks of a client for a CRL from the certificate's own issuer: the CRL is signed by `issuer` and names it as
+ * its issuer.
+ */
+export function checkCrl(crl: Crl, cert: Certificate, issuer: Certificate, timeMs: integer = 0, delta: Crl || null = null): CrlStatus || Error {
+    const now = if (timeMs > 0) { timeMs } else { time.now() }
+    try {
+        crlUsable(crl, cert, issuer, now, false)
+        let entry = crl.revoked.get(serialKey(cert.serial))
+        let usedDelta = false
+        if (delta != null) {
+            const d: Crl = delta
+            crlUsable(d, cert, issuer, now, true)
+            const base = d.baseNumber ?? throw new CertError("the delta CRL has no base CRL number")
+            const number = crl.number ?? throw new CertError("the complete CRL has no CRL number, so no delta CRL can build on it")
+            if (base.compare(number) > 0) {
+                throw new CertError("the delta CRL builds on a newer complete CRL than this one")
+            }
+            if (d.onlyUser != crl.onlyUser || d.onlyCa != crl.onlyCa || d.hasIdp != crl.hasIdp || d.idpUris.join(" ") != crl.idpUris.join(" ")) {
+                throw new CertError("the delta CRL has another scope than the complete CRL")
+            }
+            const de = d.revoked.get(serialKey(cert.serial))
+            if (de != null) {
+                entry = de
+            }
+            usedDelta = true
+        }
+        if (entry == null || entry.reason == "removeFromCRL") {
+            return CrlStatus { status: "good", revokedAt: 0, reason: "", thisUpdate: crl.thisUpdate, nextUpdate: crl.nextUpdate, usedDelta: usedDelta }
+        }
+        return CrlStatus { status: "revoked", revokedAt: entry.revokedAt, reason: entry.reason, thisUpdate: crl.thisUpdate, nextUpdate: crl.nextUpdate, usedDelta: usedDelta }
+    } catch (e: Error) {
+        return new CertError(`crl: ${e.message.replaceAll("x509: ", "")}`)
+    }
+    return new CertError("crl: unreachable")
+}
+
+function crlUsable(crl: Crl, cert: Certificate, issuer: Certificate, now: integer, wantDelta: boolean) {
+    const what = if (wantDelta) { "the delta CRL" } else { "the CRL" }
+    if (crl.isDelta && !wantDelta) {
+        throw new CertError("a delta CRL cannot stand in for a complete one")
+    }
+    if (!crl.isDelta && wantDelta) {
+        throw new CertError("the delta CRL has no delta CRL indicator")
+    }
+    if (crl.unknownCritical.length > 0) {
+        throw new CertError(`${what} has a critical extension this client cannot process (${crl.unknownCritical.join(", ")})`)
+    }
+    if (crl.indirect) {
+        throw new CertError(`${what} is indirect (entries of other issuers): not supported`)
+    }
+    if (!same(crl.issuer.der, issuer.subject.der) || !same(cert.issuer.der, issuer.subject.der)) {
+        throw new CertError(`${what} is not from the certificate's issuer`)
+    }
+    if (issuer.keyUsage.length > 0 && !issuer.keyUsage.includes("cRLSign")) {
+        throw new CertError("the issuer's key usage does not allow signing CRLs (cRLSign)")
+    }
+    const small = smallRsaBits(issuer)
+    if (small > 0) {
+        throw new CertError(`the issuer has an RSA key of ${small} bits, under ${MIN_CHAIN_RSA_BITS} (refused)`)
+    }
+    if (!verifyWith(issuer.publicKeyDer, crl.signatureAlgorithm, crl.signatureParams, crl.tbs, crl.signature)) {
+        throw new CertError(`${what}'s signature does not hold`)
+    }
+    if (crl.nextUpdate < 0) {
+        throw new CertError(`${what} has no nextUpdate`)
+    }
+    if (now + OCSP_SKEW_MS < crl.thisUpdate) {
+        throw new CertError(`${what} is not valid yet (thisUpdate is in the future)`)
+    }
+    if (now - OCSP_SKEW_MS > crl.nextUpdate) {
+        throw new CertError(`${what} has expired (nextUpdate has passed)`)
+    }
+    if (crl.onlySomeReasons) {
+        throw new CertError(`${what} covers only some revocation reasons`)
+    }
+    if (crl.onlyAttribute) {
+        throw new CertError(`${what} covers attribute certificates only`)
+    }
+    if (crl.onlyCa && !cert.isCa) {
+        throw new CertError(`${what} covers CA certificates only`)
+    }
+    if (crl.onlyUser && cert.isCa) {
+        throw new CertError(`${what} covers end-entity certificates only`)
+    }
+    if (crl.idpUris.length > 0 || crl.idpDirNames.length > 0) {
+        // RFC 5280 6.3.3 (b)(2)(i): the CRL's point must be one of the certificate's
+        const points = if (wantDelta) { cert.freshestCrl.concat(cert.crlPoints) } else { cert.crlPoints }
+        let found = false
+        for (const p of points) {
+            for (const u of p.uris) {
+                if (crl.idpUris.includes(u)) {
+                    found = true
+                }
+            }
+            for (const d of p.dirNames) {
+                for (const x of crl.idpDirNames) {
+                    if (same(d, x)) {
+                        found = true
+                    }
+                }
+            }
+        }
+        if (!found) {
+            throw new CertError(`${what}'s distribution point is not one of the certificate's`)
+        }
+    }
+}
+
+/**
+ * What `createCertificate` writes: names as text, validity in milliseconds since 1970, the public key as
+ * SubjectPublicKeyInfo DER (`key.toSpkiDer()`), and the extensions: basic constraints, key usage and extended
+ * key usage names, alternative names.
+ */
+export class CertificateSpec {
+    declare {
+        serial: bi.Big
+        subject: string
+        issuer: string
+        notBefore: integer
+        notAfter: integer
+        publicKey: u8[]
+        isCa: boolean = false
+        pathLength: integer = -1
+        keyUsage: string[] = []
+        extendedKeyUsage: string[] = []
+        dnsNames: string[] = []
+        ipAddresses: string[] = []
+        emails: string[] = []
+        uris: string[] = []
+        dirNames: string[] = []
+        issuerKeyId: u8[] = []
+        extraExtensions: u8[][] = []
+        permitted: string[] = []
+        excluded: string[] = []
+        nameConstraintsCritical: boolean = true
+    }
+}
+
+function joinAll(items: u8[][]): u8[] {
+    const out: u8[] = []
+    for (const it of items) {
+        for (const b of it) {
+            out.push(b)
+        }
+    }
+    return out
+}
+
+// A subtree of a name constraint written as text: `dns:example.com`, `email:user@example.com`,
+// `uri:example.com`, `ip:10.0.0.0/8`, `dir:C=US, O=Example`.
+function subtreeDer(s: string): u8[] {
+    const colon = s.indexOf(":")
+    const kind = if (colon > 0) { s.slice(0, colon) } else { "" }
+    const v = s.slice(colon + 1)
+    let base: u8[] = []
+    if (kind == "dns") {
+        base = asn1.implicit(2, asn1.ia5String(v))
+    } else if (kind == "email") {
+        base = asn1.implicit(1, asn1.ia5String(v))
+    } else if (kind == "uri") {
+        base = asn1.implicit(6, asn1.ia5String(v))
+    } else if (kind == "dir") {
+        base = asn1.explicit(4, writeName(v))
+    } else if (kind == "ip") {
+        const slash = v.indexOf("/")
+        const addr = parseIp(if (slash < 0) { v } else { v.slice(0, slash) })
+        if (addr.length == 0 || slash < 0 || !text.isDigit(v.slice(slash + 1)) || integer(v.slice(slash + 1)) > 8 * addr.length) {
+            throw new CertError(`\`${s}\` is not \`ip:ADDRESS/PREFIX-LENGTH\``)
+        }
+        const prefix = integer(v.slice(slash + 1))
+        const bytes = addr.copy()
+        for (const i of 0..addr.length) {
+            const bits = Math.max(0, Math.min(8, prefix - 8 * i))
+            bytes.push(u8(if (bits == 0) { 0 } else { (255 << (8 - bits)) & 255 }))
+        }
+        base = asn1.tlv(0x87, bytes)
+    } else {
+        throw new CertError(`\`${s}\` is not dns:, email:, uri:, ip: or dir:`)
+    }
+    return asn1.sequence([base])
+}
+
+/**
+ * A new version 3 certificate (DER), signed with `sign` (which gets the bytes to sign and gives the
+ * signature) under the name `signatureAlgorithm` (`"ecdsa-with-SHA256"`, `"sha256WithRSAEncryption"`,
+ * `"Ed25519"`, ...).
+ */
+export function createCertificate(spec: CertificateSpec, signatureAlgorithm: string, sign: (u8[]) => u8[]): u8[] {
+    let alg = if (signatureAlgorithm.endsWith("WithRSAEncryption")) { asn1.sequence([asn1.oid(signatureAlgorithm), asn1.nullValue()]) } else { asn1.sequence([asn1.oid(signatureAlgorithm)]) }
+    if (signatureAlgorithm == "rsassaPss") {
+        // RSASSA-PSS-params (RFC 4055): SHA-256, MGF1 with SHA-256, a 32-byte salt
+        const sha256 = asn1.sequence([asn1.oid("sha256"), asn1.nullValue()])
+        alg = asn1.sequence([asn1.oid("rsassaPss"), asn1.sequence([asn1.explicit(0, sha256), asn1.explicit(1, asn1.sequence([asn1.oid("mgf1"), sha256])), asn1.explicit(2, asn1.intValue(32))])])
+    }
+    const keyBits = asn1.parse(spec.publicKey).get(1).asBits()
+    const exts: u8[][] = []
+    if (spec.isCa || spec.pathLength >= 0) {
+        const bc: u8[][] = []
+        if (spec.isCa) {
+            bc.push(asn1.booleanValue(true))
+        }
+        if (spec.pathLength >= 0) {
+            bc.push(asn1.intValue(spec.pathLength))
+        }
+        exts.push(extension("basicConstraints", true, asn1.sequence(bc)))
+    }
+    if (spec.keyUsage.length > 0) {
+        exts.push(extension("keyUsage", true, keyUsageBits(spec.keyUsage)))
+    }
+    if (spec.extendedKeyUsage.length > 0) {
+        exts.push(extension("extKeyUsage", false, asn1.sequence(spec.extendedKeyUsage.map((n: string) => asn1.oid(n)))))
+    }
+    if (spec.dnsNames.length > 0 || spec.ipAddresses.length > 0 || spec.emails.length > 0 || spec.uris.length > 0 || spec.dirNames.length > 0) {
+        const names: u8[][] = []
+        for (const e of spec.emails) {
+            names.push(asn1.implicit(1, asn1.ia5String(e)))
+        }
+        for (const d of spec.dnsNames) {
+            names.push(asn1.implicit(2, asn1.ia5String(d)))
+        }
+        for (const n of spec.dirNames) {
+            names.push(asn1.explicit(4, writeName(n)))
+        }
+        for (const u of spec.uris) {
+            names.push(asn1.implicit(6, asn1.ia5String(u)))
+        }
+        for (const a of spec.ipAddresses) {
+            const b = parseIp(a)
+            if (b.length == 0) {
+                throw new CertError(`\`${a}\` is not an IP address`)
+            }
+            names.push(asn1.tlv(0x87, b))
+        }
+        exts.push(extension("subjectAltName", false, asn1.sequence(names)))
+    }
+    if (spec.permitted.length > 0 || spec.excluded.length > 0) {
+        const parts: u8[][] = []
+        if (spec.permitted.length > 0) {
+            parts.push(asn1.tlv(0xa0, joinAll(spec.permitted.map((s: string) => subtreeDer(s)))))
+        }
+        if (spec.excluded.length > 0) {
+            parts.push(asn1.tlv(0xa1, joinAll(spec.excluded.map((s: string) => subtreeDer(s)))))
+        }
+        exts.push(extension("nameConstraints", spec.nameConstraintsCritical, asn1.sequence(parts)))
+    }
+    exts.push(extension("subjectKeyIdentifier", false, asn1.octetString(crypto.sha1(keyBits))))
+    for (const e of spec.extraExtensions) {
+        exts.push(e)
+    }
+    if (spec.issuerKeyId.length > 0) {
+        exts.push(extension("authorityKeyIdentifier", false, asn1.sequence([asn1.tlv(0x80, spec.issuerKeyId)])))
+    }
+    const tbs = asn1.sequence([
+        asn1.explicit(0, asn1.intValue(2)),
+        asn1.integerValue(spec.serial),
+        alg,
+        writeName(spec.issuer),
+        asn1.sequence([timeValue(spec.notBefore), timeValue(spec.notAfter)]),
+        writeName(spec.subject),
+        spec.publicKey,
+        asn1.explicit(3, asn1.sequence(exts)),
+    ])
+    return asn1.sequence([tbs, alg, asn1.bitString(sign(tbs))])
+}
+
+function extension(name: string, critical: boolean, value: u8[]): u8[] {
+    if (critical) {
+        return asn1.sequence([asn1.oid(name), asn1.booleanValue(true), asn1.octetString(value)])
+    }
+    return asn1.sequence([asn1.oid(name), asn1.octetString(value)])
+}
+
+function keyUsageBits(names: string[]): u8[] {
+    let last = -1
+    const bits: boolean[] = []
+    for (const k of KEY_USAGES) {
+        const on = names.includes(k)
+        bits.push(on)
+        if (on) {
+            last = bits.length - 1
+        }
+    }
+    for (const n of names) {
+        if (!KEY_USAGES.includes(n)) {
+            throw new CertError(`unknown key usage \`${n}\` (known: ${KEY_USAGES.join(", ")})`)
+        }
+    }
+    const count = last + 1
+    const bytes: u8[] = []
+    for (const i of 0..(count + 7) / 8) {
+        bytes.push(0)
+    }
+    for (const i of 0..count) {
+        if (bits[i]) {
+            bytes[i / 8] = bytes[i / 8] | u8(POW2[7 - i % 8])
+        }
+    }
+    return asn1.bitString(bytes, 8 * bytes.length - count)
+}
+
+const POW2: integer[] = [1, 2, 4, 8, 16, 32, 64, 128]
+
+// UTCTime up to 2049, GeneralizedTime after (RFC 5280, 4.1.2.5).
+function timeValue(ms: integer): u8[] {
+    if (ms >= -631152000000 && ms < 2524608000000) {
+        return asn1.utcTime(ms)
+    }
+    return asn1.generalizedTime(ms - ms % 1000)
+}
+
+function writeName(s: string): u8[] {
+    // Split at the commas that have no `\` before them, and drop the `\`s
+    const pieces: string[] = []
+    let cur = ""
+    let escaped = false
+    for (const ch of s.chars()) {
+        if (escaped) {
+            cur += ch
+            escaped = false
+        } else if (ch == "\\") {
+            escaped = true
+        } else if (ch == ",") {
+            pieces.push(cur)
+            cur = ""
+        } else {
+            cur += ch
+        }
+    }
+    pieces.push(cur)
+    const rdns: u8[][] = []
+    for (const part of pieces) {
+        const p = part.trim()
+        if (p.length == 0) {
+            continue
+        }
+        const eq = p.indexOf("=")
+        if (eq <= 0) {
+            throw new CertError(`\`${p}\` is not TYPE=value`)
+        }
+        const t = p.slice(0, eq).trim()
+        const v = p.slice(eq + 1).trim()
+        const value = if (t == "C") { asn1.printableString(v) } else if (t == "emailAddress" || t == "DC") { asn1.ia5String(v) } else { asn1.utf8String(v) }
+        rdns.push(asn1.set([asn1.sequence([asn1.oid(t), value])]))
+    }
+    return asn1.sequence(rdns)
+}

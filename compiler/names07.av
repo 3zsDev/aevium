@@ -1,0 +1,1510 @@
+// camelCase names: finds the old snake_case spellings of library names and says the new ones.
+
+import * as text from internal.text
+import * as strings from internal.strings
+import * as fs from "./inputs.av"
+import * as process from internal.process
+import { Span, span, demangle } from "./source.av"
+import { UseDecl, UseKind, Ident, Item, Program, Arg, Expr, ExprKind, Stmt, StmtKind, FnDecl, VisitMut, walkBody } from "./ast.av"
+import { Diagnostic } from "./diag.av"
+import { lex, readAsKeywords } from "./lexer.av"
+import { parse } from "./parser.av"
+import * as fix from "./fix.av"
+import * as stdlib from "./stdlib.av"
+import * as web from "./web.av"
+import * as pathbuf from "./pathbuf.av"
+import * as names08 from "./names08.av"
+import { STR_METHODS, ARRAY_METHODS, MAP_METHODS, SET_METHODS, BUILTINS, EXTERN_SYMBOL } from "./check.av"
+import { BUILTINS as COMPTIME_BUILTINS } from "./check_comptime.av"
+import { BUILTINS as SHADER_BUILTINS } from "./check_shaders.av"
+import { TASK_BUILTINS } from "./check_tasks.av"
+
+// "`read_file` was renamed: write `readFile`" (a library name written the old way, from 0.7 on).
+export const RENAMED = "E0138"
+// "write `fooBar`": a snake_case name declared in user code (0.7 on).
+export const SNAKE = "W0018"
+
+// The rename table of language 0.7, frozen when the library was renamed: the old spellings resolve
+// through it forever. Never regenerated.
+export const TABLE = embed("./names07_frozen.txt")
+// Where `av names-table` writes what the generator finds now, relative to the repository's root.
+export const TABLE_PATH = "compiler/names07.txt"
+
+// (tests) the switch for this thread (on unless a test turns it off).
+let FORCE: boolean || null = null
+// Every place a library name written the old way was resolved.
+let RECORDS: Record[] = []
+// `av build --shared`: the entry file's `export function` names are C symbols (no warning).
+let SHARED = false
+// `RECORDS` are kept only while `av fix` checks a file (`startRecords`): a language server checking all day
+// must not collect them.
+let RECORDING = false
+
+// Is the camelCase machinery on? Always (a unit test may turn it off: `force`).
+export function on(): boolean => FORCE ?? true
+
+// (tests) switch it on or off for this thread; null goes back to on.
+export function force(v: boolean || null) {
+    FORCE = v
+}
+
+export function setShared(v: boolean) {
+    SHARED = v
+}
+
+function isAsciiUpper(c: string): boolean => c >= "A" && c <= "Z"
+
+function isAsciiLower(c: string): boolean => c >= "a" && c <= "z"
+
+// `UPPER_SNAKE` (or one upper-case word): a constant, never renamed or warned about.
+export function isUpperSnake(name: string): boolean {
+    let upper = false
+    let lower = false
+    for (const c of name.chars()) {
+        if (isAsciiUpper(c)) { upper = true }
+        if (isAsciiLower(c)) { lower = true }
+    }
+    return upper && !lower
+}
+
+// The camelCase spelling of a snake_case name, or null when there is nothing to change: no `_` between two
+// letters/digits, an `UPPER_SNAKE` constant, or a hidden name (`__x`).
+export function camel(name: string): string || null {
+    // `__x`, and `Type__NAME`: the hidden names the compiler makes, a class's static fields
+    if (name.includes("__") || isUpperSnake(name) || name.includes("$")) {
+        return null
+    }
+    // Counted in characters: only `_` is trimmed, so bytes and characters give the same cuts
+    const n = name.length
+    let lead = 0
+    while (lead < n && name.slice(lead, lead + 1) == "_") { lead++ }
+    let trail = 0
+    while (trail < n && name.slice(n - trail - 1, n - trail) == "_") { trail++ }
+    if (lead + trail >= n) {
+        return null
+    }
+    const core = name.slice(lead, n - trail)
+    if (!core.includes("_")) {
+        return null
+    }
+    let out = name.slice(0, lead)
+    let i = 0
+    for (const part of core.split("_")) {
+        if (part.length == 0) { continue }
+        if (i == 0) {
+            out += part
+        } else {
+            out += part.slice(0, 1).toUpperCase()
+            out += part.slice(1)
+        }
+        i++
+    }
+    out += name.slice(n - trail)
+    if (out == name) { return null }
+    return out
+}
+
+// The snake_case spelling of a camelCase library name, for the runtime symbols the backends name after it and
+// the sized `mem` functions they take apart: `readCString` -> `read_c_string`.
+export function snake(name: string): string {
+    const out: string[] = []
+    for (const c of name.chars()) {
+        if (isAsciiUpper(c)) {
+            out.push("_")
+            out.push(c.toLowerCase())
+        } else {
+            out.push(c)
+        }
+    }
+    return out.join("")
+}
+
+// Vector-table entries found by name: never renamed.
+export function isHandlerName(name: string): boolean => name.length > "_handler".length && name.endsWith("_handler")
+
+export function isRuntimeSymbol(name: string): boolean => name.startsWith("av_") || name.startsWith("std_") || name.startsWith("lang_")
+
+// One row: what kind of name, whose it is, the old and the new spelling, and whether a program can reach it
+// or only the library itself.
+export class Row {
+    declare {
+        // `module` (owner `-`), `name`, `member`, `global`, `hook`.
+        kind: string
+        owner: string
+        old: string
+        now: string
+        isPublic: boolean
+        // The library already has the new name as a twin that only calls the old one (sixth column `twin`)
+        twin: boolean
+    }
+    function copy(): Row => Row { kind: self.kind, owner: self.owner, old: self.old, now: self.now, isPublic: self.isPublic, twin: self.twin }
+}
+
+function compareRows(a: Row, b: Row): integer {
+    if (a.kind != b.kind) { return if (a.kind < b.kind) { -1 } else { 1 } }
+    if (a.owner != b.owner) { return if (a.owner < b.owner) { -1 } else { 1 } }
+    if (a.old != b.old) { return if (a.old < b.old) { -1 } else { 1 } }
+    if (a.now != b.now) { return if (a.now < b.now) { -1 } else { 1 } }
+    if (a.isPublic != b.isPublic) { return if (!a.isPublic) { -1 } else { 1 } }
+    if (a.twin != b.twin) { return if (!a.twin) { -1 } else { 1 } }
+    return 0
+}
+
+class Table {
+    declare {
+        byOld: Map<string, string> = new Map()
+        byNew: Map<string, string> = new Map()
+        // `anyNewSpelling`: an old name -> a new spelling of it (whichever kind or owner)
+        anyOld: Map<string, string> = new Map()
+        // `dynMemberSpelling`: an old `member` name -> the smaller of its new spellings
+        dynOld: Map<string, string> = new Map()
+    }
+}
+
+function key(kind: string, owner: string, name: string): string => `${kind}\u{0}${owner}\u{0}${name}`
+
+let TABLE_MADE: Table || null = null
+
+function table(): Table {
+    if (TABLE_MADE != null) { return TABLE_MADE! }
+    const t = Table {}
+    const rows = parseTable(TABLE)
+    // The owners are written with the modules' old names, `gpu_gl.Context`
+    const modules: Map<string, string> = new Map()
+    for (const r of rows) {
+        if (r.kind == "module") { modules.set(r.old, r.now) }
+    }
+    const ownerNow = (owner: string): string || null => {
+        const dot = owner.indexOf(".")
+        const m = if (dot < 0) { owner } else { owner.slice(0, dot) }
+        const now = modules.get(m)
+        if (now == null) { return null }
+        return if (dot < 0) { now! } else { `${now!}.${owner.slice(dot + 1)}` }
+    }
+    for (const r of rows) {
+        if (!r.isPublic) {
+            continue
+        }
+        const owners = [r.owner]
+        const other = ownerNow(r.owner)
+        if (other != null) { owners.push(other!) }
+        for (const owner of owners) {
+            t.byNew.set(key(r.kind, owner, r.now), r.old)
+            t.byOld.set(key(r.kind, owner, r.old), r.now)
+            t.anyOld.set(r.old, r.now)
+            if (r.kind == "member") {
+                const e = t.dynOld.get(r.old)
+                if (e == null || r.now < e!) { t.dynOld.set(r.old, r.now) }
+            }
+        }
+    }
+    TABLE_MADE = t
+    return t
+}
+
+export function parseTable(input: string): Row[] {
+    const out: Row[] = []
+    for (const l of input.lines()) {
+        if (l.startsWith("#") || l.trim().length == 0) {
+            continue
+        }
+        const c = l.split("\t")
+        if (c.length >= 5) {
+            out.push(Row { kind: c[0], owner: c[1], old: c[2], now: c[3], isPublic: c[4] == "pub", twin: c.length > 5 && c[5] == "twin" })
+        }
+    }
+    return out
+}
+
+// The new spelling of a reachable library name written the old way.
+export function renamed(kind: string, owner: string, old: string): string || null => table().byOld.get(key(kind, owner, old))
+
+// The new spelling of `old` if it is the old name of anything a program can reach (for a file the checker
+// could not read: `av fix` lists such words).
+export function anyNewSpelling(old: string): string || null => table().anyOld.get(old)
+
+// The old spelling of a name written the new way.
+export function former(kind: string, owner: string, now: string): string || null => table().byNew.get(key(kind, owner, now))
+
+// What a written library name stands for.
+export enum Pick {
+    // Nothing to do (not in the table, or switched off).
+    Same
+    // Written the old way: bind to `bind`, record it, and from 0.7 on report it.
+    Old(bind: string, now: string)
+    // Written the new way while the library still has the old name: bind to it.
+    New(bind: string)
+}
+
+// Which spelling `written` (a `kind` name of `owner`) binds to; `exists` says whether the library has a name
+// now.
+export function pick(kind: string, owner: string, written: string, exists: (string) => boolean): Pick {
+    if (!on()) {
+        return Pick.Same
+    }
+    const now = renamed(kind, owner, written)
+    if (now != null) {
+        let bind = ""
+        if (exists(written)) {
+            bind = written
+        } else if (exists(now!)) {
+            bind = now!
+        } else {
+            return Pick.Same
+        }
+        return Pick.Old(bind, now!)
+    }
+    const old = former(kind, owner, written)
+    if (old != null) {
+        if (!exists(written) && exists(old!)) {
+            return Pick.New(old!)
+        }
+    }
+    return Pick.Same
+}
+
+// The name to bind (`pick` without the reporting).
+export function bind(kind: string, owner: string, written: string, exists: (string) => boolean): string {
+    switch (pick(kind, owner, written, exists)) {
+        case Pick.Old(b, _): return b
+        case Pick.New(b): return b
+        case Pick.Same: return written
+    }
+}
+
+// A library name written the old way at `sp`: recorded for `av fix`; the error from 0.7 on, unless `quiet`.
+export function note(sp: Span, old: string, now: string, quiet: boolean): Diagnostic || null {
+    record(Record { span: sp, old: old, now: now, version: (0, 7), dropCall: false })
+    if (!quiet && fix.atLeast(0, 7)) { return renamedError(sp, old, now) }
+    return null
+}
+
+// A place where a library name written the old way was resolved, for `av fix`.
+export class Record {
+    declare {
+        // Where the name is (exactly the name as written).
+        span: Span
+        old: string
+        now: string
+        // The language version that renamed it (`(0, 7)`: camelCase): `av fix --step` makes only the renames
+        // of its version.
+        version: (integer, integer)
+        // The new name is a property: the `()` after the old one goes too (`xs.len()` -> `xs.length`).
+        dropCall: boolean
+    }
+    function copy(): Record => Record { span: self.span, old: self.old, now: self.now, version: self.version, dropCall: self.dropCall }
+}
+
+// Keeps a record while `av fix` checks a file (`startRecords`).
+export function record(r: Record) {
+    if (RECORDING) {
+        RECORDS.push(r)
+    }
+}
+
+export function renamedError(sp: Span, old: string, now: string): Diagnostic {
+    return Diagnostic.error(RENAMED, `\`${old}\` was renamed in language 0.7: write \`${now}\``)
+        .primary(sp, `write \`${now}\` here`)
+        .note("library names are camelCase since language 0.7 (`fs.readFile`, `text.toUpper`)")
+        .help("`av fix` rewrites the old names of a project (`av fix --step 0.7 <folder>` for code outside a project)")
+}
+
+// The records made since the last call (`av fix`: cleared before checking a file).
+export function takeRecords(): Record[] {
+    RECORDING = false
+    const out = RECORDS
+    RECORDS = []
+    return out
+}
+
+// From here on (until `takeRecords`), keep the records.
+export function startRecords() {
+    RECORDS = []
+    RECORDING = true
+}
+
+// The library module a source file is (null: a file of the program's own).
+export function moduleOfPath(p: string): string || null {
+    if (p == "<built-in>") {
+        return "<built-in>"
+    }
+    return stdlib.avModuleOf(p)
+}
+
+// Is the file a program's own (not library code, not a fixture of an old language version, not a generated
+// file)?
+export function userPath(p: string): boolean => moduleOfPath(p) == null
+
+// Does `[lo, hi)` of `span` in its text hold exactly `name`?
+export function writtenAs(sp: Span, name: string): boolean => sp.hi - sp.lo == text.toBytes(name).length
+
+// The span of the last `len` bytes of `sp` (the member in `ns.member`, the module in `internal.gpu_gl`).
+export function tail(sp: Span, len: integer): Span => span(sp.file, if (sp.hi > len) { sp.hi - len } else { 0 }, sp.hi)
+
+// Is `name` a module a program can import with `from internal.<name>`?
+export function moduleExists(name: string): boolean {
+    for (const (n, _) of stdlib.MODULES) {
+        if (n == name) { return true }
+    }
+    return stdlib.isLibraryModule(name)
+}
+
+// Does `bytes[lo..hi]` hold exactly `name`?
+export function bytesHold(bytes: u8[], lo: integer, hi: integer, name: string): boolean {
+    if (lo < 0 || hi > bytes.length || lo > hi) { return false }
+    const want = text.toBytes(name)
+    if (want.length != hi - lo) { return false }
+    for (let i = 0; i < want.length; i++) {
+        if (bytes[lo + i] != want[i]) { return false }
+    }
+    return true
+}
+
+// What the module loader needs for one file of the program's own (`modules.av` `Renamer`).
+export class FileNames {
+    declare {
+        // The file's text, as bytes (only places that hold the name as written are recorded).
+        text: u8[] = []
+        // Imported names written the old way, imported without `as`: local name -> (old, new).
+        locals: Map<string, (string, string)> = new Map()
+        // `import * as csv from internal.csv` (a module written in Aevium): alias -> module.
+        libNs: Map<string, string> = new Map()
+    }
+
+    function holds(sp: Span, name: string): boolean => bytesHold(self.text, sp.lo, sp.hi, name)
+
+    // `ns.member` of a library module (`fs.read_file`, `csv.parse_line`): the name to bind.
+    function member(module: string, member: string, sp: Span, exists: (string) => boolean, diags: Diagnostic[]): string {
+        switch (pick("name", module, member, exists)) {
+            case Pick.Old(b, now):
+                const at = tail(sp, text.toBytes(member).length)
+                if (self.holds(at, member)) {
+                    const d = note(at, member, now, false)
+                    if (d != null) { diags.push(d!) }
+                }
+                return b
+            case Pick.New(b): return b
+            case Pick.Same: return member
+        }
+    }
+
+    // A use of an imported name that was written the old way (recorded, no second error).
+    function localUse(name: string, sp: Span) {
+        const got = self.locals.get(name)
+        if (got != null) {
+            const (old, now) = got!
+            if (self.holds(sp, old)) {
+                note(sp, old, now, true)
+            }
+        }
+    }
+
+    // `import { read_file } from internal.fs` / `{ parse_line } from internal.csv`: the name to bind; an
+    // import written the old way is recorded.
+    function importName(module: string, imp: Ident, local: Ident, own: Set<string>, exists: (string) => boolean, diags: Diagnostic[]): string {
+        switch (pick("name", module, imp.name, exists)) {
+            case Pick.Old(b, now):
+                if (self.holds(imp.span, imp.name)) {
+                    if (local.name == imp.name && own.has(now)) {
+                        // The file has its own `now`: `av fix` cannot rename the uses; listed by the error
+                        if (fix.atLeast(0, 7)) {
+                            diags.push(renamedError(imp.span, imp.name, now))
+                        }
+                    } else {
+                        const d = note(imp.span, imp.name, now, false)
+                        if (d != null) { diags.push(d!) }
+                        if (local.name == imp.name) {
+                            self.locals.set(local.name, (imp.name, now))
+                        }
+                    }
+                }
+                return b
+            case Pick.New(b): return b
+            case Pick.Same: return imp.name
+        }
+    }
+}
+
+// `from internal.gpu_gl`: the module path of an import of a file of the program's own (its last part, which
+// is the module's name).
+export function modulePath(u: UseDecl, bytes: u8[], diags: Diagnostic[]) {
+    const written = u.module
+    const at = tail(u.moduleSpan, text.toBytes(written).length)
+    switch (pick("module", "-", written, moduleExists)) {
+        case Pick.Old(b, now):
+            u.module = b
+            if (bytesHold(bytes, at.lo, at.hi, written)) {
+                const d = note(at, written, now, false)
+                if (d != null) { diags.push(d!) }
+            }
+            break
+        case Pick.New(b):
+            u.module = b
+            break
+        case Pick.Same:
+            break
+    }
+}
+
+// Names a browser API (or WebGL / WebGPU) writes otherwise than the plain rule, kept as the browser has them:
+// applied in the modules of `BROWSER_MODULES`.
+const BROWSER: (string, string)[] = [
+    ("inner_html", "innerHTML"),
+    ("outer_html", "outerHTML"),
+    ("inner_text", "innerText"),
+    ("text_content", "textContent"),
+    ("get_element_by_id", "getElementById"),
+    ("query_selector", "querySelector"),
+    ("query_selector_all", "querySelectorAll"),
+    ("set_attribute", "setAttribute"),
+    ("get_attribute", "getAttribute"),
+    ("remove_attribute", "removeAttribute"),
+    ("has_attribute", "hasAttribute"),
+    ("add_event_listener", "addEventListener"),
+    ("remove_event_listener", "removeEventListener"),
+    ("prevent_default", "preventDefault"),
+    ("stop_propagation", "stopPropagation"),
+    ("append_child", "appendChild"),
+    ("remove_child", "removeChild"),
+    ("request_animation_frame", "requestAnimationFrame"),
+    ("cancel_animation_frame", "cancelAnimationFrame"),
+    ("encode_uri_component", "encodeURIComponent"),
+    ("decode_uri_component", "decodeURIComponent"),
+    ("encode_uri", "encodeURI"),
+    ("decode_uri", "decodeURI"),
+    ("base_uri", "baseURI"),
+    ("document_uri", "documentURI"),
+    ("to_json", "toJSON"),
+    ("local_storage", "localStorage"),
+    ("session_storage", "sessionStorage"),
+    ("client_x", "clientX"),
+    ("client_y", "clientY"),
+    ("offset_x", "offsetX"),
+    ("offset_y", "offsetY"),
+    ("page_x", "pageX"),
+    ("page_y", "pageY"),
+    ("screen_x", "screenX"),
+    ("screen_y", "screenY"),
+    ("movement_x", "movementX"),
+    ("movement_y", "movementY"),
+    ("delta_x", "deltaX"),
+    ("delta_y", "deltaY"),
+    ("delta_z", "deltaZ"),
+    ("key_code", "keyCode"),
+    ("ctrl_key", "ctrlKey"),
+    ("shift_key", "shiftKey"),
+    ("alt_key", "altKey"),
+    ("meta_key", "metaKey"),
+    ("device_pixel_ratio", "devicePixelRatio"),
+    ("inner_width", "innerWidth"),
+    ("inner_height", "innerHeight"),
+    ("client_width", "clientWidth"),
+    ("client_height", "clientHeight"),
+    ("scroll_top", "scrollTop"),
+    ("scroll_left", "scrollLeft"),
+    // WebGL 2: the numbered and `i`/`f`/`v` suffixes are written together, the `2D` / `3D` upper-case
+    ("tex_image_2d", "texImage2D"),
+    ("tex_image_3d", "texImage3D"),
+    ("tex_sub_image_2d", "texSubImage2D"),
+    ("tex_sub_image_3d", "texSubImage3D"),
+    ("tex_storage_2d", "texStorage2D"),
+    ("tex_storage_3d", "texStorage3D"),
+    ("compressed_tex_image_2d", "compressedTexImage2D"),
+    ("copy_tex_image_2d", "copyTexImage2D"),
+    ("framebuffer_texture_2d", "framebufferTexture2D"),
+    ("tex_parameter_i", "texParameteri"),
+    ("tex_parameter_f", "texParameterf"),
+    ("vertex_attrib_i_pointer", "vertexAttribIPointer"),
+    ("get_attrib_location", "getAttribLocation"),
+    ("get_uniform_location", "getUniformLocation"),
+    ("draw_arrays", "drawArrays"),
+    ("draw_elements", "drawElements"),
+    ("draw_arrays_instanced", "drawArraysInstanced"),
+    ("draw_elements_instanced", "drawElementsInstanced"),
+]
+
+// The modules whose names mirror a browser API (`BROWSER` applies there).
+const BROWSER_MODULES: string[] = ["web", "gpu", "gpuGl", "gpu3d", "webgpu", "uiDom", "uiCanvas", "uiWeb"]
+
+// Decisions on single names, each with its reason.
+const OVERRIDES: (string, string, string, string, string)[] = [
+    // The browser's name exists as a twin that calls it: one name, the browser's
+    ("name", "web", "request_frame", "requestAnimationFrame", "`requestAnimationFrame` is the browser's name of the same function"),
+    ("name", "web", "cancel_frame", "cancelAnimationFrame", "`cancelAnimationFrame` is the browser's name of the same function"),
+    ("member", "web.Document", "find_all", "querySelectorAll", "`querySelectorAll` is the browser's name of the same method"),
+]
+
+// Modules whose names are not renamed at all (their content is generated or mirrors an external format:
+// `av regs` output).
+const GENERATED_MODULES: string[] = []
+
+// Members of the built-in types that are not in a table of the checker: (owner, name, kind).
+const RUST_MEMBERS: (string, string, string)[] = [
+    ("ptr", "isNull", "member"),
+    ("raw", "sizeOf", "member"),
+    ("raw", "address", "member"),
+    ("enum", "fromValue", "member"),
+    ("enum", "fromName", "member"),
+    ("enum", "value", "member"),
+    ("-", "toString", "hook"),
+]
+
+// An old name and the existing camelCase one that does the same, which it becomes (a twin whose body is not a
+// plain call): (kind, owner, the camelCase name, why).
+const MERGED: (string, string, string, string)[] = [
+    ("name", "web", "requestAnimationFrame", "the browser's name; `request_frame` is renamed to it (`OVERRIDES`)"),
+    ("name", "web", "cancelAnimationFrame", "the browser's name; `cancel_frame` is renamed to it (`OVERRIDES`)"),
+    (
+        "member",
+        "web.CanvasContext",
+        "drawImage",
+        "`drawImage` takes the browser's 3, 5 or 9 numbers; `draw_image(image, x, y, w?, h?)` calls are its 3- and 5-number forms",
+    ),
+    ("member", "gpu.Context", "drawingBufferWidth", "the same getter body as `drawing_buffer_width` (`this.d().width()`)"),
+    ("member", "gpu.Context", "drawingBufferHeight", "the same getter body as `drawing_buffer_height` (`this.d().height()`)"),
+]
+
+// The new spelling of a library name: the plain rule, the browser's spelling in the modules that mirror a
+// browser API, or an override.
+function newName(kind: string, owner: string, name: string): string || null {
+    const dot = owner.indexOf(".")
+    const module = if (dot < 0) { owner } else { owner.slice(0, dot) }
+    let now = camel(name)
+    if (BROWSER_MODULES.includes(module)) {
+        for (const (o, b) of BROWSER) {
+            if (o == name) {
+                now = b
+                break
+            }
+        }
+    }
+    for (const (k, o, old, n, _) of OVERRIDES) {
+        if (k == kind && o == owner && old == name) {
+            now = if (n.length > 0) { n } else { null }
+            break
+        }
+    }
+    return now
+}
+
+// Everything one scope declares (for collisions) and the rows made from it.
+class Scope {
+    declare {
+        kind: string
+        owner: string
+        names: Set<string> = new Set()
+        rows: Row[] = []
+    }
+}
+
+class Gen {
+    declare {
+        scopes: Map<string, Scope> = new Map()
+        // `module.Type` -> its parent class (`module.Type`) and interfaces, to give a class the members it
+        // inherits.
+        parents: Map<string, string[]> = new Map()
+        skipped: integer = 0
+        // The names `skipped` counts: (owner, name) (`av names-table --exempt`), joined with U+0000.
+        skippedNames: Set<string> = new Set()
+        // camelCase twins already in the library: whose body only calls the snake_case one.
+        twins: Set<string> = new Set()
+        // Functions that only call a snake_case one under another name (not its camelCase): a twin the plain
+        // rule cannot see.
+        hiddenTwins: string[] = []
+    }
+
+    function declare(kind: string, owner: string, name: string, isPublic: boolean, renamable: boolean) {
+        const scopeKind = if (kind == "global" || kind == "hook") { "global" } else { kind }
+        const k = `${scopeKind}\u{0}${owner}`
+        let s = self.scopes.get(k)
+        if (s == null) {
+            s = Scope { kind: scopeKind, owner: owner }
+            self.scopes.set(k, s!)
+        }
+        const sc = s!
+        sc.names.add(name)
+        if (!renamable) {
+            if (camel(name) != null) {
+                self.skipped += 1
+                self.skippedNames.add(`${owner}\u{0}${name}`)
+            }
+            return
+        }
+        const now = newName(kind, owner, name)
+        if (now != null) {
+            let found = false
+            for (const r of sc.rows) {
+                if (r.old == name) { found = true }
+            }
+            if (!found) {
+                sc.rows.push(Row { kind: kind, owner: owner, old: name, now: now!, isPublic: isPublic, twin: false })
+            } else if (isPublic) {
+                for (const r of sc.rows) {
+                    if (r.old == name) { r.isPublic = true }
+                }
+            }
+        }
+    }
+
+    // Every name of a member scope with the ones inherited.
+    function allNames(owner: string, seen: Set<string>): Set<string> {
+        const out: Set<string> = new Set()
+        const own = self.scopes.get(`member\u{0}${owner}`)
+        if (own != null) {
+            for (const n of own!.names.values()) { out.add(n) }
+        }
+        if (seen.has(owner)) {
+            return out
+        }
+        seen.add(owner)
+        const ps = self.parents.get(owner)
+        if (ps != null) {
+            for (const p of ps!) {
+                for (const n of self.allNames(p, seen).values()) { out.add(n) }
+            }
+        }
+        return out
+    }
+
+    function finish(): Row[] || TableErrors {
+        const errors: string[] = []
+        const rows: Row[] = []
+        const keys: string[] = []
+        for (const k of self.scopes.keys()) { keys.push(k) }
+        keys.sort()
+        for (const k of keys) {
+            const s = self.scopes.get(k)!
+            const kind = s.kind
+            const owner = s.owner
+            const names = if (kind == "member") { self.allNames(owner, new Set()) } else { s.names }
+            const to: Map<string, string[]> = new Map()
+            for (const r of s.rows) {
+                let olds = to.get(r.now)
+                if (olds == null) {
+                    const fresh: string[] = []
+                    olds = fresh
+                    to.set(r.now, olds!)
+                }
+                olds!.push(r.old)
+                if (names.has(r.now) && !self.twins.has(key(r.kind, owner, r.now))) {
+                    errors.push(`${kind} ${owner}: \`${r.old}\` -> \`${r.now}\`, but \`${r.now}\` already exists`)
+                }
+            }
+            const nows: string[] = []
+            for (const n of to.keys()) { nows.push(n) }
+            nows.sort()
+            for (const now of nows) {
+                const olds = to.get(now)!
+                if (olds.length > 1) {
+                    const shown: string[] = []
+                    for (const o of olds) { shown.push(`\`${o}\``) }
+                    errors.push(`${kind} ${owner}: ${shown.join(", ")} all become \`${now}\``)
+                }
+            }
+            for (const r of s.rows) {
+                const c = r.copy()
+                c.twin = self.twins.has(key(c.kind, c.owner, c.now))
+                rows.push(c)
+            }
+        }
+        if (errors.length > 0) {
+            return new TableErrors(errors)
+        }
+        rows.sort(compareRows)
+        return rows
+    }
+}
+
+export class TableErrors extends Error {
+    declare {
+        list: string[]
+    }
+    constructor(list: string[]) {
+        super("the rename table has collisions")
+        this.list = list
+    }
+}
+
+// The members of the type `t` as the table's owner names it: `ownerOf` of scan_module.
+function ownerOf(module: string, t: string): string => if (t.includes(".")) { t } else { `${module}.${t}` }
+
+// A module's name as an owner (`uiDom` and the x86 runtime are library-only).
+function scanModule(g: Gen, module: string, source: string, isPublic: boolean) {
+    const generated = GENERATED_MODULES.includes(module)
+    const current = readAsKeywords()
+    const diags: Diagnostic[] = []
+    const toks = lex(source, 0, diags)
+    const (prog, _, _) = parse(toks, 0)
+    const exported: Set<string> = new Set()
+    for (const e of prog.exports) { exported.add(e.name) }
+    const types: Map<string, boolean> = new Map()
+    // `raw` / `packed` / `union` types: the getters and setters of their fields are the fields
+    const externalTypes: Set<string> = new Set()
+    // Types first: methods may come before their type
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Struct(s):
+                types.set(s.name.name, isPublic && exported.has(s.name.name))
+                if (s.layout >= 1 && s.layout <= 3) {
+                    externalTypes.add(s.name.name)
+                }
+                break
+            case Item.Enum(e):
+                types.set(e.name.name, isPublic && exported.has(e.name.name))
+                break
+            case Item.Interface(i):
+                types.set(i.name.name, isPublic && exported.has(i.name.name))
+                break
+            default:
+                break
+        }
+    }
+    const fnRenamable = (f: FnDecl): boolean => !generated && !f.external && !isHandlerName(f.name.name) && !isRuntimeSymbol(f.name.name) && f.name.name != "main"
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Fn(f):
+                g.declare("name", module, f.name.name, isPublic && exported.has(f.name.name), fnRenamable(f))
+                const fo = aliasOf(f)
+                if (fo != null && camel(fo!) != null && newName("name", module, fo!) != f.name.name && !f.name.name.includes("_")) {
+                    g.hiddenTwins.push(`${module}: \`${f.name.name}\` only calls \`${fo!}\``)
+                }
+                if (fo != null && newName("name", module, fo!) == f.name.name) {
+                    g.twins.add(key("name", module, f.name.name))
+                }
+                break
+            case Item.Stmt(st):
+                if (st.kind is StmtKind.Let(_, _, name, _, _, _)) {
+                    g.declare("name", module, name.name, isPublic && exported.has(name.name), !generated && !isRuntimeSymbol(name.name))
+                }
+                break
+            case Item.Struct(s):
+                const tpub = types.get(s.name.name) ?? false
+                g.declare("name", module, s.name.name, tpub, false)
+                const owner = ownerOf(module, s.name.name)
+                // The fields of `raw` / `packed` / `union` types mirror a device or a file format
+                const external = s.layout >= 1 && s.layout <= 3
+                for (let i = 0; i < s.fields.length; i++) {
+                    const f = s.fields[i].0
+                    const isPrivate = i < s.extras.length && s.extras[i].mods.isPrivate
+                    g.declare("member", owner, f.name, tpub && !isPrivate, !generated && !external && !f.name.startsWith("__"))
+                }
+                for (const (f, m) of s.statics) {
+                    g.declare("member", owner, f.name, tpub && !m.isPrivate, !generated)
+                }
+                for (const m of s.members) {
+                    g.declare("member", owner, m.name.name, tpub, false)
+                }
+                if (s.parent != null) {
+                    const pn = s.parent!.name
+                    const p = if (pn.includes(".")) { qualified(prog, pn) } else { ownerOf(module, pn) }
+                    pushParent(g, owner, p)
+                }
+                break
+            case Item.Enum(e):
+                const etpub = types.get(e.name.name) ?? false
+                g.declare("name", module, e.name.name, etpub, false)
+                const eowner = ownerOf(module, e.name.name)
+                for (const v of e.variants) {
+                    g.declare("member", eowner, v.name.name, etpub, false)
+                }
+                break
+            case Item.Interface(i):
+                const itpub = types.get(i.name.name) ?? false
+                g.declare("name", module, i.name.name, itpub, false)
+                const iowner = ownerOf(module, i.name.name)
+                for (const (m, _, _) of i.methods) {
+                    g.declare("member", iowner, m.name, itpub, !generated)
+                }
+                for (const (f, _) of i.fields) {
+                    g.declare("member", iowner, f.name, itpub, !generated)
+                }
+                for (const d of i.defaults) {
+                    g.declare("member", iowner, d.name.name, itpub && !d.mods.isPrivate, !generated)
+                }
+                for (const p of i.parents) {
+                    const q = if (p.name.includes(".")) { qualified(prog, p.name) } else { ownerOf(module, p.name) }
+                    pushParent(g, iowner, q)
+                }
+                break
+            case Item.Impl(im):
+                const mtpub = types.get(im.target.name) ?? false
+                const mowner = ownerOf(module, im.target.name)
+                const mexternal = externalTypes.has(im.target.name)
+                for (const m of im.methods) {
+                    const name = accessorPlain(m.name.name)
+                    const fieldOfExternal = mexternal && m.name.name.startsWith("__")
+                    g.declare("member", mowner, name, mtpub && !m.mods.isPrivate, fnRenamable(m) && !name.startsWith("__") && !fieldOfExternal)
+                    const mo = aliasOf(m)
+                    if (mo != null && camel(accessorPlain(mo!)) != null && newName("member", mowner, accessorPlain(mo!)) != name && !name.includes("_")) {
+                        g.hiddenTwins.push(`${mowner}: \`${name}\` only calls \`${mo!}\``)
+                    }
+                    if (mo != null && newName("member", mowner, accessorPlain(mo!)) == name) {
+                        g.twins.add(key("member", mowner, name))
+                    }
+                }
+                for (const i of im.ifaces) {
+                    const q = if (i.name.includes(".")) { qualified(prog, i.name) } else { ownerOf(module, i.name) }
+                    pushParent(g, mowner, q)
+                }
+                break
+            default:
+                break
+        }
+    }
+    current.drop()
+}
+
+function pushParent(g: Gen, owner: string, p: string) {
+    let ps = g.parents.get(owner)
+    if (ps == null) {
+        const fresh: string[] = []
+        ps = fresh
+        g.parents.set(owner, ps!)
+    }
+    ps!.push(p)
+}
+
+// `recv` is the identifier `this`.
+function isThis(e: Expr): boolean {
+    if (e.kind is ExprKind.Ident(t)) { return t == "this" }
+    return false
+}
+
+// The function a one-line function only calls with its own parameters, if that is all it does.
+function aliasOf(f: FnDecl): string || null {
+    // `set fillStyle(value: string) { this.fill_style = value }`
+    if (f.body.stmts.length == 1 && f.body.tail == null && f.params.length == 1) {
+        if (f.body.stmts[0].kind is StmtKind.Assign(op, target, value, _) && op == null) {
+            if (target.kind is ExprKind.Field(recv, field) && value.kind is ExprKind.Ident(v)) {
+                if (isThis(recv) && v == f.params[0].name.name) {
+                    return field.name
+                }
+            }
+        }
+    }
+    let e: Expr || null = null
+    if (f.body.stmts.length == 0 && f.body.tail != null) {
+        e = f.body.tail
+    } else if (f.body.stmts.length == 1 && f.body.tail == null) {
+        const k = f.body.stmts[0].kind
+        if (k is StmtKind.Return(rv, _) && rv != null) {
+            e = rv
+        } else if (k is StmtKind.Expr(x)) {
+            e = x
+        }
+    }
+    if (e == null) { return null }
+    const ex = e!
+    // `get drawingBufferWidth(): integer => this.drawing_buffer_width`
+    if (ex.kind is ExprKind.Field(recv, field)) {
+        if (f.params.length == 0 && isThis(recv)) { return field.name }
+        return null
+    }
+    let name = ""
+    let args: Arg[] = []
+    if (ex.kind is ExprKind.MethodCall(recv, method, margs) && isThis(recv)) {
+        name = method.name
+        args = margs
+    } else if (ex.kind is ExprKind.Call(callee, cargs) && callee.kind is ExprKind.Ident(n)) {
+        name = n
+        args = cargs
+    } else {
+        return null
+    }
+    if (args.length != f.params.length) { return null }
+    for (let i = 0; i < args.length; i++) {
+        if (args[i].value.kind is ExprKind.Ident(n)) {
+            if (n != f.params[i].name.name) { return null }
+        } else {
+            return null
+        }
+    }
+    return name
+}
+
+// `get x()` / `set x(v)` are methods `__get_x` / `__set_x` inside: the member is `x`.
+export function accessorPlain(name: string): string {
+    const g = strings.stripPrefix(name, "__get_")
+    if (g != null) { return g! }
+    const s = strings.stripPrefix(name, "__set_")
+    if (s != null) { return s! }
+    return name
+}
+
+// `gpu.Context` written in a module: the owner `gpu.Context` (the namespace is the module's alias; the module
+// it stands for, by the file's imports).
+function qualified(prog: Program, name: string): string {
+    let ns = ""
+    let t = name
+    const sp = strings.splitOnce(name, ".")
+    if (sp != null) {
+        ns = sp!.0
+        t = sp!.1
+    }
+    for (const it of prog.items) {
+        if (it is Item.Use(u)) {
+            if (u.alias != null && u.alias!.name == ns) {
+                let m = u.module
+                // Without every leading `internal:`
+                while (m.startsWith("internal:")) { m = m.slice("internal:".length) }
+                return `${m}.${t}`
+            }
+        }
+    }
+    return name
+}
+
+// Makes the rename table from the library built into this `av` and the compiler's own tables.
+export function generate(): string || TableErrors {
+    const rows = generateRows()?
+    let out = ""
+    out += "# Language 0.7: snake_case library names the generator finds: none (a row\n"
+    out += "# here is a name added since: write it camelCase). The old names resolve through compiler/names07_frozen.txt.\n"
+    out += "# GENERATED by `av names-table` from lib/, runtime/web.av, lib/ui and the\n"
+    out += "# compiler's tables; do not edit.\n"
+    out += "# kind\towner\told\tnew\tpub|own[\ttwin]\n"
+    for (const r of rows) {
+        const twin = if (r.twin) { "\ttwin" } else { "" }
+        out += `${r.kind}\t${r.owner}\t${r.old}\t${r.now}\t${if (r.isPublic) { "pub" } else { "own" }}${twin}\n`
+    }
+    return out
+}
+
+export function generateRows(): Row[] || TableErrors {
+    return gather().finish()
+}
+
+// The text of `lib/ui/page/web.av` (app mode's `web` module), built into the program.
+function appWebSource(): string => text.fromBytes(embedBytes("../lib/ui/page/web.av"))
+
+// How many snake_case names the exemptions keep (for `--stats`).
+function gather(): Gen {
+    const g = Gen {}
+    for (const (k, o, n, _) of MERGED) { g.twins.add(key(k, o, n)) }
+    // Module names.
+    for (const (n, _) of stdlib.MODULES) {
+        g.declare("module", "-", n, true, true)
+    }
+    for (const n of stdlib.AV_MODULES) {
+        g.declare("module", "-", n, true, true)
+    }
+    for (const n of web.ENGINE_MODULES) {
+        g.declare("module", "-", n, false, true)
+    }
+    for (const f of stdlib.FUNCTIONS) {
+        g.declare("name", f.module, f.name, true, true)
+    }
+    for (const c of stdlib.CONSTANTS) {
+        g.declare("name", c.module, c.name, true, true)
+    }
+    // The built-in types' methods.
+    const lists: (string, string[])[] = [("string", STR_METHODS), ("array", ARRAY_METHODS), ("map", MAP_METHODS), ("set", SET_METHODS)]
+    for (const (owner, list) of lists) {
+        for (const m of list) {
+            g.declare("member", owner, m, true, true)
+        }
+    }
+    for (const (owner, m, _, _) of stdlib.METHODS) {
+        if (owner == "channel" || owner == "task") {
+            g.declare("member", owner, m, true, true)
+        }
+    }
+    for (const (owner, m, kind) of RUST_MEMBERS) {
+        g.declare(kind, owner, m, true, true)
+    }
+    // Built-in functions.
+    const globals: string[] = []
+    for (const b of BUILTINS) { globals.push(b) }
+    for (const b of COMPTIME_BUILTINS) { globals.push(b) }
+    for (const b of SHADER_BUILTINS) { globals.push(b) }
+    for (const b of TASK_BUILTINS) { globals.push(b) }
+    for (const b of globals) {
+        g.declare("global", "-", b, true, !b.startsWith("__"))
+    }
+    // The modules written in Aevium.
+    for (const n of stdlib.AV_MODULES) {
+        scanModule(g, n, stdlib.avModule(n)!, true)
+    }
+    const webSrc = web.moduleSource(web.MODULE)
+    if (webSrc != null) {
+        scanModule(g, web.MODULE, webSrc!, true)
+    }
+    // App mode's `web` module: the same names as the browser's, and a few more
+    scanModule(g, web.MODULE, appWebSource(), true)
+    for (const n of web.ENGINE_MODULES) {
+        scanModule(g, n, web.moduleSource(n)!, false)
+    }
+    return g
+}
+
+// `av names-table [--check] [--stats]`: writes `compiler/names07.txt`, or says whether it is up to date.
+export function cmdTable(args: string[]): integer {
+    const check = args.includes("--check")
+    const stats = args.includes("--stats")
+    if (args.includes("--exempt")) {
+        // (the snake_case names the exemptions keep: extern, handlers, runtime symbols, `raw` fields, generated modules)
+        const names: string[] = []
+        for (const k of gather().skippedNames.values()) { names.push(k) }
+        names.sort()
+        for (const k of names) {
+            const parts = k.split("\u{0}")
+            print(`${parts[0]}\t${parts[1]}`)
+        }
+        return 0
+    }
+    let generated = ""
+    switch (generate()) {
+        case t: string:
+            generated = t
+            break
+        case e: TableErrors:
+            process.printErr("error: the rename table has collisions; settle each with an entry in `OVERRIDES` (compiler/names07.av):")
+            for (const l of e.list) {
+                process.printErr(`  ${l}`)
+            }
+            return 1
+    }
+    if (stats) {
+        const rows = parseTable(generated)
+        const by: Map<string, integer> = new Map()
+        for (const r of rows) {
+            const k = `${r.kind}\u{0}${if (r.isPublic) { "1" } else { "0" }}`
+            by.set(k, (by.get(k) ?? 0) + 1)
+        }
+        print(`${rows.length} rows`)
+        const ks: string[] = []
+        for (const k of by.keys()) { ks.push(k) }
+        ks.sort()
+        for (const k of ks) {
+            const parts = k.split("\u{0}")
+            print(`  ${parts[0]} ${if (parts[1] == "1") { "pub" } else { "own" }}: ${by.get(k)!}`)
+        }
+        const g = gather()
+        print(`${g.skipped} snake_case names left as they are (extern, handlers, runtime symbols, \`raw\` fields, generated modules)`)
+        print(`${g.twins.size} twins (the camelCase name already calls the snake_case one)`)
+        const merged: string[] = []
+        for (const (_, _, _, n, _) of OVERRIDES) { merged.push(n) }
+        for (const h of g.hiddenTwins) {
+            let isMerged = false
+            for (const m of merged) {
+                if (h.includes(`\`${m}\``)) { isMerged = true }
+            }
+            if (!isMerged) {
+                print(`hidden twin (decide in OVERRIDES/MERGED): ${h}`)
+            }
+        }
+    }
+    const path = TABLE_PATH
+    if (check) {
+        // The library has no snake_case name left: a row is a name added since
+        const left = parseTable(generated)
+        if (left.length > 0) {
+            process.printErr("error: snake_case library names (write them camelCase; compiler/names07_frozen.txt never changes):")
+            for (const r of left) {
+                process.printErr(`  ${r.kind} ${r.owner}: \`${r.old}\` -> \`${r.now}\``)
+            }
+            return 1
+        }
+        print("no snake_case library name left")
+        return 0
+    }
+    if (stats) {
+        return 0
+    }
+    try {
+        fs.writeFile(path, generated)
+    } catch (e) {
+        process.printErr(`error: cannot write ${path}: ${e.message}`)
+        return 1
+    }
+    print(`wrote ${path} (${parseTable(generated).length} rows)`)
+    return 0
+}
+
+// A candidate W0018: where, the name, what it is, and the type it belongs to (for the fields of types decoded
+// from JSON, which keep their names).
+export class Decl {
+    declare {
+        span: Span
+        name: string
+        what: string
+        owner: string || null
+    }
+}
+
+// A snake_case declaration of a program's own files (what W0018 is about), for `av fix --names`: where its
+// name is written, the name, the camelCase spelling, what it is, the type it belongs to, and whether it is an
+// `override`.
+export class SnakeDecl {
+    declare {
+        span: Span
+        name: string
+        now: string
+        what: string
+        owner: string || null
+        isOverride: boolean
+    }
+    function copy(): SnakeDecl => SnakeDecl { span: self.span, name: self.name, now: self.now, what: self.what, owner: self.owner, isOverride: self.isOverride }
+}
+
+// Functions the compiler or a build finds by name: never renamed.
+export function isEntryName(name: string): boolean {
+    return ["main", "kernel_main", "efi_main", "aevium_putc", "aevium_halt", "aevium_exception"].includes(name)
+        || ["module_init", "module_vendor", "module_device", "module_probe", "module_remove"].includes(name)
+}
+
+// W0018 for every snake_case name declared in the program's own files.
+export function snakeWarnings(prog: Program, paths: string[], jsonTypes: Set<string>): Diagnostic[] {
+    if (!on() || !fix.atLeast(0, 7)) {
+        return []
+    }
+    return snakeWarningsOf(snakeFind(prog, paths), jsonTypes)
+}
+
+// `snakeWarnings` of what `snakeFind` found in the program as loaded.
+export function snakeWarningsOf(found: SnakeFound, jsonTypes: Set<string>): Diagnostic[] {
+    if (!on() || !fix.atLeast(0, 7)) {
+        return []
+    }
+    const out: Diagnostic[] = []
+    for (const d of snakeFilter(found, jsonTypes)) {
+        if (d.isOverride) { continue }
+        out.push(
+            Diagnostic.warning(SNAKE, `\`${d.name}\` is snake_case: write \`${d.now}\``)
+                .primary(d.span, `this ${d.what} is named the old way`)
+                .note("functions, methods, variables, fields and parameters are camelCase since language 0.7; `UPPER_SNAKE` is for constants"),
+        )
+    }
+    return out
+}
+
+function memberSet(m: Map<string, Set<string>>, k: string): Set<string> {
+    let s = m.get(k)
+    if (s == null) {
+        s = new Set()
+        m.set(k, s!)
+    }
+    return s!
+}
+
+// The same for a Map from a name to names.
+function parentList(m: Map<string, string[]>, k: string): string[] {
+    let s = m.get(k)
+    if (s == null) {
+        const fresh: string[] = []
+        s = fresh
+        m.set(k, s!)
+    }
+    return s!
+}
+
+// The declarations W0018 is about, and the `override` methods of the program's own types that would be named
+// the same way (`SnakeDecl.isOverride`).
+export function snakeDecls(prog: Program, paths: string[], jsonTypes: Set<string>): SnakeDecl[] {
+    return snakeFilter(snakeFind(prog, paths), jsonTypes)
+}
+
+// What `snakeDecls` finds in a program before it looks at the JSON types: the declarations, the types with an
+// outside layout, the library types, and which files are the program's own.
+export class SnakeFound {
+    declare {
+        found: Decl[]
+        external: Set<string>
+        libTypes: Set<string>
+        user: boolean[]
+    }
+}
+
+// The first part of `snakeDecls` (it only reads the program).
+export function snakeFind(prog: Program, paths: string[]): SnakeFound {
+    const user: boolean[] = []
+    for (const p of paths) { user.push(userPath(p) && !exemptFile(p)) }
+    const isUser = (sp: Span): boolean => sp.file >= 0 && sp.file < user.length && user[sp.file]
+    // Members a program's own declaration must match: those of library types and interfaces, and what each
+    // type extends / implements.
+    const members: Map<string, Set<string>> = new Map()
+    const parents: Map<string, string[]> = new Map()
+    const libTypes: Set<string> = new Set()
+    const external: Set<string> = new Set()
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Struct(s):
+                if (!isUser(s.span)) {
+                    libTypes.add(s.name.name)
+                }
+                if (s.layout >= 1 && s.layout <= 3) {
+                    external.add(s.name.name)
+                }
+                const sm = memberSet(members, s.name.name)
+                for (const (f, _) of s.fields) { sm.add(f.name) }
+                if (s.parent != null) {
+                    parentList(parents, s.name.name).push(s.parent!.name)
+                }
+                break
+            case Item.Interface(i):
+                if (!isUser(i.span)) {
+                    libTypes.add(i.name.name)
+                }
+                const m = memberSet(members, i.name.name)
+                for (const (n, _, _) of i.methods) { m.add(n.name) }
+                for (const (n, _) of i.fields) { m.add(n.name) }
+                for (const d of i.defaults) { m.add(d.name.name) }
+                const ip = parentList(parents, i.name.name)
+                for (const p of i.parents) { ip.push(p.name) }
+                break
+            case Item.Impl(im):
+                const imm = memberSet(members, im.target.name)
+                for (const x of im.methods) { imm.add(accessorPlain(x.name.name)) }
+                const imp = parentList(parents, im.target.name)
+                for (const x of im.ifaces) { imp.push(x.name) }
+                break
+            default:
+                break
+        }
+    }
+    // A class whose parent is a Python class, or whose parent is one
+    const pyNames: Set<string> = new Set()
+    for (const it of prog.items) {
+        if (it is Item.Use(u)) {
+            if (u.kind == UseKind.Py) {
+                for (const (_, l) of u.names) { pyNames.add(l.name) }
+                if (u.alias != null) { pyNames.add(`${u.alias!.name}.`) }
+            }
+        }
+    }
+    const pyTied: Set<string> = new Set()
+    if (pyNames.size > 0) {
+        let grew = true
+        while (grew) {
+            grew = false
+            for (const it of prog.items) {
+                if (it is Item.Struct(s)) {
+                    if (s.parent != null && !pyTied.has(s.name.name)) {
+                        const pn = s.parent!.name
+                        const dot = pn.indexOf(".")
+                        if (pyTied.has(pn) || pyNames.has(pn) || (dot > 0 && pyNames.has(pn.slice(0, dot + 1)))) {
+                            pyTied.add(s.name.name)
+                            external.add(s.name.name)
+                            grew = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Does a library type that `t` extends or implements have a member `name`?
+    const tied = (t: string, name: string): boolean => {
+        const todo: string[] = []
+        const first = parents.get(t)
+        if (first != null) { for (const p of first!) { todo.push(p) } }
+        const seen: Set<string> = new Set()
+        while (todo.length > 0) {
+            const p = todo.pop()!
+            if (seen.has(p)) {
+                continue
+            }
+            seen.add(p)
+            if (libTypes.has(p)) {
+                const ms = members.get(p)
+                if (ms != null && ms!.has(name)) {
+                    return true
+                }
+            }
+            const more = parents.get(p)
+            if (more != null) { for (const q of more!) { todo.push(q) } }
+        }
+        return false
+    }
+    const entryExports: Set<string> = new Set()
+    for (const e of prog.exports) { entryExports.add(e.name) }
+    const shared = SHARED
+    const found: Decl[] = []
+    const fns: (FnDecl, string || null)[] = []
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Fn(f):
+                fns.push((f, null))
+                break
+            case Item.Impl(im):
+                for (const m of im.methods) { fns.push((m, im.target.name)) }
+                break
+            case Item.Interface(i):
+                for (const m of i.defaults) { fns.push((m, i.name.name)) }
+                for (const (m, ps, _) of i.methods) {
+                    found.push(Decl { span: m.span, name: m.name, what: "method", owner: i.name.name })
+                    for (const p of ps) {
+                        found.push(Decl { span: p.name.span, name: p.name.name, what: "parameter", owner: null })
+                    }
+                }
+                for (const (f, _) of i.fields) {
+                    found.push(Decl { span: f.span, name: f.name, what: "field", owner: i.name.name })
+                }
+                break
+            case Item.Struct(s):
+                for (const (f, _) of s.fields) {
+                    found.push(Decl { span: f.span, name: f.name, what: "field", owner: s.name.name })
+                }
+                for (const (f, _) of s.statics) {
+                    found.push(Decl { span: f.span, name: f.name, what: "field", owner: s.name.name })
+                }
+                break
+            case Item.Enum(e):
+                for (const v of e.variants) {
+                    for (const (f, _) of v.fields) {
+                        found.push(Decl { span: f.span, name: f.name, what: "field", owner: e.name.name })
+                    }
+                }
+                break
+            case Item.Stmt(s):
+                stmtDecls(s, found)
+                break
+            case Item.Use(_):
+                break
+        }
+    }
+    for (const (f, owner) of fns) {
+        if (!isUser(f.span)) {
+            continue
+        }
+        const plain = accessorPlain(f.name.name)
+        let what = if (owner != null) { "method" } else { "function" }
+        const okName = !f.external
+            && !isHandlerName(plain)
+            && !(owner == null && isEntryName(plain))
+            && !(owner == null && shared && entryExports.has(f.name.name))
+            && !(owner != null && tied(owner!, plain))
+            && !(owner != null && pyTied.has(owner!))
+        if (okName) {
+            if (f.mods.isOverride) { what = "override" }
+            found.push(Decl { span: f.name.span, name: plain, what: what, owner: owner })
+        }
+        // The parameters of an `extern function` are the C function's
+        if (!f.external) {
+            for (const p of f.params) {
+                found.push(Decl { span: p.name.span, name: p.name.name, what: "parameter", owner: null })
+            }
+            // The body as it is: `Locals` only reads it
+            const v = Locals { out: found }
+            walkBody(f.body, v)
+        }
+    }
+    return SnakeFound { found: found, external: external, libTypes: libTypes, user: user }
+}
+
+// The second part of `snakeDecls`: the declarations to rename.
+function snakeFilter(f: SnakeFound, jsonTypes: Set<string>): SnakeDecl[] {
+    const user = f.user
+    const isUser = (sp: Span): boolean => sp.file >= 0 && sp.file < user.length && user[sp.file]
+    const found = f.found
+    const external = f.external
+    const libTypes = f.libTypes
+    const out: SnakeDecl[] = []
+    const seen: Set<string> = new Set()
+    for (const d of found) {
+        const shown = demangle(d.name)
+        const now = camel(shown)
+        if (now == null) { continue }
+        const at = `${d.span.file}:${d.span.lo}`
+        if (!isUser(d.span) || !writtenAs(d.span, shown) || isRuntimeSymbol(shown) || seen.has(at)) {
+            continue
+        }
+        seen.add(at)
+        if (d.what == "field" && d.owner != null && (external.has(d.owner!) || jsonTypes.has(d.owner!) || libTypes.has(d.owner!))) {
+            continue
+        }
+        const isOverride = d.what == "override"
+        out.push(SnakeDecl { span: d.span, name: shown, now: now!, what: if (isOverride) { "method" } else { d.what }, owner: d.owner, isOverride: isOverride })
+    }
+    return out
+}
+
+// The variables a statement declares.
+function stmtDecls(s: Stmt, out: Decl[]) {
+    switch (s.kind) {
+        case StmtKind.Let(_, _, name, _, value, _):
+            // `extern const host_text: usize`: the name is the linker's symbol, unless `= "symbol"` names it
+            const sym = externSymbol(value)
+            if (sym != null && demangle(name.name) == sym!) {
+                break
+            }
+            out.push(Decl { span: name.span, name: name.name, what: "variable", owner: null })
+            break
+        case StmtKind.For(_, _, variable, _, _, _):
+            out.push(Decl { span: variable.span, name: variable.name, what: "variable", owner: null })
+            break
+        case StmtKind.Try(_, handler, _, _):
+            if (handler != null && handler!.0 != null) {
+                const e = handler!.0!
+                out.push(Decl { span: e.span, name: e.name, what: "variable", owner: null })
+            }
+            break
+        default:
+            break
+    }
+}
+
+// The symbol of an `extern const`.
+function externSymbol(e: Expr): string || null {
+    if (e.kind is ExprKind.Call(callee, args) && callee.kind is ExprKind.Ident(n) && n == EXTERN_SYMBOL) {
+        if (args.length > 0 && args[0].value.kind is ExprKind.Str(s)) {
+            return s
+        }
+    }
+    return null
+}
+
+class Locals implements VisitMut {
+    declare {
+        out: Decl[]
+    }
+    function stmt(s: Stmt) {
+        stmtDecls(s, self.out)
+    }
+    function expr(e: Expr) {
+        if (e.kind is ExprKind.Lambda(params, _, _)) {
+            for (const p of params) {
+                self.out.push(Decl { span: p.name.span, name: p.name.name, what: "parameter", owner: null })
+            }
+        }
+    }
+}
+
+// Files the warning leaves alone: test files of old language versions (`tests/fix*`) and files made by
+// `av regs` (their first lines say so).
+function exemptFile(p: string): boolean {
+    const s = p.replaceAll("\\", "/")
+    if (s.includes("/tests/fix")) {
+        return true
+    }
+    const t = pathbuf.readToString(p)
+    if (t == null) { return false }
+    let n = 0
+    for (const l of t!.lines()) {
+        if (n >= 4) { break }
+        n++
+        if (l.startsWith("//!") && l.includes("Generated by `av regs`")) { return true }
+    }
+    return false
+}
+
+// The new spelling of a method or field written the old way on an `any` (checked at run time, so the checker
+// cannot say): any `member` row of the table with that old name.
+export function dynMemberSpelling(old: string): string || null => table().dynOld.get(old)
+
+// A method name in a run-time message of a dynamic call: `` `find_index` `` and, when that is an old library
+// spelling, `` `find_index` (now `findIndex`) ``.
+export function dynName(m: string): string => `\`${m}\`${dynHint(m)}`
+
+// The part after the name: ` (now `findIndex`)`, or nothing.
+export function dynHint(m: string): string {
+    // Language 0.8, TypeScript's names: `len` (now `length`), `upper` (now `toUpperCase`), ...
+    const now8 = names08.dynSpelling(m)
+    if (now8 != null) {
+        return ` (now \`${now8!}\`)`
+    }
+    const now = dynMemberSpelling(m)
+    if (now != null && on() && now! != m) {
+        return ` (now \`${now!}\`)`
+    }
+    return ""
+}

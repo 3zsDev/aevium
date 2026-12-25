@@ -1,0 +1,1545 @@
+// The checker's part for class features: `private` and `readonly` members, default values of fields, getters
+// and setters, `abstract` classes and methods, `override`, and named arguments evaluated in the order they
+// are written.
+
+import { toBytes } from internal.text
+import { Span, span, demangle } from "./source.av"
+import { Diagnostic, didYouMean } from "./diag.av"
+import {
+    Expr, ExprKind, Stmt, StmtKind, Block, Ident, Arg, Arm, Pattern, Param, TypeExpr, TypeKind, FnDecl, Mods, Program, Item,
+    EnumDecl, Variant, ImplDecl, RawMemberKind, BinOp, UnOp, NodeId, VisitMut, walkProgramExprs, accessorName, accessorProperty,
+    refPlace,
+} from "./ast.av"
+import * as names07 from "./names07.av"
+import {
+    Checker, Ty, FnSig, FnCtx, MethodKind, IdentRes, sameTy, compat, an, nonNull, isAdapter, fitsByType, pairKey, unpair,
+    spanKey, NO_SPAN,
+} from "./check.av"
+import { typeExpr } from "./check_decided.av"
+import { fitsByInstances } from "./check_genifaces.av"
+
+// A member written with `private` or `readonly`.
+export class MemberRule {
+    declare {
+        // The type whose code declared it (a class that extends it inherits the rule unchanged).
+        owner: string
+        isPrivate: boolean
+        // `protected` (0.6): the code of `owner` and of the types that extend it.
+        isProtected: boolean
+        readonly: boolean
+        isStatic: boolean
+        // Where it is declared.
+        decl: Span
+        // Its name as written (`area` for the getter method `__get_area`).
+        shown: string
+        // "field", "static field", "method", "static method", "getter", "setter" or "constructor".
+        kind: string
+    }
+    function copy(): MemberRule => MemberRule {
+        owner: self.owner, isPrivate: self.isPrivate, isProtected: self.isProtected, readonly: self.readonly, isStatic: self.isStatic,
+        decl: self.decl, shown: self.shown, kind: self.kind,
+    }
+}
+
+export class ClassState {
+    declare {
+        // (type, member) -> its rule, for the members written with `private` or `readonly` (`pairKey`).
+        rules: Map<string, MemberRule> = new Map()
+        // Where the code of each type is written: its `class` / `define` body, its `create` blocks.
+        regions: Map<string, Span[]> = new Map()
+        // Where each type's constructors are written (they may set its `readonly` fields).
+        ctorRegions: Map<string, Span[]> = new Map()
+        // (type, field) -> the hidden function that gives the field's default value (`pairKey`).
+        defaults: Map<string, string> = new Map()
+        // The fields with a default value that each type declares itself, in order: (field, function).
+        ownDefaults: Map<string, (string, string, Span)[]> = new Map()
+        // The hidden default-value functions.
+        defaultFns: Set<string> = new Set()
+        // Property names that have a getter or setter in some type.
+        accessorProps: Set<string> = new Set()
+        abstractTypes: Set<string> = new Set()
+        // The members each type declares itself (before inheritance copies the parent's).
+        ownMembers: Map<string, Set<string>> = new Map()
+        // Where each of those is declared: (type, member) -> the span of its name (`pairKey`).
+        ownSpans: Map<string, Span> = new Map()
+        // Calls to put in written order: id of the first written argument -> the written order.
+        hoists: Map<integer, integer[]> = new Map()
+        // Errors already reported (code, place): code checked more than once reports once.
+        reported: Set<string> = new Set()
+        // (interface, method) -> the adapter method that calls through the interface go to.
+        ifaceAliases: Map<string, string> = new Map()
+    }
+}
+
+function isAsciiAlnum(ch: string): boolean => (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || (ch >= "0" && ch <= "9")
+
+// The name of the adapter method of interface `i`'s method `m` (`ifaceAdapters`).
+export function adapterName(i: string, m: string): string {
+    const parts: string[] = []
+    for (const ch of i.chars()) { parts.push(if (isAsciiAlnum(ch)) { ch } else { "_" }) }
+    return `__if_${parts.join("")}_${m}`
+}
+
+// An interface method that cannot have an adapter: the types' methods must take and give its exact types
+// (`missingMembers`).
+export function noAdapter(sig: FnSig): boolean {
+    if (sig.tparams.length > 0 || sig.variadic || sig.refs.some((r) => r)) { return true }
+    for (const (_, t) of sig.params) {
+        if (namesSelf(t)) { return true }
+    }
+    return namesSelf(sig.ret)
+}
+
+// Does `t` name `Self` anywhere?
+function namesSelf(t: Ty): boolean {
+    switch (t) {
+        case Ty.Param(n, _): return n == "Self"
+        case Ty.Array(x): return namesSelf(x)
+        case Ty.Nullable(x): return namesSelf(x)
+        case Ty.Fn(ps, r): return ps.some((p) => namesSelf(p)) || namesSelf(r)
+        case Ty.App(_, xs): return xs.some((x) => namesSelf(x))
+        case Ty.Union(xs): return xs.some((x) => namesSelf(x))
+        default: return false
+    }
+}
+
+// Does the type written `t` name the type `name` (a type parameter) anywhere in it?
+function namesType(t: TypeExpr, name: string): boolean {
+    switch (t.kind) {
+        case TypeKind.Named(n): return n.name == name
+        case TypeKind.Array(x, _): return namesType(x, name)
+        case TypeKind.Nullable(x, _): return namesType(x, name)
+        case TypeKind.Fixed(x, _, _): return namesType(x, name)
+        case TypeKind.Fn(ps, r, _): return ps.some((p) => namesType(p, name)) || (r != null && namesType(r, name))
+        case TypeKind.Applied(n, args, _): return n.name == name || args.some((a) => namesType(a, name))
+    }
+}
+
+// Whether `region` holds `at`.
+function within(region: Span, at: Span): boolean => region.file == at.file && region.lo <= at.lo && at.hi <= region.hi
+
+// An expression whose evaluation cannot run code, change anything or stop the program. A name can read what
+// another argument changes, but then that argument is not trivial, and all of them are put in order.
+export function trivial(e: Expr): boolean => constant(e) || e.kind is ExprKind.Ident
+
+// A literal or a lambda: the same whenever it is evaluated (it is left where it is).
+function constant(e: Expr): boolean {
+    switch (e.kind) {
+        case ExprKind.Int(_): return true
+        case ExprKind.Float(_): return true
+        case ExprKind.Str(_): return true
+        case ExprKind.Bool(_): return true
+        case ExprKind.Null: return true
+        case ExprKind.Lambda(_, _, _): return true
+        case ExprKind.Unary(op, x): return op == UnOp.Neg && (x.kind is ExprKind.Int || x.kind is ExprKind.Float)
+        default: return false
+    }
+}
+
+function shownType(t: string): string => demangle(t)
+
+// `map[key]`, made empty first when missing.
+function spansOf(m: Map<string, Span[]>, key: string): Span[] {
+    const have = m.get(key)
+    if (have != null) { return have }
+    const made: Span[] = []
+    m.set(key, made)
+    return made
+}
+
+function setOf(m: Map<string, Set<string>>, key: string): Set<string> {
+    const have = m.get(key)
+    if (have != null) { return have }
+    const made: Set<string> = new Set()
+    m.set(key, made)
+    return made
+}
+
+function fresh(c: Checker): NodeId {
+    c.nextId += 1
+    return c.nextId
+}
+
+// Reports `d` unless the same error was already reported at the same place.
+export function errOnce(c: Checker, d: Diagnostic) {
+    const sp = d.primarySpan() ?? NO_SPAN
+    const key = `${d.code}\u{0}${spanKey(sp)}`
+    if (!c.cls.reported.has(key)) {
+        c.cls.reported.add(key)
+        c.err(d)
+    }
+}
+
+// Is the code at `at` part of `owner` (written in its body or one of its `create` blocks)?
+export function inside(c: Checker, owner: string, at: Span): boolean {
+    const rs = c.cls.regions.get(owner)
+    return rs != null && rs.some((r) => within(r, at))
+}
+
+function isSuperCall(e: Expr): boolean {
+    if (e.kind is ExprKind.Call(callee, _)) {
+        if (callee.kind is ExprKind.Ident(n)) { return n == "super" }
+    }
+    return false
+}
+
+// Before inheritance: collects the modifiers, the places where each type's code is written, the default
+// values and puts the default values at the start of each constructor.
+export function classFeatures(c: Checker, prog: Program) {
+    const parentOf: Map<string, string> = new Map()
+    const hasCtor: Set<string> = new Set()
+    const existing: Set<string> = new Set()
+    for (const it of prog.items) {
+        if (it is Item.Fn(f)) { existing.add(f.name.name) }
+    }
+    const newFns: FnDecl[] = []
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Struct(s):
+                const t = s.name.name
+                spansOf(c.cls.regions, t).push(s.span)
+                if (s.isAbstract) { c.cls.abstractTypes.add(t) }
+                if (s.parent != null) { parentOf.set(t, s.parent.name) }
+                for (let i = 0; i < s.fields.length; i++) {
+                    const (f, ty) = s.fields[i]
+                    setOf(c.cls.ownMembers, t).add(f.name)
+                    if (i >= s.extras.length) { continue }
+                    const x = s.extras[i]
+                    if (x.mods.isPrivate || x.mods.isProtected || x.mods.readonly) {
+                        const rule = MemberRule { owner: t, isPrivate: x.mods.isPrivate, isProtected: x.mods.isProtected, readonly: x.mods.readonly, isStatic: false, decl: f.span, shown: f.name, kind: "field" }
+                        c.cls.rules.set(pairKey(t, f.name), rule)
+                    }
+                    // The length keeps `A_b` + `c` apart from `A` + `b_c`
+                    const fname = `__default${toBytes(t).length}_${t}_${f.name}`
+                    // The expression moves into the hidden function, so that it is in the program once
+                    const dflt = x.default
+                    x.default = null
+                    if (dflt != null || existing.has(fname)) {
+                        const own = c.cls.ownDefaults.get(t)
+                        if (own != null) {
+                            own.push((f.name, fname, f.span))
+                        } else {
+                            c.cls.ownDefaults.set(t, [(f.name, fname, f.span)])
+                        }
+                        c.cls.defaults.set(pairKey(t, f.name), fname)
+                        c.cls.defaultFns.add(fname)
+                    }
+                    if (dflt != null && !existing.has(fname)) {
+                        // Only the type parameters the field's type names: a call with no arguments could not
+                        // tell the others, E0910/E0914
+                        const tps: (Ident, Ident || null)[] = []
+                        for (const p of s.tparams) {
+                            if (namesType(ty, p.name)) { tps.push((p.copy(), null)) }
+                        }
+                        newFns.push(FnDecl {
+                            name: Ident { name: fname, span: NO_SPAN },
+                            tparams: tps,
+                            hasSelf: false,
+                            isStatic: false,
+                            params: [],
+                            ret: ty.copy(),
+                            span: dflt.span,
+                            body: Block { stmts: [], span: dflt.span, tail: dflt },
+                            external: false,
+                            mods: Mods {},
+                        })
+                    }
+                }
+                for (const (f, m) of s.statics) {
+                    if (m.isPrivate || m.isProtected || m.readonly) {
+                        const rule = MemberRule { owner: t, isPrivate: m.isPrivate, isProtected: m.isProtected, readonly: m.readonly, isStatic: true, decl: f.span, shown: f.name, kind: "static field" }
+                        c.cls.rules.set(pairKey(t, f.name), rule)
+                    }
+                }
+                break
+            case Item.Impl(im):
+                const t2 = im.target.name
+                spansOf(c.cls.regions, t2).push(im.span)
+                for (const m of im.methods) {
+                    setOf(c.cls.ownMembers, t2).add(m.name.name)
+                    c.cls.ownSpans.set(pairKey(t2, m.name.name), m.name.span)
+                    const ctor = m.name.name == "constructor"
+                    if (ctor) {
+                        hasCtor.add(t2)
+                        spansOf(c.cls.ctorRegions, t2).push(m.span)
+                    }
+                    const p = accessorProperty(m.name.name)
+                    if (p != null && m.mods.accessor != 0) { c.cls.accessorProps.add(p) }
+                    if (m.mods.isPrivate || m.mods.isProtected) {
+                        let kind = "method"
+                        if (ctor) {
+                            kind = "constructor"
+                        } else if (m.mods.accessor == 1) {
+                            kind = "getter"
+                        } else if (m.mods.accessor == 2) {
+                            kind = "setter"
+                        } else if (m.isStatic) {
+                            kind = "static method"
+                        }
+                        const shown = if (m.mods.accessor != 0) { accessorProperty(m.name.name) ?? m.name.name } else { m.name.name }
+                        const rule = MemberRule { owner: t2, isPrivate: m.mods.isPrivate, isProtected: m.mods.isProtected, readonly: false, isStatic: m.isStatic, decl: m.name.span, shown: shown, kind: kind }
+                        c.cls.rules.set(pairKey(t2, m.name.name), rule)
+                    }
+                }
+                break
+            default:
+                break
+        }
+    }
+    for (const f of newFns) { prog.items.push(Item.Fn(f)) }
+    if (c.cls.ownDefaults.size == 0) { return }
+    // Each constructor starts by setting the fields that have a default value: its own type's.
+    const inits: (integer, integer, Stmt[])[] = []
+    for (let ii = 0; ii < prog.items.length; ii++) {
+        const it = prog.items[ii]
+        if (!(it is Item.Impl)) { continue }
+        if (it is Item.Impl(im)) {
+            const t = im.target.name
+            for (let mi = 0; mi < im.methods.length; mi++) {
+                const m = im.methods[mi]
+                if (m.name.name != "constructor") { continue }
+                const chain: string[] = []
+                let up = parentOf.get(t)
+                while (up != null) {
+                    const p = up
+                    if (hasCtor.has(p) || chain.includes(p) || p == t) { break }
+                    up = parentOf.get(p)
+                    chain.push(p)
+                }
+                const list: (string, string, Span)[] = []
+                for (let k = chain.length - 1; k >= 0; k--) {
+                    const xs = c.cls.ownDefaults.get(chain[k])
+                    if (xs != null) {
+                        for (const x of xs) { list.push(x) }
+                    }
+                }
+                const mine = c.cls.ownDefaults.get(t)
+                if (mine != null) {
+                    for (const x of mine) { list.push(x) }
+                }
+                if (list.length == 0) { continue }
+                const stmts: Stmt[] = []
+                for (const (f, fname, decl) of list) { stmts.push(defaultInit(c, m, f, fname, decl)) }
+                inits.push((ii, mi, stmts))
+            }
+        }
+    }
+    for (const (ii, mi, stmts) of inits) {
+        const it = prog.items[ii]
+        if (it is Item.Impl(im)) {
+            const body = im.methods[mi].body
+            const tl = body.tail
+            if (tl != null && isSuperCall(tl)) {
+                body.tail = null
+                body.stmts.push(Stmt { kind: StmtKind.Expr(tl) })
+            }
+            let at = 0
+            if (body.stmts.length > 0 && body.stmts[0].kind is StmtKind.Expr(e)) {
+                if (isSuperCall(e)) { at = 1 }
+            }
+            for (let k = 0; k < stmts.length; k++) { body.stmts.insert(at + k, stmts[k]) }
+        }
+    }
+}
+
+// `this.field = __default_Type_field()` at the start of a constructor.
+function defaultInit(c: Checker, ctor: FnDecl, field: string, fname: string, decl: Span): Stmt {
+    const sp = ctor.name.span
+    const recv = Expr { id: fresh(c), span: sp, kind: ExprKind.Ident("this") }
+    const target = Expr { id: fresh(c), span: sp, kind: ExprKind.Field(recv, Ident { name: field, span: decl }) }
+    const callee = Expr { id: fresh(c), span: sp, kind: ExprKind.Ident(fname) }
+    const value = Expr { id: fresh(c), span: sp, kind: ExprKind.Call(callee, []) }
+    return Stmt { kind: StmtKind.Assign(null, target, value, sp) }
+}
+
+// A child class without a constructor of its own gets a copy of its parent's (`inherit`): the copy then also
+// sets the child's own fields that have a default value, at its end.
+export function childDefaults(c: Checker, child: string, added: FnDecl[]) {
+    const list = c.cls.ownDefaults.get(child)
+    if (list == null) { return }
+    for (const m of added) {
+        if (m.name.name != "constructor") { continue }
+        const stmts: Stmt[] = []
+        for (const (f, fname, decl) of list) { stmts.push(defaultInit(c, m, f, fname, decl)) }
+        const t = m.body.tail
+        if (t != null) {
+            m.body.tail = null
+            m.body.stmts.push(Stmt { kind: StmtKind.Expr(t) })
+        }
+        for (const s of stmts) { m.body.stmts.push(s) }
+    }
+}
+
+function comparePairs(a: (string, string), b: (string, string)): integer {
+    if (a.0 < b.0) { return -1 }
+    if (a.0 > b.0) { return 1 }
+    if (a.1 < b.1) { return -1 }
+    if (a.1 > b.1) { return 1 }
+    return 0
+}
+
+// After inheritance: a child gets its parents' rules and default values; replacing a parent's `private`
+// method is an error.
+export function inheritClassRules(c: Checker) {
+    const pairs: (string, string)[] = []
+    for (const (ch, p) of c.info.parents) { pairs.push((ch, p)) }
+    pairs.sort((a, b) => comparePairs(a, b))
+    while (true) {
+        let changed = false
+        for (const (child, parent) of pairs) {
+            const inherited: (string, MemberRule)[] = []
+            for (const (k, r) of c.cls.rules) {
+                const (t, m) = unpair(k)
+                if (t == parent && !(r.isStatic && r.kind == "static field")) { inherited.push((m, r.copy())) }
+            }
+            for (const (m, r) of inherited) {
+                const ownSet = c.cls.ownMembers.get(child)
+                const own = ownSet != null && ownSet.has(m)
+                if (own) {
+                    if (r.isPrivate && r.kind != "field" && r.kind != "constructor") {
+                        const at = c.cls.ownSpans.get(pairKey(child, m)) ?? NO_SPAN
+                        const d = Diagnostic.error("E0381", `\`${r.shown}\` is private to \`${shownType(r.owner)}\`: \`${shownType(child)}\` cannot replace it`)
+                            .primary(at, "a method with the same name as a private one of the parent")
+                            .secondary(r.decl, "declared `private` here")
+                            .note(`the code of \`${shownType(r.owner)}\` calls its own \`${r.shown}\`; a replacement in a class that extends it would be called instead`)
+                            .help(`give the method of \`${shownType(child)}\` another name, or remove \`private\` in \`${shownType(r.owner)}\``)
+                        errOnce(c, d)
+                    }
+                    // A protected method replaced by a child stays protected from where it was first
+                    // declared: the code of every type in between may call it
+                    if (r.isProtected) {
+                        const mine = c.cls.rules.get(pairKey(child, m))
+                        if (mine != null && mine.isProtected && mine.owner != r.owner) {
+                            mine.owner = r.owner
+                            changed = true
+                        }
+                    }
+                    continue
+                }
+                const key = pairKey(child, m)
+                if (c.cls.rules.has(key)) { continue }
+                if (r.isPrivate && r.kind != "field" && r.kind != "constructor") {
+                    // `super.helper()` in the child calls the kept copy `__super_<Parent>_helper`
+                    c.cls.rules.set(pairKey(child, `__super_${parent}_${m}`), r.copy())
+                }
+                c.cls.rules.set(key, r)
+                changed = true
+            }
+            const defaults: (string, string)[] = []
+            for (const (k, d) of c.cls.defaults) {
+                const (t, f) = unpair(k)
+                if (t == parent) { defaults.push((f, d)) }
+            }
+            for (const (f, d) of defaults) {
+                const key = pairKey(child, f)
+                if (!c.cls.defaults.has(key)) {
+                    c.cls.defaults.set(key, d)
+                    changed = true
+                }
+            }
+        }
+        if (!changed) { break }
+    }
+}
+
+// `private`: may the code at `at` use `member` of `ty`?
+export function checkPrivate(c: Checker, ty: string, member: string, at: Span) {
+    const r = c.cls.rules.get(pairKey(ty, member))
+    if (r == null) { return }
+    if (!(r.isPrivate || r.isProtected) || inside(c, r.owner, at)) { return }
+    // The code of a type that extends `owner` (written in its body or `create` blocks).
+    let sub: string || null = null
+    for (const (t, rs) of c.cls.regions) {
+        if (c.info.extends(r.owner, t) && rs.some((x) => within(x, at))) {
+            sub = t
+            break
+        }
+    }
+    const owner = shownType(r.owner)
+    if (!r.isPrivate) {
+        // `protected` (0.6): also the types that extend it.
+        if (sub != null) { return }
+        const what = if (r.kind == "constructor") { `the constructor of \`${owner}\` is protected` } else { `the ${r.kind} \`${r.shown}\` is protected in \`${owner}\`` }
+        let d = Diagnostic.error("E0962", what).primary(at, `this code is not part of \`${owner}\` or of a type that extends it`)
+        if (r.decl != NO_SPAN) { d = d.secondary(r.decl, "declared `protected` here") }
+        const help = if (r.kind == "field") {
+            `to let other code read it, give \`${owner}\` a method or a getter (\`get ${r.shown}(): Type => self.${r.shown}\`), or remove \`protected\``
+        } else {
+            `call a method of \`${owner}\` that is not protected, or remove \`protected\``
+        }
+        errOnce(c, d.note("a `protected` member is for the code of its type and of the types that extend it").help(help))
+        return
+    }
+    let what = ""
+    if (r.kind == "constructor") {
+        what = `the constructor of \`${owner}\` is private`
+    } else {
+        what = `the ${r.kind} \`${r.shown}\` is private to \`${owner}\``
+    }
+    let d = Diagnostic.error("E0381", what).primary(at, `this code is not part of \`${owner}\``)
+    if (r.decl != NO_SPAN) { d = d.secondary(r.decl, "declared `private` here") }
+    if (sub != null) {
+        d = d.note(`\`${shownType(sub)}\` extends \`${owner}\`, but a \`private\` member is only for the code of \`${owner}\` itself`)
+    }
+    let help = ""
+    if (r.kind == "field") {
+        help = `to let other code read it, give \`${owner}\` a method or a getter (\`get ${r.shown}(): Type => self.${r.shown}\`), or remove \`private\``
+    } else if (r.kind == "static field") {
+        help = `give \`${owner}\` a static method that uses it, or remove \`private\``
+    } else if (r.kind == "constructor") {
+        help = `make objects with a static method of \`${owner}\` (\`static create(...): ${owner}\`), or remove \`private\``
+    } else {
+        help = `call a method of \`${owner}\` that is not private, or remove \`private\``
+    }
+    errOnce(c, d.help(help))
+}
+
+// May a field literal of `ty` name `field`? A `private` field only inside the type's code.
+export function isPrivateMember(c: Checker, ty: string, member: string): boolean {
+    const r = c.cls.rules.get(pairKey(ty, member))
+    return r != null && r.isPrivate
+}
+
+// `"private"` / `"protected"` when code outside the type (and its children) cannot use the member: such a
+// member fits no interface.
+export function hiddenMember(c: Checker, ty: string, member: string): string || null {
+    const r = c.cls.rules.get(pairKey(ty, member))
+    if (r == null) { return null }
+    if (r.isPrivate) { return "private" }
+    if (r.isProtected) { return "protected" }
+    return null
+}
+
+// `readonly`: an assignment to `target` (`staticOf`: it was written `Type.field`).
+export function checkReadonly(c: Checker, target: Expr, value: Expr, staticOf: (string, string) || null) {
+    // `this.f = __default_T_f()`, put at the start of constructors by `classFeatures`
+    if (value.kind is ExprKind.Call(callee, _)) {
+        if (callee.kind is ExprKind.Ident(n)) {
+            if (c.cls.defaultFns.has(n)) { return }
+        }
+    }
+    let ty = ""
+    let field = ""
+    const at = target.span
+    if (staticOf != null) {
+        ty = staticOf.0
+        field = staticOf.1
+    } else if (target.kind is ExprKind.Field(base, f)) {
+        const bt = nonNull(c.info.ty(base.id))
+        if (bt is Ty.Struct(n)) {
+            ty = n
+        } else if (bt is Ty.App(n, _)) {
+            ty = n
+        } else {
+            return
+        }
+        field = f.name
+    } else {
+        return
+    }
+    const r = c.cls.rules.get(pairKey(ty, field))
+    if (r == null) { return }
+    if (!r.readonly) { return }
+    if (!r.isStatic) {
+        const rs = c.cls.ctorRegions.get(r.owner)
+        if (rs != null && rs.some((x) => within(x, at))) { return }
+    }
+    const owner = shownType(r.owner)
+    let d = Diagnostic.error("E0382", `cannot assign to \`${r.shown}\`: it is \`readonly\``).primary(at, "assigned here")
+    if (r.decl != NO_SPAN) { d = d.secondary(r.decl, "declared `readonly` here") }
+    const help = if (r.isStatic) {
+        "a `static readonly` field keeps the value it is declared with; for a value that changes, leave out `readonly`"
+    } else {
+        `a \`readonly\` field gets its value when the object is made: in a constructor of \`${owner}\`, from its default value, or in a field literal (\`${owner} { ${r.shown}: ... }\`); for a field that changes, leave out \`readonly\``
+    }
+    errOnce(c, d.help(help))
+}
+
+// A field literal that leaves out fields with a default value: adds `field: __default()`.
+export function fillDefaults(c: Checker, ty: string, fields: (Ident, Expr)[], sp: Span) {
+    if (c.cls.defaults.size == 0 || c.info.unionTypes.has(ty)) { return }
+    const si = c.info.structs.get(ty)
+    if (si == null) { return }
+    const missing: (string, string)[] = []
+    for (const (f, _) of si.fields) {
+        if (fields.some((g) => g.0.name == f)) { continue }
+        const d = c.cls.defaults.get(pairKey(ty, f))
+        if (d != null) { missing.push((f, d)) }
+    }
+    const end = span(sp.file, sp.hi, sp.hi)
+    for (const (f, fname) of missing) {
+        const callee = Expr { id: fresh(c), span: sp, kind: ExprKind.Ident(fname) }
+        const call = Expr { id: fresh(c), span: sp, kind: ExprKind.Call(callee, []) }
+        fields.push((Ident { name: f, span: end }, call))
+    }
+}
+
+// The body of a hidden default-value function: the value must have the field's type.
+export function defaultFnBody(c: Checker, f: FnDecl, sig: FnSig) {
+    const tail = f.body.tail
+    if (tail == null) { return }
+    c.push()
+    c.fns.push(FnCtx { ret: sig.ret, retSpan: null, loopDepth: 0, topLevel: false })
+    const t = c.expr(tail, sig.ret)
+    c.fns.pop()
+    c.pop()
+    const because: (Span, string) || null = if (f.ret != null) { (f.ret.span(), "the type of the field") } else { null }
+    c.expect(sig.ret, t, tail.span, because)
+    c.castSite(tail, sig.ret, t)
+}
+
+// A member of the `raw` type `sn` written `readonly` (1) or `writeonly` (2): (which, where).
+function rawAccess(c: Checker, sn: string, name: string): (integer, Span) || null {
+    const ms = c.info.rawMembers.get(sn)
+    if (ms == null) { return null }
+    for (const m of ms) {
+        if (m.name.name == name && m.access != 0) { return (m.access, m.name.span) }
+    }
+    return null
+}
+
+// E0400: a `writeonly` member is read (`at`).
+function writeonlyRead(c: Checker, sn: string, name: string, at: Span) {
+    const ra = rawAccess(c, sn, name)
+    const decl = if (ra != null) { ra.1 } else { NO_SPAN }
+    errOnce(c,
+        Diagnostic.error("E0400", `\`${name}\` is \`writeonly\`: it cannot be read`)
+            .primary(at, "read here")
+            .secondary(decl, "declared `writeonly` here")
+            .help(`give it a value with \`=\` only (a device register that can only be written, say); to know what was written, keep the value in a variable of its own; leave out \`writeonly\` in \`${shownType(sn)}\` if it can be read`),
+    )
+}
+
+// The getter / setter of property `name` of the object type `t`: (type, has getter, has setter).
+function propertyOf(c: Checker, t: Ty, name: string): (string, boolean, boolean) || null {
+    if (!c.cls.accessorProps.has(name)) { return null }
+    const nt = nonNull(t)
+    let sn = ""
+    if (nt is Ty.Struct(n)) {
+        sn = n
+    } else if (nt is Ty.App(n, _)) {
+        sn = n
+    } else {
+        return null
+    }
+    const si = c.info.structs.get(sn)
+    if (si == null) { return null }
+    if (si.fields.some((f) => f.0 == name)) { return null }
+    const g = si.methods.get(accessorName(false, name))
+    const s = si.methods.get(accessorName(true, name))
+    const get = g != null && g.1
+    const set = s != null && s.1
+    return if (get || set) { (sn, get, set) } else { null }
+}
+
+// `obj.area` / `obj?.area` where `area` has a getter: becomes `obj.__get_area()`.
+export function readProperty(c: Checker, e: Expr, bt: Ty, mark: integer, expected: Ty || null): Ty || null {
+    let field: Ident || null = null
+    if (e.kind is ExprKind.Field(_, f)) {
+        field = f
+    } else if (e.kind is ExprKind.OptField(_, f)) {
+        field = f
+    }
+    if (field == null) { return null }
+    const prop = propertyOf(c, bt, field.name)
+    if (prop == null) { return null }
+    const (sn, get, _) = prop
+    const name = field.name
+    if (!get) {
+        const ra = rawAccess(c, sn, name)
+        if (ra != null && ra.0 == 2) {
+            writeonlyRead(c, sn, name, field.span)
+            return Ty.Err
+        }
+    }
+    if (!get) {
+        const d = Diagnostic.error("E0386", `\`${name}\` has a setter but no getter: it can only be set`)
+            .primary(field.span, "read here")
+            .help(`add \`get ${name}(): Type => ...\` to \`${shownType(sn)}\``)
+        errOnce(c, d)
+        return Ty.Err
+    }
+    while (c.diags.length > mark) { c.diags.pop() }
+    // `p.header` where `header` is an `inline` field: a reference into `p`, which the program must keep alive
+    // itself
+    if (!c.writtenFn && !c.info.madeEq.has(c.curKey)) {
+        const ms = c.info.rawMembers.get(sn)
+        const isInline = ms != null && ms.some((m) => m.name.name == name && (m.kind == RawMemberKind.Inline || m.kind is RawMemberKind.InlineArray))
+        if (isInline) { c.info.inlineUses.push(field.span) }
+    }
+    const method = (f: Ident): Ident => Ident { name: accessorName(false, f.name), span: f.span }
+    switch (e.kind) {
+        case ExprKind.Field(base, f):
+            e.kind = ExprKind.MethodCall(base, method(f), [])
+            break
+        case ExprKind.OptField(base, f):
+            e.kind = ExprKind.OptMethodCall(base, method(f), [])
+            break
+        default:
+            break
+    }
+    return c.expr(e, expected)
+}
+
+// `Type.name` (a type, not a variable) where `Type` has a static getter / setter of that name: (type, has
+// getter, has setter).
+function staticPropertyOf(c: Checker, base: Expr, name: string): (string, boolean, boolean) || null {
+    if (!c.cls.accessorProps.has(name)) { return null }
+    let tn = ""
+    if (base.kind is ExprKind.Ident(x)) {
+        tn = x
+    } else {
+        return null
+    }
+    if (c.lookup(tn) != null) { return null }
+    const si = c.info.structs.get(tn)
+    if (si == null) { return null }
+    const g = si.methods.get(accessorName(false, name))
+    const s = si.methods.get(accessorName(true, name))
+    const get = g != null && !g.1
+    const set = s != null && !s.1
+    return if (get || set) { (tn, get, set) } else { null }
+}
+
+// `Type.count` where `count` has a static getter: becomes `Type.__get_count()`.
+export function readStaticProperty(c: Checker, e: Expr, expected: Ty || null): Ty || null {
+    if (e.kind is ExprKind.Field(base, field)) {
+        const prop = staticPropertyOf(c, base, field.name)
+        if (prop == null) { return null }
+        const (tn, get, _) = prop
+        if (!get) {
+            const name = field.name
+            const d = Diagnostic.error("E0386", `\`${name}\` has a setter but no getter: it can only be set`)
+                .primary(field.span, "read here")
+                .help(`add \`static get ${name}(): Type => ...\` to \`${shownType(tn)}\``)
+            errOnce(c, d)
+            return Ty.Err
+        }
+        e.kind = ExprKind.MethodCall(base, Ident { name: accessorName(false, field.name), span: field.span }, [])
+        return c.expr(e, expected)
+    }
+    return null
+}
+
+// The E0386 of an assignment to a property that has no setter, or `op=` on one without a getter.
+function accessorError(set: boolean, op: BinOp || null, name: string, at: Span, whereText: string, isStatic: boolean, plainHelp: string): Diagnostic {
+    if (!set) {
+        return Diagnostic.error("E0386", `\`${name}\` has a getter but no setter: it cannot be changed`)
+            .primary(at, "assigned here")
+            .help(plainHelp)
+    }
+    const sym = if (op != null) { op.symbol() } else { "" }
+    const word = if (isStatic) { "static get" } else { "get" }
+    return Diagnostic.error("E0386", `\`${name}\` has a setter but no getter: \`${sym}=\` cannot read it`)
+        .primary(at, "read and changed here")
+        .help(`add \`${word} ${name}(): Type => ...\` to \`${whereText}\`, or assign with \`=\``)
+}
+
+// `Type.count = v` / `Type.count += v` where `count` has a static setter: becomes `Type.__set_count(v)` /
+// `Type.__set_count(Type.__get_count() + v)`.
+function assignStaticProperty(c: Checker, s: Stmt): boolean || null {
+    if (s.kind is StmtKind.Assign(op, target, value, sp)) {
+        if (target.kind is ExprKind.Field(base, field)) {
+            const prop = staticPropertyOf(c, base, field.name)
+            if (prop == null) { return null }
+            const (tn, get, set) = prop
+            const name = field.name
+            if (!set || (op != null && !get)) {
+                const d = accessorError(set, op, name, target.span, shownType(tn), true, `add \`static set ${name}(value: Type) { ... }\` to \`${shownType(tn)}\``)
+                errOnce(c, d)
+                c.expr(value, null)
+                return false
+            }
+            s.kind = StmtKind.Break(sp)
+            const tspan = target.span
+            let newValue = value
+            if (op != null) {
+                const again = base.copy()
+                again.id = fresh(c)
+                const read = Expr {
+                    id: fresh(c),
+                    span: tspan,
+                    kind: ExprKind.MethodCall(again, Ident { name: accessorName(false, name), span: field.span }, []),
+                }
+                newValue = Expr { id: fresh(c), span: sp, kind: ExprKind.Binary(op, read, value) }
+            }
+            const call = Expr {
+                id: fresh(c),
+                span: sp,
+                kind: ExprKind.MethodCall(base, Ident { name: accessorName(true, name), span: field.span }, [Arg { name: null, value: newValue }]),
+            }
+            c.expr(call, null)
+            s.kind = StmtKind.Expr(call)
+            return false
+        }
+    }
+    return null
+}
+
+// `obj.area = v` / `obj.area += v` where `area` has a setter: becomes `obj.__set_area(v)` /
+// `obj.__set_area(obj.__get_area() + v)` (with `obj` evaluated once). `null`: not a property.
+export function assignProperty(c: Checker, s: Stmt): boolean || null {
+    // `Type.count = v` with a static setter
+    const r = assignStaticProperty(c, s)
+    if (r != null) { return r }
+    if (s.kind is StmtKind.Assign(op, target, value, sp)) {
+        if (target.kind is ExprKind.Field(base, field)) {
+            if (!c.cls.accessorProps.has(field.name)) { return null }
+            const mark = c.diags.length
+            const bt = c.expr(base, null)
+            while (c.diags.length > mark) { c.diags.pop() }
+            const prop = propertyOf(c, bt, field.name)
+            if (prop == null) { return null }
+            const (sn, get, set) = prop
+            const name = field.name
+            // A `readonly` / `writeonly` member of a `raw` type: no setter / no getter
+            const access = rawAccess(c, sn, name)
+            if (access != null && access.0 == 1 && !set) {
+                const shown = shownType(sn)
+                errOnce(c,
+                    Diagnostic.error("E0382", `cannot assign to \`${name}\`: it is \`readonly\``)
+                        .primary(target.span, "assigned here")
+                        .secondary(access.1, "declared `readonly` here")
+                        .help(`a \`readonly\` member of \`${shown}\` is only read (a status bit the device sets, say), also in a literal: it starts as 0; leave out \`readonly\` if the program writes it`),
+                )
+                c.expr(value, null)
+                return false
+            }
+            if (access != null && access.0 == 2 && op != null) {
+                writeonlyRead(c, sn, name, target.span)
+                c.expr(value, null)
+                return false
+            }
+            if (!set || (op != null && !get)) {
+                const d = accessorError(set, op, name, target.span, shownType(sn), false, `add \`set ${name}(value: Type) { ... }\` to \`${shownType(sn)}\`, or change what the getter reads`)
+                errOnce(c, d)
+                c.expr(value, null)
+                return false
+            }
+            s.kind = StmtKind.Break(sp)
+            const tspan = target.span
+            const stmts: Stmt[] = []
+            let recv = base
+            if (!(op == null || base.kind is ExprKind.Ident)) {
+                // `next().count += 1`: the object is worked out once
+                const tmp = `__obj${fresh(c)}`
+                const id = fresh(c)
+                const bspan = base.span
+                stmts.push(Stmt { kind: StmtKind.Let(id, false, Ident { name: tmp, span: bspan }, null, base, bspan) })
+                recv = Expr { id: fresh(c), span: bspan, kind: ExprKind.Ident(tmp) }
+            }
+            let newValue = value
+            if (op != null) {
+                const again = recv.copy()
+                again.id = fresh(c)
+                const read = Expr {
+                    id: fresh(c),
+                    span: tspan,
+                    kind: ExprKind.MethodCall(again, Ident { name: accessorName(false, name), span: field.span }, []),
+                }
+                newValue = Expr { id: fresh(c), span: sp, kind: ExprKind.Binary(op, read, value) }
+            }
+            const call = Expr {
+                id: fresh(c),
+                span: sp,
+                kind: ExprKind.MethodCall(recv, Ident { name: accessorName(true, name), span: field.span }, [Arg { name: null, value: newValue }]),
+            }
+            if (stmts.length == 0) {
+                s.kind = StmtKind.Expr(call)
+            } else {
+                s.kind = StmtKind.Expr(Expr { id: fresh(c), span: sp, kind: ExprKind.Block(Block { stmts: stmts, tail: call, span: sp }) })
+            }
+            return c.stmt(s)
+        }
+    }
+    return null
+}
+
+// `get p` / `set p` for an accessor method name, else the name itself (messages).
+function shownMember(name: string): string {
+    const p = accessorProperty(name)
+    if (p == null) { return name }
+    return `${if (name.startsWith("__get_")) { "get" } else { "set" }} ${p}`
+}
+
+// After the methods are known: getters and setters that clash with fields, `abstract` methods that a class
+// does not write, and `override` that replaces nothing.
+export function checkClassMembers(c: Checker, prog: Program) {
+    const types: string[] = c.info.structOrder.copy()
+    types.sort()
+    // A property is a getter / setter or a field or a method, not two of them.
+    for (const t of types) {
+        const si = c.info.structs.get(t)
+        if (si == null) { continue }
+        const clashes: (string, Span, string)[] = []
+        for (const (m, ms) of si.methods) {
+            const p = accessorProperty(m)
+            if (p == null) { continue }
+            const own = c.cls.ownMembers.get(t)
+            if (!(own != null && own.has(m))) { continue }
+            const isField = si.fields.some((f) => f.0 == p)
+            if (isField || si.methods.has(p)) {
+                const what = if (isField) { "field" } else { "method" }
+                clashes.push((p, ms.0.span, what))
+            }
+        }
+        clashes.sort((a, b) => if (a.1.file != b.1.file) { a.1.file - b.1.file } else { a.1.lo - b.1.lo })
+        const kept: (string, Span, string)[] = []
+        for (const x of clashes) {
+            if (kept.length > 0 && kept[kept.length - 1].0 == x.0) { continue }
+            kept.push(x)
+        }
+        for (const (p, at, what) of kept) {
+            errOnce(c,
+                Diagnostic.error("E0203", `\`${shownType(t)}\` already has a ${what} named \`${p}\``)
+                    .primary(at, `a getter or setter \`${p}\` too`)
+                    .help(`a property is either a ${what} or a getter and setter; rename one of them (a common choice: a private field \`_${p}\` behind \`get ${p}()\`)`),
+            )
+        }
+    }
+    // `abstract`: a class that is not abstract writes every abstract method it inherits.
+    for (const it of prog.items) {
+        if (!(it is Item.Impl)) { continue }
+        if (it is Item.Impl(im)) {
+            const t = im.target.name
+            if (c.cls.abstractTypes.has(t)) { continue }
+            let decl: Span || null = null
+            for (const x of prog.items) {
+                if (x is Item.Struct(s)) {
+                    if (s.name.name == t) {
+                        decl = s.name.span
+                        break
+                    }
+                }
+            }
+            if (decl == null) { continue }
+            // An abstract method written in this class itself is reported by the parser
+            for (const m of im.methods) {
+                if (!(m.mods.isAbstract && !inside(c, t, m.name.span))) { continue }
+                const shown = shownMember(m.name.name)
+                if (m.name.name.startsWith("__super_")) {
+                    errOnce(c,
+                        Diagnostic.error("E0384", `\`${shownType(t)}\` calls an abstract method of its parent with \`super\``)
+                            .primary(decl, "an abstract method has no code to call")
+                            .secondary(m.name.span, "declared `abstract` here")
+                            .help("call a method that has a body, or write the code here"),
+                    )
+                    continue
+                }
+                const owner = c.info.parents.get(t) ?? ""
+                errOnce(c,
+                    Diagnostic.error("E0384", `\`${shownType(t)}\` does not write the abstract method \`${shown}\``)
+                        .primary(decl, `\`${shownType(t)}\` is not abstract, so it must have every method`)
+                        .secondary(m.name.span, `declared \`abstract\` in \`${shownType(owner)}\``)
+                        .help(`add the method \`${shown}(...)\` to \`${shownType(t)}\`, or make it \`abstract class ${shownType(t)}\``),
+                )
+            }
+        }
+    }
+    // `override`: the parent has an instance method of that name that is not private.
+    for (const it of prog.items) {
+        if (!(it is Item.Impl)) { continue }
+        if (it is Item.Impl(im)) {
+            const t = im.target.name
+            for (const m of im.methods) {
+                if (!m.mods.isOverride) { continue }
+                const si = c.info.structs.get(t)
+                const sm = if (si != null) { si.methods.get(m.name.name) } else { null }
+                const ownSet = c.cls.ownMembers.get(t)
+                const own = sm != null && sm.0.span == m.name.span && ownSet != null && ownSet.has(m.name.name)
+                if (!own || m.name.name == "constructor") {
+                    if (m.name.name == "constructor" && own) {
+                        errOnce(c, Diagnostic.error("E0385", "a constructor cannot be marked `override`").primary(m.name.span, "constructors replace nothing").help("remove `override`; a constructor calls its parent's with `super(...)`"))
+                    }
+                    continue
+                }
+                const shown = shownMember(m.name.name)
+                const parent = c.info.parents.get(t)
+                if (parent == null) {
+                    errOnce(c,
+                        Diagnostic.error("E0385", `\`${shown}\` is marked \`override\`, but \`${shownType(t)}\` extends no class`)
+                            .primary(m.name.span, "there is nothing to replace")
+                            .help("remove `override`, or let the class extend the one whose method it replaces"),
+                    )
+                    continue
+                }
+                const psi = c.info.structs.get(parent)
+                const pm = if (psi != null) { psi.methods.get(m.name.name) } else { null }
+                const isPriv = isPrivateMember(c, parent, m.name.name)
+                if (pm != null && pm.1 && !isPriv) { continue }
+                const names: string[] = []
+                if (psi != null) {
+                    for (const (n, ms) of psi.methods) {
+                        if (ms.1 && !n.startsWith("__") && n != "constructor") { names.push(n) }
+                    }
+                }
+                const hint = didYouMean(m.name.name, names)
+                const why = if (isPriv) { `\`${shownType(parent)}.${shown}\` is private` } else { `\`${shownType(parent)}\` has no method \`${shown}\`` }
+                errOnce(c,
+                    Diagnostic.error("E0385", `\`${shown}\` is marked \`override\`, but ${why}`)
+                        .primary(m.name.span, "this replaces nothing")
+                        .help(if (hint != null) { `did you mean \`${hint}\`?` } else { "check the name, or remove `override` to declare a new method" }),
+                )
+            }
+        }
+    }
+}
+
+// `new Shape()` / `Shape { ... }` of an abstract class.
+export function checkNotAbstract(c: Checker, name: string, at: Span): boolean {
+    if (!c.cls.abstractTypes.has(name)) { return true }
+    let concrete: string || null = null
+    for (const t of c.info.structOrder) {
+        if (c.info.extends(name, t) && !c.cls.abstractTypes.has(t)) {
+            concrete = t
+            break
+        }
+    }
+    const shown = shownType(name)
+    const d = Diagnostic.error("E0383", `\`${shown}\` is abstract: it has no objects of its own`)
+        .primary(at, `cannot make a \`${shown}\``)
+        .help(if (concrete != null) { `make an object of a class that extends it, such as \`${shownType(concrete)}\`` } else { `write a class that extends \`${shown}\` and has all its methods, and make one of those` })
+    errOnce(c, d)
+    return false
+}
+
+// Called by `checkArgsWith` once the arguments are matched to parameters: `slotOf` gives the parameter of
+// each written argument (in written order), `ids` the written values.
+export function recordOrder(c: Checker, slotOf: integer[], ids: NodeId[], effects: boolean[], defaults: (integer, boolean)[]) {
+    if (slotOf.length < 2 && defaults.length == 0) { return }
+    let inOrder = true
+    for (let k = 0; k + 1 < slotOf.length; k++) {
+        if (!(slotOf[k] < slotOf[k + 1])) { inOrder = false }
+    }
+    let last = 0
+    for (const s of slotOf) {
+        if (s > last) { last = s }
+    }
+    const earlyDefault = defaults.some((d) => d.0 < last && d.1)
+    if (inOrder && !earlyDefault) { return }
+    const anyEffect = effects.some((x) => x) || earlyDefault
+    if (anyEffect && ids.length > 0) { c.cls.hoists.set(ids[0], ids.copy()) }
+}
+
+// The rewrite of `lowerNamedOrder`.
+class Hoist implements VisitMut {
+    declare {
+        map: Map<integer, integer[]>
+        c: Checker
+    }
+    // `const <tmp> = value` and the name that now stands for it.
+    function temp(value: Expr, stmts: Stmt[]): Expr {
+        const info = self.c.info
+        const ty = info.ty(value.id)
+        const sp = value.span
+        const n = fresh(self.c)
+        const name = `__arg${n}`
+        const id = fresh(self.c)
+        info.locals.set(id, ty)
+        stmts.push(Stmt { kind: StmtKind.Let(id, false, Ident { name: name, span: sp }, null, value, sp) })
+        const useId = fresh(self.c)
+        info.types.set(useId, ty)
+        info.idents.set(useId, IdentRes.Local)
+        return Expr { id: useId, span: sp, kind: ExprKind.Ident(name) }
+    }
+    function expr(e: Expr) {
+        let args: Arg[] = []
+        switch (e.kind) {
+            case ExprKind.Call(callee, xs):
+                if (!(callee.kind is ExprKind.Ident)) { return }
+                args = xs
+                break
+            case ExprKind.MethodCall(_, _, xs):
+                args = xs
+                break
+            case ExprKind.New(_, xs):
+                args = xs
+                break
+            default:
+                return
+        }
+        let order: integer[] || null = null
+        for (const a of args) {
+            const o = self.map.get(a.value.id)
+            if (o != null) {
+                self.map.delete(a.value.id)
+                order = o
+                break
+            }
+        }
+        if (order == null) { return }
+        const info = self.c.info
+        // A fixed-size array field is stored inside its object: it is not copied out
+        if (e.kind is ExprKind.MethodCall(recv, _, _)) {
+            if (recv.kind is ExprKind.Field(b, f)) {
+                const bt = info.ty(b.id)
+                if (bt is Ty.Struct(s)) {
+                    if (info.fixedFields.has(pairKey(s, f.name))) { return }
+                }
+            }
+        }
+        const stmts: Stmt[] = []
+        const kind = e.kind
+        e.kind = ExprKind.Null
+        if (kind is ExprKind.MethodCall(recv, _, _)) {
+            if (!(recv.kind is ExprKind.Ident)) {
+                const r = Expr { id: recv.id, span: recv.span, kind: recv.kind }
+                recv.set(self.temp(r, stmts))
+            }
+        }
+        for (const id of order) {
+            // A `ref` argument stays where it is: it names a place, it is not a value
+            for (const a of args) {
+                if (a.value.id == id && !constant(a.value) && refPlace(a.value) == null) {
+                    const v = a.value
+                    a.value = self.temp(v, stmts)
+                    break
+                }
+            }
+        }
+        info.argOrderChanges.push(e.span)
+        const ty = info.ty(e.id)
+        const call = Expr { id: e.id, span: e.span, kind: kind }
+        e.id = fresh(self.c)
+        info.types.set(e.id, ty)
+        e.kind = ExprKind.Block(Block { stmts: stmts, tail: call, span: e.span })
+    }
+}
+
+// Calls recorded by `recordOrder` become `{ const a1 = first; const a2 = second; f(a2, a1) }` (a method
+// call's object is worked out first).
+export function lowerNamedOrder(c: Checker, prog: Program) {
+    if (c.cls.hoists.size == 0) { return }
+    const map = c.cls.hoists
+    c.cls.hoists = new Map()
+    walkProgramExprs(prog, Hoist { map: map, c: c })
+    if (c.nextId + 1 > prog.nextId) { prog.nextId = c.nextId + 1 }
+}
+
+class Called implements VisitMut {
+    declare {
+        names: Set<string> = new Set()
+    }
+    function expr(e: Expr) {
+        let method: Ident || null = null
+        if (e.kind is ExprKind.MethodCall(_, m, _)) {
+            method = m
+        } else if (e.kind is ExprKind.OptMethodCall(_, m, _)) {
+            method = m
+        }
+        if (method == null) { return }
+        self.names.add(method.name)
+        // Language 0.7, camelCase: `fromValue` / `from_value` both make the method; `names07`
+        if (names07.on()) {
+            const other = names07.former("member", "enum", method.name) ?? names07.renamed("member", "enum", method.name)
+            if (other != null) { self.names.add(other) }
+        }
+    }
+}
+
+const NAMES: string[] = ["value", "name", "fromValue", "fromName", "variants"]
+
+// The conversions of an enum whose variants carry nothing: `s.value()`, `s.name()`, `Status.fromValue(v)`,
+// `Status.fromName(text)` (both `Status | null`) and `Status.variants()`.
+export function enumConversions(c: Checker, prog: Program) {
+    let hasValues = false
+    for (const it of prog.items) {
+        if (it is Item.Enum(en)) {
+            if (en.variants.some((v) => v.value != null)) { hasValues = true }
+        }
+    }
+    const called = Called {}
+    walkProgramExprs(prog, called)
+    if (!hasValues && !NAMES.some((n) => called.names.has(n))) { return }
+    const have: Map<string, Set<string>> = new Map()
+    for (const it of prog.items) {
+        if (it is Item.Impl(im)) {
+            const set = setOf(have, im.target.name)
+            for (const m of im.methods) { set.add(m.name.name) }
+        }
+    }
+    const made: Item[] = []
+    for (const it of prog.items) {
+        if (!(it is Item.Enum)) { continue }
+        if (it is Item.Enum(en)) {
+            const kinds = enumValues(c, en)
+            if (kinds == null) { continue }
+            const wanted: string[] = []
+            for (const n of NAMES) {
+                const h = have.get(en.name.name)
+                if (called.names.has(n) && !(h != null && h.has(n)) && !en.variants.some((v) => v.name.name == n)) { wanted.push(n) }
+            }
+            if (wanted.length == 0) { continue }
+            const methods: FnDecl[] = []
+            for (const n of wanted) { methods.push(enumMethod(c, en, kinds, n)) }
+            const z = span(en.name.span.file, en.name.span.lo, en.name.span.lo)
+            made.push(Item.Impl(ImplDecl { target: Ident { name: en.name.name, span: z }, ifaces: [], methods: methods, span: z }))
+        }
+    }
+    for (const m of made) { prog.items.push(m) }
+}
+
+// The value of each variant (`null`: the enum's variants carry data, or a value is wrong: then it is
+// reported, E0388).
+function enumValues(c: Checker, en: EnumDecl): ExprKind[] || null {
+    const valued: Variant[] = []
+    for (const v of en.variants) {
+        if (v.value != null) { valued.push(v) }
+    }
+    const plain = en.variants.every((v) => v.fields.length == 0) && en.tparams.length == 0
+    const shown = shownType(en.name.name)
+    if (!plain) {
+        for (const v of valued) {
+            const at = v.value!.span
+            errOnce(c,
+                Diagnostic.error("E0388", `a variant of \`${shown}\` has a value, but \`${shown}\` is not a plain enum`)
+                    .primary(at, "values are for enums whose variants carry nothing and that take no type parameters")
+                    .help("remove the value, or keep the number in a carried field: `Code(n: integer)`"),
+            )
+        }
+        return null
+    }
+    if (valued.length == 0) {
+        const out: ExprKind[] = []
+        for (let i = 0; i < en.variants.length; i++) { out.push(ExprKind.Int(i)) }
+        return out
+    }
+    const out: ExprKind[] = []
+    const seen: (string, Span, string)[] = []
+    let ok = true
+    const firstKind = if (valued[0].value!.kind is ExprKind.Str) { "string" } else { "integer" }
+    for (const v of en.variants) {
+        const x = v.value
+        if (x == null) {
+            errOnce(c,
+                Diagnostic.error("E0388", `\`${shown}.${v.name.name}\` has no value, but other variants of \`${shown}\` do`)
+                    .primary(v.name.span, "no value")
+                    .help(`give every variant a value: \`${v.name.name} = ...\``),
+            )
+            ok = false
+            continue
+        }
+        let key = ""
+        let kind = ""
+        if (x.kind is ExprKind.Int(n)) {
+            key = `${n}`
+            kind = "integer"
+        } else if (x.kind is ExprKind.Str(s)) {
+            key = `"${s}"`
+            kind = "string"
+        } else {
+            errOnce(c,
+                Diagnostic.error("E0388", "the value of a variant is a whole number or a string, written out")
+                    .primary(x.span, "not a literal")
+                    .help("write the number or the text itself: `Ok = 200`, `Read = \"r\"`"),
+            )
+            ok = false
+            continue
+        }
+        if (kind != firstKind) {
+            errOnce(c,
+                Diagnostic.error("E0388", `the variants of \`${shown}\` mix values of two types`)
+                    .primary(x.span, `${an(if (kind == "string") { Ty.Str } else { Ty.Int })} here`)
+                    .secondary(valued[0].value!.span, `${an(if (firstKind == "string") { Ty.Str } else { Ty.Int })} here`)
+                    .help("give every variant an integer, or every variant a string"),
+            )
+            ok = false
+        }
+        for (const (k, other, name) of seen) {
+            if (k == key) {
+                errOnce(c,
+                    Diagnostic.error("E0388", `\`${shown}.${v.name.name}\` has the same value as \`${shown}.${name}\``)
+                        .primary(x.span, "the same value again")
+                        .secondary(other, "first given here")
+                        .help("give each variant its own value: `from_value` could not tell them apart"),
+                )
+                ok = false
+                break
+            }
+        }
+        seen.push((key, x.span, v.name.name))
+        out.push(x.kind.copy())
+    }
+    return if (ok) { out } else { null }
+}
+
+// One of the conversion methods of a plain enum (see `enumConversions`).
+function enumMethod(c: Checker, en: EnumDecl, values: ExprKind[], name: string): FnDecl {
+    const z = span(en.name.span.file, en.name.span.lo, en.name.span.lo)
+    const e = en.name.name
+    const mk = (kind: ExprKind): Expr => Expr { id: fresh(c), span: z, kind: kind }
+    const ident = (n: string): Ident => Ident { name: n, span: z }
+    const named = (n: string): TypeExpr => TypeExpr { kind: TypeKind.Named(Ident { name: n, span: z }) }
+    const variant = (v: string): Expr => {
+        const ty = mk(ExprKind.Ident(e))
+        return mk(ExprKind.Field(ty, ident(v)))
+    }
+    const strings = values.length > 0 && values[0] is ExprKind.Str
+    const valueTy = if (strings) { "string" } else { "integer" }
+    const nullableTe = TypeExpr { kind: TypeKind.Nullable(named(e), z) }
+    let params: Param[] = []
+    let ret: TypeExpr || null = null
+    let hasSelf = false
+    let tail = Expr { id: 0, span: z, kind: ExprKind.Null }
+    if (name == "value" || name == "name") {
+        const arms: Arm[] = []
+        for (let k = 0; k < en.variants.length && k < values.length; k++) {
+            const v = en.variants[k]
+            const body = if (name == "value") { mk(values[k].copy()) } else { mk(ExprKind.Str(v.name.name)) }
+            const pat = Pattern.Variant(Ident { name: e, span: z }, ident(v.name.name), [], z)
+            arms.push(Arm { pats: [pat], guard: null, body: body, span: z })
+        }
+        const scrut = mk(ExprKind.Ident("this"))
+        ret = named(if (name == "value") { valueTy } else { "string" })
+        hasSelf = true
+        tail = mk(ExprKind.Match(scrut, arms))
+    } else if (name == "fromValue" || name == "fromName") {
+        const arms: Arm[] = []
+        for (let k = 0; k < en.variants.length && k < values.length; k++) {
+            const v = en.variants[k]
+            const val = values[k]
+            let pat = Pattern.Str(v.name.name, z)
+            if (name == "fromValue" && val is ExprKind.Int(n)) {
+                pat = Pattern.Int(n, z)
+            } else if (name == "fromValue" && val is ExprKind.Str(s)) {
+                pat = Pattern.Str(s, z)
+            }
+            const body = variant(v.name.name)
+            arms.push(Arm { pats: [pat], guard: null, body: body, span: z })
+        }
+        const nul = mk(ExprKind.Null)
+        arms.push(Arm { pats: [Pattern.Wild(z)], guard: null, body: nul, span: z })
+        const ty = if (name == "fromValue") { valueTy } else { "string" }
+        const scrut = mk(ExprKind.Ident("x"))
+        params = [Param { name: ident("x"), ty: named(ty), default: null, isRef: false }]
+        ret = nullableTe
+        hasSelf = false
+        tail = mk(ExprKind.Match(scrut, arms))
+    } else {
+        const items: Expr[] = []
+        for (const v of en.variants) { items.push(variant(v.name.name)) }
+        ret = TypeExpr { kind: TypeKind.Array(named(e), z) }
+        hasSelf = false
+        tail = mk(ExprKind.Array(items))
+    }
+    return FnDecl {
+        name: ident(name),
+        tparams: [],
+        hasSelf: hasSelf,
+        isStatic: !hasSelf,
+        params: params,
+        ret: ret,
+        body: Block { stmts: [], tail: tail, span: z },
+        span: z,
+        external: false,
+        mods: Mods {},
+    }
+}
+
+// The method `m` of type `t` when it can stand for the interface's `want` (`ifaceAdapters`).
+function haveMethod(c: Checker, t: string, m: string, want: FnSig): FnSig || null {
+    const si = c.info.structs.get(t)
+    if (si == null) { return null }
+    const ms = si.methods.get(m)
+    if (ms == null || !ms.1) { return null }
+    const h = ms.0
+    if (h.params.length != want.params.length || !compat(want.ret, h.ret)) { return null }
+    for (let k = 0; k < h.params.length; k++) {
+        if (!compat(h.params[k].1, want.params[k].1)) { return null }
+    }
+    return h
+}
+
+// A type fits an interface when its method's result fits the interface's result and its parameters take what
+// the interface's take (`missingMembers`), so `next(): integer` fits `next(): integer || null`.
+export function ifaceAdapters(c: Checker, prog: Program) {
+    const ifaces: string[] = []
+    for (const k of c.info.interfaces.keys()) { ifaces.push(k) }
+    ifaces.sort()
+    const types: string[] = []
+    for (const t of c.info.structOrder) {
+        if (!c.info.rawTypes.has(t)) { types.push(t) }
+    }
+    for (const t of c.info.enumOrder) {
+        if (!c.info.rawTypes.has(t)) { types.push(t) }
+    }
+    const made: (string, FnDecl)[] = []
+    // The table of fits once, by type and by interface: `fits` builds two strings per call, which with many
+    // interfaces and types made this loop cubic
+    const ifacesOf: Map<string, Set<string>> = new Map()
+    const subsOf: Map<string, string[]> = new Map()
+    for (const (t, is) of fitsByType()) {
+        for (const i of is) {
+            if (t.startsWith("interface ")) {
+                const j = t.slice("interface ".length)
+                if (j != i && c.info.interfaces.has(j)) {
+                    const xs = subsOf.get(i)
+                    if (xs != null) {
+                        xs.push(j)
+                    } else {
+                        subsOf.set(i, [j])
+                    }
+                }
+            } else {
+                setOf(ifacesOf, t).add(i)
+            }
+        }
+    }
+    // Interface -> the types that fit it, in the order of `types`: asking every type for every interface was
+    // quadratic in large programs
+    const fitBy: Map<string, integer[]> = new Map()
+    for (let k = 0; k < types.length; k++) {
+        const is = ifacesOf.get(types[k])
+        if (is == null) { continue }
+        for (const i of is.values()) {
+            const xs = fitBy.get(i)
+            if (xs != null) {
+                xs.push(k)
+            } else {
+                fitBy.set(i, [k])
+            }
+        }
+    }
+    for (const i of ifaces) {
+        const ii = c.info.interfaces.get(i)!
+        // The types behind `i`: those that fit it, and those that fit an interface that fits it, whose values
+        // can be passed as `i`'s
+        const subs = subsOf.get(i) ?? []
+        const at: integer[] = []
+        for (const j of [i].concat(subs)) {
+            const ks = fitBy.get(j)
+            if (ks != null) {
+                for (const k of ks) { at.push(k) }
+            }
+        }
+        at.sort((a, b) => a - b)
+        const behind: string[] = []
+        let prev = -1
+        for (const k of at) {
+            if (k == prev) { continue }
+            prev = k
+            behind.push(types[k])
+        }
+        // A snapshot: adapters are added to the interface's methods below
+        const methods = ii.methods.copy()
+        for (const (m, want0) of methods) {
+            if (isAdapter(m) || noAdapter(want0)) { continue }
+            // An interface fits another by its method names only: a type behind it whose `m` cannot stand for
+            // `i`'s is left as it is
+            let differs = false
+            for (const t of behind) {
+                const h = haveMethod(c, t, m, want0)
+                if (h == null) { continue }
+                if (!sameTy(h.ret, want0.ret) || h.params.length != want0.params.length) {
+                    differs = true
+                    break
+                }
+                for (let k = 0; k < h.params.length; k++) {
+                    if (!sameTy(h.params[k].1, want0.params[k].1)) { differs = true }
+                }
+                if (differs) { break }
+            }
+            if (!differs) { continue }
+            const alias = adapterName(i, m)
+            c.cls.ifaceAliases.set(pairKey(i, m), alias)
+            const ifs = c.info.interfaces.get(i)!
+            if (!ifs.methods.some((x) => x.0 == alias)) { ifs.methods.push((alias, want0.copy())) }
+            for (const t of behind) {
+                // A generic class behind a copy of a generic interface through its own type parameters,
+                // `Gen<T> implements Source<T>` behind `Source<integer>`
+                const own = fitsByInstances(i, t)
+                let h = haveMethod(c, t, m, want0)
+                if (h == null) {
+                    if (!own) { continue }
+                    const si = c.info.structs.get(t)
+                    const ms = if (si != null) { si.methods.get(m) } else { null }
+                    if (ms == null || !ms.1 || ms.0.params.length != want0.params.length) { continue }
+                    h = ms.0
+                }
+                const hs = h!
+                if (c.info.structs.get(t)!.methods.has(alias)) { continue }
+                const want = want0.copy()
+                if (own) {
+                    want.params = hs.params.copy()
+                    want.ret = hs.ret
+                }
+                // zero-width places at the end of the method's name: inside the type's code
+                const z = span(hs.span.file, hs.span.hi, hs.span.hi)
+                const ident = (n: string): Ident => Ident { name: n, span: z }
+                const params: Param[] = []
+                for (const (n, ty) of want.params) { params.push(Param { name: ident(n), ty: typeExpr(ty, z), default: null, isRef: false }) }
+                const me = Expr { id: fresh(c), span: z, kind: ExprKind.Ident("this") }
+                const args: Arg[] = []
+                for (const (n, _) of want.params) {
+                    args.push(Arg { name: null, value: Expr { id: fresh(c), span: z, kind: ExprKind.Ident(n) } })
+                }
+                const call = Expr { id: fresh(c), span: z, kind: ExprKind.MethodCall(me, ident(m), args) }
+                const decl = FnDecl {
+                    name: ident(alias),
+                    tparams: [],
+                    hasSelf: false,
+                    isStatic: false,
+                    params: params,
+                    ret: if (want.ret == Ty.Void) { null } else { typeExpr(want.ret, z) },
+                    body: Block { stmts: [], tail: call, span: z },
+                    span: z,
+                    external: false,
+                    mods: Mods {},
+                }
+                const spans: Span[] = []
+                const defaults: (Expr || null)[] = []
+                for (let k = 0; k < want.params.length; k++) {
+                    spans.push(z)
+                    defaults.push(null)
+                }
+                const sig = FnSig { params: want.params.copy(), paramSpans: spans, ret: want.ret, span: z, defaults: defaults }
+                c.info.structs.get(t)!.methods.set(alias, (sig, true))
+                made.push((t, decl))
+            }
+        }
+    }
+    // The first methods of each type, found once: a scan of all items per method made is slow
+    const implAt: Map<string, integer> = new Map()
+    if (made.length > 0) {
+        for (let k = 0; k < prog.items.length; k++) {
+            const it = prog.items[k]
+            if (it is Item.Impl(im)) {
+                if (!implAt.has(im.target.name)) { implAt.set(im.target.name, k) }
+            }
+        }
+    }
+    for (const (t, decl) of made) {
+        const k = implAt.get(t)
+        if (k != null) {
+            const it = prog.items[k]
+            if (it is Item.Impl(im)) { im.methods.push(decl) }
+        } else {
+            const sp = decl.span
+            implAt.set(t, prog.items.length)
+            prog.items.push(Item.Impl(ImplDecl { target: Ident { name: t, span: sp }, ifaces: [], methods: [decl], span: sp }))
+        }
+    }
+}
+
+// A call through an interface of a method that has an adapter (`ifaceAdapters`) calls the adapter: the same
+// signature, so what the call was checked against stays right.
+export function ifaceAliasCall(c: Checker, e: Expr) {
+    if (c.cls.ifaceAliases.size == 0) { return }
+    const mk = c.info.methods.get(e.id)
+    if (mk == null) { return }
+    let i = ""
+    if (mk is MethodKind.Iface(x)) {
+        i = x
+    } else {
+        return
+    }
+    let method: Ident || null = null
+    if (e.kind is ExprKind.MethodCall(_, m, _)) {
+        method = m
+    } else if (e.kind is ExprKind.OptMethodCall(_, m, _)) {
+        method = m
+    }
+    if (method == null) { return }
+    const a = c.cls.ifaceAliases.get(pairKey(i, method.name))
+    if (a != null) { method.name = a }
+}

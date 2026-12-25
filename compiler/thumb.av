@@ -1,0 +1,4528 @@
+// The Thumb backend: Aevium -> ARM Thumb-2 assembly (GNU unified syntax) for Cortex-M microcontrollers,
+// turned into firmware by the Aevium-written assembler (`tools/asm_arm.av`, through `av asm`) and linker
+// (`tools/link.av`). No C compiler is involved.
+
+import * as process from internal.process
+import { toBytes, fromCode } from internal.text
+import { Program, Item, UseKind, Expr, ExprKind, Stmt, StmtKind, Block, InterpPart, Pattern, Ident, Arm, Arg, FnDecl, BinOp, UnOp, NodeId, refPlace } from "./ast.av"
+import { CallKind, IdentRes, Info, MethodKind, NumKind, Ty, FnSig, sameTy, nonNull, wrappingNeg, pairKey, spanKey, cVarargs, CVarargs, TO_FNPTR, FNPTR_AT, OFFSET_OF, EXTERN_SYMBOL, externSymbol } from "./check.av"
+import { dispatchIface } from "./check_genifaces.av"
+import { prune, Roots } from "./check_reach.av"
+import { Diagnostic } from "./diag.av"
+import { Sources, Span, demangle } from "./source.av"
+import { Layout, sizeAlign as layoutSizeAlign, fieldExtra, VARFIELD } from "./layout.av"
+import { selfLambda } from "./cgen.av"
+import { snake } from "./names07.av"
+import * as fw from "./firmware.av"
+import * as heap from "./thumb/heap.av"
+import * as rtlib from "./thumb/rtlib.av"
+import * as float from "./thumb/float.av"
+import * as enums from "./thumb/enums.av"
+import * as regs from "./thumb/regs.av"
+import * as generics from "./thumb/generics.av"
+import * as fwlibs from "./thumb/fwlibs.av"
+import * as ffi from "./thumb/ffi.av"
+import * as lang from "./thumb/lang.av"
+import * as maps from "./thumb/maps.av"
+import * as thumb1 from "./thumb/thumb1.av"
+import * as anys from "./thumb/anys.av"
+import * as anyasm from "./thumb/anyasm.av"
+import * as fixedarr from "./thumb/fixedarr.av"
+
+// Does the program switch stacks itself (`mem.stackSwitch`: runtime/thumb/stacks.av joins the runtime)?
+export let FW_STACKS = false
+// Whether the program itself uses `any` (set by `wantsLibs` before the hidden modules are loaded; shared by
+// the thumb and riscv copies of fwlibs, `userAny`).
+export let FW_USER_ANY = false
+export function setFwStacks(on: boolean) {
+    FW_STACKS = on
+}
+export function setFwUserAny(on: boolean) {
+    FW_USER_ANY = on
+}
+
+export class Options {
+    declare {
+        layout: fw.Layout
+        // The function called after the top-level statements (`main`, or `--entry`).
+        entry: string
+    }
+}
+
+// The error code of everything this target refuses.
+export const UNSUPPORTED = "E0950"
+// The code of a failure of the tools (a bug in Aevium).
+export const TOOL_FAILED = "E0951"
+
+export class ThumbFail extends Error {
+    declare {
+        diags: Diagnostic[]
+    }
+    constructor(diags: Diagnostic[]) {
+        super(if (diags.length > 0) { diags[0].msg } else { "thumb generation failed" })
+        this.diags = diags
+    }
+}
+
+export enum Place {
+    // At [r7, #offset].
+    Frame(off: integer)
+    // At a label (a top-level variable).
+    Global(label: string)
+    // Shared with a lambda: [r7, #offset] holds the address of the box that holds the value.
+    Boxed(off: integer)
+    // In registers (regs.av): the low word, the high word (255: none).
+    Reg(lo: integer, hi: integer)
+    // A `ref` name: [r7, #offset] holds two words (base, index): index >= 0 is the element of the array
+    // `base`
+    Ref(slot: integer, ty: Ty, span: Span)
+}
+
+export class Var {
+    declare {
+        place: Place
+        ty: Ty
+    }
+}
+
+// Something that can be assigned to.
+export enum LValue {
+    Var(v: Var)
+    // In memory: the address is kept at [r7, #slot], the value at that address + `off`.
+    Mem(slot: integer, off: integer, ty: Ty, raw: boolean)
+    // An element of an array: the array at [r7, #arr], the index (two words) at [r7, #idx].
+    Elem(arr: integer, idx: integer, ty: Ty, span: Span)
+}
+
+// Where AAPCS puts an argument: in registers from `r0 + n`, or on the stack at `sp + n`.
+export enum Loc {
+    Reg(n: integer)
+    Stack(n: integer)
+}
+
+// The places of arguments of these sizes (in words), and the bytes they take on the stack.
+export function aapcs(words: integer[]): (Loc[], integer) {
+    let ncrn = 0
+    let nsaa = 0
+    const out: Loc[] = []
+    for (const w of words) {
+        if (w == 2 && ncrn % 2 == 1) {
+            ncrn += 1
+        }
+        if (ncrn + w <= 4 && w > 0) {
+            out.push(Loc.Reg(ncrn))
+            ncrn += w
+        } else {
+            ncrn = 4
+            if (w == 2 && nsaa % 8 != 0) {
+                nsaa += 4
+            }
+            out.push(Loc.Stack(nsaa))
+            nsaa += w * 4
+        }
+    }
+    return (out, div(nsaa + 7, 8) * 8)
+}
+
+export enum Piece {
+    Text(text: string)
+    Value(slot: integer, ty: Ty)
+}
+
+// The runtime written in Aevium, compiled: its functions as paragraphs (label, text), its constant data and
+// variables (label, text).
+export class RtUnit {
+    declare {
+        paras: (string, string)[]
+        rodata: (string, string)[]
+        bss: (string, string)[]
+    }
+}
+
+// A label for an Aevium name (`$` and other characters a symbol cannot have are spelled out).
+export function sym(name: string): string {
+    const s: string[] = []
+    for (const c of name.chars()) {
+        const code = c.codePointAt(0)
+        if (c == "$") {
+            s.push("_S")
+        } else if (c == ".") {
+            s.push("_")
+        } else if ((code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || c == "_") {
+            s.push(c)
+        } else {
+            s.push(`_x${hexUpper(code)}`)
+        }
+    }
+    return s.join("")
+}
+
+// The label of a function of the program.
+export function fnLabel(name: string): string => `f_${sym(name)}`
+
+export function asmString(bytes: u8[]): string {
+    const s: string[] = ["\""]
+    for (const b of bytes) {
+        if (b == 34) {
+            s.push("\\\"")
+        } else if (b == 92) {
+            s.push("\\\\")
+        } else if (b >= 0x20 && b <= 0x7E) {
+            s.push(fromCode(integer(b)))
+        } else {
+            const v = integer(b)
+            s.push(`\\${div(v, 64)}${div(v, 8) % 8}${v % 8}`)
+        }
+    }
+    s.push("\"")
+    return s.join("")
+}
+
+export function hexUpper(n: integer): string {
+    const digits = "0123456789ABCDEF"
+    if (n == 0) { return "0" }
+    const out: string[] = []
+    let v = n
+    while (v > 0) {
+        out.push(digits.slice(v % 16, v % 16 + 1))
+        v = div(v, 16)
+    }
+    out.reverse()
+    return out.join("")
+}
+
+export function hexLower(n: integer): string {
+    const digits = "0123456789abcdef"
+    if (n == 0) { return "0x0" }
+    const out: string[] = []
+    let v = n
+    while (v > 0) {
+        out.push(digits.slice(v % 16, v % 16 + 1))
+        v = div(v, 16)
+    }
+    out.reverse()
+    return "0x" + out.join("")
+}
+
+export function u32Of(v: integer): integer => v & 0xFFFFFFFF
+
+export function byteLen(s: string): integer => toBytes(s).length
+
+export function isCompare(op: BinOp): boolean {
+    return op == BinOp.Eq || op == BinOp.Ne || op == BinOp.Lt || op == BinOp.Le || op == BinOp.Gt || op == BinOp.Ge
+}
+
+export function negated(op: BinOp): BinOp {
+    switch (op) {
+        case BinOp.Eq: return BinOp.Ne
+        case BinOp.Ne: return BinOp.Eq
+        case BinOp.Lt: return BinOp.Ge
+        case BinOp.Ge: return BinOp.Lt
+        case BinOp.Gt: return BinOp.Le
+        case BinOp.Le: return BinOp.Gt
+        default: return op
+    }
+}
+
+// `usize` is 32 bits here; an instance of a generic class is a class of its own (generics.av).
+export function norm(t: Ty): Ty {
+    switch (t) {
+        case Ty.Num(k):
+            if (k == NumKind.USize) { return Ty.Num(NumKind.U32) }
+            return t
+        case Ty.App(n, xs):
+            const nxs: Ty[] = []
+            for (const x of xs) { nxs.push(norm(x)) }
+            if (n == "Map" || n == "Set") { return Ty.App(n, nxs) }
+            return generics.inst(n, xs)
+        case Ty.Array(x): return Ty.Array(norm(x))
+        case Ty.Nullable(x): return Ty.Nullable(norm(x))
+        case Ty.Fn(ps, r):
+            const nps: Ty[] = []
+            for (const p of ps) { nps.push(norm(p)) }
+            return Ty.Fn(nps, norm(r))
+        default: return t
+    }
+}
+
+export function wide(t: Ty): boolean => t is Ty.Int || isKind(t, NumKind.U64)
+
+export function signed(t: Ty): boolean {
+    switch (t) {
+        case Ty.Int: return true
+        case Ty.Num(k): return k.signed()
+        default: return false
+    }
+}
+
+export function isKind(t: Ty, k: NumKind): boolean {
+    if (t is Ty.Num(x)) { return x == k }
+    return false
+}
+
+// Size and alignment of a field type in a `raw` layout (32-bit addresses).
+export function sizeAlign(info: Info, t: Ty): (integer, integer) {
+    switch (t) {
+        // `ptr<T>` too: a field keeps that type until the backend lowers it, and `sizeOf(T)` is folded by the
+        // checker before that
+        case Ty.Num(k):
+            if (k == NumKind.USize) { return (4, 4) }
+            return layoutSizeAlign(t)
+        case Ty.FnPtr(_, _): return (4, 4)
+        case Ty.Ptr(_): return (4, 4)
+        case Ty.Struct(n):
+            if (info.rawTypes.has(n)) {
+                const l = layout(info, n)
+                if (l != null) { return (l!.size, l!.align) }
+                return (8, 8)
+            }
+            return (4, 4)
+        // A string is its two words; anything else that holds an address, one word
+        case Ty.Str: return (8, 4)
+        case Ty.Nullable(inner):
+            if (inner is Ty.Str) { return (8, 4) }
+            return (4, 4)
+        case Ty.Array(_): return (4, 4)
+        case Ty.Dyn: return (4, 4)
+        case Ty.Interface(_): return (4, 4)
+        case Ty.Fn(_, _): return (4, 4)
+        case Ty.Enum(_): return (4, 4)
+        case Ty.App(_, _): return (4, 4)
+        case Ty.Null: return (4, 4)
+        default: return layoutSizeAlign(t)
+    }
+}
+
+// The layout of a `raw` / `packed` / `union` type with 32-bit addresses (`usize` and `fnptr` fields take 4
+// bytes, as the C compiler for Cortex-M lays them out).
+export function layout(info: Info, name: string): Layout || null {
+    const si = info.structs.get(name)
+    if (si == null) { return null }
+    const raw = info.rawTypes.get(name)
+    const packed = raw != null && raw!
+    const union = info.unionTypes.has(name)
+    const fields: (string, integer, integer)[] = []
+    let maxAlign = 1
+    let size = 0
+    let at = 0
+    for (const (f, t) of si!.fields) {
+        const count = info.fixedFields.get(pairKey(name, f))
+        let s = 0
+        let a = 0
+        if (count != null && t is Ty.Array(inner)) {
+            const (s1, a1) = sizeAlign(info, inner)
+            s = s1 * count!
+            a = a1
+        } else {
+            const (s1, a1) = sizeAlign(info, t)
+            s = s1
+            a = a1
+        }
+        if (packed && !union) { a = 1 }
+        // `x: u32 align(8)`
+        const extra = fieldExtra(info, name, f).1 ?? 1
+        if (extra > a) { a = extra }
+        if (union) {
+            at = 0
+        }
+        at = div(at + a - 1, a) * a
+        fields.push((f, at, s))
+        at += s
+        if (at > size) { size = at }
+        if (a > maxAlign) { maxAlign = a }
+    }
+    if (size == 0) { size = 1 }
+    // `raw define Frame align(16)`
+    const al = info.aligns.get(name) ?? 1
+    if (al > maxAlign) { maxAlign = al }
+    return Layout { fields: fields, size: div(size + maxAlign - 1, maxAlign) * maxAlign, align: maxAlign }
+}
+
+export function generate(prog: Program, info: Info, sources: Sources, opts: Options): string || ThumbFail {
+    // Only what the program reaches; every function with a plain name is kept, since start-up code, interrupt
+    // slots and assembly find functions by name
+    const roots = Roots { plainFns: true, threadless: true }
+    const pruned = prune(prog, info, sources, roots)
+    const text = if (pruned != null) { generateAll(pruned!.0, pruned!.1, sources, opts)? } else { generateAll(prog, info, sources, opts)? }
+    // ARMv6-M processors run 16-bit Thumb instructions only: thumb1.av
+    if (opts.layout.cpu.thumb2) {
+        return text
+    }
+    switch (thumb1.lower(text)) {
+        case e: thumb1.LowerFail:
+            return new ThumbFail([Diagnostic.error(TOOL_FAILED, `the code for the ${opts.layout.cpu.name} could not be made of 16-bit Thumb instructions: ${e.message}`)
+                .help("this is a bug in Aevium: please report it; the C-based native target (`-t native`) builds this firmware meanwhile")])
+        case s: string:
+            return s
+    }
+}
+
+function generateAll(prog: Program, info: Info, sources: Sources, opts: Options): string || ThumbFail {
+    generics.reset(info)
+    generics.withEnums(info)
+    fwlibs.init(prog, sources)
+    ffi.reset(prog)
+    anys.reset(prog, info)
+    const g = Gen.make(info, sources, opts, false, 0)
+    for (const it of prog.items) {
+        if (it is Item.Impl(im)) {
+            for (const m of im.methods) {
+                g.implFns.set(pairKey(im.target.name, m.name.name), m)
+            }
+        }
+    }
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Use(u):
+                if (!(u.kind == UseKind.Std || u.kind == UseKind.Local)) {
+                    g.unsupported(u.span, "npm and Python imports")
+                }
+                break
+            case Item.Struct(s):
+                if (s.name.name == "Error" && isNoSpan(s.name.span)) {
+                    break
+                }
+                if (!info.rawTypes.has(s.name.name)) {
+                    // A generic class: compiled for each instance, generics.av
+                    const si = info.structs.get(s.name.name)
+                    if (s.tparams.length > 0 && (si == null || si!.variants != null)) {
+                        g.unsupported(s.name.span, "generic types")
+                    }
+                }
+                break
+            case Item.Impl(im):
+                for (const m of im.methods) {
+                    g.methods.set(pairKey(im.target.name, m.name.name), `m_${sym(im.target.name)}_${sym(m.name.name)}`)
+                }
+                break
+            default:
+                break
+        }
+    }
+    if (info.taskUses.length > 0) {
+        g.unsupported(info.taskUses[0], "tasks and channels")
+    }
+    g.h.captured = heap.capturedVariables(prog, info)
+    g.declareGlobals(prog)
+    const text: string[] = []
+    const methods: (string, string)[] = []
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Fn(f):
+                // Code linked in: C libraries and objects, `--link`; assembly, `--boot`
+                if (f.external) { break }
+                // The library of runtime/x86/*.av: only what the program reaches, fwlibs.av
+                if (fwlibs.isLib(f.name.name)) { break }
+                const sig = info.fns.get(f.name.name)
+                if (sig == null) { break }
+                if (sig!.tparams.length > 0) {
+                    // Compiled for each choice of types it is called with: see enums.av
+                    break
+                }
+                const params = normParams(sig!.params)
+                const label = g.flabel(f.name.name)
+                const body = g.function(label, f, params, norm(sig!.ret), null)
+                // A plain name too, so assembly and C can call it: as the C route names them
+                if (plainName(f.name.name)) {
+                    text.push(`.global ${f.name.name}\n.type ${f.name.name}, %function\n`)
+                    text.push(replaceFirst(body, `${label}:\n`, `${label}:\n${f.name.name}:\n`))
+                } else {
+                    text.push(body)
+                }
+                break
+            case Item.Impl(im):
+                const raw = info.rawTypes.has(im.target.name)
+                if (!raw && !heap.isClass(g, im.target.name) && !enums.isEnum(g, im.target.name)) {
+                    break
+                }
+                for (const m of im.methods) {
+                    const si = info.structs.get(im.target.name)
+                    if (si == null) { continue }
+                    const ms = si!.methods.get(m.name.name)
+                    if (ms == null) { continue }
+                    const sig = ms!.0
+                    // A generic method is compiled for each call's types, enums.av `genericMethodCall`
+                    if (generics.hasOwnTparams(g, im.target.name, m.name.name)) {
+                        continue
+                    }
+                    const label = g.methods.get(pairKey(im.target.name, m.name.name))!
+                    const owner: string || null = if (m.isStatic) { null } else { im.target.name }
+                    const params = normParams(sig.params)
+                    const body = g.function(label, m, params, norm(sig.ret), owner)
+                    // Taken in only when something calls it
+                    methods.push((label, body))
+                }
+                break
+            default:
+                break
+        }
+    }
+    // The top level: its statements, then the entry function.
+    const top: Stmt[] = []
+    for (const it of prog.items) {
+        if (it is Item.Stmt(s)) { top.push(s) }
+    }
+    const es = info.fns.get(opts.entry)
+    const entry: string || null = if (es != null && es!.params.length == 0) { g.flabel(opts.entry) } else { null }
+    text.push(g.topLevel(top, entry))
+    // The versions of generic functions the program asked for
+    const generic: Map<string, FnDecl> = new Map()
+    for (const it of prog.items) {
+        if (it is Item.Fn(f)) { generic.set(f.name.name, f) }
+    }
+    text.push(enums.genericFunctions(g, generic))
+    const startup = g.startup(prog)
+    for (const (_, body) of g.takeExtra()) {
+        text.push(body)
+    }
+    anys.anysFinish(g)
+    const records = heap.classRecordData(g)
+    if (g.diags.length > 0) {
+        return new ThumbFail(g.diags)
+    }
+
+    let out = `/* Generated by the Aevium compiler (Thumb backend) for a ${opts.layout.cpu.name}. */\n.syntax unified\n.thumb\n.text\n`
+    out = out + startup
+    out = out + text.join("")
+    // Defaults for the two hooks a program may define.
+    const early = earlyConsoleAsm(opts.layout)
+    if (early != null) {
+        out = out + early!
+    }
+    if (!info.fns.has("aevium_putc")) {
+        const body = if (early != null) { "    b av_fw_early_putc" } else { "    bx lr" }
+        out = out + `.global aevium_putc\n.type aevium_putc, %function\naevium_putc:\n${body}\n`
+    }
+    if (!info.fns.has("aevium_halt")) {
+        out = out + ".global aevium_halt\n.type aevium_halt, %function\naevium_halt:\n    cpsid i\n1:  wfi\n    b 1b\n"
+    }
+    // The runtime: the paragraphs the program reaches, of the assembly ones and of the runtime written in
+    // Aevium.
+    const paras = rtlib.paragraphs(RUNTIME)
+    for (const p of rtlib.paragraphs(rtlib.ASM)) { paras.push(p) }
+    for (const p of rtlib.paragraphs(rtlib.ERRORS_ASM)) { paras.push(p) }
+    for (const p of rtlib.paragraphs(rtlib.FW_ASM)) { paras.push(p) }
+    for (const p of rtlib.paragraphs(anyasm.ASM)) { paras.push(p) }
+    for (const p of methods) { paras.push(p) }
+    if (g.h.errors) {
+        rtlib.errorsOn(paras)
+        if (g.h.throwsValues || anys.on()) {
+            anyasm.errorsAny(paras, anys.on())
+        }
+    }
+    // AEVIUM_THUMB_GC_STRESS=1: the collector runs at every allocation, to find addresses the compiled code
+    // keeps where the collector does not look
+    if (process.env("AEVIUM_THUMB_GC_STRESS") == "1") {
+        for (let k = 0; k < paras.length; k++) {
+            if (paras[k].0 == "av_alloc") {
+                paras[k] = (paras[k].0, paras[k].1.replaceAll("    cpsid i\n", "    cpsid i\n    push {r0, r1}\n    bl av_collect\n    pop {r0, r1}\n"))
+            }
+        }
+    }
+    let rtRodata: (string, string)[] = []
+    let rtBss: (string, string)[] = []
+    // The class records' text routines call the runtime too
+    const seen = out + records
+    const probe = runtimeFor(seen, paras)
+    let anyRt = false
+    for (const w of rtlib.words(probe).values()) {
+        if (w.startsWith("rt_")) { anyRt = true }
+    }
+    for (const w of rtlib.words(seen).values()) {
+        if (w.startsWith("rt_")) { anyRt = true }
+    }
+    if (anyRt) {
+        const unit = rtlib.compile(opts, g.labels)?
+        for (const p of unit.paras) { paras.push(p) }
+        rtRodata = unit.rodata
+        rtBss = unit.bss
+    }
+    const code0 = runtimeFor(seen, paras)
+    // The lengths of the texts first: an instruction may use one only after it is set
+    const sets: string[] = []
+    const rest: string[] = []
+    for (const l of rustLines(code0)) {
+        if (l.startsWith(".set ")) { sets.push(l) } else { rest.push(l) }
+    }
+    const code = rest.join("\n") + "\n"
+    out = replaceFirst(out, ".text\n", `.text\n${sets.join("\n")}\n`)
+    out = out + code
+    const used: Set<string> = new Set()
+    for (const w of rtlib.words(code).values()) { used.add(w) }
+    for (const w of rtlib.words(out).values()) { used.add(w) }
+    for (const w of rtlib.words(records).values()) { used.add(w) }
+    const o: string[] = [out]
+    o.push(".section .rodata, \"a\", %progbits\n")
+    for (const r of g.rodata) {
+        o.push(r)
+        o.push("\n")
+    }
+    o.push(records)
+    for (const (label, r) of rtRodata) {
+        if (used.has(label)) {
+            o.push(r)
+            o.push("\n")
+        }
+    }
+    out = o.join("")
+    if (out.includes("av_pow10")) {
+        o.push(".align 3\nav_pow10:\n")
+        let p: u64 = 0x8AC7230489E80000
+        while (true) {
+            o.push(`    .word ${integer(p & u64(0xFFFFFFFF))}, ${integer(p >> u64(32))}\n`)
+            if (p == u64(1)) {
+                break
+            }
+            p = p / u64(10)
+        }
+    }
+    out = o.join("")
+    for (const (name, t) of allTexts()) {
+        if (out.includes(name)) {
+            o.push(`${name}:\n    .ascii ${asmString(toBytes(t))}\n`)
+        }
+    }
+    // RAM: the program's variables first, then the rest: objects made at the top level, the runtime's
+    // variables, the heap.
+    o.push(".bss\n.align 3\n")
+    const hasHeap = used.has("av_heap_start")
+    if (hasHeap) {
+        o.push("av_globals:\n")
+    }
+    for (const b of g.globalsBss) {
+        o.push(b)
+        o.push("\n")
+    }
+    if (hasHeap) {
+        o.push("av_globals_stop:\n")
+    }
+    for (const b of g.bss) {
+        o.push(b)
+        o.push("\n")
+    }
+    for (const (label, b) of rtBss) {
+        if (used.has(label)) {
+            o.push(b)
+            o.push("\n")
+        }
+    }
+    if (used.has("av_handler")) {
+        o.push(".align 2\nav_handler:\n    .space 4\n")
+    }
+    if (used.has("av_stk_table_area")) {
+        // `mem.stackSwitch`: 32 records of 6 words, runtime/thumb/stacks.av
+        o.push(".align 3\nav_stk_table_area:\n    .space 768\n")
+    }
+    if (used.has("av_fmt_area")) {
+        // The big numbers of the text of a number: 5 of 36 words
+        o.push(".align 3\nav_fm_area:\n    .space 720\n")
+    }
+    if (used.has("av_mark_stack")) {
+        o.push(".align 3\nav_mark_room:\n    .space 256\n")
+    }
+    if (hasHeap) {
+        o.push(`.align 3\nav_heap:\n    .space ${opts.layout.heap & ~7}\nav_heap_stop:\n`)
+    }
+    return o.join("")
+}
+
+// The plain names of `generateAll`: those the C route also names plainly.
+function plainName(name: string): boolean {
+    return !name.includes("$") && !name.startsWith("av_") && !name.startsWith("rt_") && !name.startsWith("__") && name != "main"
+}
+
+export function replaceFirst(s: string, a: string, b: string): string {
+    const at = s.indexOf(a)
+    if (at < 0) { return s }
+    return s.slice(0, at) + b + s.slice(at + a.length)
+}
+
+export function rustLines(text: string): string[] {
+    const out: string[] = []
+    if (text.length == 0) { return out }
+    const parts = text.split("\n")
+    for (let i = 0; i < parts.length; i++) {
+        if (i == parts.length - 1 && parts[i].length == 0) { break }
+        const p = parts[i]
+        out.push(if (p.endsWith("\r")) { p.slice(0, p.length - 1) } else { p })
+    }
+    return out
+}
+
+export function isNoSpan(sp: Span): boolean => sp.file == 0 && sp.lo == 0 && sp.hi == 0
+export function noSpan(): Span => Span { file: 0, lo: 0, hi: 0 }
+
+export function normParams(ps: (string, Ty)[]): (string, Ty)[] {
+    const out: (string, Ty)[] = []
+    for (const (n, t) of ps) { out.push((n, norm(t))) }
+    return out
+}
+
+// Texts of the runtime: (label, text); the length is `<label>_len`.
+const RUNTIME_TEXTS: (string, string)[] = [
+    ("av_msg_panic", "panic: "),
+    ("av_msg_at", "\n --> "),
+    ("av_msg_div0", "attempt to divide by zero"),
+    ("av_msg_rem0", "attempt to calculate the remainder with a divisor of zero"),
+    ("av_msg_negpow", "cannot raise an integer to a negative power ("),
+    ("av_msg_idx1", "index out of bounds: the length is "),
+    ("av_msg_idx2", " but the index is "),
+    ("av_msg_fw1", "\nfirmware: no handler for exception "),
+    ("av_msg_fw2", " (device interrupt "),
+]
+
+function allTexts(): (string, string)[] {
+    const out: (string, string)[] = []
+    for (const t of RUNTIME_TEXTS) { out.push(t) }
+    for (const t of rtlib.TEXTS) { out.push(t) }
+    return out
+}
+
+// The runtime routines the program reaches (each routine is a paragraph starting with its label; those it
+// calls are taken in too).
+function runtimeFor(program: string, paras: (string, string)[]): string {
+    const seen = rtlib.words(program)
+    const wanted: boolean[] = []
+    for (const _ of paras) { wanted.push(false) }
+    while (true) {
+        let more = false
+        for (let k = 0; k < paras.length; k++) {
+            const (name, p) = paras[k]
+            if (wanted[k] || name.length == 0 || !seen.has(name)) {
+                continue
+            }
+            wanted[k] = true
+            for (const w of rtlib.words(p).values()) { seen.add(w) }
+            more = true
+        }
+        if (!more) {
+            break
+        }
+    }
+    const code: string[] = []
+    for (let k = 0; k < paras.length; k++) {
+        if (wanted[k]) {
+            code.push(trimNewlines(paras[k].1))
+            code.push("\n")
+        }
+    }
+    const codeText = code.join("")
+    // The lengths of the texts the routines write: before the routines, which use them
+    const out: string[] = []
+    for (const (name, t) of allTexts()) {
+        if (codeText.includes(name) || program.includes(name)) {
+            out.push(`.set ${name}_len, ${byteLen(t)}\n`)
+        }
+    }
+    return out.join("") + codeText
+}
+
+function trimNewlines(s: string): string {
+    let a = 0
+    let b = s.length
+    while (a < b && s.slice(a, a + 1) == "\n") { a++ }
+    while (b > a && s.slice(b - 1, b) == "\n") { b-- }
+    return s.slice(a, b)
+}
+
+export class Gen {
+    declare {
+        info: Info
+        sources: Sources
+        opts: Options
+        out: string[] = []
+        rodata: string[] = []
+        bss: string[] = []
+        // The top-level variables (the collector looks at them for addresses).
+        globalsBss: string[] = []
+        strings: Map<string, string> = new Map()
+        labels: integer = 0
+        scopes: Map<string, Var>[] = []
+        globals: Map<string, Var> = new Map()
+        // Top-level constants whose value is a number known now: used as that number.
+        consts: Map<string, integer> = new Map()
+        frame: integer = 0
+        maxFrame: integer = 0
+        loops: (string, string)[] = []
+        retLabel: string = ""
+        retTy: Ty = Ty.Void
+        diags: Diagnostic[] = []
+        // Register / stack parameters to store into the frame at the start of the function.
+        params: (Loc, integer, integer)[] = []
+        // Methods of `raw` types and classes: `type\u{0}method` -> label.
+        methods: Map<string, string> = new Map()
+        implFns: Map<string, FnDecl> = new Map()
+        // Compiling the runtime written in Aevium (`rtlib.av`): labels `rt_<name>`, `rg_<name>`.
+        rt: boolean = false
+        // Functions made along the way (lambdas, text routines, method dispatchers): (label, text).
+        extra: (string, string)[] = []
+        // State of the heap features (heap.av).
+        h: heap.State = heap.State {}
+    }
+
+    static function make(info: Info, sources: Sources, opts: Options, rt: boolean, labels: integer): Gen {
+        return Gen { info: info, sources: sources, opts: opts, rt: rt, labels: labels }
+    }
+
+    // The label of a function of the program (or of the runtime).
+    function flabel(name: string): string {
+        if (self.rt) {
+            return `rt_${sym(name)}`
+        }
+        fwlibs.reach(name)
+        return fnLabel(name)
+    }
+
+    function takeExtra(): (string, string)[] {
+        const x = self.extra
+        self.extra = []
+        return x
+    }
+
+    // Top-level constants known now are numbers; the other top-level variables live in RAM.
+    function declareGlobals(prog: Program) {
+        for (const it of prog.items) {
+            if (it is Item.Stmt(s) && s.kind is StmtKind.Let(id, mutable, name, _, value, _)) {
+                // `ref name = place` at the top level is a name for the code that follows, not a variable
+                if (refPlace(value) != null) {
+                    continue
+                }
+                const ty = norm(self.info.locals.get(id) ?? Ty.Err)
+                if (!mutable && (ty.isInteger() || ty is Ty.Bool)) {
+                    const v = self.constInt(value)
+                    if (v != null) {
+                        self.consts.set(name.name, v!)
+                        continue
+                    }
+                }
+                const label = `${if (self.rt) { "rg" } else { "g" }}_${sym(name.name)}`
+                self.globalsBss.push(`.align 3\n${label}:\n    .space 8`)
+                self.globals.set(name.name, Var { place: Place.Global(label), ty: ty })
+            }
+        }
+    }
+
+    function unsupported(span: Span, what: string) {
+        for (const d of self.diags) {
+            const p = d.primarySpan()
+            if (p != null && p! == span) { return }
+        }
+        self.diags.push(
+            Diagnostic.error(UNSUPPORTED, `not supported by the thumb target yet: ${what}`)
+                .primary(span, "the thumb target compiles only part of the language so far")
+                .help("build the firmware with the C-based native target instead (`-t native`), which compiles the whole language"))
+    }
+
+    function ty(e: Expr): Ty {
+        const ro = self.h.recvOverride
+        if (ro != null && ro!.0 == e.id) {
+            return ro!.2
+        }
+        const rr = self.h.retOverride
+        if (rr != null && rr!.0 == e.id) {
+            return rr!.1
+        }
+        const t = self.info.ty(e.id)
+        if (self.h.subst.size == 0) {
+            return norm(t)
+        }
+        return norm(enums.subst(t, self.h.subst))
+    }
+
+    // The type of a local variable (with the type parameters replaced, in a generic function).
+    function localTy(id: NodeId): Ty || null {
+        const t = self.info.locals.get(id)
+        if (t == null) { return null }
+        return norm(enums.subst(t!, self.h.subst))
+    }
+
+    function emit(s: string) {
+        self.out.push(`    ${s}`)
+    }
+
+    function label(): string {
+        self.labels += 1
+        return `.L${self.labels}`
+    }
+
+    function placeLabel(l: string) {
+        self.out.push(`${l}:`)
+    }
+
+    function string(s: string): string {
+        const known = self.strings.get(s)
+        if (known != null) {
+            return known!
+        }
+        const l = `${if (self.rt) { "rs" } else { "av" }}_str${self.strings.size}`
+        self.rodata.push(`${l}:\n    .ascii ${asmString(toBytes(s))}`)
+        self.strings.set(s, l)
+        return l
+    }
+
+    // Words a value of this type takes (0: none).
+    function words(t: Ty, span: Span): integer {
+        switch (t) {
+            case Ty.Int: return 2
+            case Ty.Str: return 2
+            case Ty.Float: return 2
+            case Ty.Num(k):
+                if (k == NumKind.U64) { return 2 }
+                return 1
+            case Ty.Bool: return 1
+            case Ty.FnPtr(_, _): return 1
+            case Ty.Struct(s):
+                if (self.info.rawTypes.has(s) || heap.isClass(self, s) || enums.isEnum(self, s)) { return 1 }
+                return self.wordsOther(t, span)
+            // A value of an interface type is the object: its record says which class it is
+            case Ty.Interface(_): return 1
+            case Ty.Void: return 0
+            case Ty.Never: return 0
+            case Ty.Err: return 1
+            case Ty.App(n, _):
+                if (n == "Map" || n == "Set") { return 1 }
+                return self.wordsOther(t, span)
+            case Ty.Array(_): return 1
+            case Ty.Null: return 1
+            case Ty.Fn(_, _): return 1
+            case Ty.Dyn: return 1
+            case Ty.Enum(_): return 1
+            case Ty.Nullable(inner0):
+                const inner = norm(inner0)
+                self.words(inner, span)
+                if (inner is Ty.Str) {
+                    return 2
+                }
+                return 1
+            default: return self.wordsOther(t, span)
+        }
+    }
+
+    function wordsOther(t: Ty, span: Span): integer {
+        const what = `values of the type \`${demangle(t.show())}\``
+        self.unsupported(span, what)
+        return 1
+    }
+
+    function alloc(words: integer): integer {
+        // two-word values are kept 8-byte aligned, for `ldrd` / `strd`
+        if (words == 2 && self.frame % 8 != 0) {
+            self.frame += 4
+        }
+        const at = self.frame
+        self.frame += (if (words > 1) { words } else { 1 }) * 4
+        if (self.frame > self.maxFrame) { self.maxFrame = self.frame }
+        return at
+    }
+
+    function declare(name: string, ty: Ty, span: Span): Var {
+        const w = self.words(ty, span)
+        let v = Var { place: Place.Frame(0), ty: ty }
+        const r = self.h.regs.get(spanKey(span))
+        if (r != null) {
+            v = Var { place: Place.Reg(r!.0, r!.1), ty: ty }
+        } else if (self.h.captured.has(spanKey(span))) {
+            // A lambda shares it: it lives in a box, made now
+            const slot = self.alloc(1)
+            heap.newBox(self, slot, ty)
+            v = Var { place: Place.Boxed(slot), ty: ty }
+        } else {
+            v = Var { place: Place.Frame(self.alloc(w)), ty: ty }
+        }
+        self.scopes[self.scopes.length - 1].set(name, v)
+        return v
+    }
+
+    function lookup(name: string): Var || null {
+        for (let i = self.scopes.length - 1; i >= 0; i--) {
+            const v = self.scopes[i].get(name)
+            if (v != null) {
+                return v
+            }
+        }
+        return self.globals.get(name)
+    }
+
+    // A 32-bit constant into a register.
+    function loadImm(reg: string, v0: integer) {
+        const v = u32Of(v0)
+        const low = reg == "r0" || reg == "r1" || reg == "r2" || reg == "r3" || reg == "r4" || reg == "r5" || reg == "r6" || reg == "r7"
+        const inv = (~v) & 0xFFFFFFFF
+        if (v <= 255 && low) {
+            self.emit(`movs ${reg}, #${v}`)
+        } else if (v <= 0xFFFF) {
+            self.emit(`movw ${reg}, #${v}`)
+        } else if (inv <= 255) {
+            self.emit(`mvn ${reg}, #${inv}`)
+        } else {
+            self.emit(`movw ${reg}, #${v & 0xFFFF}`)
+            self.emit(`movt ${reg}, #${v >> 16}`)
+        }
+    }
+
+    // A 64-bit (or 32-bit) constant of type `t` into r0(:r1) / r2(:r3).
+    function loadConst(v: integer, t: Ty, second: boolean) {
+        const lo = if (second) { "r2" } else { "r0" }
+        const hi = if (second) { "r3" } else { "r1" }
+        self.loadImm(lo, u32Of(v))
+        if (wide(t)) {
+            self.loadImm(hi, u32Of(v >> 32))
+        }
+    }
+
+    function addressOf(reg: string, label: string) {
+        self.emit(`movw ${reg}, #:lower16:${label}`)
+        self.emit(`movt ${reg}, #:upper16:${label}`)
+    }
+
+    // `ldr`/`str` of a frame word at [r7, #off].
+    function frameOp(op: string, reg: string, off: integer) {
+        if (off > 4095) {
+            self.loadImm("r12", u32Of(off))
+            self.emit(`add r12, r7`)
+            self.emit(`${op} ${reg}, [r12]`)
+        } else {
+            self.emit(`${op} ${reg}, [r7, #${off}]`)
+        }
+    }
+
+    function load(p: Place, words: integer) {
+        switch (p) {
+            case Place.Frame(off):
+                if (words == 2 && off <= 1020) {
+                    self.emit(`ldrd r0, r1, [r7, #${off}]`)
+                } else {
+                    self.frameOp("ldr", "r0", off)
+                    if (words == 2) {
+                        self.frameOp("ldr", "r1", off + 4)
+                    }
+                }
+                break
+            case Place.Global(l):
+                self.addressOf("r3", l)
+                if (words == 2) {
+                    self.emit("ldrd r0, r1, [r3]")
+                } else {
+                    self.emit("ldr r0, [r3]")
+                }
+                break
+            case Place.Reg(a, b):
+                self.emit(`mov r0, r${a}`)
+                if (words == 2) {
+                    self.emit(`mov r1, r${b}`)
+                }
+                break
+            case Place.Boxed(off):
+                self.frameOp("ldr", "r3", off)
+                if (words == 2) {
+                    self.emit("ldrd r0, r1, [r3]")
+                } else {
+                    self.emit("ldr r0, [r3]")
+                }
+                break
+            case Place.Ref(slot, ty, span):
+                self.refAccess(slot, ty, span, false)
+                break
+        }
+    }
+
+    function store(p: Place, words: integer) {
+        switch (p) {
+            case Place.Frame(off):
+                if (words == 2 && off <= 1020) {
+                    self.emit(`strd r0, r1, [r7, #${off}]`)
+                } else if (words > 0) {
+                    self.frameOp("str", "r0", off)
+                    if (words == 2) {
+                        self.frameOp("str", "r1", off + 4)
+                    }
+                }
+                break
+            case Place.Global(l):
+                self.addressOf("r3", l)
+                if (words == 2) {
+                    self.emit("strd r0, r1, [r3]")
+                } else if (words == 1) {
+                    self.emit("str r0, [r3]")
+                }
+                break
+            case Place.Reg(a, b):
+                if (words == 2) {
+                    self.emit(`mov r${a}, r0`)
+                    self.emit(`mov r${b}, r1`)
+                } else if (words == 1) {
+                    self.emit(`mov r${a}, r0`)
+                }
+                break
+            case Place.Boxed(off):
+                self.frameOp("ldr", "r3", off)
+                if (words == 2) {
+                    self.emit("strd r0, r1, [r3]")
+                } else if (words == 1) {
+                    self.emit("str r0, [r3]")
+                }
+                break
+            case Place.Ref(slot, ty, span):
+                if (words > 0) {
+                    self.refAccess(slot, ty, span, true)
+                }
+                break
+        }
+    }
+
+    // A read (into r0:r1) or a write (of r0:r1) of the place the `ref` at `slot` names.
+    function refAccess(slot0: integer, ty0: Ty, span: Span, isStore: boolean) {
+        const neg = self.label()
+        const field = self.label()
+        const done = self.label()
+        const ty = norm(ty0)
+        const two = heap.two(ty)
+        // A `ref` to a field of a variable that holds a value: fixedarr.av
+        const slot = fixedarr.varfieldStart(self, slot0, isStore)
+        // A whole fixed-size array field: fixedarr.av
+        let fixed = fixedarr.fixedRefStart(self, slot, ty, isStore, span)
+        if (fixed == null) {
+            fixed = fixedarr.inplaceRefStart(self, slot, ty, isStore)
+        }
+        if (isStore) {
+            self.emit("push {r0, r1}")
+        }
+        self.frameOp("ldr", "r2", slot)
+        self.frameOp("ldr", "r0", slot + 4)
+        self.emit("cmp r0, #0")
+        self.emit(`blt ${neg}`)
+        self.emit("movs r1, #0")
+        heap.elementAt(self, ty, span)
+        if (isStore) {
+            self.emit("pop {r0, r1}")
+            self.storeAt("r2", 0, ty)
+        } else {
+            self.loadAt("r2", 0, ty)
+        }
+        self.emit(`b ${done}`)
+        self.placeLabel(neg)
+        self.emit("adds r1, r0, #1")
+        self.emit(`bne ${field}`)
+        if (isStore) {
+            self.emit("pop {r0, r1}")
+            self.emit(if (two) { "strd r0, r1, [r2]" } else { "str r0, [r2]" })
+        } else {
+            self.emit(if (two) { "ldrd r0, r1, [r2]" } else { "ldr r0, [r2]" })
+        }
+        self.emit(`b ${done}`)
+        self.placeLabel(field)
+        self.emit("movs r1, #0")
+        self.emit("subs r0, r1, r0")
+        self.emit("subs r0, r0, #2")
+        self.emit("add r2, r2, r0")
+        if (isStore) {
+            self.emit("pop {r0, r1}")
+            self.storeAt("r2", 0, ty)
+        } else {
+            self.loadAt("r2", 0, ty)
+        }
+        self.placeLabel(done)
+        if (fixed != null) {
+            self.placeLabel(fixed!)
+        }
+    }
+
+    // `ref place`: the two words of a reference (base into r0, index into r1) to `p`: a variable, an array
+    // element, a field of an object, or another `ref` name. Gives false (after saying why) for a place this
+    // backend cannot name.
+    function makeRef(p: Expr): boolean {
+        switch (p.kind) {
+            case ExprKind.Ident(n):
+                const v = self.lookup(n)
+                if (v == null) {
+                    self.unsupported(p.span, "`ref` of this")
+                    return false
+                }
+                switch (v!.place) {
+                    case Place.Frame(off):
+                        self.loadImm("r0", u32Of(off))
+                        self.emit("add r0, r7")
+                        break
+                    case Place.Global(l):
+                        self.addressOf("r0", l)
+                        break
+                    case Place.Boxed(off):
+                        self.frameOp("ldr", "r0", off)
+                        break
+                    case Place.Ref(slot, _, _):
+                        self.load(Place.Frame(slot), 2)
+                        return true
+                    case Place.Reg(_, _):
+                        self.unsupported(p.span, "`ref` of this")
+                        return false
+                }
+                self.loadImm("r1", 0xFFFFFFFF)
+                return true
+            case ExprKind.Index(base, idx):
+                const bt = self.ty(base)
+                if (!(bt is Ty.Array)) {
+                    self.unsupported(p.span, "`ref` of this")
+                    return false
+                }
+                if (heap.isFixed(self, base)) {
+                    self.unsupported(p.span, "`ref` of an element of a fixed-size array")
+                    return false
+                }
+                const saved = self.frame
+                self.expr(base)
+                const arr = self.alloc(1)
+                self.store(Place.Frame(arr), 1)
+                self.expr(idx)
+                self.convert(self.ty(idx), Ty.Int)
+                const at = self.alloc(2)
+                self.store(Place.Frame(at), 2)
+                // Checked now, as `xs[i]` is
+                self.frameOp("ldr", "r2", arr)
+                self.emit(`ldrd r0, r1, [r7, #${at}]`)
+                if (bt is Ty.Array(et)) {
+                    heap.elementAt(self, norm(et), idx.span)
+                }
+                self.frameOp("ldr", "r0", arr)
+                self.frameOp("ldr", "r1", at)
+                self.frame = saved
+                return true
+            case ExprKind.Field(obj, f):
+                // A whole fixed-size array field: fixedarr.av
+                if (heap.isFixed(self, p)) {
+                    return fixedarr.fixedMakeRef(self, obj, f.name, p.span)
+                }
+                const found = self.fieldOf(obj, f.name, p.span)
+                if (found == null) { return false }
+                const (off, ft) = found!
+                // A value held in place in another: its own kind of index, `inplaceRefStart`
+                const ot = self.ty(obj)
+                if (ot is Ty.Struct(s) && self.info.rawTypes.has(s) && lang.inlineValue(self, ft) != null) {
+                    return fixedarr.inplaceMakeRef(self, obj, off, p.span)
+                }
+                // A field of a variable holding a value: the reference follows the variable, `varfieldStart`
+                if (obj.kind is ExprKind.Ident(n) && ot is Ty.Struct(s)) {
+                    if (self.info.valueTypes.has(s) && off >= 0 && off < (1 << 25)) {
+                        const v = self.lookup(n)
+                        if (v != null) {
+                            let ok = false
+                            switch (v!.place) {
+                                case Place.Frame(o):
+                                    self.loadImm("r0", u32Of(o))
+                                    self.emit("add r0, r7")
+                                    ok = true
+                                    break
+                                case Place.Global(l):
+                                    self.addressOf("r0", l)
+                                    ok = true
+                                    break
+                                case Place.Boxed(o):
+                                    self.frameOp("ldr", "r0", o)
+                                    ok = true
+                                    break
+                                default:
+                                    break
+                            }
+                            if (ok) {
+                                self.loadImm("r1", u32Of(VARFIELD - off))
+                                return true
+                            }
+                        }
+                    }
+                }
+                self.expr(obj)
+                self.loadImm("r1", u32Of(-2 - off))
+                return true
+            default:
+                self.unsupported(p.span, "`ref` of this")
+                return false
+        }
+    }
+
+    // A `ref place` argument into a new frame slot of two words.
+    function refArg(p: Expr): (integer, integer) || null {
+        if (!self.makeRef(p)) {
+            return null
+        }
+        const at = self.alloc(2)
+        self.store(Place.Frame(at), 2)
+        return (at, 2)
+    }
+
+    // Where a panic happened, as text ending with a zero byte ("file:line:col").
+    function position(span: Span): string {
+        let t = "?"
+        if (!isNoSpan(span)) {
+            const f = self.sources.get(span.file)
+            const (l, c) = f.lineCol(span.lo)
+            t = `${f.name}:${l}:${c}`
+        }
+        const key = `\u{0}${t}`
+        const known = self.strings.get(key)
+        if (known != null) {
+            return known!
+        }
+        const l = `${if (self.rt) { "rs" } else { "av" }}_pos${self.strings.size}`
+        self.rodata.push(`${l}:\n    .asciz ${asmString(toBytes(t))}`)
+        self.strings.set(key, l)
+        return l
+    }
+
+    function function(label: string, f: FnDecl, params: (string, Ty)[], ret: Ty, owner: string || null): string {
+        const savedOut = self.out
+        self.out = []
+        const first: Map<string, Var> = new Map()
+        self.scopes = [first]
+        self.frame = 0
+        self.maxFrame = 0
+        self.params = []
+        self.retLabel = self.label()
+        self.words(ret, f.name.span)
+        const words: integer[] = []
+        const all: (string, Ty, Span)[] = []
+        const refs: boolean[] = []
+        if (owner != null) {
+            const tt = if (enums.isEnum(self, owner!)) { Ty.Enum(owner!) } else { Ty.Struct(owner!) }
+            all.push(("this", tt, f.name.span))
+            refs.push(false)
+        }
+        for (let i = 0; i < params.length; i++) {
+            const (n, t) = params[i]
+            all.push((n, t, if (i < f.params.length) { f.params[i].name.span } else { f.name.span }))
+            refs.push(i < f.params.length && f.params[i].isRef)
+        }
+        // A `ref` parameter is two words: base and index, see `Place.Ref`
+        for (let k = 0; k < all.length; k++) {
+            words.push(if (refs[k]) { 2 } else { self.words(all[k].1, all[k].2) })
+        }
+        const (locs, _) = aapcs(words)
+        for (let k = 0; k < all.length; k++) {
+            const (n, t, sp) = all[k]
+            const slot = self.alloc(words[k])
+            self.params.push((locs[k], slot, words[k]))
+            const v = if (refs[k]) { Var { place: Place.Ref(slot, t, sp), ty: t } } else { Var { place: Place.Frame(slot), ty: t } }
+            self.scopes[0].set(n, v)
+        }
+        self.retTy = ret
+        self.h.tries = []
+        self.h.catchVars = []
+        self.h.env = null
+        const spans: (string, Span)[] = []
+        for (const (n, _, sp) of all) { spans.push((n, sp)) }
+        // A `ref` parameter never lives in a register
+        const plist: (string, Span, Ty)[] = []
+        for (let k = 0; k < all.length; k++) {
+            if (!refs[k]) { plist.push((all[k].0, all[k].2, all[k].1)) }
+        }
+        regs.planRegisters(self, f.body, plist)
+        heap.boxParams(self, spans)
+        regs.paramsToRegisters(self, spans)
+        const tail = self.block(f.body)
+        if (tail != null) {
+            self.convert(tail!, ret)
+        }
+        self.placeLabel(self.retLabel)
+        const body = self.out
+        self.out = savedOut
+        return self.finish(label, body)
+    }
+
+    // The function's code with its start (the frame, the parameters stored into it) and end.
+    function finish(label: string, body: string[]): string {
+        const size = div(self.maxFrame + 7, 8) * 8
+        const s: string[] = []
+        s.push(`.type ${label}, %function\n${label}:\n`)
+        // r7, lr and the registers that hold variables: an even number, so sp stays 8-aligned
+        const rs: integer[] = []
+        for (const r of self.h.savedRegs) { rs.push(r) }
+        if (rs.length % 2 == 1) {
+            rs.push(12)
+        }
+        rs.push(7)
+        rs.sort((a, b) => a - b)
+        const names: string[] = []
+        for (const r of rs) { names.push(`r${r}`) }
+        const savedList = names.join(", ") + ", lr"
+        const pushed = 4 * (rs.length + 1)
+        s.push(`    push {${savedList}}\n`)
+        // A lambda's code: its record, in r12, kept until the frame is made
+        if (self.h.env != null) {
+            s.push("    mov lr, r12\n")
+        }
+        if (size > 0) {
+            if (size <= 4095) {
+                s.push(`    sub sp, sp, #${size}\n`)
+            } else {
+                s.push(`    movw r12, #${size & 0xFFFF}\n    movt r12, #${size >> 16}\n    sub sp, sp, r12\n`)
+            }
+        }
+        s.push("    mov r7, sp\n")
+        if (self.h.env != null) {
+            const env = self.h.env!
+            self.h.env = null
+            s.push(`    str lr, [r7, #${env}]\n`)
+        }
+        const ps = self.params
+        self.params = []
+        for (const (loc, slot, w) of ps) {
+            switch (loc) {
+                case Loc.Reg(r):
+                    for (let k = 0; k < w; k++) {
+                        s.push(`    str r${r + k}, [r7, #${slot + 4 * k}]\n`)
+                    }
+                    break
+                case Loc.Stack(at):
+                    // Above the saved r7 and lr
+                    for (let k = 0; k < w; k++) {
+                        s.push(`    ldr r12, [r7, #${size + pushed + at + 4 * k}]\n    str r12, [r7, #${slot + 4 * k}]\n`)
+                    }
+                    break
+            }
+        }
+        for (const l of regs.peephole(body)) {
+            s.push(l)
+            s.push("\n")
+        }
+        s.push("    mov sp, r7\n")
+        if (size > 0) {
+            if (size <= 4095) {
+                s.push(`    add sp, sp, #${size}\n`)
+            } else {
+                s.push(`    movw r12, #${size & 0xFFFF}\n    movt r12, #${size >> 16}\n    add sp, sp, r12\n`)
+            }
+        }
+        s.push(`    pop {${savedList.replaceAll("lr", "pc")}}\n`)
+        return s.join("")
+    }
+
+    function topLevel(stmts: Stmt[], entry: string || null): string {
+        const first: Map<string, Var> = new Map()
+        self.scopes = [first]
+        self.frame = 0
+        self.maxFrame = 0
+        self.params = []
+        self.h.regs = new Map()
+        self.h.savedRegs = []
+        self.retLabel = self.label()
+        self.retTy = Ty.Void
+        for (const s of stmts) {
+            if (s.kind is StmtKind.Let(_, _, name, _, value, span)) {
+                if (refPlace(value) != null) {
+                    self.stmt(s)
+                    continue
+                }
+                if (self.consts.has(name.name)) {
+                    continue
+                }
+                const var0 = self.globals.get(name.name)
+                if (var0 == null) { continue }
+                const v = var0!
+                // A `raw` object written at the top level: kept in RAM for as long as the program runs
+                if (value.kind is ExprKind.StructLit(tn, fields) && v.ty is Ty.Struct) {
+                    // One that holds addresses lives on the heap: the variable is a root
+                    if (self.info.rawTypes.has(tn.name) && !lang.rawHoldsAddresses(self, tn.name)) {
+                        self.staticObject(name.name, tn.name, fields)
+                        self.store(v.place, 1)
+                        continue
+                    }
+                }
+                self.expr(value)
+                const w = self.words(v.ty, span)
+                self.convert(self.ty(value), v.ty)
+                self.store(v.place, w)
+            } else {
+                self.stmt(s)
+            }
+        }
+        if (entry != null) {
+            self.emit(`bl ${entry!}`)
+        }
+        self.placeLabel(self.retLabel)
+        const body = self.out
+        self.out = []
+        return self.finish("av_top", body)
+    }
+
+    // A `raw` object in RAM (zeroed), its fields set as written; its address in r0.
+    function staticObject(variable: string, ty: string, fields: (Ident, Expr)[]) {
+        const l0 = layout(self.info, ty)
+        if (l0 == null) { return }
+        const l = l0!
+        const label = `av_obj_${sym(variable)}`
+        // `align(N)`: at least the 8 bytes every object gets
+        self.bss.push(`.align ${trailingZeros(if (l.align > 8) { l.align } else { 8 })}\n${label}:\n    .space ${l.size}`)
+        for (const (f, v) of fields) {
+            const rf = self.rawField(ty, f.name, v.span)
+            if (rf == null) { continue }
+            const (off, ft) = rf!
+            const n = self.info.fixedFields.get(pairKey(ty, f.name))
+            if (n != null) {
+                if (v.kind is ExprKind.Array(items) && ft is Ty.Array(et0)) {
+                    const et = norm(et0)
+                    const size = sizeAlign(self.info, et).0
+                    for (let i = 0; i < items.length; i++) {
+                        const item = items[i]
+                        self.expr(item)
+                        self.convert(self.ty(item), et)
+                        self.addressOf("r2", label)
+                        lang.fieldStore(self, "r2", off + i * size, et)
+                    }
+                    continue
+                }
+                // An array value: its elements copied in, fixedarr.av
+                fixedarr.fixedValueIn(self, v, ft, n!, off, (s: Gen) => s.addressOf("r0", label))
+                continue
+            }
+            self.expr(v)
+            self.convert(self.ty(v), ft)
+            self.addressOf("r2", label)
+            lang.fieldStore(self, "r2", off, ft)
+        }
+        self.addressOf("r0", label)
+    }
+
+    function block(b: Block): Ty || null {
+        const sc: Map<string, Var> = new Map()
+        self.scopes.push(sc)
+        const saved = self.frame
+        for (const s of b.stmts) {
+            self.stmt(s)
+        }
+        let t: Ty || null = null
+        if (b.tail != null) {
+            self.expr(b.tail!)
+            t = self.ty(b.tail!)
+        }
+        self.frame = saved
+        self.scopes.pop()
+        return t
+    }
+
+    function stmt(s: Stmt) {
+        switch (s.kind) {
+            case StmtKind.Let(id, _, name, _, value, span):
+                self.letStmt(id, name, value, span)
+                break
+            case StmtKind.Assign(op, target, value, span):
+                self.assign(op, target, value, span)
+                break
+            case StmtKind.Expr(e):
+                self.expr(e)
+                break
+            case StmtKind.Return(v, _):
+                const to = self.retTy
+                if (v != null) {
+                    self.expr(v!)
+                    self.convert(self.ty(v!), to)
+                }
+                heap.leaveTries(self, 0)
+                self.emit(`b ${self.retLabel}`)
+                break
+            case StmtKind.Break(_):
+                self.breakOrContinue(true)
+                break
+            case StmtKind.Continue(_):
+                self.breakOrContinue(false)
+                break
+            case StmtKind.While(cond, body, _):
+                const top = self.label()
+                const brk = self.label()
+                self.placeLabel(top)
+                self.condJump(cond, brk, false)
+                self.h.loopTries.push(self.h.tries.length)
+                self.loops.push((brk, top))
+                self.block(body)
+                self.loops.pop()
+                self.h.loopTries.pop()
+                self.emit(`b ${top}`)
+                self.placeLabel(brk)
+                break
+            case StmtKind.CFor(init, cond, update, body, _):
+                self.cforStmt(init, cond, update, body)
+                break
+            case StmtKind.For(id, _, variable, iter, body, span):
+                self.forStmt(id, variable, iter, body, span)
+                break
+            case StmtKind.Throw(v, sp):
+                heap.throwValue(self, v, sp)
+                break
+            case StmtKind.Try(body, handler, finallyBlock, _):
+                heap.tryStmt(self, body, handler, finallyBlock)
+                break
+        }
+    }
+
+    function letStmt(id: NodeId, name: Ident, value: Expr, span: Span) {
+        const p = refPlace(value)
+        if (p != null) {
+            // `ref name = place`: the name stands for the place until the block ends
+            const ty = norm(self.localTy(id) ?? self.ty(value))
+            const ra = self.refArg(p!)
+            if (ra == null) { return }
+            const v = Var { place: Place.Ref(ra!.0, ty, name.span), ty: ty }
+            self.scopes[self.scopes.length - 1].set(name.name, v)
+            return
+        }
+        const ty = self.localTy(id) ?? self.ty(value)
+        // A lambda that calls itself: its box first, which it captures
+        if (self.h.captured.has(spanKey(name.span)) && selfLambda(name, value, self.info)) {
+            const v = self.declare(name.name, ty, name.span)
+            self.expr(value)
+            const w = self.words(v.ty, span)
+            self.store(v.place, w)
+            return
+        }
+        self.expr(value)
+        self.convert(self.ty(value), ty)
+        const v = self.declare(name.name, ty, name.span)
+        const w = self.words(v.ty, span)
+        self.store(v.place, w)
+    }
+
+    function breakOrContinue(isBreak: boolean) {
+        if (self.loops.length > 0) {
+            const (brk, cont) = self.loops[self.loops.length - 1]
+            const depth = if (self.h.loopTries.length > 0) { self.h.loopTries[self.h.loopTries.length - 1] } else { 0 }
+            heap.leaveTries(self, depth)
+            self.emit(`b ${if (isBreak) { brk } else { cont }}`)
+        }
+    }
+
+    function cforStmt(init: Stmt || null, cond: Expr || null, update: Stmt || null, body: Block) {
+        const sc: Map<string, Var> = new Map()
+        self.scopes.push(sc)
+        const saved = self.frame
+        if (init != null) {
+            self.stmt(init!)
+        }
+        const top = self.label()
+        const cont = self.label()
+        const brk = self.label()
+        self.placeLabel(top)
+        if (cond != null) {
+            self.condJump(cond!, brk, false)
+        }
+        self.h.loopTries.push(self.h.tries.length)
+        self.loops.push((brk, cont))
+        self.block(body)
+        self.loops.pop()
+        self.h.loopTries.pop()
+        self.placeLabel(cont)
+        // A loop variable that a lambda keeps: each time round has its own box, which starts with the value
+        // the one before ended with
+        if (init != null && init!.kind is StmtKind.Let(_, _, name, _, _, _)) {
+            const v = self.lookup(name.name)
+            if (v != null && self.h.captured.has(spanKey(name.span)) && v!.place is Place.Boxed(slot)) {
+                const w = self.words(v!.ty, name.span)
+                self.load(Place.Boxed(slot), w)
+                heap.newBox(self, slot, v!.ty)
+                self.store(Place.Boxed(slot), w)
+            }
+        }
+        if (update != null) {
+            self.stmt(update!)
+        }
+        self.emit(`b ${top}`)
+        self.placeLabel(brk)
+        self.frame = saved
+        self.scopes.pop()
+    }
+
+    function forStmt(id: NodeId, variable: Ident, iter: Expr, body: Block, span: Span) {
+        if (!(iter.kind is ExprKind.Range)) {
+            heap.forOf(self, id, variable, iter, body)
+            return
+        }
+        if (iter.kind is ExprKind.Range(lo, hi, inclusive)) {
+            const sc: Map<string, Var> = new Map()
+            self.scopes.push(sc)
+            const saved = self.frame
+            const ty = self.localTy(id) ?? Ty.Int
+            const w = self.words(ty, span)
+            const counter = self.alloc(w)
+            self.expr(lo)
+            self.convert(self.ty(lo), ty)
+            self.store(Place.Frame(counter), w)
+            const end = self.alloc(w)
+            self.expr(hi)
+            self.convert(self.ty(hi), ty)
+            self.store(Place.Frame(end), w)
+            const top = self.label()
+            const cont = self.label()
+            const brk = self.label()
+            self.placeLabel(top)
+            self.load(Place.Frame(counter), w)
+            self.emit("mov r12, r0")
+            if (w == 2) {
+                self.emit("push {r0, r1}")
+            }
+            self.load(Place.Frame(end), w)
+            self.emit("mov r2, r0")
+            self.emit("mov r3, r1")
+            if (w == 2) {
+                self.emit("pop {r0, r1}")
+            } else {
+                self.emit("mov r0, r12")
+            }
+            // Leaves once the counter has passed the end
+            self.compareBranch(if (inclusive) { BinOp.Gt } else { BinOp.Ge }, ty, brk)
+            const sc2: Map<string, Var> = new Map()
+            self.scopes.push(sc2)
+            const v = self.declare(variable.name, ty, variable.span)
+            self.load(Place.Frame(counter), w)
+            self.store(v.place, w)
+            self.h.loopTries.push(self.h.tries.length)
+            self.loops.push((brk, cont))
+            self.block(body)
+            self.loops.pop()
+            self.h.loopTries.pop()
+            self.scopes.pop()
+            self.placeLabel(cont)
+            self.load(Place.Frame(counter), w)
+            self.emit("adds r0, r0, #1")
+            if (w == 2) {
+                self.emit("adc r1, r1, #0")
+            } else {
+                self.wrap(ty)
+            }
+            self.store(Place.Frame(counter), w)
+            self.emit(`b ${top}`)
+            self.placeLabel(brk)
+            self.frame = saved
+            self.scopes.pop()
+        }
+    }
+
+    // The place an assignment writes to.
+    function lvalue(target: Expr): LValue || null {
+        switch (target.kind) {
+            case ExprKind.Ident(n):
+                const v = self.lookup(n)
+                if (v != null) {
+                    return LValue.Var(v!)
+                }
+                self.unsupported(target.span, "assigning to this")
+                return null
+            case ExprKind.Field(obj, f):
+                const found = self.fieldOf(obj, f.name, target.span)
+                if (found == null) { return null }
+                const (off, ft) = found!
+                const ot = self.ty(obj)
+                const raw = self.isRawTy(ot)
+                self.expr(obj)
+                const slot = self.alloc(1)
+                self.store(Place.Frame(slot), 1)
+                return LValue.Mem(slot, off, ft, raw)
+            case ExprKind.Index(base, idx):
+                const bt = self.ty(base)
+                if (bt is Ty.Array(et) && !heap.isFixed(self, base)) {
+                    // The array and the index now; the element's place after the value is worked out, which
+                    // may make the array longer
+                    self.expr(base)
+                    const arr = self.alloc(1)
+                    self.store(Place.Frame(arr), 1)
+                    self.expr(idx)
+                    self.convert(self.ty(idx), Ty.Int)
+                    const at = self.alloc(2)
+                    self.store(Place.Frame(at), 2)
+                    return LValue.Elem(arr, at, norm(et), idx.span)
+                }
+                if (base.kind is ExprKind.Field(obj, f)) {
+                    const fo = self.fixedOf(obj, f.name, target.span)
+                    if (fo == null) { return null }
+                    const (off, n, et) = fo!
+                    self.elementAddress(obj, idx, off, n, et)
+                    const slot = self.alloc(1)
+                    self.store(Place.Frame(slot), 1)
+                    const raw = lang.inlineValue(self, et) != null
+                    return LValue.Mem(slot, 0, et, raw)
+                }
+                self.unsupported(target.span, "assigning to this")
+                return null
+            default:
+                self.unsupported(target.span, "assigning to this")
+                return null
+        }
+    }
+
+    static function lvTy(lv: LValue): Ty {
+        switch (lv) {
+            case LValue.Var(v): return v.ty
+            case LValue.Mem(_, _, ty, _): return ty
+            case LValue.Elem(_, _, ty, _): return ty
+        }
+    }
+
+    function loadLv(lv: LValue, span: Span) {
+        switch (lv) {
+            case LValue.Var(v):
+                const w = self.words(v.ty, span)
+                self.load(v.place, w)
+                break
+            case LValue.Mem(slot, off, ty, raw):
+                self.frameOp("ldr", "r2", slot)
+                if (raw) {
+                    lang.fieldLoad(self, "r2", off, ty)
+                } else {
+                    self.loadAt("r2", off, ty)
+                }
+                break
+            case LValue.Elem(arr, idx, ty, sp):
+                self.frameOp("ldr", "r2", arr)
+                self.emit(`ldrd r0, r1, [r7, #${idx}]`)
+                heap.elementAt(self, ty, sp)
+                self.loadAt("r2", 0, ty)
+                break
+        }
+    }
+
+    function storeLv(lv: LValue, span: Span) {
+        switch (lv) {
+            case LValue.Var(v):
+                const w = self.words(v.ty, span)
+                self.store(v.place, w)
+                break
+            case LValue.Mem(slot, off, ty, raw):
+                self.frameOp("ldr", "r2", slot)
+                if (raw) {
+                    lang.fieldStore(self, "r2", off, ty)
+                } else {
+                    self.storeAt("r2", off, ty)
+                }
+                break
+            case LValue.Elem(arr, idx, ty, sp):
+                self.emit("push {r0, r1}")
+                self.frameOp("ldr", "r2", arr)
+                self.emit(`ldrd r0, r1, [r7, #${idx}]`)
+                heap.elementAt(self, ty, sp)
+                self.emit("pop {r0, r1}")
+                self.storeAt("r2", 0, ty)
+                break
+        }
+    }
+
+    function assign(op: BinOp || null, target: Expr, value: Expr, span: Span) {
+        // Through an `any`: anys.av
+        if (anys.anyAssign(self, op, target, value, span)) {
+            return
+        }
+        // A whole fixed-size array field: its elements are copied in, fixedarr.av
+        if (op == null && fixedarr.fixedAssign(self, target, value)) {
+            return
+        }
+        const saved = self.frame
+        const lv0 = self.lvalue(target)
+        if (lv0 == null) { return }
+        const lv = lv0!
+        const t = Gen.lvTy(lv)
+        // `x += k` / `x -= k` on a variable in registers: in place
+        if (lv is LValue.Var(vv) && vv.place is Place.Reg(a, b) && op != null && (op! == BinOp.Add || op! == BinOp.Sub)) {
+            const k = self.smallConst(value, t)
+            if (k != null) {
+                const i0 = if (op! == BinOp.Add) { "adds" } else { "subs" }
+                const i1 = if (op! == BinOp.Add) { "adc" } else { "sbc" }
+                if (wide(t)) {
+                    self.emit(`${i0} r${a}, r${a}, #${k!}`)
+                    self.emit(`${i1} r${b}, r${b}, #0`)
+                    self.frame = saved
+                    return
+                }
+                if (isKind(t, NumKind.I32) || isKind(t, NumKind.U32)) {
+                    self.emit(`${i0} r${a}, r${a}, #${k!}`)
+                    self.frame = saved
+                    return
+                }
+            }
+        }
+        if (op == null) {
+            self.expr(value)
+            self.convert(self.ty(value), t)
+        } else {
+            // A value with effects is worked out first, then the old value is read: as x86
+            const tt = if (t is Ty.Nullable) { norm(nonNull(t)) } else { t }
+            let callsOk = false
+            if (lv is LValue.Var(vv2)) {
+                callsOk = vv2.place is Place.Frame || vv2.place is Place.Reg
+            }
+            if (fwlibs.effectFree(value, callsOk)) {
+                self.loadLv(lv, span)
+                self.convert(t, tt)
+                self.binopRhs(op!, value, tt, span)
+            } else {
+                self.expr(value)
+                self.convert(self.ty(value), tt)
+                self.emit("push {r0, r1}")
+                self.loadLv(lv, span)
+                self.convert(t, tt)
+                self.emit("pop {r2, r3}")
+                self.binop(op!, tt, span)
+            }
+            self.convert(tt, t)
+        }
+        self.storeLv(lv, span)
+        self.frame = saved
+    }
+
+    // A whole-number constant 0 ... 255 (as type `t` holds it), for an instruction's operand.
+    function smallConst(e: Expr, t: Ty): integer || null {
+        if (!t.isInteger() || !sameTy(self.ty(e), t)) {
+            return null
+        }
+        const k = self.constInt(e)
+        if (k != null && k! >= 0 && k! <= 255) { return k }
+        return null
+    }
+
+    // The operator with the right side `b`: a small constant as the instruction's operand (`+`, `-`),
+    // anything else worked out into r2(:r3) first.
+    function binopRhs(op: BinOp, b: Expr, t: Ty, span: Span) {
+        if (op == BinOp.Add || op == BinOp.Sub) {
+            const k = self.smallConst(b, t)
+            if (k != null) {
+                self.emit(`${if (op == BinOp.Add) { "adds" } else { "subs" }} r0, r0, #${k!}`)
+                if (wide(t)) {
+                    self.emit(`${if (op == BinOp.Add) { "adc" } else { "sbc" }} r1, r1, #0`)
+                } else {
+                    self.wrap(t)
+                }
+                return
+            }
+        }
+        self.rightSide(b, t)
+        self.binop(op, t, span)
+    }
+
+    function expr(e: Expr) {
+        const ro = self.h.recvOverride
+        if (ro != null) {
+            const (id, slot, t) = ro!
+            if (id == e.id) {
+                const w0 = self.words(t, e.span)
+                self.load(Place.Frame(slot), if (w0 > 1) { w0 } else { 1 })
+                return
+            }
+        }
+        self.exprInner(e)
+        if (self.info.deepCopies.has(e.id)) {
+            // `xs.slice(1)`, `xs.pop()`, `m.get(k)` of values: copies, lang.av
+            const t = self.ty(e)
+            lang.deepCopy(self, t, e.span)
+        }
+        // A value of a value type that is kept: a copy of its own
+        if (self.info.copies.has(e.id)) {
+            const t = self.ty(e)
+            if (t is Ty.Struct(s) && self.info.valueTypes.has(s)) {
+                heap.copyValue(self, s)
+            }
+        }
+    }
+
+    function exprInner(e: Expr) {
+        const t = self.ty(e)
+        if (!(e.kind is ExprKind.Int) && (t.isInteger() || t is Ty.Bool)) {
+            const v = self.constInt(e)
+            if (v != null) {
+                self.loadConst(v!, t, false)
+                return
+            }
+        }
+        switch (e.kind) {
+            case ExprKind.Int(v):
+                if (t is Ty.Int || isKind(t, NumKind.U64)) {
+                    self.loadConst(v, t, false)
+                } else if (t is Ty.Num(k) && !k.isFloat()) {
+                    self.loadConst(k.wrap(v), t, false)
+                } else {
+                    float.floatConst(self, number(v), t, false)
+                }
+                break
+            case ExprKind.Float(v):
+                if (float.fkind(t) != null) {
+                    float.floatConst(self, v, t, false)
+                } else {
+                    self.unsupported(e.span, "this number")
+                }
+                break
+            case ExprKind.Bool(b):
+                self.loadImm("r0", if (b) { 1 } else { 0 })
+                break
+            case ExprKind.Str(s):
+                const l = self.string(s)
+                self.addressOf("r0", l)
+                self.loadImm("r1", byteLen(s))
+                break
+            case ExprKind.Ident(n):
+                const v = self.lookup(n)
+                if (v != null) {
+                    const w = self.words(v!.ty, e.span)
+                    self.load(v!.place, w)
+                    self.convert(v!.ty, t)
+                    break
+                }
+                const sig = self.info.fns.get(n)
+                if (sig != null && sig!.tparams.length > 0) {
+                    // A generic function has no code of its own to point at: was a link error
+                    self.unsupported(e.span, "a generic function as a value (compiled without its types)")
+                } else if (sig != null && t is Ty.Fn) {
+                    heap.functionValue(self, n)
+                } else if (self.info.idents.get(e.id) == IdentRes.Std) {
+                    // A constant of the built-in library: `math.PI`, `Math.E`
+                    fwlibs.stdConst(self, e, n, t)
+                } else {
+                    self.unsupported(e.span, "this name as a value")
+                }
+                break
+            case ExprKind.Unary(op, x):
+                if (self.ty(x) is Ty.Dyn) {
+                    anys.anyUnary(self, e, op, x)
+                    break
+                }
+                const xt = self.ty(x)
+                self.expr(x)
+                switch (op) {
+                    case UnOp.Not:
+                        self.emit("eor r0, r0, #1")
+                        break
+                    case UnOp.Neg:
+                        const double = float.fkind(xt)
+                        if (double != null) {
+                            self.emit(if (double!) { "eor r1, r1, #0x80000000" } else { "eor r0, r0, #0x80000000" })
+                        } else if (wide(xt)) {
+                            self.emit("rsbs r0, r0, #0")
+                            self.emit("sbc r1, r1, r1, lsl #1")
+                        } else {
+                            self.emit("rsbs r0, r0, #0")
+                            self.wrap(xt)
+                        }
+                        break
+                    case UnOp.BitNot:
+                        self.emit("mvn r0, r0")
+                        if (wide(xt)) {
+                            self.emit("mvn r1, r1")
+                        }
+                        self.wrap(xt)
+                        break
+                }
+                break
+            case ExprKind.Binary(op, a, b):
+                self.binaryExpr(e, op, a, b, t)
+                break
+            case ExprKind.If(cond, then, els):
+                const el = self.label()
+                const end = self.label()
+                self.condJump(cond, el, false)
+                const tt = self.block(then)
+                if (tt != null) {
+                    self.convert(tt!, t)
+                }
+                self.emit(`b ${end}`)
+                self.placeLabel(el)
+                if (els != null) {
+                    self.expr(els!)
+                    self.convert(self.ty(els!), t)
+                }
+                self.placeLabel(end)
+                break
+            case ExprKind.Block(b):
+                const bt = self.block(b)
+                if (bt != null) {
+                    self.convert(bt!, t)
+                }
+                break
+            case ExprKind.Match(scrut, arms):
+                self.matchExpr(e, scrut, arms)
+                break
+            case ExprKind.Call(callee, args):
+                self.call(e, callee, args)
+                break
+            case ExprKind.MethodCall(recv, method, args):
+                self.method(e, recv, method, args)
+                break
+            case ExprKind.Field(obj, f):
+                self.fieldExpr(e, obj, f, t)
+                break
+            case ExprKind.Index(base, idx):
+                const bt2 = if (heap.isFixed(self, base)) { Ty.Void } else { self.ty(base) }
+                switch (bt2) {
+                    case Ty.Array(et0):
+                        const et = norm(et0)
+                        heap.indexGet(self, base, idx, et)
+                        self.convert(et, t)
+                        break
+                    case Ty.Str:
+                        heap.strIndex(self, base, idx)
+                        break
+                    case Ty.Dyn:
+                        anys.anyIndex(self, e, base, idx)
+                        break
+                    default:
+                        if (base.kind is ExprKind.Field(obj, f)) {
+                            const fo = self.fixedOf(obj, f.name, e.span)
+                            if (fo == null) { break }
+                            const (off, n, et) = fo!
+                            self.elementAddress(obj, idx, off, n, et)
+                            lang.fieldLoad(self, "r0", 0, et)
+                            break
+                        }
+                        self.unsupported(e.span, "indexing this")
+                        break
+                }
+                break
+            case ExprKind.StructLit(name, fields):
+                const key = if (t is Ty.Struct(k)) { k } else { name.name }
+                heap.objectLiteral(self, e, key, fields)
+                break
+            case ExprKind.Interp(parts):
+                heap.interp(self, parts)
+                break
+            case ExprKind.Null:
+                self.emit("movs r0, #0")
+                self.emit("movs r1, #0")
+                break
+            case ExprKind.OptField(obj, f):
+                heap.optField(self, e, obj, f)
+                break
+            case ExprKind.OptMethodCall(recv, method, args):
+                heap.optMethod(self, e, recv, method, args)
+                break
+            case ExprKind.Array(items):
+                heap.arrayLiteral(self, e, items)
+                break
+            case ExprKind.Lambda(params, _, body):
+                heap.lambda(self, e, params, body)
+                break
+            case ExprKind.New(name, args):
+                if (maps.isCollection(t)) {
+                    maps.mapNew(self, e, t, args)
+                    break
+                }
+                const key = if (t is Ty.Struct(k)) { k } else { name.name }
+                heap.newObject(self, e, key, args)
+                break
+            case ExprKind.Await(x):
+                self.expr(x)
+                break
+            case ExprKind.Is(value, _, negated):
+                heap.isExpr(self, e, value, negated)
+                break
+            case ExprKind.Range(_, _, _):
+                self.unsupported(e.span, "ranges outside `for` loops")
+                break
+        }
+    }
+
+    function binaryExpr(e: Expr, op: BinOp, a: Expr, b: Expr, t: Ty) {
+        if (isCompare(op) || op == BinOp.And || op == BinOp.Or) {
+            const yes = self.label()
+            const done = self.label()
+            self.condJump(e, yes, true)
+            self.emit("movs r0, #0")
+            self.emit(`b ${done}`)
+            self.placeLabel(yes)
+            self.emit("movs r0, #1")
+            self.placeLabel(done)
+            return
+        }
+        // `m.n!` where `m.n != null` narrowed it: a string, number or boolean that is not `T || null` cannot
+        // be null, and its 0 is not `null`
+        const at0 = self.ty(a)
+        if (op == BinOp.Coalesce && (at0 is Ty.Str || at0 is Ty.Int || at0 is Ty.Float || at0 is Ty.Bool || at0 is Ty.Num)) {
+            self.expr(a)
+            self.convert(at0, t)
+            return
+        }
+        if (op == BinOp.Coalesce) {
+            const inner = if (at0 is Ty.Nullable(i)) { norm(i) } else { at0 }
+            const other = self.label()
+            const done = self.label()
+            self.expr(a)
+            self.emit("cmp r0, #0")
+            self.emit(`beq ${other}`)
+            heap.fromNullable(self, inner)
+            self.convert(inner, t)
+            self.emit(`b ${done}`)
+            self.placeLabel(other)
+            self.expr(b)
+            self.convert(self.ty(b), t)
+            self.placeLabel(done)
+            return
+        }
+        // A side is an `any`: anys.av
+        if (self.ty(a) is Ty.Dyn || self.ty(b) is Ty.Dyn) {
+            anys.anyBinary(self, e, op, a, b)
+            return
+        }
+        if (op == BinOp.Add && t is Ty.Str) {
+            heap.concat(self, a, b)
+            return
+        }
+        const at = self.ty(a)
+        if (!isNum(at) || !isNum(self.ty(b))) {
+            const what = `the operator \`${op.symbol()}\` on these values`
+            self.unsupported(e.span, what)
+            return
+        }
+        self.expr(a)
+        self.convert(at, t)
+        self.binopRhs(op, b, t, e.span)
+    }
+
+    function fieldExpr(e: Expr, obj: Expr, f: Ident, t: Ty) {
+        const vt = self.info.variants.get(e.id)
+        if (vt != null) {
+            const (en0, tag) = vt!
+            const et = self.ty(e)
+            const en = if (et is Ty.Enum(k)) { k } else { en0 }
+            const none: Arg[] = []
+            enums.variantNew(self, e, en, tag, none)
+            return
+        }
+        const ot = self.ty(obj)
+        if (ot is Ty.Struct(s) && self.info.fixedFields.has(pairKey(s, f.name))) {
+            // A new array with copies of the elements: fixedarr.av
+            fixedarr.fixedRead(self, obj, f.name, e.span)
+            return
+        }
+        if (ot is Ty.Dyn) {
+            anys.anyField(self, obj, f.name)
+            return
+        }
+        if (ot is Ty.Interface(i)) {
+            lang.ifaceField(self, e, obj, i, f.name)
+            return
+        }
+        const found = self.fieldOf(obj, f.name, e.span)
+        if (found == null) { return }
+        const (off, ft) = found!
+        const raw = self.isRawTy(ot)
+        self.expr(obj)
+        if (raw) {
+            lang.fieldLoad(self, "r0", off, ft)
+        } else {
+            self.loadAt("r0", off, ft)
+        }
+        self.convert(ft, t)
+    }
+
+    // Puts the right side of an operator into r2(:r3); the left one in r0(:r1) is kept.
+    function rightSide(b: Expr, t: Ty) {
+        const c = self.constInt(b)
+        if (c != null) {
+            let v = c!
+            if (t is Ty.Num(k) && !wide(t)) {
+                v = k.wrap(v)
+            }
+            self.loadConst(v, t, true)
+            return
+        }
+        // A variable of the same type: straight into r2(:r3)
+        if (b.kind is ExprKind.Ident(n)) {
+            const v = self.lookup(n)
+            if (v != null && sameTy(norm(v!.ty), t) && sameTy(self.ty(b), t) && !self.info.copies.has(b.id)) {
+                const w = self.words(t, b.span)
+                switch (v!.place) {
+                    case Place.Reg(x, y):
+                        self.emit(`mov r2, r${x}`)
+                        if (w == 2) {
+                            self.emit(`mov r3, r${y}`)
+                        }
+                        return
+                    case Place.Frame(off):
+                        if (w == 2 && off <= 1020) {
+                            self.emit(`ldrd r2, r3, [r7, #${off}]`)
+                            return
+                        }
+                        if (w == 1) {
+                            self.frameOp("ldr", "r2", off)
+                            return
+                        }
+                        break
+                    default:
+                        break
+                }
+            }
+        }
+        self.emit("push {r0, r1}")
+        self.expr(b)
+        self.convert(self.ty(b), t)
+        self.emit("mov r2, r0")
+        self.emit("mov r3, r1")
+        self.emit("pop {r0, r1}")
+    }
+
+    // The value of an expression made of whole-number constants only (as its type holds it).
+    function constInt(e: Expr): integer || null {
+        const t = self.ty(e)
+        switch (e.kind) {
+            case ExprKind.Int(v): return fitInt(t, v)
+            case ExprKind.Bool(b):
+                if (t is Ty.Bool) { return if (b) { 1 } else { 0 } }
+                return null
+            case ExprKind.Ident(n):
+                if (self.lookup(n) != null) { return null }
+                const c = self.consts.get(n)
+                if (c == null) { return null }
+                return fitInt(t, c!)
+            case ExprKind.Unary(op, x):
+                if ((op == UnOp.Neg || op == UnOp.BitNot) && sameTy(self.ty(x), t)) {
+                    const v = self.constInt(x)
+                    if (v == null) { return null }
+                    return fitInt(t, if (op == UnOp.Neg) { wrappingNeg(v!) } else { ~v! })
+                }
+                return null
+            case ExprKind.Binary(op, a, b):
+                if (!(sameTy(self.ty(a), t) && sameTy(self.ty(b), t) && !isKind(t, NumKind.U64) && t.isInteger())) { return null }
+                const x0 = self.constInt(a)
+                if (x0 == null) { return null }
+                const y0 = self.constInt(b)
+                if (y0 == null) { return null }
+                const x = x0!
+                const y = y0!
+                const nbits = if (t is Ty.Num(nk)) { nk.bits() } else { 64 }
+                const count = y & (nbits - 1)
+                switch (op) {
+                    case BinOp.Add: return fitInt(t, x + y)
+                    case BinOp.Sub: return fitInt(t, x - y)
+                    case BinOp.Mul: return fitInt(t, x * y)
+                    case BinOp.BitAnd: return fitInt(t, x & y)
+                    case BinOp.BitOr: return fitInt(t, x | y)
+                    case BinOp.BitXor: return fitInt(t, x ^ y)
+                    case BinOp.Shl: return fitInt(t, x << count)
+                    case BinOp.Shr: return fitInt(t, x >> count)
+                    case BinOp.UShr: return fitInt(t, (if (nbits == 64) { x } else { x & ((1 << nbits) - 1) }) >>> count)
+                    default: return null
+                }
+            default: return null
+        }
+    }
+
+    // Changes a value of type `from` (in r0, r1) into one of type `to`.
+    function convert(from0: Ty, to0: Ty) {
+        const from = norm(from0)
+        const to = norm(to0)
+        if (sameTy(from, to) || to is Ty.Void || to is Ty.Never || to is Ty.Err || from is Ty.Never || from is Ty.Err) {
+            return
+        }
+        if (float.floatConvert(self, from, to)) {
+            return
+        }
+        if (wide(from) && wide(to)) {
+            return
+        }
+        if (from is Ty.Bool && wide(to)) {
+            self.emit("movs r1, #0")
+            return
+        }
+        if (from is Ty.Num(k) && wide(to) && !k.isFloat()) {
+            if (k.signed()) {
+                self.emit("asrs r1, r0, #31")
+            } else {
+                self.emit("movs r1, #0")
+            }
+            return
+        }
+        if (from is Ty.Null || (from is Ty.Nullable && to is Ty.Nullable)) {
+            return
+        }
+        // An enum's value has no class record for the interface's dispatch to read
+        if (from is Ty.Enum(en) && to is Ty.Interface) {
+            enums.enumToIface(self, en)
+            return
+        }
+        if (to is Ty.Dyn) {
+            heap.toDyn(self, from)
+            return
+        }
+        if (from is Ty.Dyn) {
+            heap.fromDyn(self, to)
+            return
+        }
+        if (from is Ty.Nullable(inner0)) {
+            const inner = norm(inner0)
+            heap.fromNullable(self, inner)
+            self.convert(inner, to)
+            return
+        }
+        if (to is Ty.Nullable(inner0)) {
+            const inner = norm(inner0)
+            self.convert(from, inner)
+            heap.toNullable(self, inner)
+            return
+        }
+        if (to is Ty.Num) {
+            self.wrap(to)
+        }
+    }
+
+    // Brings a one-word sized value in r0 back into its type's range.
+    function wrap(t: Ty) {
+        if (isKind(t, NumKind.I8)) {
+            self.emit("sxtb r0, r0")
+        } else if (isKind(t, NumKind.U8)) {
+            self.emit("uxtb r0, r0")
+        } else if (isKind(t, NumKind.I16)) {
+            self.emit("sxth r0, r0")
+        } else if (isKind(t, NumKind.U16)) {
+            self.emit("uxth r0, r0")
+        }
+    }
+
+    // Left in r0(:r1), right in r2(:r3); the result in r0(:r1).
+    function binop(op: BinOp, t: Ty, span: Span) {
+        if (t is Ty.Str && op == BinOp.Add) {
+            self.emit("bl rt_concat")
+            return
+        }
+        if (float.fkind(t) != null) {
+            float.floatBinop(self, op, t, span)
+            return
+        }
+        if (wide(t)) {
+            const unsigned = isKind(t, NumKind.U64)
+            switch (op) {
+                case BinOp.Add:
+                    self.emit("adds r0, r0, r2")
+                    self.emit("adc r1, r1, r3")
+                    break
+                case BinOp.Sub:
+                    self.emit("subs r0, r0, r2")
+                    self.emit("sbc r1, r1, r3")
+                    break
+                case BinOp.BitAnd: case BinOp.BitOr: case BinOp.BitXor:
+                    const i = if (op == BinOp.BitAnd) { "and" } else if (op == BinOp.BitOr) { "orr" } else { "eor" }
+                    self.emit(`${i} r0, r0, r2`)
+                    self.emit(`${i} r1, r1, r3`)
+                    break
+                case BinOp.Mul:
+                    self.emit("mul r3, r0, r3")
+                    self.emit("mla r3, r1, r2, r3")
+                    self.emit("umull r0, r1, r0, r2")
+                    self.emit("add r1, r1, r3")
+                    break
+                case BinOp.Div: case BinOp.Rem: case BinOp.Pow:
+                    let f = "av_pow64"
+                    if (op == BinOp.Div && !unsigned) {
+                        f = "av_div64"
+                    } else if (op == BinOp.Rem && !unsigned) {
+                        f = "av_rem64"
+                    } else if (op == BinOp.Div) {
+                        f = "av_udiv64"
+                    } else if (op == BinOp.Rem) {
+                        f = "av_urem64"
+                    }
+                    // Where, for its panic
+                    const pos = self.position(span)
+                    self.addressOf("r12", pos)
+                    self.emit(`bl ${f}`)
+                    break
+                case BinOp.Shl: case BinOp.Shr: case BinOp.UShr:
+                    const g = if (op == BinOp.Shl) { "av_shl64" } else if (op == BinOp.Shr && !unsigned) { "av_sar64" } else { "av_shr64" }
+                    self.emit(`bl ${g}`)
+                    break
+                default:
+                    self.unsupported(span, "this operator")
+                    break
+            }
+            return
+        }
+        if (!(t is Ty.Num)) {
+            self.unsupported(span, "this operator on this type")
+            return
+        }
+        if (t is Ty.Num(k)) {
+            switch (op) {
+                case BinOp.Add:
+                    self.emit("add r0, r0, r2")
+                    break
+                case BinOp.Sub:
+                    self.emit("sub r0, r0, r2")
+                    break
+                case BinOp.Mul:
+                    self.emit("mul r0, r0, r2")
+                    break
+                case BinOp.BitAnd:
+                    self.emit("and r0, r0, r2")
+                    break
+                case BinOp.BitOr:
+                    self.emit("orr r0, r0, r2")
+                    break
+                case BinOp.BitXor:
+                    self.emit("eor r0, r0, r2")
+                    break
+                case BinOp.Div: case BinOp.Rem: case BinOp.Pow:
+                    // Through the 64-bit routines: the same panics, and i32 MIN / -1 wraps
+                    if (k.signed()) {
+                        self.emit("asrs r1, r0, #31")
+                        self.emit("asrs r3, r2, #31")
+                    } else {
+                        self.emit("movs r1, #0")
+                        self.emit("movs r3, #0")
+                    }
+                    const pos = self.position(span)
+                    self.addressOf("r12", pos)
+                    self.emit(`bl ${if (op == BinOp.Div) { "av_div64" } else if (op == BinOp.Rem) { "av_rem64" } else { "av_pow64" }}`)
+                    break
+                case BinOp.Shl: case BinOp.Shr: case BinOp.UShr:
+                    self.emit(`and r2, r2, #${k.bits() - 1}`)
+                    if (op == BinOp.Shl) {
+                        self.emit("lsl r0, r0, r2")
+                    } else if (op == BinOp.Shr && k.signed()) {
+                        self.emit("asr r0, r0, r2")
+                    } else {
+                        // The type's own bits, shifted in zeros
+                        if (k.bits() == 8) {
+                            self.emit("uxtb r0, r0")
+                        } else if (k.bits() == 16) {
+                            self.emit("uxth r0, r0")
+                        }
+                        self.emit("lsr r0, r0, r2")
+                    }
+                    break
+                default:
+                    self.unsupported(span, "this operator on sized numbers")
+                    return
+            }
+        }
+        self.wrap(t)
+    }
+
+    // Compares r0(:r1) with r2(:r3) (type `t`) and branches to `label` when `op` holds.
+    function compareBranch(op: BinOp, t: Ty, label: string) {
+        const s = signed(t)
+        if (!wide(t)) {
+            self.emit("cmp r0, r2")
+            self.emit(`b${condCode(op, s)} ${label}`)
+            return
+        }
+        if (op == BinOp.Eq || op == BinOp.Ne) {
+            self.emit("cmp r1, r3")
+            self.emit("it eq")
+            self.emit("cmpeq r0, r2")
+            self.emit(`b${condCode(op, s)} ${label}`)
+        } else if (op == BinOp.Lt || op == BinOp.Ge) {
+            self.emit("cmp r0, r2")
+            self.emit("sbcs r12, r1, r3")
+            self.emit(`b${condCode(op, s)} ${label}`)
+        } else {
+            // A > b is b < a, a <= b is b >= a
+            self.emit("cmp r2, r0")
+            self.emit("sbcs r12, r3, r1")
+            self.emit(`b${condCode(if (op == BinOp.Gt) { BinOp.Lt } else { BinOp.Ge }, s)} ${label}`)
+        }
+    }
+
+    // Branches to `label` when `e` is `when`.
+    function condJump(e: Expr, label: string, when: boolean) {
+        switch (e.kind) {
+            case ExprKind.Bool(b):
+                if (b == when) {
+                    self.emit(`b ${label}`)
+                }
+                return
+            case ExprKind.Unary(op, x):
+                if (op == UnOp.Not) {
+                    self.condJump(x, label, !when)
+                    return
+                }
+                break
+            case ExprKind.Binary(op, a, b):
+                if (op == BinOp.And) {
+                    if (when) {
+                        const skip = self.label()
+                        self.condJump(a, skip, false)
+                        self.condJump(b, label, true)
+                        self.placeLabel(skip)
+                    } else {
+                        self.condJump(a, label, false)
+                        self.condJump(b, label, false)
+                    }
+                    return
+                }
+                if (op == BinOp.Or) {
+                    if (when) {
+                        self.condJump(a, label, true)
+                        self.condJump(b, label, true)
+                    } else {
+                        const skip = self.label()
+                        self.condJump(a, skip, true)
+                        self.condJump(b, label, false)
+                        self.placeLabel(skip)
+                    }
+                    return
+                }
+                if (self.condBinary(e, op, a, b, label, when)) {
+                    return
+                }
+                break
+            default:
+                break
+        }
+        self.expr(e)
+        // An `any` holds when it holds `true`
+        const et = self.ty(e)
+        anys.truth(self, et)
+        self.emit("cmp r0, #0")
+        self.emit(`b${if (when) { "ne" } else { "eq" }} ${label}`)
+    }
+
+    function condBinary(e: Expr, op: BinOp, a: Expr, b: Expr, label: string, when: boolean): boolean {
+        if ((op == BinOp.Eq || op == BinOp.Ne) && (a.kind is ExprKind.Null || b.kind is ExprKind.Null)) {
+            const x = if (a.kind is ExprKind.Null) { b } else { a }
+            self.expr(x)
+            self.emit("cmp r0, #0")
+            const nullIs = (op == BinOp.Eq) == when
+            self.emit(`b${if (nullIs) { "eq" } else { "ne" }} ${label}`)
+            return true
+        }
+        // A side is an `any`: `dyn_cmp`, anys.av
+        if (isCompare(op) && (self.ty(a) is Ty.Dyn || self.ty(b) is Ty.Dyn)) {
+            anys.anyBinary(self, e, op, a, b)
+            self.emit("cmp r0, #0")
+            self.emit(`b${if (when) { "ne" } else { "eq" }} ${label}`)
+            return true
+        }
+        if ((op == BinOp.Eq || op == BinOp.Ne) && (self.ty(a) is Ty.Nullable || self.ty(b) is Ty.Nullable)) {
+            self.nullableEqBranch(e, op, a, b, label, when)
+            return true
+        }
+        const ta = self.ty(a)
+        if (isCompare(op) && (ta is Ty.Str || ta is Ty.Nullable) && sameTy(ta, self.ty(b)) && !sameTy(ta, Ty.Nullable(Ty.Int))) {
+            self.expr(a)
+            self.emit("push {r0, r1}")
+            self.expr(b)
+            self.emit("mov r2, r0")
+            self.emit("mov r3, r1")
+            self.emit("pop {r0, r1}")
+            const o = if (when) { op } else { negated(op) }
+            if (ta is Ty.Str) {
+                if (o == BinOp.Eq || o == BinOp.Ne) {
+                    self.emit("bl rt_str_eq")
+                    self.emit("cmp r0, #0")
+                    self.emit(`b${if (o == BinOp.Eq) { "ne" } else { "eq" }} ${label}`)
+                } else {
+                    self.emit("bl rt_str_cmp")
+                    self.emit("movs r2, #0")
+                    self.compareBranch(o, Ty.Num(NumKind.I32), label)
+                }
+            } else {
+                self.compareBranch(o, Ty.Num(NumKind.U32), label)
+            }
+            return true
+        }
+        let mapLike = false
+        if (ta is Ty.App(an, _)) { mapLike = an == "Map" || an == "Set" }
+        if ((op == BinOp.Eq || op == BinOp.Ne) && (ta is Ty.Struct || ta is Ty.Interface || ta is Ty.Array || ta is Ty.Enum || ta is Ty.Fn || mapLike)) {
+            self.expr(a)
+            self.rightSide(b, Ty.Num(NumKind.U32))
+            // Interface values that may hold enum values: by their values, anys.av
+            const at = self.ty(a)
+            if (at is Ty.Interface(i) && anys.ifaceHasEnums(self, i)) {
+                self.h.ifaceEq = true
+                self.emit("mov r1, r2")
+                self.emit("bl av_iface_eq")
+                self.emit("cmp r0, #0")
+                const eq = (op == BinOp.Eq) == when
+                self.emit(`b${if (eq) { "ne" } else { "eq" }} ${label}`)
+                return true
+            }
+            if (at is Ty.Enum(en)) {
+                const data = enumHasData(generics.variantsOf(self, en))
+                if (data) {
+                    const l = enums.enumEqRoutine(self, en, e.span)
+                    self.emit("mov r1, r2")
+                    self.emit(`bl ${l}`)
+                    self.emit("cmp r0, #0")
+                    const eq = (op == BinOp.Eq) == when
+                    self.emit(`b${if (eq) { "ne" } else { "eq" }} ${label}`)
+                    return true
+                }
+            }
+            if (at is Ty.Struct(s) && self.info.valueTypes.has(s)) {
+                heap.valueCompareBranch(self, s, op, label, when)
+                return true
+            }
+            // Arrays, tuples and objects of a class with `operator ==` in generic code,
+            // `same<integer[]>(a, b)`
+            if (lang.byAnyRule(self, at) && !(self.ty(b) is Ty.Null) && fwlibs.internal("dyn_same") != null) {
+                lang.anyRuleCompare(self, at, op, label, when)
+                return true
+            }
+            self.compareBranch(if (when) { op } else { negated(op) }, Ty.Num(NumKind.U32), label)
+            return true
+        }
+        if (isCompare(op)) {
+            const tb = self.ty(b)
+            const at = if (float.fkind(tb) != null && float.fkind(ta) == null) { tb } else { ta }
+            if (!(at.isInteger() || at is Ty.Bool || float.fkind(at) != null)) {
+                const what = `comparing values of the type \`${demangle(at.show())}\``
+                self.unsupported(e.span, what)
+                return true
+            }
+            self.expr(a)
+            self.convert(ta, at)
+            if (float.fkind(at) == null) {
+                const k = self.smallConst(b, at)
+                if (k != null) {
+                    const o = if (when) { op } else { negated(op) }
+                    if (regs.compareConst(self, o, at, k!, label)) {
+                        return true
+                    }
+                }
+            }
+            self.rightSide(b, at)
+            if (float.fkind(at) != null) {
+                float.floatCompareBranch(self, op, at, label, when)
+                return true
+            }
+            self.compareBranch(if (when) { op } else { negated(op) }, at, label)
+            return true
+        }
+        return false
+    }
+
+    // (the case of `condJump` for two `T | null`s, or one and a `T`): equal when both are null, or neither is
+    // and the values are equal.
+    function nullableEqBranch(e: Expr, op: BinOp, a: Expr, b: Expr, label: string, when: boolean) {
+        const t = if (self.ty(a) is Ty.Nullable) { self.ty(a) } else { self.ty(b) }
+        if (!(t is Ty.Nullable)) { return }
+        const inner = if (t is Ty.Nullable(i)) { norm(i) } else { t }
+        const saved = self.frame
+        const w = self.words(t, e.span)
+        self.expr(a)
+        self.convert(self.ty(a), t)
+        const x = heap.keep(self, w)
+        self.expr(b)
+        self.convert(self.ty(b), t)
+        const y = heap.keep(self, w)
+        self.label()
+        self.label()
+        const both = self.label()
+        const direct = (op == BinOp.Eq) == when
+        let yes = ""
+        let no = ""
+        if (direct) {
+            yes = label
+            no = self.label()
+        } else {
+            yes = self.label()
+            no = label
+        }
+        self.frameOp("ldr", "r0", x)
+        self.frameOp("ldr", "r2", y)
+        self.emit("orrs r3, r0, r2")
+        self.emit(`beq ${yes}`)
+        self.emit("cmp r0, #0")
+        self.emit(`beq ${no}`)
+        self.emit("cmp r2, #0")
+        self.emit(`beq ${no}`)
+        self.placeLabel(both)
+        const iw = self.words(inner, e.span)
+        if (inner is Ty.Str) {
+            self.load(Place.Frame(x), 2)
+            float.loadSecond(self, y, 2)
+            self.emit("bl rt_str_eq")
+            self.emit("cmp r0, #0")
+            self.emit(`bne ${yes}`)
+        } else if (heap.boxed(inner)) {
+            self.frameOp("ldr", "r0", x)
+            heap.fromNullable(self, inner)
+            const v = heap.keep(self, if (iw > 1) { iw } else { 1 })
+            self.frameOp("ldr", "r0", y)
+            heap.fromNullable(self, inner)
+            self.emit("mov r2, r0")
+            self.emit("mov r3, r1")
+            self.load(Place.Frame(v), if (iw > 1) { iw } else { 1 })
+            if (float.fkind(inner) != null) {
+                float.floatCompareBranch(self, BinOp.Eq, inner, yes, true)
+            } else {
+                self.compareBranch(BinOp.Eq, inner, yes)
+            }
+        } else if (inner is Ty.Enum(en) && enumHasData(generics.variantsOf(self, en))) {
+            // An enum whose variants hold data: equal variants with equal data
+            const l = enums.enumEqRoutine(self, en, e.span)
+            self.frameOp("ldr", "r0", x)
+            self.frameOp("ldr", "r1", y)
+            self.emit(`bl ${l}`)
+            self.emit("cmp r0, #0")
+            self.emit(`bne ${yes}`)
+        } else if (self.isClassTy(inner) || inner is Ty.Enum || inner is Ty.Interface) {
+            self.frameOp("ldr", "r0", x)
+            self.frameOp("ldr", "r2", y)
+            self.emit("cmp r0, r2")
+            self.emit(`beq ${yes}`)
+        } else {
+            self.unsupported(e.span, "comparing values of this type that may be `null`")
+        }
+        self.emit(`b ${no}`)
+        if (direct) {
+            self.placeLabel(no)
+        } else {
+            self.placeLabel(yes)
+        }
+        self.frame = saved
+    }
+
+    function matchExpr(e: Expr, scrut: Expr, arms: Arm[]) {
+        const st = self.ty(scrut)
+        const t = self.ty(e)
+        const saved = self.frame
+        const w = self.words(st, scrut.span)
+        self.expr(scrut)
+        const slot = self.alloc(w)
+        self.store(Place.Frame(slot), w)
+        // A `T | null`: the patterns but `null` look at the value, once it is known not to be `null`
+        const nullable = st is Ty.Nullable
+        let pst = st
+        let pslot = slot
+        if (st is Ty.Nullable(inner0)) {
+            const inner = norm(inner0)
+            pst = inner
+            if (heap.boxed(inner)) {
+                const iw0 = self.words(inner, scrut.span)
+                const iw = if (iw0 > 1) { iw0 } else { 1 }
+                const v = self.alloc(iw)
+                const none = self.label()
+                self.frameOp("ldr", "r0", slot)
+                self.emit("cmp r0, #0")
+                self.emit(`beq ${none}`)
+                heap.fromNullable(self, inner)
+                self.store(Place.Frame(v), iw)
+                self.placeLabel(none)
+                pslot = v
+            }
+        }
+        const end = self.label()
+        for (const arm of arms) {
+            const next = self.label()
+            const body = self.label()
+            const sc: Map<string, Var> = new Map()
+            self.scopes.push(sc)
+            for (const p of arm.pats) {
+                const skipNull = self.label()
+                const plain = p is Pattern.Wild || p is Pattern.Bind || p is Pattern.Null
+                if (nullable && !plain) {
+                    self.frameOp("ldr", "r0", slot)
+                    self.emit("cmp r0, #0")
+                    self.emit(`beq ${skipNull}`)
+                }
+                let pt = st
+                let ps = slot
+                let pw = w
+                if (!plain) {
+                    pt = pst
+                    ps = pslot
+                    const w0 = self.words(pst, scrut.span)
+                    pw = if (w0 > 1) { w0 } else { 1 }
+                }
+                // On an `any`: by the record of what it holds, anys.av
+                if (pt is Ty.Dyn && !(p is Pattern.Wild || p is Pattern.Bind) && anys.anyPattern(self, p, ps, body)) {
+                    self.placeLabel(skipNull)
+                    continue
+                }
+                switch (p) {
+                    case Pattern.Wild(_):
+                        self.emit(`b ${body}`)
+                        break
+                    case Pattern.Bind(id):
+                        self.scopes[self.scopes.length - 1].set(id.name, Var { place: Place.Frame(ps), ty: pt })
+                        self.emit(`b ${body}`)
+                        break
+                    case Pattern.Int(v, _):
+                        self.load(Place.Frame(ps), pw)
+                        self.loadConst(v, pt, true)
+                        self.compareBranch(BinOp.Eq, pt, body)
+                        break
+                    case Pattern.Bool(b, _):
+                        self.load(Place.Frame(ps), pw)
+                        self.loadConst(if (b) { 1 } else { 0 }, pt, true)
+                        self.compareBranch(BinOp.Eq, pt, body)
+                        break
+                    case Pattern.Range(lo, hi, inclusive, _):
+                        const skip = self.label()
+                        self.load(Place.Frame(ps), pw)
+                        self.loadConst(lo, pt, true)
+                        self.compareBranch(BinOp.Lt, pt, skip)
+                        self.load(Place.Frame(ps), pw)
+                        self.loadConst(hi, pt, true)
+                        self.compareBranch(if (inclusive) { BinOp.Le } else { BinOp.Lt }, pt, body)
+                        self.placeLabel(skip)
+                        break
+                    case Pattern.Variant(enumName, variant, binds, _):
+                        const en = if (pt is Ty.Enum(n)) { n } else { enumName.name }
+                        const skip2 = self.label()
+                        enums.variantPattern(self, en, variant, binds, ps, skip2)
+                        self.emit(`b ${body}`)
+                        self.placeLabel(skip2)
+                        break
+                    case Pattern.Str(s, _):
+                        const l = self.string(s)
+                        self.load(Place.Frame(ps), pw)
+                        self.addressOf("r2", l)
+                        self.loadImm("r3", byteLen(s))
+                        self.emit("bl rt_str_eq")
+                        self.emit("cmp r0, #0")
+                        self.emit(`bne ${body}`)
+                        break
+                    case Pattern.Null(_):
+                        self.load(Place.Frame(ps), pw)
+                        self.emit("cmp r0, #0")
+                        self.emit(`beq ${body}`)
+                        break
+                }
+                self.placeLabel(skipNull)
+            }
+            self.emit(`b ${next}`)
+            self.placeLabel(body)
+            if (arm.guard != null) {
+                self.condJump(arm.guard!, next, false)
+            }
+            self.expr(arm.body)
+            self.convert(self.ty(arm.body), t)
+            self.emit(`b ${end}`)
+            self.scopes.pop()
+            self.placeLabel(next)
+        }
+        self.placeLabel(end)
+        self.frame = saved
+    }
+
+    function rawField(s: string, f: string, span: Span): (integer, Ty) || null {
+        const l = layout(self.info, s)
+        if (l == null) { return null }
+        const si = self.info.structs.get(s)
+        if (si == null) { return null }
+        let k = -1
+        for (let i = 0; i < si!.fields.length; i++) {
+            if (si!.fields[i].0 == f) {
+                k = i
+                break
+            }
+        }
+        if (k < 0) { return null }
+        const ft = norm(si!.fields[k].1)
+        // Strings, arrays, objects, enums, ... and values held in place: lang.av `fieldLoad`
+        const plain = ft is Ty.Int || ft is Ty.Bool || ft is Ty.Num || ft is Ty.Float || ft is Ty.FnPtr || ft is Ty.Str || ft is Ty.Array || ft is Ty.Nullable || ft is Ty.Dyn || ft is Ty.Interface || ft is Ty.Fn || ft is Ty.Enum || ft is Ty.App || ft is Ty.Struct
+        if (!plain && !self.info.fixedFields.has(pairKey(s, f))) {
+            self.unsupported(span, "fields of `raw` types of this type")
+            return null
+        }
+        return (l!.fields[k].1, ft)
+    }
+
+    function fieldOf(obj: Expr, f: string, span: Span): (integer, Ty) || null {
+        const t = self.ty(obj)
+        if (t is Ty.Struct(s) && self.info.rawTypes.has(s)) {
+            return self.rawField(s, f, span)
+        }
+        if (t is Ty.Struct(s) && heap.isClass(self, s)) {
+            return heap.classField(self, s, f, span)
+        }
+        self.unsupported(span, "fields of anything but `raw` objects")
+        return null
+    }
+
+    function fixedOf(obj: Expr, f: string, span: Span): (integer, integer, Ty) || null {
+        const t = self.ty(obj)
+        if (!(t is Ty.Struct)) {
+            self.unsupported(span, "arrays (only fixed-size arrays inside `raw` types)")
+            return null
+        }
+        const s = if (t is Ty.Struct(n)) { n } else { "" }
+        const n = self.info.fixedFields.get(pairKey(s, f))
+        if (n == null) {
+            self.unsupported(span, "arrays (only fixed-size arrays inside `raw` types)")
+            return null
+        }
+        const rf = self.rawField(s, f, span)
+        if (rf == null) { return null }
+        const (off, ft) = rf!
+        if (ft is Ty.Array(et)) {
+            return (off, n!, norm(et))
+        }
+        return null
+    }
+
+    // The address of element `idx` of a fixed-size array field, in r0 (checked against the length).
+    function elementAddress(obj: Expr, idx: Expr, off: integer, n: integer, et: Ty) {
+        self.expr(obj)
+        self.emit("push {r0, r1}")
+        self.expr(idx)
+        self.convert(self.ty(idx), Ty.Int)
+        // 0 <= index < n, on all 64 bits
+        const ok = self.label()
+        const bad = self.label()
+        self.emit("cmp r1, #0")
+        self.emit(`bne ${bad}`)
+        self.loadImm("r2", u32Of(n))
+        self.emit("cmp r0, r2")
+        self.emit(`blo ${ok}`)
+        self.placeLabel(bad)
+        const pos = self.position(idx.span)
+        self.addressOf("r3", pos)
+        self.emit("bl av_panic_index")
+        self.placeLabel(ok)
+        const size = sizeAlign(self.info, et).0
+        self.loadImm("r2", u32Of(size))
+        self.emit("mul r0, r0, r2")
+        self.emit("pop {r2, r3}")
+        self.emit("add r0, r0, r2")
+        if (off != 0) {
+            self.loadImm("r2", u32Of(off))
+            self.emit("add r0, r0, r2")
+        }
+    }
+
+    // A value of type `t` stored at `off` from the address in `reg`, into r0(:r1).
+    function loadAt(reg0: string, off0: integer, t: Ty) {
+        const (reg, off) = self.reach(reg0, off0, if (heap.two(t)) { 1020 } else { 4095 })
+        if (isKind(t, NumKind.U8)) {
+            self.emit(`ldrb r0, [${reg}, #${off}]`)
+        } else if (isKind(t, NumKind.I8)) {
+            self.emit(`ldrsb r0, [${reg}, #${off}]`)
+        } else if (isKind(t, NumKind.U16)) {
+            self.emit(`ldrh r0, [${reg}, #${off}]`)
+        } else if (isKind(t, NumKind.I16)) {
+            self.emit(`ldrsh r0, [${reg}, #${off}]`)
+        } else if (t is Ty.Bool) {
+            // Any byte that is not 0 is `true`: the memory may have been written as bytes
+            self.emit(`ldrb r0, [${reg}, #${off}]`)
+            self.emit("subs r1, r0, #1")
+            self.emit("sbcs r0, r0, r1")
+        } else if (heap.two(t)) {
+            self.emit(`ldrd r0, r1, [${reg}, #${off}]`)
+        } else {
+            self.emit(`ldr r0, [${reg}, #${off}]`)
+        }
+    }
+
+    function storeAt(reg0: string, off0: integer, t: Ty) {
+        const (reg, off) = self.reach(reg0, off0, if (heap.two(t)) { 1020 } else { 4095 })
+        if (isKind(t, NumKind.U8) || isKind(t, NumKind.I8) || t is Ty.Bool) {
+            self.emit(`strb r0, [${reg}, #${off}]`)
+        } else if (isKind(t, NumKind.U16) || isKind(t, NumKind.I16)) {
+            self.emit(`strh r0, [${reg}, #${off}]`)
+        } else if (heap.two(t)) {
+            self.emit(`strd r0, r1, [${reg}, #${off}]`)
+        } else {
+            self.emit(`str r0, [${reg}, #${off}]`)
+        }
+    }
+
+    // An offset further than the instruction reaches: added to the address in r12 first.
+    function reach(reg: string, off: integer, max: integer): (string, integer) {
+        if (off <= max) {
+            return (reg, off)
+        }
+        self.loadImm("r12", u32Of(off))
+        self.emit(`add r12, r12, ${reg}`)
+        return ("r12", 0)
+    }
+
+    // Works out the arguments (in written order, into the frame), puts them where AAPCS wants them, and calls
+    // `target` (a label, or `null`: the address kept at [r7, #fslot]).
+    function callWith(target: string || null, fslot: integer, recv: Expr || null, args: Arg[], params: (string, Ty)[], defaults: (Expr || null)[], span: Span) {
+        const cText = ffi.takeCStrings()
+        const saved = self.frame
+        const slots: (Expr || null)[] = []
+        for (let i = 0; i < params.length; i++) { slots.push(null) }
+        let pos = 0
+        for (const a of args) {
+            if (a.name != null) {
+                const n = a.name!.name
+                for (let k = 0; k < params.length; k++) {
+                    if (params[k].0 == n) {
+                        slots[k] = a.value
+                        break
+                    }
+                }
+            } else {
+                if (pos < slots.length) {
+                    slots[pos] = a.value
+                }
+                pos += 1
+            }
+        }
+        const values: (integer, integer)[] = []
+        if (recv != null) {
+            self.expr(recv!)
+            const at = self.alloc(1)
+            self.store(Place.Frame(at), 1)
+            values.push((at, 1))
+        }
+        for (let k = 0; k < params.length; k++) {
+            const pt = params[k].1
+            let e0 = slots[k]
+            if (e0 == null && k < defaults.length) {
+                e0 = defaults[k]
+            }
+            if (e0 == null) {
+                self.unsupported(span, "this call (an argument is missing)")
+                return
+            }
+            const e = e0!
+            const p = refPlace(e)
+            if (p != null) {
+                const v = self.refArg(p!)
+                if (v == null) { return }
+                values.push(v!)
+                continue
+            }
+            const asCText = cText && pt is Ty.Str
+            const w = if (asCText) { 1 } else { self.words(pt, e.span) }
+            self.expr(e)
+            self.convert(self.ty(e), pt)
+            if (asCText) {
+                // A copy with a 0 after it: runtime/thumb/ffi.av
+                self.emit("bl rt_cstr")
+            }
+            const at = self.alloc(w)
+            self.store(Place.Frame(at), w)
+            values.push((at, w))
+        }
+        const ws: integer[] = []
+        for (const v of values) { ws.push(v.1) }
+        const (locs, stack) = aapcs(ws)
+        if (stack > 0) {
+            self.emit(`sub sp, sp, #${stack}`)
+            for (let k = 0; k < values.length; k++) {
+                const (at, w) = values[k]
+                if (locs[k] is Loc.Stack(s)) {
+                    for (let i = 0; i < w; i++) {
+                        self.frameOp("ldr", "r12", at + 4 * i)
+                        self.emit(`str r12, [sp, #${s + 4 * i}]`)
+                    }
+                }
+            }
+        }
+        for (let k = 0; k < values.length; k++) {
+            const (at, w) = values[k]
+            if (locs[k] is Loc.Reg(r)) {
+                for (let i = 0; i < w; i++) {
+                    self.frameOp("ldr", `r${r + i}`, at + 4 * i)
+                }
+            }
+        }
+        if (target != null) {
+            self.emit(`bl ${target!}`)
+        } else {
+            self.frameOp("ldr", "r12", fslot)
+            self.emit("blx r12")
+        }
+        if (stack > 0) {
+            self.emit(`add sp, sp, #${stack}`)
+        }
+        self.frame = saved
+    }
+
+    function call(e: Expr, callee: Expr, args0: Arg[]) {
+        const ck = self.info.calls.get(e.id)
+        if (ck != null) {
+            switch (ck!) {
+                case CallKind.Fn(name):
+                    const sig0 = self.info.fns.get(name)
+                    if (sig0 == null) { return }
+                    const sig = sig0!
+                    if (sig.tparams.length > 0) {
+                        enums.genericCall(self, e, name, args0)
+                        return
+                    }
+                    // An Aevium function's rest parameter is an array: the checker packed the arguments into
+                    // one, `packRest`
+                    let args = args0
+                    let params: (string, Ty)[] = []
+                    let defaults: (Expr || null)[] = []
+                    if (sig.variadic && ffi.isC(name)) {
+                        const r = cVarargs(self.info, sig, args0, e.span, (x: Expr) => norm(self.ty(x)))
+                        switch (r) {
+                            case d: Diagnostic:
+                                self.diags.push(d)
+                                return
+                            case c: CVarargs:
+                                args = c.args
+                                params = normParams(c.params)
+                        }
+                    } else if (sig.variadic && self.info.externs.has(name)) {
+                        self.unsupported(e.span, "functions with `...rest` parameters")
+                        return
+                    } else {
+                        params = normParams(sig.params)
+                        defaults = sig.defaults
+                    }
+                    const external = self.info.externs.has(name)
+                    const target = if (external) { ffi.label(name) } else { self.flabel(name) }
+                    if (ffi.isC(name)) {
+                        ffi.wantCStrings()
+                    }
+                    self.callWith(target, 0, null, args, params, defaults, e.span)
+                    // A routine written in assembly or C returning a smaller number may leave the rest of the
+                    // register undefined
+                    if (external) {
+                        self.wrap(norm(sig.ret))
+                        if (sig.ret is Ty.Bool && ffi.isC(name)) {
+                            self.emit("uxtb r0, r0")
+                        }
+                    }
+                    return
+                case CallKind.Builtin(b):
+                    self.builtin(e, b, args0)
+                    return
+                case CallKind.Std(f):
+                    self.stdCall(e, f.module, f.name, args0)
+                    return
+                case CallKind.Value:
+                    const ct = self.ty(callee)
+                    if (ct is Ty.FnPtr(pts, ret)) {
+                        if (args0.some((a) => a.name != null) || args0.length != pts.length) {
+                            self.unsupported(e.span, "a call of a function pointer with named or missing arguments")
+                            return
+                        }
+                        const saved = self.frame
+                        self.expr(callee)
+                        const fslot = self.alloc(1)
+                        self.store(Place.Frame(fslot), 1)
+                        const params: (string, Ty)[] = []
+                        for (let i = 0; i < pts.length; i++) {
+                            params.push((`a${i}`, norm(pts[i])))
+                        }
+                        // A function pointer is a C one: text goes as a NUL-terminated copy
+                        ffi.wantCStrings()
+                        self.callWith(null, fslot, null, args0, params, [], e.span)
+                        self.wrap(norm(ret))
+                        if (ret is Ty.Bool) {
+                            self.emit("uxtb r0, r0")
+                        }
+                        self.frame = saved
+                        return
+                    }
+                    if (ct is Ty.Fn) {
+                        heap.callValue(self, e, callee, args0)
+                        return
+                    }
+                    break
+                // `f(a, b, ...)` with `f` an `any` (anys.av `anyCall`)
+                case CallKind.Dyn:
+                    if (args0.every((a) => a.name == null)) {
+                        anys.anyCall(self, e, callee, args0)
+                        return
+                    }
+                    break
+            }
+        }
+        self.unsupported(e.span, "this kind of call")
+    }
+
+    function method(e: Expr, recv: Expr, m: Ident, args: Arg[]) {
+        const vr = self.info.variants.get(e.id)
+        if (vr != null) {
+            const (en0, tag) = vr!
+            const et = self.ty(e)
+            const en = if (et is Ty.Enum(k)) { k } else { en0 }
+            enums.variantNew(self, e, en, tag, args)
+            return
+        }
+        const rop = self.info.rawOps.get(e.id)
+        if (rop == "address") {
+            // `object.address()`: a `raw` object is its address already
+            self.expr(recv)
+            self.emit("movs r1, #0")
+            return
+        }
+        if (rop != null && recv.kind is ExprKind.Ident(tyName)) {
+            if (rop! == "sizeOf") {
+                const l = layout(self.info, tyName)
+                const size = if (l != null) { l!.size } else { 0 }
+                self.loadConst(size, self.ty(e), false)
+            } else {
+                // `Type.at(address)`: the object is at that address
+                self.expr(args[0].value)
+            }
+            return
+        }
+        const mk0 = self.info.methods.get(e.id)
+        if (mk0 != null) {
+            const mk = mk0!
+            const isStatic = mk is MethodKind.Static
+            const sn: string || null = if (mk is MethodKind.Struct(a)) { a } else if (mk is MethodKind.Static(b)) { b } else { null }
+            if (sn != null && self.info.rawTypes.has(sn!)) {
+                const s = sn!
+                const si = self.info.structs.get(s)
+                if (si == null) { return }
+                const me = si!.methods.get(m.name)
+                if (me == null) { return }
+                const sig = me!.0
+                const label = self.methods.get(pairKey(s, m.name))
+                if (label == null) {
+                    self.unsupported(e.span, `the method \`${m.name}\` here`)
+                    return
+                }
+                const params = normParams(sig.params)
+                self.callWith(label!, 0, if (isStatic) { null } else { recv }, args, params, sig.defaults, e.span)
+                return
+            }
+            const generic = sn != null && self.info.structs.get(sn!) != null && self.info.structs.get(sn!)!.tparams.length > 0
+            // On an instance of a generic class: the instance's own methods, generics.av
+            if (mk is MethodKind.Struct && generic) {
+                const rt0 = self.ty(recv)
+                if (rt0 is Ty.Struct(k) && heap.isClass(self, k)) {
+                    heap.classMethodCall(self, e, k, recv, m, args)
+                    self.wrap(self.ty(e))
+                } else if (rt0 is Ty.Enum(k) && enums.isEnum(self, k)) {
+                    heap.classMethodCall(self, e, k, recv, m, args)
+                    self.wrap(self.ty(e))
+                } else {
+                    self.unsupported(e.span, `the method \`${m.name}\` here`)
+                }
+                return
+            }
+            if (mk is MethodKind.Static(s) && generic) {
+                generics.genericMethodCall(self, e, s, null, m, args)
+                self.wrap(self.ty(e))
+                return
+            }
+            if (mk is MethodKind.Iface(i)) {
+                const rt0 = self.ty(recv)
+                if (rt0 is Ty.Struct(k) && heap.isClass(self, k)) {
+                    heap.classMethodCall(self, e, k, recv, m, args)
+                    self.wrap(self.ty(e))
+                } else if (rt0 is Ty.Enum(k) && enums.isEnum(self, k)) {
+                    // An enum value in generic code, `T extends I`: its own method
+                    heap.classMethodCall(self, e, k, recv, m, args)
+                    self.wrap(self.ty(e))
+                } else if (rt0 is Ty.Interface(r)) {
+                    generics.ifaceMethodCall(self, e, dispatchIface(i, r), recv, m, args)
+                    self.wrap(self.ty(e))
+                } else {
+                    self.unsupported(e.span, `the method \`${m.name}\` here`)
+                }
+                return
+            }
+            if (sn != null && (heap.isClass(self, sn!) || enums.isEnum(self, sn!))) {
+                heap.classMethodCall(self, e, sn!, if (isStatic) { null } else { recv }, m, args)
+                self.wrap(self.ty(e))
+                return
+            }
+            switch (mk) {
+                case MethodKind.Array(am):
+                    if (recv.kind is ExprKind.Field(obj, f)) {
+                        const ot = self.ty(obj)
+                        if (ot is Ty.Struct(s)) {
+                            const n = self.info.fixedFields.get(pairKey(s, f.name))
+                            if (n != null) {
+                                if (am == "len") {
+                                    self.loadConst(n!, Ty.Int, false)
+                                } else {
+                                    self.unsupported(e.span, `the method \`${am}\` of a fixed-size array`)
+                                }
+                                return
+                            }
+                        }
+                    }
+                    heap.arrayMethod(self, e, recv, am, args)
+                    return
+                case MethodKind.Str(sm):
+                    if (sm == "len" && recv.kind is ExprKind.Str(lit)) {
+                        self.loadConst(lit.chars().length, Ty.Int, false)
+                        return
+                    }
+                    heap.strMethod(self, e, recv, sm, args)
+                    return
+                case MethodKind.Map(mm):
+                    maps.mapMethod(self, e, recv, mm, args)
+                    return
+                case MethodKind.Set(mm):
+                    maps.mapMethod(self, e, recv, mm, args)
+                    return
+                case MethodKind.Dyn:
+                    anys.anyMethod(self, e, recv, m, args)
+                    return
+                default:
+                    break
+            }
+        }
+        self.unsupported(e.span, `the method \`${m.name}\` here`)
+    }
+
+    function builtin(e: Expr, b: string, args: Arg[]) {
+        if (float.floatBuiltin(self, e, b, args)) {
+            return
+        }
+        if (b == "print") {
+            const saved = self.frame
+            const pieces: Piece[] = []
+            for (let i = 0; i < args.length; i++) {
+                if (i > 0) {
+                    pieces.push(Piece.Text(" "))
+                }
+                self.printPiece(args[i].value, pieces)
+            }
+            textPiece(pieces, "\n")
+            for (const p of pieces) {
+                self.writePiece(p)
+            }
+            self.frame = saved
+            return
+        }
+        if (b == "assert" || b == "panic") {
+            const ok = self.label()
+            if (b == "assert") {
+                self.condJump(args[0].value, ok, true)
+            }
+            const msgArg: Arg || null = if (b == "assert") { if (args.length > 1) { args[1] } else { null } } else { if (args.length > 0) { args[0] } else { null } }
+            let text = ""
+            if (b == "assert") {
+                text = if (msgArg != null) { "assertion failed: " } else { "assertion failed" }
+            }
+            if (msgArg != null && !(msgArg!.value.kind is ExprKind.Str)) {
+                // A message made while running: its text, after the head of an `assert`
+                const mm = msgArg!.value
+                self.expr(mm)
+                const mt = self.ty(mm)
+                heap.toText(self, mt, mm.span, false)
+                if (text != "") {
+                    self.emit("mov r2, r0")
+                    self.emit("mov r3, r1")
+                    const l = self.string(text)
+                    self.addressOf("r0", l)
+                    self.loadImm("r1", byteLen(text))
+                    self.emit("bl rt_concat")
+                }
+            } else {
+                if (msgArg != null && msgArg!.value.kind is ExprKind.Str(s)) {
+                    text += s
+                }
+                const l = self.string(text)
+                self.addressOf("r0", l)
+                self.loadImm("r1", byteLen(text))
+            }
+            const pos = self.position(e.span)
+            self.addressOf("r2", pos)
+            self.emit("bl av_panic")
+            self.placeLabel(ok)
+            return
+        }
+        if (["int", "i8", "i16", "i32", "u8", "u16", "u32", "u64", "usize"].includes(b)) {
+            const to = self.ty(e)
+            const from = self.ty(args[0].value)
+            self.expr(args[0].value)
+            if (from is Ty.Int || from is Ty.Num || from is Ty.Bool || from is Ty.Float) {
+                const f2 = if (from is Ty.Bool) { Ty.Num(NumKind.U8) } else { from }
+                self.convert(f2, to)
+            } else if (from is Ty.Str && b == "int") {
+                const pos = self.position(e.span)
+                self.addressOf("r2", pos)
+                self.emit("bl rt_parse_int")
+            } else {
+                const what = `converting a \`${demangle(from.show())}\``
+                self.unsupported(e.span, what)
+            }
+            return
+        }
+        if ((b == "abs" || b == "min" || b == "max") && self.ty(e).isInteger()) {
+            const t = self.ty(e)
+            const saved = self.frame
+            const w = self.words(t, e.span)
+            if (b == "abs") {
+                const done = self.label()
+                self.expr(args[0].value)
+                self.convert(self.ty(args[0].value), t)
+                if (signed(t)) {
+                    self.emit(`cmp ${if (w == 2) { "r1" } else { "r0" }}, #0`)
+                    self.emit(`bge ${done}`)
+                    if (w == 2) {
+                        self.emit("rsbs r0, r0, #0")
+                        self.emit("sbc r1, r1, r1, lsl #1")
+                    } else {
+                        self.emit("rsbs r0, r0, #0")
+                        self.wrap(t)
+                    }
+                }
+                self.placeLabel(done)
+            } else {
+                // The first when it is below (min) / above (max) the second, else the second
+                const x = heap.keepExpr(self, args[0].value, t).0
+                const y = heap.keepExpr(self, args[1].value, t).0
+                const first = self.label()
+                const done = self.label()
+                self.load(Place.Frame(x), w)
+                float.loadSecond(self, y, w)
+                self.compareBranch(if (b == "min") { BinOp.Lt } else { BinOp.Gt }, t, first)
+                self.load(Place.Frame(y), w)
+                self.emit(`b ${done}`)
+                self.placeLabel(first)
+                self.load(Place.Frame(x), w)
+                self.placeLabel(done)
+            }
+            self.frame = saved
+            return
+        }
+        if (b == "asm") {
+            self.inlineAsm(args)
+            return
+        }
+        if (b == "__rethrow") {
+            heap.rethrow(self, e.span)
+            return
+        }
+        if (b == "__exact_div") {
+            const params: (string, Ty)[] = [("a0", Ty.Float), ("a1", Ty.Float)]
+            self.callWith("rt_lm_exact_div", 0, null, args, params, [], e.span)
+            return
+        }
+        if (b == "str") {
+            const x = args[0].value
+            self.expr(x)
+            const t = self.ty(x)
+            heap.toText(self, t, x.span, false)
+            return
+        }
+        // `fnptr(f)` / a function where a `fnptr` is expected: its address (with the Thumb bit)
+        if (b == TO_FNPTR) {
+            const n = if (args.length > 0 && args[0].value.kind is ExprKind.Ident(k)) { k } else { null }
+            if (n == null || !self.info.fns.has(n!)) {
+                self.unsupported(e.span, "a function pointer to anything but a top-level function")
+                return
+            }
+            const label = if (self.info.externs.has(n!)) { ffi.label(n!) } else { self.flabel(n!) }
+            self.addressOf("r0", label)
+            return
+        }
+        if (b == FNPTR_AT) {
+            if (args.length == 0) { return }
+            self.expr(args[0].value)
+            return
+        }
+        // `__offset_of(this, "__in_hdr")`: where a field of a `raw` type starts
+        if (b == OFFSET_OF) {
+            let off = 0
+            if (args.length > 1) {
+                const t0 = self.ty(args[0].value)
+                if (t0 is Ty.Struct(s) && args[1].value.kind is ExprKind.Str(f)) {
+                    const l = layout(self.info, s)
+                    if (l != null) {
+                        for (const x of l!.fields) {
+                            if (x.0 == f) {
+                                off = x.1
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            self.loadConst(off, Ty.Int, false)
+            return
+        }
+        if (b == EXTERN_SYMBOL) {
+            const s0 = externSymbol(e)
+            if (s0 == null) { return }
+            const s = s0!
+            let ok = s != ""
+            for (const c of s.chars()) {
+                const k = c.codePointAt(0)
+                const alnum = (k >= 48 && k <= 57) || (k >= 65 && k <= 90) || (k >= 97 && k <= 122)
+                if (!(alnum || c == "_" || c == "." || c == "$")) {
+                    ok = false
+                }
+            }
+            if (!ok) {
+                self.unsupported(e.span, "this symbol name")
+                return
+            }
+            self.addressOf("r0", s)
+            self.emit("movs r1, #0")
+            return
+        }
+        const what = `\`${trimStartAll(b, "__")}\``
+        self.unsupported(e.span, what)
+    }
+
+    // What `print` writes for one argument: text as it is, each value worked out now into the frame (in
+    // written order), to be written after all are known.
+    function printPiece(e: Expr, out: Piece[]) {
+        switch (e.kind) {
+            case ExprKind.Interp(parts):
+                for (const p of parts) {
+                    switch (p) {
+                        case InterpPart.Lit(s):
+                            textPiece(out, s)
+                            break
+                        case InterpPart.Expr(x):
+                            // Each part is turned into text in order: an array a later part changes is
+                            // written as it was
+                            const xt = self.ty(x)
+                            if (xt is Ty.Array || xt is Ty.Struct || xt is Ty.App || xt is Ty.Nullable || xt is Ty.Dyn || xt is Ty.Interface) {
+                                self.expr(x)
+                                heap.toText(self, xt, x.span, false)
+                                const at = self.alloc(2)
+                                self.store(Place.Frame(at), 2)
+                                out.push(Piece.Value(at, Ty.Str))
+                            } else {
+                                self.printPiece(x, out)
+                            }
+                            break
+                    }
+                }
+                return
+            case ExprKind.Str(s):
+                textPiece(out, s)
+                return
+            default:
+                break
+        }
+        const t = self.ty(e)
+        const v = self.constInt(e)
+        if (v != null && t.isInteger()) {
+            const s = if (sameTy(t, Ty.Num(NumKind.U64))) { `${u64(v!)}` } else { `${v!}` }
+            textPiece(out, s)
+            return
+        }
+        self.expr(e)
+        const w = self.words(t, e.span)
+        const at = self.alloc(w)
+        self.store(Place.Frame(at), w)
+        out.push(Piece.Value(at, t))
+    }
+
+    function writePiece(piece: Piece) {
+        switch (piece) {
+            case Piece.Text(s):
+                if (s == "") {
+                    return
+                }
+                const l = self.string(s)
+                self.addressOf("r0", l)
+                self.loadImm("r1", byteLen(s))
+                self.emit("bl av_write")
+                return
+            case Piece.Value(p, t):
+                const w = self.words(t, noSpan())
+                self.load(Place.Frame(p), w)
+                if (t is Ty.Str) {
+                    self.emit("bl av_write")
+                } else if (t is Ty.Bool) {
+                    const yes = self.label()
+                    const done = self.label()
+                    self.emit("cmp r0, #0")
+                    self.emit(`bne ${yes}`)
+                    self.writePiece(Piece.Text("false"))
+                    self.emit(`b ${done}`)
+                    self.placeLabel(yes)
+                    self.writePiece(Piece.Text("true"))
+                    self.placeLabel(done)
+                } else if ((t is Ty.Int || t is Ty.Num) && !isKind(t, NumKind.F32)) {
+                    const unsigned = !signed(t)
+                    self.convert(t, Ty.Int)
+                    self.emit(if (unsigned) { "bl av_print_u64" } else { "bl av_print_i64" })
+                } else {
+                    heap.toText(self, t, noSpan(), false)
+                    self.emit("bl av_write")
+                }
+                return
+        }
+    }
+
+    // `asm("...", a: x, ...)`: values into r0 (`a`), r1 (`b`), r2 (`c`), r3 (`d`), r4 (`si`), r5 (`di`); the
+    // result is r0. r4-r11 and lr are saved around the instructions.
+    function inlineAsm(args: Arg[]) {
+        if (!(args[0].value.kind is ExprKind.Str)) { return }
+        const code = if (args[0].value.kind is ExprKind.Str(c)) { c } else { "" }
+        const saved = self.frame
+        let wideResult = false
+        const held: (string, integer)[] = []
+        for (let k = 1; k < args.length; k++) {
+            const a = args[k]
+            const name = if (a.name != null) { a.name!.name } else { "a" }
+            if (name == "changes") {
+                continue
+            }
+            if (name == "result") {
+                wideResult = true
+                continue
+            }
+            self.expr(a.value)
+            const at = self.alloc(1)
+            self.store(Place.Frame(at), 1)
+            const reg = if (name == "a") { "r0" } else if (name == "b") { "r1" } else if (name == "c") { "r2" } else if (name == "d") { "r3" } else if (name == "si") { "r4" } else { "r5" }
+            held.push((reg, at))
+        }
+        self.emit("push {r4, r5, r6, r8, r9, r10, r11, lr}")
+        for (const (reg, at) of held) {
+            self.frameOp("ldr", reg, at)
+        }
+        for (const line of code.replaceAll(";", "\n").split("\n")) {
+            const l = line.trim()
+            if (l != "") {
+                self.emit(l)
+            }
+        }
+        if (wideResult) {
+            self.emit("mov r1, r3")
+        } else {
+            self.emit("movs r1, #0")
+        }
+        self.emit("pop {r4, r5, r6, r8, r9, r10, r11, lr}")
+        self.frame = saved
+    }
+
+    // `mem.atomic_<op>_<u32|u64|usize>` (`name` in snake case): the routines `av_at_*` of `rtlib.FW_ASM`,
+    // which work with interrupts masked (PRIMASK) for their few instructions: one step for an interrupt
+    // handler on this core.
+    function atomic(name: string, args: Arg[]) {
+        if (name == "atomic_fence") {
+            self.emit("dmb")
+            return
+        }
+        const rest = name.slice(7)
+        const cut = rest.lastIndexOf("_")
+        const op = if (cut < 0) { "load" } else { rest.slice(0, cut) }
+        const kind = if (cut < 0) { "u32" } else { rest.slice(cut + 1) }
+        const isWide = kind == "u64"
+        const vt = if (isWide) { Ty.Num(NumKind.U64) } else { Ty.Num(NumKind.U32) }
+        const w = if (isWide) { "u64" } else { "u32" }
+        self.expr(args[0].value)
+        if (op == "load") {
+            self.emit(`bl av_at_load_${w}`)
+            return
+        }
+        self.emit("push {r0, r1}")
+        self.atomicValue(args[1].value, vt)
+        if (op == "compare_exchange") {
+            self.emit("push {r0, r1}")
+            self.atomicValue(args[2].value, vt)
+            if (isWide) {
+                // Expected in r2:r3, the new value on the stack, the address from below it
+                self.emit("pop {r2, r3}")
+                self.emit("push {r0, r1}")
+                self.emit("ldr r0, [sp, #8]")
+                self.emit("bl av_at_cas_u64")
+                self.emit("add sp, sp, #16")
+            } else {
+                self.emit("mov r3, r0")
+                self.emit("pop {r1, r2}")
+                self.emit("mov r2, r3")
+                self.emit("pop {r0, r3}")
+                self.emit("bl av_at_cas_u32")
+            }
+            return
+        }
+        if (isWide) {
+            self.emit("mov r2, r0")
+            self.emit("mov r3, r1")
+            self.emit("pop {r0, r1}")
+        } else {
+            self.emit("mov r1, r0")
+            self.emit("pop {r0, r2}")
+        }
+        const o = if (op == "exchange") { "xchg" } else { op }
+        self.emit(`bl av_at_${o}_${w}`)
+    }
+
+    function atomicValue(a: Expr, vt: Ty) {
+        self.expr(a)
+        const t = self.ty(a)
+        self.convert(t, vt)
+    }
+
+    function stdCall(e: Expr, module: string, name: string, args: Arg[]) {
+        if (module == "math" && float.floatMath(self, e, name, args)) {
+            return
+        }
+        const sn = snake(name)
+        if (module == "mem" && sn.startsWith("atomic_")) {
+            self.atomic(sn, args)
+            return
+        }
+        if (module == "mem" && sn.startsWith("read_") && !sn.endsWith("_string")) {
+            self.expr(args[0].value)
+            const t = self.ty(e)
+            self.loadAt("r0", 0, t)
+            return
+        }
+        if (module == "mem" && sn.startsWith("write_") && !sn.endsWith("_string")) {
+            self.expr(args[0].value)
+            self.emit("push {r0, r1}")
+            self.expr(args[1].value)
+            const t = self.ty(args[1].value)
+            const k = sn.slice(6)
+            const want = if (k == "u8") { Ty.Num(NumKind.U8) } else if (k == "u16") { Ty.Num(NumKind.U16) } else if (k == "u32" || k == "usize") { Ty.Num(NumKind.U32) } else if (k == "u64") { Ty.Num(NumKind.U64) } else if (k == "i8") { Ty.Num(NumKind.I8) } else if (k == "i16") { Ty.Num(NumKind.I16) } else if (k == "i32") { Ty.Num(NumKind.I32) } else if (k == "f32") { Ty.Num(NumKind.F32) } else if (k == "f64") { Ty.Float } else { Ty.Int }
+            self.convert(t, want)
+            self.emit("pop {r2, r3}")
+            self.storeAt("r2", 0, want)
+            return
+        }
+        // C calls back into the program: a function of ours already is a C function (AAPCS)
+        if (module == "mem" && name == "callback") {
+            const n = if (args.length > 0 && args[0].value.kind is ExprKind.Ident(k)) { k } else { null }
+            if (n == null || !self.info.fns.has(n!)) {
+                self.unsupported(e.span, "this cannot be passed to C as a function: not the name of a top-level function")
+                return
+            }
+            const label = if (self.info.externs.has(n!)) { ffi.label(n!) } else { self.flabel(n!) }
+            self.addressOf("r0", label)
+            self.emit("movs r1, #0")
+            return
+        }
+        // Memory the program frees itself (runtime/thumb/ffi.av: a list in `av_manual_head`)
+        if (module == "mem" && (name == "alloc" || name == "free" || name == "cString")) {
+            const line = ".align 3\nav_manual_head:\n    .space 8"
+            if (!self.globalsBss.includes(line)) {
+                self.globalsBss.push(line)
+            }
+            self.expr(args[0].value)
+            self.emit(if (name == "alloc") { "bl rt_manual_alloc" } else if (name == "free") { "bl rt_manual_free" } else { "bl rt_manual_cstr" })
+            if (name != "free") {
+                self.emit("movs r1, #0")
+            }
+            return
+        }
+        // `mem.data(array)`: where the elements start (word 2 of the array block)
+        if (module == "mem" && name == "data") {
+            self.expr(args[0].value)
+            self.emit("ldr r0, [r0, #8]")
+            self.emit("movs r1, #0")
+            return
+        }
+        // Text C gave back (runtime/thumb/ffi.av)
+        if (module == "mem" && name == "readCString") {
+            self.expr(args[0].value)
+            self.emit("bl rt_read_cstr")
+            return
+        }
+        if (module == "mem" && name == "stringAt") {
+            const saved = self.frame
+            self.expr(args[0].value)
+            const at = self.alloc(1)
+            self.store(Place.Frame(at), 1)
+            self.expr(args[1].value)
+            self.emit("mov r1, r0")
+            self.frameOp("ldr", "r0", at)
+            self.emit("bl rt_text_at")
+            self.frame = saved
+            return
+        }
+        if (module == "mem" && (name == "copy" || name == "fill")) {
+            const saved = self.frame
+            const slots: integer[] = []
+            for (let k = 0; k < 3; k++) {
+                self.expr(args[k].value)
+                const at = self.alloc(1)
+                self.store(Place.Frame(at), 1)
+                slots.push(at)
+            }
+            for (let k = 0; k < slots.length; k++) {
+                self.frameOp("ldr", `r${k}`, slots[k])
+            }
+            self.emit(if (name == "copy") { "bl av_memmove" } else { "bl av_memset" })
+            self.frame = saved
+            return
+        }
+        // a scheduler of its own (runtime/thumb/stacks.av): which stacks the collector scans, a `try` chain each
+        if (module == "mem" && (name == "stackSwitch" || name == "stackForget")) {
+            FW_STACKS = true
+            const params: (string, Ty)[] = []
+            for (let k = 0; k < args.length; k++) {
+                params.push((`a${k}`, Ty.Int))
+            }
+            self.callWith(if (name == "stackSwitch") { "rt_stack_switch" } else { "rt_stack_forget" }, 0, null, args, params, [], e.span)
+            return
+        }
+        if (fwlibs.libStd(self, e, module, name, args)) {
+            return
+        }
+        const what = `\`${module}.${name}\``
+        self.unsupported(e.span, what)
+    }
+
+    // The vector table and the reset code: a top-level function named for a slot goes in it; the others get
+    // `av_fw_unhandled`.
+    function startup(prog: Program): string {
+        const l = self.opts.layout
+        const slots: (string || null)[] = []
+        for (let i = 0; i < l.slots(); i++) { slots.push(null) }
+        for (const it of prog.items) {
+            if (!(it is Item.Fn)) { continue }
+            const f = if (it is Item.Fn(x)) { x } else { panic("unreachable") }
+            const name = f.name.name
+            let slot = -1
+            let failed: string || null = null
+            switch (l.slotOf(name)) {
+                case n: integer:
+                    slot = n
+                    break
+                case m: fw.SlotFail:
+                    failed = m.message
+                    break
+                default:
+                    slot = -1
+            }
+            if (failed != null) {
+                self.diags.push(Diagnostic.error("E0980", failed!).primary(f.name.span, "this interrupt has no slot in the vector table"))
+                continue
+            }
+            if (slot < 0) { continue }
+            const sig0 = self.info.fns.get(name)
+            if (sig0 == null) { continue }
+            const sig = sig0!
+            if (f.external || sig.params.length > 0 || !(sig.ret is Ty.Void) || sig.tparams.length > 0) {
+                self.diags.push(
+                    Diagnostic.error("E0980", `the interrupt handler \`${name}\` must take nothing and give back nothing`)
+                        .primary(f.name.span, `this name puts the function in slot ${slot} of the vector table`)
+                        .help(`write it \`function ${name}() { ... }\`, or give the function another name if it is not a handler`),
+                )
+                continue
+            }
+            if (!fw.slotExists(l.cpu, slot)) {
+                self.diags.push(
+                    Diagnostic.error("E0980", `a ${l.cpu.name} has no \`${name}\`: slot ${slot} of its vector table is not used`)
+                        .primary(f.name.span, "the processor never calls this")
+                        .help("faults of this kind arrive as a hard fault on this processor: name the function `hard_fault_handler`"),
+                )
+                continue
+            }
+            if (slots[slot] != null) {
+                const other = trimStartAll(slots[slot]!, "f_")
+                self.diags.push(
+                    Diagnostic.error("E0980", `\`${name}\` and \`${other}\` are both for slot ${slot} of the vector table`)
+                        .primary(f.name.span, "a second handler for the same interrupt")
+                        .help("keep one of them"),
+                )
+                continue
+            }
+            slots[slot] = fnLabel(name)
+        }
+        let s = `.section ${fw.VECTOR_SECTION}, "a", %progbits\n.global av_vectors\nav_vectors:\n`
+        for (let i = 0; i < slots.length; i++) {
+            const h = slots[i]
+            const entry = if (i == 0) { fw.SYM_STACK_TOP } else if (i == 1) { fw.RESET_SYMBOL } else if (h != null) { h! } else if (i < 16 && !fw.slotExists(l.cpu, i)) { "0" } else { "av_fw_unhandled" }
+            s += `    .word ${entry}    /* ${i}: ${l.slotName(i)} */\n`
+        }
+        // The reset code: `.data` from flash to RAM, `.bss` zeroed, the program, then halt.
+        const reset = fw.RESET_SYMBOL
+        const early = if (earlyConsoleAsm(l) != null) { "    bl av_fw_early_init\n" } else { "" }
+        // The FPU: full access for coprocessors 10 and 11
+        const fpu = if (l.cpu.fpu != null) { "    movw r0, #0xED88\n    movt r0, #0xE000\n    ldr r1, [r0]\n    orr r1, r1, #0xF00000\n    str r1, [r0]\n    dsb\n    isb\n" } else { "" }
+        s += `.text
+.global ${reset}
+.type ${reset}, %function
+${reset}:
+    movw r0, #:lower16:__start_data
+    movt r0, #:upper16:__start_data
+    movw r1, #:lower16:__stop_data
+    movt r1, #:upper16:__stop_data
+    movw r2, #:lower16:__load_data
+    movt r2, #:upper16:__load_data
+1:  cmp r0, r1
+    bhs 2f
+    ldr r3, [r2], #4
+    str r3, [r0], #4
+    b 1b
+2:  movw r0, #:lower16:__start_bss
+    movt r0, #:upper16:__start_bss
+    movw r1, #:lower16:__stop_bss
+    movt r1, #:upper16:__stop_bss
+    movs r3, #0
+3:  cmp r0, r1
+    bhs 4f
+    str r3, [r0], #4
+    b 3b
+4:
+${fpu}${early}    bl av_top
+    bl aevium_halt
+5:  b 5b
+`
+        return s
+    }
+
+    function isRawTy(t: Ty): boolean {
+        if (t is Ty.Struct(s)) { return self.info.rawTypes.has(s) }
+        return false
+    }
+
+    function isClassTy(t: Ty): boolean {
+        if (t is Ty.Struct(c)) { return heap.isClass(self, c) }
+        return false
+    }
+}
+
+// The early console in Thumb-2 code: `av_fw_early_init` switches on the board's first serial port,
+// `av_fw_early_putc(r0 = byte)` sends a byte, polled. Null when the board has none.
+function earlyConsoleAsm(l: fw.Layout): string || null {
+    const ops = fw.earlyConsoleOps(l)
+    if (ops == null) { return null }
+    const (kind, init, put) = ops!
+    return `/* The early console: the ${kind} port of the board. */\n.global av_fw_early_init\n.type av_fw_early_init, %function\nav_fw_early_init:\n${consoleCode(init)}    bx lr\n.global av_fw_early_putc\n.type av_fw_early_putc, %function\nav_fw_early_putc:\n${consoleCode(put)}    bx lr\n`
+}
+
+function consoleImm(r: string, v0: integer): string {
+    const v = u32Of(v0)
+    let s = `    movw ${r}, #${hexLower(v & 0xFFFF)}\n`
+    if (v >> 16 != 0) {
+        s += `    movt ${r}, #${hexLower(v >> 16)}\n`
+    }
+    return s
+}
+
+function consoleCode(ops: fw.ConsoleOp[]): string {
+    let s = ""
+    for (const op of ops) {
+        switch (op) {
+            case fw.ConsoleOp.Write(w, a, v):
+                s += `${consoleImm("r2", a)}${consoleImm("r3", v)}    ${if (w == 8) { "strb" } else { "str" }} r3, [r2]\n`
+                break
+            case fw.ConsoleOp.Or(a, v):
+                s += `${consoleImm("r2", a)}${consoleImm("r1", v)}    ldr r3, [r2]\n    orr r3, r3, r1\n    str r3, [r2]\n`
+                break
+            case fw.ConsoleOp.Spin(n):
+                s += `${consoleImm("r3", n)}7:  subs r3, r3, #1\n    bne 7b\n`
+                break
+            case fw.ConsoleOp.Put(w, a):
+                s += `${consoleImm("r2", a)}    ${if (w == 8) { "strb" } else { "str" }} r0, [r2]\n`
+                break
+            case fw.ConsoleOp.WaitWhile(w, a, mask, set):
+                s += `${consoleImm("r2", a)}${consoleImm("r12", mask)}${consoleImm("r1", fw.POLLS)}9:  ${if (w == 8) { "ldrb" } else { "ldr" }} r3, [r2]\n    tst r3, r12\n    ${if (set) { "beq" } else { "bne" }} 8f\n    subs r1, r1, #1\n    bne 9b\n8:\n`
+                break
+        }
+    }
+    return s
+}
+
+// The layout file `av link` reads for this firmware (flash and RAM from firmware.av).
+export function layoutFile(l: fw.Layout): string {
+    return `// Made by \`av build -t thumb\` for a ${l.cpu.name}.
+[image]
+format = "elf"
+base = ${hexLower(l.flash.start)}
+entry = "${fw.RESET_SYMBOL}"
+
+[section.vectors]
+take = ["${fw.VECTOR_SECTION}"]
+
+[section.text]
+take = [".text .text.*"]
+align = 4
+
+[section.rodata]
+take = [".rodata .rodata.*"]
+align = 4
+
+[section.data]
+take = [".data .data.*"]
+at = ${hexLower(l.ram.start)}
+load = "after"
+align = 8
+
+[section.bss]
+take = [".bss .bss.* COMMON"]
+align = 8
+
+[symbols]
+${fw.SYM_STACK_TOP} = ${hexLower(l.ram.end())}
+${fw.SYM_STACK_LIMIT} = ${hexLower(l.ram.end() - l.stack)}
+`
+}
+
+function trimStartAll(s: string, p: string): string {
+    let r = s
+    while (p != "" && r.startsWith(p)) {
+        r = r.slice(p.length)
+    }
+    return r
+}
+
+// Onto the last piece when it is text.
+function textPiece(out: Piece[], s: string) {
+    if (out.length > 0) {
+        const last = out[out.length - 1]
+        if (last is Piece.Text(t)) {
+            out[out.length - 1] = Piece.Text(t + s)
+            return
+        }
+    }
+    out.push(Piece.Text(s))
+}
+
+function enumHasData(vs: (string, (string, Ty)[])[]): boolean {
+    for (const v of vs) {
+        if (v.1.length > 0) { return true }
+    }
+    return false
+}
+
+function trailingZeros(n: integer): integer {
+    let v = u32Of(n)
+    if (v == 0) { return 32 }
+    let k = 0
+    while ((v & 1) == 0) {
+        v = v >> 1
+        k += 1
+    }
+    return k
+}
+
+function fitInt(t: Ty, v: integer): integer || null {
+    if (t is Ty.Int || isKind(t, NumKind.U64)) { return v }
+    if (t is Ty.Num(k) && !k.isFloat()) { return k.wrap(v) }
+    if (t is Ty.Bool) { return v }
+    return null
+}
+
+// A number of any kind: whole, or with a fraction.
+function isNum(t: Ty): boolean => t.isInteger() || float.fkind(t) != null
+
+// The condition code of a comparison (signed or not).
+function condCode(op: BinOp, s: boolean): string {
+    switch (op) {
+        case BinOp.Eq: return "eq"
+        case BinOp.Ne: return "ne"
+        case BinOp.Lt: return if (s) { "lt" } else { "lo" }
+        case BinOp.Ge: return if (s) { "ge" } else { "hs" }
+        case BinOp.Gt: return if (s) { "gt" } else { "hi" }
+        case BinOp.Le: return if (s) { "le" } else { "ls" }
+        default: return "ls"
+    }
+}
+
+// The runtime, in paragraphs (each starts with its label; `runtimeFor` takes the ones the program reaches).
+const RUNTIME: string = [
+    `\n`,
+    `/* av_write(r0 = address, r1 = length): each byte to aevium_putc (the address stays in r6: an interrupt handler's collection must see the block) */\n`,
+    `.type av_write, %function\n`,
+    `av_write:\n`,
+    `    push {r4, r5, r6, lr}\n`,
+    `    mov r6, r0\n`,
+    `    mov r4, r0\n`,
+    `    adds r5, r0, r1\n`,
+    `1:  cmp r4, r5\n`,
+    `    bhs 2f\n`,
+    `    ldrb r0, [r4], #1\n`,
+    `    movs r1, #0\n`,
+    `    bl aevium_putc\n`,
+    `    b 1b\n`,
+    `2:  pop {r4, r5, r6, pc}\n`,
+    `\n`,
+    `/* av_print_u64(r0:r1): the number in decimal (by subtracting powers of ten: no division) */\n`,
+    `.type av_print_u64, %function\n`,
+    `av_print_u64:\n`,
+    `    push {r4, r5, r6, r7, r8, lr}\n`,
+    `    mov r4, r0\n`,
+    `    mov r5, r1\n`,
+    `    movs r6, #0\n`,
+    `    movw r7, #:lower16:av_pow10\n`,
+    `    movt r7, #:upper16:av_pow10\n`,
+    `1:  ldrd r2, r3, [r7], #8\n`,
+    `    movs r0, #48\n`,
+    `2:  cmp r4, r2\n`,
+    `    sbcs r12, r5, r3\n`,
+    `    bcc 3f\n`,
+    `    subs r4, r4, r2\n`,
+    `    sbc r5, r5, r3\n`,
+    `    adds r0, #1\n`,
+    `    b 2b\n`,
+    `3:  cmp r0, #48\n`,
+    `    bne 4f\n`,
+    `    cbnz r6, 4f\n`,
+    `    cmp r2, #1\n`,
+    `    bne 5f\n`,
+    `4:  movs r6, #1\n`,
+    `    movs r1, #0\n`,
+    `    bl aevium_putc\n`,
+    `5:  ldr r2, [r7, #-8]\n`,
+    `    cmp r2, #1\n`,
+    `    bne 1b\n`,
+    `    pop {r4, r5, r6, r7, r8, pc}\n`,
+    `\n`,
+    `/* av_print_i64(r0:r1) */\n`,
+    `.type av_print_i64, %function\n`,
+    `av_print_i64:\n`,
+    `    cmp r1, #0\n`,
+    `    bge av_print_u64\n`,
+    `    push {r0, r1, r2, lr}\n`,
+    `    movs r0, #45\n`,
+    `    movs r1, #0\n`,
+    `    bl aevium_putc\n`,
+    `    pop {r0, r1, r2, lr}\n`,
+    `    rsbs r0, r0, #0\n`,
+    `    sbc r1, r1, r1, lsl #1\n`,
+    `    b av_print_u64\n`,
+    `\n`,
+    `/* av_panic(r0 = message, r1 = its length, r2 = the place as text, "file:line:col"): writes "panic:\n`,
+    `   message", the place, and stops (aevium_halt) */\n`,
+    `.type av_panic, %function\n`,
+    `av_panic:\n`,
+    `    mov r4, r0\n`,
+    `    mov r5, r1\n`,
+    `    mov r6, r2\n`,
+    `    bl av_panic_begin\n`,
+    `    mov r0, r4\n`,
+    `    mov r1, r5\n`,
+    `    bl av_write\n`,
+    `    mov r0, r6\n`,
+    `    b av_panic_end\n`,
+    `\n`,
+    `av_panic_begin:\n`,
+    `    push {r4, lr}\n`,
+    `    movw r0, #:lower16:av_msg_panic\n`,
+    `    movt r0, #:upper16:av_msg_panic\n`,
+    `    movs r1, #av_msg_panic_len\n`,
+    `    bl av_write\n`,
+    `    pop {r4, pc}\n`,
+    `\n`,
+    `/* r0: the place as text, ending with a zero byte */\n`,
+    `av_panic_end:\n`,
+    `    mov r6, r0\n`,
+    `    cbz r0, 6f\n`,
+    `    movw r0, #:lower16:av_msg_at\n`,
+    `    movt r0, #:upper16:av_msg_at\n`,
+    `    movs r1, #av_msg_at_len\n`,
+    `    bl av_write\n`,
+    `    mov r0, r6\n`,
+    `1:  ldrb r1, [r6], #1\n`,
+    `    cmp r1, #0\n`,
+    `    bne 1b\n`,
+    `    sub r1, r6, r0\n`,
+    `    subs r1, #1\n`,
+    `    bl av_write\n`,
+    `6:  movs r0, #10\n`,
+    `    movs r1, #0\n`,
+    `    bl aevium_putc\n`,
+    `    bl aevium_halt\n`,
+    `2:  b 2b\n`,
+    `\n`,
+    `/* av_panic_index(r0:r1 = index, r2 = length, r3 = the place as text) */\n`,
+    `.type av_panic_index, %function\n`,
+    `av_panic_index:\n`,
+    `    mov r4, r0\n`,
+    `    mov r5, r1\n`,
+    `    mov r6, r2\n`,
+    `    mov r8, r3\n`,
+    `    bl av_panic_begin\n`,
+    `    movw r0, #:lower16:av_msg_idx1\n`,
+    `    movt r0, #:upper16:av_msg_idx1\n`,
+    `    movs r1, #av_msg_idx1_len\n`,
+    `    bl av_write\n`,
+    `    mov r0, r6\n`,
+    `    movs r1, #0\n`,
+    `    bl av_print_u64\n`,
+    `    movw r0, #:lower16:av_msg_idx2\n`,
+    `    movt r0, #:upper16:av_msg_idx2\n`,
+    `    movs r1, #av_msg_idx2_len\n`,
+    `    bl av_write\n`,
+    `    mov r0, r4\n`,
+    `    mov r1, r5\n`,
+    `    bl av_print_i64\n`,
+    `    mov r0, r8\n`,
+    `    b av_panic_end\n`,
+    `\n`,
+    `/* av_panic_div0, av_panic_rem0, av_panic_negpow(r2:r3 = the power); r12 = the place as text (the\n`,
+    `   compiled code puts it there before calling a routine that can panic) */\n`,
+    `av_panic_div0:\n`,
+    `    mov r6, r12\n`,
+    `    bl av_panic_begin\n`,
+    `    movw r0, #:lower16:av_msg_div0\n`,
+    `    movt r0, #:upper16:av_msg_div0\n`,
+    `    movs r1, #av_msg_div0_len\n`,
+    `    b av_panic_short\n`,
+    `\n`,
+    `av_panic_rem0:\n`,
+    `    mov r6, r12\n`,
+    `    bl av_panic_begin\n`,
+    `    movw r0, #:lower16:av_msg_rem0\n`,
+    `    movt r0, #:upper16:av_msg_rem0\n`,
+    `    movs r1, #av_msg_rem0_len\n`,
+    `    b av_panic_short\n`,
+    `\n`,
+    `av_panic_negpow:\n`,
+    `    mov r6, r12\n`,
+    `    mov r4, r2\n`,
+    `    mov r5, r3\n`,
+    `    bl av_panic_begin\n`,
+    `    movw r0, #:lower16:av_msg_negpow\n`,
+    `    movt r0, #:upper16:av_msg_negpow\n`,
+    `    movs r1, #av_msg_negpow_len\n`,
+    `    bl av_write\n`,
+    `    mov r0, r4\n`,
+    `    mov r1, r5\n`,
+    `    bl av_print_i64\n`,
+    `    movs r0, #41\n`,
+    `    movs r1, #0\n`,
+    `    bl aevium_putc\n`,
+    `    mov r0, r6\n`,
+    `    b av_panic_end\n`,
+    `\n`,
+    `av_panic_short:\n`,
+    `    bl av_write\n`,
+    `    mov r0, r6\n`,
+    `    b av_panic_end\n`,
+    `\n`,
+    `/* av_udivmod64(r0:r1 = n, r2:r3 = d, not 0): quotient in r0:r1, remainder in r2:r3 */\n`,
+    `.type av_udivmod64, %function\n`,
+    `av_udivmod64:\n`,
+    `    push {r4, r5, r6, r7, r8, lr}\n`,
+    `    movs r4, #0\n`,
+    `    movs r5, #0\n`,
+    `    movs r6, #0\n`,
+    `    movs r7, #0\n`,
+    `    mov r8, #64\n`,
+    `1:  lsls r7, r7, #1\n`,
+    `    orr r7, r7, r6, lsr #31\n`,
+    `    lsls r6, r6, #1\n`,
+    `    orr r6, r6, r1, lsr #31\n`,
+    `    lsls r1, r1, #1\n`,
+    `    orr r1, r1, r0, lsr #31\n`,
+    `    lsls r0, r0, #1\n`,
+    `    lsls r5, r5, #1\n`,
+    `    orr r5, r5, r4, lsr #31\n`,
+    `    lsls r4, r4, #1\n`,
+    `    cmp r6, r2\n`,
+    `    sbcs r12, r7, r3\n`,
+    `    bcc 2f\n`,
+    `    subs r6, r6, r2\n`,
+    `    sbc r7, r7, r3\n`,
+    `    orr r4, r4, #1\n`,
+    `2:  subs r8, r8, #1\n`,
+    `    bne 1b\n`,
+    `    mov r0, r4\n`,
+    `    mov r1, r5\n`,
+    `    mov r2, r6\n`,
+    `    mov r3, r7\n`,
+    `    pop {r4, r5, r6, r7, r8, pc}\n`,
+    `\n`,
+    `/* av_div64 / av_rem64 (signed), av_udiv64 / av_urem64: r0:r1 by r2:r3. */\n`,
+    `.type av_div64, %function\n`,
+    `av_div64:\n`,
+    `    cmp r2, #0\n`,
+    `    it eq\n`,
+    `    cmpeq r3, #0\n`,
+    `    beq av_panic_div0\n`,
+    `    asr r12, r0, #31\n`,
+    `    cmp r1, r12\n`,
+    `    bne 5f\n`,
+    `    asr r12, r2, #31\n`,
+    `    cmp r3, r12\n`,
+    `    bne 5f\n`,
+    `    cmn r2, #1\n`,
+    `    beq 5f\n`,
+    `    sdiv r0, r0, r2\n`,
+    `    asr r1, r0, #31\n`,
+    `    bx lr\n`,
+    `5:  push {r4, lr}\n`,
+    `    eor r4, r1, r3\n`,
+    `    cmp r1, #0\n`,
+    `    bge 1f\n`,
+    `    rsbs r0, r0, #0\n`,
+    `    sbc r1, r1, r1, lsl #1\n`,
+    `1:  cmp r3, #0\n`,
+    `    bge 2f\n`,
+    `    rsbs r2, r2, #0\n`,
+    `    sbc r3, r3, r3, lsl #1\n`,
+    `2:  bl av_udivmod64\n`,
+    `    cmp r4, #0\n`,
+    `    bge 3f\n`,
+    `    rsbs r0, r0, #0\n`,
+    `    sbc r1, r1, r1, lsl #1\n`,
+    `3:  pop {r4, pc}\n`,
+    `\n`,
+    `.type av_rem64, %function\n`,
+    `av_rem64:\n`,
+    `    cmp r2, #0\n`,
+    `    it eq\n`,
+    `    cmpeq r3, #0\n`,
+    `    beq av_panic_rem0\n`,
+    `    asr r12, r0, #31\n`,
+    `    cmp r1, r12\n`,
+    `    bne 5f\n`,
+    `    asr r12, r2, #31\n`,
+    `    cmp r3, r12\n`,
+    `    bne 5f\n`,
+    `    cmn r2, #1\n`,
+    `    beq 5f\n`,
+    `    sdiv r12, r0, r2\n`,
+    `    mls r0, r12, r2, r0\n`,
+    `    asr r1, r0, #31\n`,
+    `    bx lr\n`,
+    `5:  push {r4, lr}\n`,
+    `    mov r4, r1\n`,
+    `    cmp r1, #0\n`,
+    `    bge 1f\n`,
+    `    rsbs r0, r0, #0\n`,
+    `    sbc r1, r1, r1, lsl #1\n`,
+    `1:  cmp r3, #0\n`,
+    `    bge 2f\n`,
+    `    rsbs r2, r2, #0\n`,
+    `    sbc r3, r3, r3, lsl #1\n`,
+    `2:  bl av_udivmod64\n`,
+    `    mov r0, r2\n`,
+    `    mov r1, r3\n`,
+    `    cmp r4, #0\n`,
+    `    bge 3f\n`,
+    `    rsbs r0, r0, #0\n`,
+    `    sbc r1, r1, r1, lsl #1\n`,
+    `3:  pop {r4, pc}\n`,
+    `\n`,
+    `.type av_udiv64, %function\n`,
+    `av_udiv64:\n`,
+    `    cmp r2, #0\n`,
+    `    it eq\n`,
+    `    cmpeq r3, #0\n`,
+    `    beq av_panic_div0\n`,
+    `    orr r12, r1, r3\n`,
+    `    cmp r12, #0\n`,
+    `    bne av_udivmod64\n`,
+    `    udiv r0, r0, r2\n`,
+    `    movs r1, #0\n`,
+    `    bx lr\n`,
+    `\n`,
+    `.type av_urem64, %function\n`,
+    `av_urem64:\n`,
+    `    cmp r2, #0\n`,
+    `    it eq\n`,
+    `    cmpeq r3, #0\n`,
+    `    beq av_panic_rem0\n`,
+    `    orr r12, r1, r3\n`,
+    `    cmp r12, #0\n`,
+    `    bne 5f\n`,
+    `    udiv r12, r0, r2\n`,
+    `    mls r0, r12, r2, r0\n`,
+    `    movs r1, #0\n`,
+    `    bx lr\n`,
+    `5:  push {r4, lr}\n`,
+    `    bl av_udivmod64\n`,
+    `    mov r0, r2\n`,
+    `    mov r1, r3\n`,
+    `    pop {r4, pc}\n`,
+    `\n`,
+    `/* av_shl64 / av_shr64 / av_sar64(r0:r1, r2 = count; only its low 6 bits count) */\n`,
+    `.type av_shl64, %function\n`,
+    `av_shl64:\n`,
+    `    and r2, r2, #63\n`,
+    `    cmp r2, #32\n`,
+    `    bhs 1f\n`,
+    `    cbz r2, 2f\n`,
+    `    rsb r3, r2, #32\n`,
+    `    lsl r1, r1, r2\n`,
+    `    lsr r3, r0, r3\n`,
+    `    orr r1, r1, r3\n`,
+    `    lsl r0, r0, r2\n`,
+    `2:  bx lr\n`,
+    `1:  sub r2, r2, #32\n`,
+    `    lsl r1, r0, r2\n`,
+    `    movs r0, #0\n`,
+    `    bx lr\n`,
+    `\n`,
+    `.type av_shr64, %function\n`,
+    `av_shr64:\n`,
+    `    and r2, r2, #63\n`,
+    `    cmp r2, #32\n`,
+    `    bhs 1f\n`,
+    `    cbz r2, 2f\n`,
+    `    rsb r3, r2, #32\n`,
+    `    lsr r0, r0, r2\n`,
+    `    lsl r3, r1, r3\n`,
+    `    orr r0, r0, r3\n`,
+    `    lsr r1, r1, r2\n`,
+    `2:  bx lr\n`,
+    `1:  sub r2, r2, #32\n`,
+    `    lsr r0, r1, r2\n`,
+    `    movs r1, #0\n`,
+    `    bx lr\n`,
+    `\n`,
+    `.type av_sar64, %function\n`,
+    `av_sar64:\n`,
+    `    and r2, r2, #63\n`,
+    `    cmp r2, #32\n`,
+    `    bhs 1f\n`,
+    `    cbz r2, 2f\n`,
+    `    rsb r3, r2, #32\n`,
+    `    lsr r0, r0, r2\n`,
+    `    lsl r3, r1, r3\n`,
+    `    orr r0, r0, r3\n`,
+    `    asr r1, r1, r2\n`,
+    `2:  bx lr\n`,
+    `1:  sub r2, r2, #32\n`,
+    `    asr r0, r1, r2\n`,
+    `    asr r1, r1, #31\n`,
+    `    bx lr\n`,
+    `\n`,
+    `/* av_pow64(r0:r1 = base, r2:r3 = power) */\n`,
+    `.type av_pow64, %function\n`,
+    `av_pow64:\n`,
+    `    cmp r3, #0\n`,
+    `    blt av_panic_negpow\n`,
+    `    push {r4, r5, r6, lr}\n`,
+    `    mov r4, r0\n`,
+    `    mov r5, r1\n`,
+    `    mov r6, r2\n`,
+    `    movs r0, #1\n`,
+    `    movs r1, #0\n`,
+    `1:  cbz r6, 3f\n`,
+    `    tst r6, #1\n`,
+    `    beq 2f\n`,
+    `    mul r3, r0, r5\n`,
+    `    mla r3, r1, r4, r3\n`,
+    `    umull r0, r1, r0, r4\n`,
+    `    add r1, r1, r3\n`,
+    `2:  mul r3, r4, r5\n`,
+    `    lsls r3, r3, #1\n`,
+    `    umull r4, r2, r4, r4\n`,
+    `    add r5, r2, r3\n`,
+    `    lsrs r6, r6, #1\n`,
+    `    b 1b\n`,
+    `3:  pop {r4, r5, r6, pc}\n`,
+    `\n`,
+    `/* av_memmove(r0 = to, r1 = from, r2 = bytes), av_memset(r0 = to, r1 = byte, r2 = bytes) */\n`,
+    `.type av_memmove, %function\n`,
+    `av_memmove:\n`,
+    `    cmp r0, r1\n`,
+    `    bhi 2f\n`,
+    `1:  cbz r2, 3f\n`,
+    `    ldrb r3, [r1], #1\n`,
+    `    strb r3, [r0], #1\n`,
+    `    subs r2, #1\n`,
+    `    b 1b\n`,
+    `2:  add r0, r0, r2\n`,
+    `    add r1, r1, r2\n`,
+    `4:  cbz r2, 3f\n`,
+    `    ldrb r3, [r1, #-1]!\n`,
+    `    strb r3, [r0, #-1]!\n`,
+    `    subs r2, #1\n`,
+    `    b 4b\n`,
+    `3:  bx lr\n`,
+    `\n`,
+    `.type av_memset, %function\n`,
+    `av_memset:\n`,
+    `1:  cbz r2, 2f\n`,
+    `    strb r1, [r0], #1\n`,
+    `    subs r2, #1\n`,
+    `    b 1b\n`,
+    `2:  bx lr\n`,
+    `\n`,
+    `/* An exception or interrupt without a handler: says which (through aevium_putc), and stops. */\n`,
+    `.type av_fw_unhandled, %function\n`,
+    `av_fw_unhandled:\n`,
+    `    movw r0, #0xED04\n`,
+    `    movt r0, #0xE000\n`,
+    `    ldr r4, [r0]\n`,
+    `    ubfx r4, r4, #0, #9\n`,
+    `    movw r0, #:lower16:av_msg_fw1\n`,
+    `    movt r0, #:upper16:av_msg_fw1\n`,
+    `    movs r1, #av_msg_fw1_len\n`,
+    `    bl av_write\n`,
+    `    mov r0, r4\n`,
+    `    movs r1, #0\n`,
+    `    bl av_print_u64\n`,
+    `    cmp r4, #16\n`,
+    `    blo 1f\n`,
+    `    movw r0, #:lower16:av_msg_fw2\n`,
+    `    movt r0, #:upper16:av_msg_fw2\n`,
+    `    movs r1, #av_msg_fw2_len\n`,
+    `    bl av_write\n`,
+    `    sub r0, r4, #16\n`,
+    `    movs r1, #0\n`,
+    `    bl av_print_u64\n`,
+    `    movs r0, #41\n`,
+    `    movs r1, #0\n`,
+    `    bl aevium_putc\n`,
+    `1:  movs r0, #10\n`,
+    `    movs r1, #0\n`,
+    `    bl aevium_putc\n`,
+    `    bl aevium_halt\n`,
+    `2:  b 2b\n`,
+].join("")

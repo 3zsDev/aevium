@@ -1,0 +1,618 @@
+// Runs code at compile time: `comptime` constants and functions, with limits on steps and memory.
+
+import { Span } from "./source.av"
+import { Sources } from "./source.av"
+import { Program, Expr, FnDecl, COMPTIME, SPAWN } from "./ast.av"
+import { Info, I64_MAX, spanKey } from "./check.av"
+import { demangle } from "./source.av"
+import { pureBuiltin } from "./check_comptime.av"
+import { SELECT } from "./check_tasks.av"
+import { StdFn } from "./stdlib.av"
+import { Interp, Value, Flow, FlowKind, Obj, EnumVal, Table, arr, newInterp, stdConst, uidOf } from "./interp.av"
+import * as pathbuf from "./pathbuf.av"
+import * as pkg from "./pkg.av"
+import { fromBytes, toBytes } from internal.text
+import * as fs from "./inputs.av"
+
+// Loop rounds and calls one compile-time value may take.
+export const STEP_LIMIT = 10000000
+// Values (elements, fields, entries) a result written into the program may have in all.
+export const SIZE_LIMIT = 1000000
+// Bytes of text a result written into the program may have in all.
+export const TEXT_LIMIT = 16 << 20
+
+// Starts the message of a panic the evaluation itself raises (not the program's own).
+export const MARK = "\u{1}comptime:"
+
+// What the interpreter needs while it works at compile time.
+export class State {
+    declare {
+        steps: integer
+        // File id -> path on disk (`embed` reads paths relative to the file that calls it).
+        paths: string[]
+        // The functions whose bodies the first check left out (`spanKey` of the name), and whether a call
+        // reached one.
+        leftOut: Set<string> = new Set()
+        reached: boolean = false
+    }
+}
+
+// `Interp.enterScope` with `ct` set: a call of `f`.
+export function entered(s: State, f: FnDecl) {
+    if (s.leftOut.size > 0 && s.leftOut.has(spanKey(f.name.span))) {
+        s.reached = true
+    }
+}
+
+// A value worked out at compile time, independent of the interpreter.
+export enum Const {
+    Null
+    Int(value: integer)
+    // A `u64`.
+    UInt(value: u64)
+    Float(value: number)
+    F32(value: f32)
+    Bool(value: boolean)
+    Str(value: string)
+    Array(items: Const[])
+    // An object of a class (also a tuple): the type and its fields in declaration order.
+    Struct(name: string, fields: Const[])
+    // An enum value: the enum, the variant's position, its fields.
+    Enum(name: string, tag: integer, fields: Const[])
+    Map(pairs: (Const, Const)[])
+    Set(items: Const[])
+
+    // A whole number (any size).
+    function whole(): integer || null {
+        switch (this) {
+            case Const.Int(i): return i
+            case Const.UInt(u): return if (u > 0x7FFFFFFFFFFFFFFF) { I64_MAX } else { integer(u) }
+            default: return null
+        }
+    }
+
+    function copy(): Const {
+        switch (this) {
+            case Const.Array(xs): return Const.Array(copyConsts(xs))
+            case Const.Struct(n, fs): return Const.Struct(n, copyConsts(fs))
+            case Const.Enum(n, tag, fs): return Const.Enum(n, tag, copyConsts(fs))
+            case Const.Map(pairs):
+                const out: (Const, Const)[] = []
+                for (const (k, v) of pairs) { out.push((k.copy(), v.copy())) }
+                return Const.Map(out)
+            case Const.Set(xs): return Const.Set(copyConsts(xs))
+            default: return this
+        }
+    }
+
+    function equals(o: Const): boolean {
+        switch (this) {
+            case Const.Null: return o is Const.Null
+            case Const.Int(a):
+                if (o is Const.Int(b)) { return a == b }
+                return false
+            case Const.UInt(a):
+                if (o is Const.UInt(b)) { return a == b }
+                return false
+            case Const.Float(a):
+                if (o is Const.Float(b)) { return a == b }
+                return false
+            case Const.F32(a):
+                if (o is Const.F32(b)) { return a == b }
+                return false
+            case Const.Bool(a):
+                if (o is Const.Bool(b)) { return a == b }
+                return false
+            case Const.Str(a):
+                if (o is Const.Str(b)) { return a == b }
+                return false
+            case Const.Array(a):
+                if (o is Const.Array(b)) { return constsEqual(a, b) }
+                return false
+            case Const.Struct(n, a):
+                if (o is Const.Struct(m, b)) { return n == m && constsEqual(a, b) }
+                return false
+            case Const.Enum(n, t, a):
+                if (o is Const.Enum(m, u, b)) { return n == m && t == u && constsEqual(a, b) }
+                return false
+            case Const.Map(a):
+                if (o is Const.Map(b)) {
+                    if (a.length != b.length) { return false }
+                    for (let i = 0; i < a.length; i += 1) {
+                        if (!a[i].0.equals(b[i].0) || !a[i].1.equals(b[i].1)) { return false }
+                    }
+                    return true
+                }
+                return false
+            case Const.Set(a):
+                if (o is Const.Set(b)) { return constsEqual(a, b) }
+                return false
+        }
+    }
+}
+
+export function copyConsts(xs: Const[]): Const[] {
+    const out: Const[] = []
+    for (const x of xs) { out.push(x.copy()) }
+    return out
+}
+
+function constsEqual(a: Const[], b: Const[]): boolean {
+    if (a.length != b.length) { return false }
+    for (let i = 0; i < a.length; i += 1) {
+        if (!a[i].equals(b[i])) { return false }
+    }
+    return true
+}
+
+// Why a compile-time value could not be worked out.
+export enum FailKind {
+    // Something that cannot run at compile time (`print`, a file, the clock, ...).
+    Refused
+    // A name whose value is known only when the program runs.
+    Unknown
+    // The code stopped: a panic, a failed assertion, an error nobody caught.
+    Failed
+    // It took more than `STEP_LIMIT` steps.
+    Steps
+    // The result cannot be written into the program.
+    NotStorable
+    // `embed` / `embedBytes` could not read its file.
+    Embed
+}
+
+export class Failure extends Error {
+    declare {
+        kind: FailKind
+        // The innermost place in the program where it happened, and the function it is in.
+        at: (Span, string || null) || null
+    }
+    constructor(kind: FailKind, msg: string, at: (Span, string || null) || null) {
+        super(msg)
+        this.kind = kind
+        this.at = at
+    }
+    static function plain(kind: FailKind, msg: string): Failure => new Failure(kind, msg, null)
+}
+
+// The library functions that may run at compile time: they compute a result from their arguments and nothing
+// else. `internal.path` is left out because its results depend on the system the program runs on.
+export function pureStd(module: string, name: string): boolean {
+    switch (module) {
+        case "math": return name != "random"
+        case "json": return true
+        case "text": return true
+        case "bits": return true
+        case "regex": return true
+        case "test": return true
+        default: return false
+    }
+}
+
+// Runs compile-time expressions of one checked program, one after the other, with the constants worked out so
+// far.
+export class Evaluator {
+    declare {
+        // The interpreter of the checked program (`ct` set).
+        it: Interp
+        // The constants defined so far, as they were worked out.
+        consts: (string, Const)[] = []
+        // An evaluation since the last `refresh` may have changed a constant's value.
+        touched: boolean = false
+    }
+
+    static function create(prog: Program, info: Info, sources: Sources, paths: string[]): Evaluator {
+        const it = newInterp(prog, info, sources)
+        it.ct = State { steps: STEP_LIMIT, paths: paths }
+        return Evaluator { it: it }
+    }
+
+    // The bodies left out of the program: a call of one is noted (`reachedLeftOut`).
+    function leaveOut(keys: Set<string>) {
+        const st = self.it.ct
+        if (st != null) { st.leftOut = keys }
+    }
+
+    // Did the evaluation call a function whose body was left out?
+    function reachedLeftOut(): boolean {
+        const st = self.it.ct
+        return st != null && st.reached
+    }
+
+    // Runs `e` (a `staticAssert`) for what it checks.
+    function run(e: Expr): boolean || Failure {
+        const r = self.evalValue(e)
+        switch (r) {
+            case flow: Flow: return self.failure(flow)
+            case _: Value: return true
+        }
+    }
+
+    // Works out `e` in the scope of the constants defined so far. `reads`: it only reads them (literals,
+    // operators and constants, no calls).
+    function eval(e: Expr, reads: boolean): Const || Failure {
+        const r = self.evalValue(e)
+        if (reads) { self.touched = false }
+        switch (r) {
+            case flow: Flow: return self.failure(flow)
+            case v: Value:
+                const budget = Budget { values: SIZE_LIMIT, text: TEXT_LIMIT }
+                const path: integer[] = []
+                return self.toConst(v, path, budget)
+        }
+    }
+
+    function evalValue(e: Expr): Value || Flow {
+        if (self.touched) { self.refresh() }
+        self.touched = true
+        const st = self.it.ct
+        if (st != null) {
+            st.steps = STEP_LIMIT
+        }
+        while (self.it.stack.length > 1) { self.it.stack.pop() }
+        self.it.stack[0].at = null
+        self.it.trace = []
+        self.it.caught = []
+        const globals = self.it.globals
+        return self.it.eval(e, globals)
+    }
+
+    // Makes `name` a constant with this value for what is worked out after it.
+    function define(name: string, c: Const) {
+        const v = self.toValue(c)
+        self.it.globals.push(name, v)
+        self.consts.push((name, c))
+    }
+
+    // How many constants are defined so far (for `forgetSince`).
+    function mark(): (integer, integer) => (self.consts.length, self.it.globals.names.length)
+
+    // Forgets the constants defined after `mark` (the `comptime const`s of a function, defined only while
+    // another one of that function is worked out).
+    function forgetSince(mark: (integer, integer)) {
+        if (self.consts.length <= mark.0 && self.it.globals.names.length <= mark.1) { return }
+        while (self.consts.length > mark.0) { self.consts.pop() }
+        const g = self.it.globals
+        while (g.names.length > mark.1) {
+            g.names.pop()
+            g.vals.pop()
+        }
+        // Names that come next take these places: the index by name is made again
+        self.it.forgetGlobalIndex()
+    }
+
+    // The value of a constant defined so far.
+    function constant(name: string): Const || null {
+        for (let i = self.consts.length - 1; i >= 0; i -= 1) {
+            if (self.consts[i].0 == name) { return self.consts[i].1 }
+        }
+        return null
+    }
+
+    // Gives the constants made of arrays, objects, maps and sets fresh copies of their values.
+    function refresh() {
+        const fresh: (string, Value)[] = []
+        for (const (n, c) of self.consts) {
+            if (c is Const.Array || c is Const.Struct || c is Const.Enum || c is Const.Map || c is Const.Set) {
+                fresh.push((n, self.toValue(c)))
+            }
+        }
+        const g = self.it.globals
+        for (const (n, v) of fresh) {
+            let i = g.names.length - 1
+            while (i >= 0) {
+                if (g.names[i] == n) {
+                    g.vals[i] = v
+                    break
+                }
+                i -= 1
+            }
+        }
+    }
+
+    function failure(flow: Flow): Failure {
+        let at: (Span, string || null) || null = null
+        let i = self.it.trace.length - 1
+        while (i >= 0) {
+            const f = self.it.trace[i]
+            const s = f.at
+            if (s != null) {
+                at = (s, if (f.name != "<top level>") { demangle(f.name) } else { null })
+                break
+            }
+            i -= 1
+        }
+        let kind = FailKind.Failed
+        let msg = ""
+        switch (flow.kind) {
+            case FlowKind.Panic:
+                const m = flow.message
+                if (m.startsWith(MARK)) {
+                    const rest = m.slice(MARK.length)
+                    if (rest == "steps") {
+                        kind = FailKind.Steps
+                        msg = `it took more than ${STEP_LIMIT} steps (loop rounds and calls)`
+                    } else if (rest.startsWith("unknown:")) {
+                        kind = FailKind.Unknown
+                        msg = `\`${demangle(rest.slice(8))}\` is known only when the program runs`
+                    } else if (rest.startsWith("embed:")) {
+                        kind = FailKind.Embed
+                        msg = rest.slice(6)
+                    } else {
+                        kind = FailKind.Refused
+                        msg = rest
+                    }
+                } else {
+                    msg = demangle(m)
+                }
+                break
+            case FlowKind.Throw:
+                const v = flow.v
+                if (v is Value.Struct(o) && self.it.isErrorClass(o.name)) {
+                    msg = `error: ${self.it.display(o.fields[0])}`
+                } else {
+                    msg = `uncaught value: ${self.it.debug(v)}`
+                }
+                break
+            default:
+                msg = "`return`, `break` or `continue` outside of a function or loop"
+                break
+        }
+        return new Failure(kind, msg, at)
+    }
+
+    // The interpreter's value as a `Const` (checked: no functions, no value that contains itself, not too
+    // large).
+    function toConst(v: Value, path: integer[], budget: Budget): Const || Failure {
+        if (budget.values == 0) {
+            return Failure.plain(FailKind.NotStorable, `it has more than ${SIZE_LIMIT} values`)
+        }
+        budget.values -= 1
+        switch (v) {
+            case Value.Null: return Const.Null
+            case Value.Int(i): return Const.Int(i)
+            case Value.UInt(u): return Const.UInt(u)
+            case Value.Float(f): return Const.Float(f)
+            case Value.F32(f): return Const.F32(f)
+            case Value.Bool(b): return Const.Bool(b)
+            case Value.Str(s):
+                const n = toBytes(s).length
+                if (n > budget.text) {
+                    return Failure.plain(FailKind.NotStorable, `it has more than ${TEXT_LIMIT >> 20} MiB of text`)
+                }
+                budget.text -= n
+                return Const.Str(s)
+            case Value.Array(a): return Const.Array(self.nested(v, a.items, path, budget)?)
+            // An object of any class, since language 0.7 has no `define`: the constant is written into the
+            // program once, so it stays one object
+            case Value.Struct(o): return Const.Struct(o.name, self.nested(v, o.fields, path, budget)?)
+            case Value.Enum(ev): return Const.Enum(ev.name, ev.tag, self.nested(v, ev.fields, path, budget)?)
+            case Value.Set(t):
+                const keys: Value[] = []
+                for (const en of t.iter()) { keys.push(en.k) }
+                return Const.Set(self.nested(v, keys, path, budget)?)
+            case Value.Map(t):
+                const flat: Value[] = []
+                for (const en of t.iter()) {
+                    flat.push(en.k)
+                    flat.push(en.v)
+                }
+                const parts = self.nested(v, flat, path, budget)?
+                const pairs: (Const, Const)[] = []
+                let k = 0
+                while (k + 1 < parts.length) {
+                    pairs.push((parts[k], parts[k + 1]))
+                    k += 2
+                }
+                return Const.Map(pairs)
+            case Value.Closure(_): case Value.FnRef(_): return Failure.plain(FailKind.NotStorable, "it is a function")
+            case Value.Py(_): return Failure.plain(FailKind.NotStorable, "it is a Python value")
+            case Value.Void: case Value.Ref(_): return Failure.plain(FailKind.NotStorable, "it has no value")
+            default: return Failure.plain(FailKind.NotStorable, "only data (numbers, text, arrays, objects, enums, maps and sets) can be")
+        }
+    }
+
+    function nested(holder: Value, items: Value[], path: integer[], budget: Budget): Const[] || Failure {
+        const id = uidOf(holder) ?? 0
+        if (path.includes(id)) {
+            return Failure.plain(FailKind.NotStorable, "it contains itself")
+        }
+        path.push(id)
+        const out: Const[] = []
+        for (const x of items) {
+            const c = self.toConst(x, path, budget)
+            switch (c) {
+                case f: Failure:
+                    path.pop()
+                    return f
+                case ok: Const:
+                    out.push(ok)
+                    break
+            }
+        }
+        path.pop()
+        return out
+    }
+
+    // A fresh interpreter value for a `Const`.
+    function toValue(c: Const): Value {
+        switch (c) {
+            case Const.Null: return Value.Null
+            case Const.Int(i): return Value.Int(i)
+            case Const.UInt(u): return Value.UInt(u)
+            case Const.Float(f): return Value.Float(f)
+            case Const.F32(f): return Value.F32(f)
+            case Const.Bool(b): return Value.Bool(b)
+            case Const.Str(s): return Value.Str(s)
+            case Const.Array(xs):
+                const out: Value[] = []
+                for (const x of xs) { out.push(self.toValue(x)) }
+                return arr(out)
+            case Const.Struct(n, fs):
+                const out: Value[] = []
+                for (const x of fs) { out.push(self.toValue(x)) }
+                return Value.Struct(Obj { name: self.nameOf(n), fields: out })
+            case Const.Enum(n, tag, fs):
+                const out: Value[] = []
+                for (const x of fs) { out.push(self.toValue(x)) }
+                return Value.Enum(EnumVal { name: self.nameOf(n), tag: tag, fields: out })
+            case Const.Map(pairs):
+                const t = Table {}
+                for (const (k, x) of pairs) { t.set(self.toValue(k), self.toValue(x)) }
+                return Value.Map(t)
+            case Const.Set(keys):
+                const t = Table {}
+                for (const k of keys) { t.set(self.toValue(k), Value.Void) }
+                return Value.Set(t)
+        }
+    }
+
+    function nameOf(n: string): string => if (self.it.info.structs.has(n)) { n } else { "" }
+}
+
+// `toConst`'s `budget`: values and bytes of text still allowed.
+class Budget {
+    declare {
+        values: integer
+        text: integer
+    }
+}
+
+// One step of a loop or a call: at compile time, the steps are counted.
+export function tick(it: Interp, at: Span): boolean || Flow {
+    const s = it.ct
+    if (s == null) {
+        return true
+    }
+    if (s.steps > 0) {
+        s.steps -= 1
+        return true
+    }
+    return it.panic(`${MARK}steps`, at)
+}
+
+function refuse(it: Interp, what: string, why: string, at: Span): Flow {
+    return it.panic(`${MARK}${what} cannot run at compile time: ${why}`, at)
+}
+
+// A built-in function called at compile time: a value or a stop when it is refused or behaves differently
+// there, `null` when it runs as always.
+export function ctBuiltin(it: Interp, b: string, a: Value[], span: Span): Value || Flow || null {
+    switch (b) {
+        case "print": return refuse(it, "`print`", "a compile-time value cannot show output (to see a value, put it in the message of `staticAssert` or `panic`)", span)
+        case "input": return refuse(it, "`input`", "there is no one to answer while the program is compiled", span)
+        case "asm": return refuse(it, "`asm`", "machine instructions run only in the compiled program", span)
+        case COMPTIME: return if (a.length > 0) { a[0] } else { Value.Void }
+        case "staticAssert":
+            if (a.length > 0 && a[0] is Value.Bool(ok) && !ok) {
+                const msg = if (a.length > 1) { `static assertion failed: ${it.display(a[1])}` } else { "static assertion failed" }
+                return it.panic(msg, span)
+            }
+            return Value.Void
+        case "embed": case "embedBytes":
+            if (a.length == 0 || !(a[0] is Value.Str)) {
+                return Value.Void
+            }
+            const p = if (a[0] is Value.Str(x)) { x } else { "" }
+            const st = it.ct
+            const base = if (st != null && span.file < st.paths.length) { st.paths[span.file] } else { "" }
+            const r = embedFile(base, p, b == "embedBytes")
+            switch (r) {
+                case e: Error: return it.panic(`${MARK}embed:${e.message}`, span)
+                case em: Embedded:
+                    switch (em) {
+                        case Embedded.Text(t): return Value.Str(t)
+                        case Embedded.Bytes(bs):
+                            const out: Value[] = []
+                            for (const x of bs) { out.push(Value.Int(integer(x))) }
+                            return arr(out)
+                    }
+            }
+        default:
+            if (pureBuiltin(b)) {
+                return null
+            }
+            const shown = if (b == SPAWN) { "spawn" } else if (b == SELECT) { "select" } else { b }
+            return refuse(it, `\`${shown}\``, "tasks, channels, the clock and output belong to the running program", span)
+    }
+}
+
+// A library function called at compile time: the refusal, when it may not run there.
+export function ctStd(it: Interp, f: StdFn, sp: Span): Flow || null {
+    if (pureStd(f.module, f.name)) {
+        return null
+    }
+    return refuse(it, `\`${f.module}.${f.name}\``, "only functions that compute a result from their arguments can (no files, clock, randomness, processes, network or raw memory)", sp)
+}
+
+// A name with no value at compile time (a variable of the running program).
+export function ctName(it: Interp, n: string, at: Span): Value || Flow {
+    const v = stdConst(n)
+    if (v is Value.Void) {
+        return it.panic(`${MARK}unknown:${n}`, at)
+    }
+    return v
+}
+
+// The files read so far.
+export const EMBEDDED: Set<string> = new Set()
+
+// What `embed` / `embedBytes` read.
+export enum Embedded {
+    Text(text: string)
+    Bytes(bytes: u8[])
+}
+
+// Bytes `embedBytes` may read (each becomes an element of an array written into the program).
+export const EMBED_BYTES_LIMIT = 128 << 20
+
+// Reads the file `rel` (relative to the folder of the source file `from`) for `embed` (as UTF-8 text) or
+// `embedBytes`.
+export function embedFile(from: string, rel: string, bytes: boolean): Embedded || Error {
+    const dir = pathbuf.parent(from) ?? ""
+    const path = pathbuf.join(dir, rel)
+    EMBEDDED.add(path)
+    // A fetched package (in the package store) reads only its own files: no absolute path, no `..` or link
+    // out of its folder.
+    const root = pkg.fetchedPackageOf(from)
+    if (root != null) {
+        if (fs.exists(path)) {
+            const real = pathbuf.resolveLinks(path)
+            if (!pathbuf.startsWith(real, pathbuf.resolveLinks(root))) {
+                return new Error(`cannot read \`${rel}\`: a fetched package may only embed files inside its own folder`)
+            }
+        }
+    }
+    if (!fs.exists(path)) {
+        return new Error(`cannot read \`${rel}\`: there is no such file next to this source file`)
+    }
+    let data: u8[] = []
+    try {
+        data = fs.readBytes(path)
+    } catch (e) {
+        return new Error(`cannot read \`${rel}\`: ${e.message}`)
+    }
+    if (bytes) {
+        if (data.length > EMBED_BYTES_LIMIT) {
+            return new Error(`\`${rel}\` has ${data.length} bytes; \`embedBytes\` takes files of up to ${EMBED_BYTES_LIMIT >> 20} MiB (use \`embed\` for text)`)
+        }
+        return Embedded.Bytes(data)
+    }
+    if (data.length > TEXT_LIMIT) {
+        return new Error(`\`${rel}\` is larger than ${TEXT_LIMIT >> 20} MiB`)
+    }
+    const text = fromBytes(data)
+    if (toBytes(text).length != data.length || !sameBytes(toBytes(text), data)) {
+        return new Error(`\`${rel}\` is not UTF-8 text: read it with \`embedBytes\``)
+    }
+    // The program sees the same text on every system
+    return Embedded.Text(text.replaceAll("\r\n", "\n"))
+}
+
+function sameBytes(a: u8[], b: u8[]): boolean {
+    if (a.length != b.length) { return false }
+    for (let i = 0; i < a.length; i += 1) {
+        if (a[i] != b[i]) { return false }
+    }
+    return true
+}

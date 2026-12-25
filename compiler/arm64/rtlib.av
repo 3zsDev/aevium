@@ -1,0 +1,1111 @@
+// The arm64 target's runtime, written in Aevium and in assembly. A program gets the parts it reaches, so one
+// that never allocates has no heap and no collector.
+
+import * as fs from internal.fs
+import * as process from internal.process
+import * as strings from internal.strings
+import { toBytes, fromBytes } from internal.text
+import { Gen, Options, RtUnit, Arm64Fail, TOOL_FAILED, norm, normParams, rustLines, replaceFirst } from "../arm64.av"
+import { Item, StmtKind } from "../ast.av"
+import { check, Ty } from "../check.av"
+import { Diagnostic, Level } from "../diag.av"
+import { Sources } from "../source.av"
+import * as modules from "../modules.av"
+import * as modes from "../modes.av"
+import * as pathbuf from "../pathbuf.av"
+import { caseRows, sigmaRuns, asmString } from "../x86.av"
+import * as ffi from "./ffi.av"
+import * as gcinc from "./gcinc.av"
+import * as lang from "./lang.av"
+import * as os from "./os.av"
+import * as stacks from "./stacks.av"
+import * as stdmods from "./stdmods.av"
+import * as tasks from "./tasks.av"
+
+// The runtime written in Aevium: core.av, then float.av (one program), shared with the thumb and riscv
+// targets.
+const SOURCES: string[] = ["core.av", "float.av"]
+
+function sourceText(name: string): string {
+    if (name == "core.av") {
+        return fromBytes(embedBytes("../../runtime/thumb/core.av"))
+    }
+    return fromBytes(embedBytes("../../runtime/thumb/float.av"))
+}
+
+// A Map's deletes (`map_slot_of`, `map_dense`): the last part of the runtime's source on arm64, thumb, riscv
+// and wasi.
+export function MAPS_AV(): string => fromBytes(embedBytes("../../runtime/thumb/maps.av"))
+
+function libmText(): string => fromBytes(embedBytes("../../runtime/thumb/libm.av"))
+
+// The runtime's source (`AEVIUM_THUMB_RT=dir` reads the files from that folder instead).
+function source(): string {
+    let out = ""
+    for (const name of SOURCES) {
+        let fromDir: string || null = null
+        const dir = process.env("AEVIUM_THUMB_RT")
+        if (dir != null) {
+            const p = pathbuf.join(dir!, name)
+            if (fs.isFile(p)) {
+                try { fromDir = fs.readFile(p) } catch (e) { fromDir = null }
+            }
+        }
+        let one = if (fromDir != null) { fromDir! } else { sourceText(name) }
+        if (name == "core.av") {
+            // `join` of strings in one block (`joinLinear`, `JOIN_NEW` at the end of the unit); Linux only
+            if (joinLinearOn()) {
+                one = joinLinear(one)
+            }
+            // The collector in steps, AEVIUM_ARM64_GC_INC=1: gcinc.av
+            if (gcinc.active()) {
+                one = gcinc.patchCore(one)
+            }
+            one = gcinc.checkEvery(heapCheckHook(one.replaceAll(CASE_COMPACT, CASE_FULL), "AEVIUM_ARM64_GC_CHECK"))
+            if (stacks.on()) {
+                one = stacks.adaptCore(one)
+            }
+            // `internal.fiber`: the fibers' stacks and functions too, stacks.av
+            if (stacks.fibers()) {
+                one = stacks.fiberCore(one)
+            }
+            // A callback running as the main task on a thread C made also marks the main thread's stack where
+            // it waits in C: tasks.av ASM_ML `av_ml_bottom` .
+            if (ffi.mainHooks() && tasks.on()) {
+                one = replaceFirst(one, "extern function av_collect()\n", "extern function av_collect()\nextern function av_ml_bottom(): usize\nextern function av_ml_top(): usize\n")
+                one = replaceFirst(one, "    roots(av_globals_start(), av_globals_end())\n", "    roots(av_globals_start(), av_globals_end())\n    roots(av_ml_bottom(), av_ml_top())\n")
+            }
+        }
+        out += one
+        out += "\n"
+    }
+    return out
+}
+
+// core.av's `arr_join` grew its result by a `concat` per element: every element copied everything before it,
+// quadratic in the result's length.
+const JOIN_OLD: string = [
+    `function arr_join(a: usize, sep: string): string {\n`,
+    `    const n = av_ld(a)\n`,
+    `    let out = ""\n`,
+    `    let i: usize = 0\n`,
+    `    while (i < n) {\n`,
+    `        if (i > 0) { out = concat(out, sep) }\n`,
+    `        const at = av_ld(a + 2 * W) + i * (2 * W)\n`,
+    `        out = concat(out, av_mkstr(av_ld(at), av_ld(at + W)))\n`,
+    `        i += 1\n`,
+    `    }\n`,
+    `    return out\n`,
+    `}\n`,
+].join("")
+
+const JOIN_NEW: string = [
+    `function arr_join(a: usize, sep: string): string {\n`,
+    `    const n = av_ld(a)\n`,
+    `    if (n == 0) { return "" }\n`,
+    `    const ns = av_str_len(sep)\n`,
+    `    let total = ns * (n - 1)\n`,
+    `    let i: usize = 0\n`,
+    `    while (i < n) {\n`,
+    `        total += av_ld(av_ld(a + 2 * W) + i * (2 * W) + W)\n`,
+    `        i += 1\n`,
+    `    }\n`,
+    `    if (total == 0) { return "" }\n`,
+    `    const p = av_alloc(total, 4)\n`,
+    `    let o: usize = 0\n`,
+    `    i = 0\n`,
+    `    while (i < n) {\n`,
+    `        if (i > 0) {\n`,
+    `            av_mcopy(p + o, av_str_ptr(sep), ns)\n`,
+    `            o += ns\n`,
+    `        }\n`,
+    `        const at = av_ld(a + 2 * W) + i * (2 * W)\n`,
+    `        const len = av_ld(at + W)\n`,
+    `        av_mcopy(p + o, av_ld(at), len)\n`,
+    `        o += len\n`,
+    `        i += 1\n`,
+    `    }\n`,
+    `    return av_mkstr(p, total)\n`,
+    `}\n`,
+].join("")
+
+// The name the old routine keeps in the unit (`joinLinear`).
+const JOIN_KEPT: string = `function arr_join_by_concat(a: usize, sep: string): string {\n`
+
+// The linear `join` (arm64 Linux: programs and kernels).
+function joinLinearOn(): boolean {
+    return os.current() == os.Os.Linux
+}
+
+function countOf(s: string, sub: string): integer {
+    let n = 0
+    let at = s.indexOf(sub)
+    while (at >= 0) {
+        n += 1
+        at = strings.indexFrom(s, sub, at + sub.length)
+    }
+    return n
+}
+
+// core.av with the old `arr_join` renamed (`JOIN_KEPT`; `JOIN_OLD` found exactly once): `sourceAll` adds
+// `JOIN_NEW`.
+function joinLinear(core: string): string {
+    const n = countOf(core, JOIN_OLD)
+    if (n != 1) {
+        panic(`compiler/arm64/rtlib.av: core.av's \`arr_join\` is found ${n} times (runtime/thumb/core.av changed: update JOIN_OLD)`)
+    }
+    const kept = replaceFirst(JOIN_OLD, "function arr_join(a: usize, sep: string): string {\n", JOIN_KEPT)
+    return replaceFirst(core, JOIN_OLD, kept)
+}
+
+// `variable` = 1 when a program is built: core.av's `alloc` first checks the whole heap.
+export function heapCheckHook(core: string, variable: string): string {
+    const HEAD = "function alloc(n: usize, flags: usize): usize {\n"
+    if (process.env(variable) == "1") {
+        return replaceFirst(core, HEAD, `${HEAD}    heap_check()\n`)
+    }
+    return core
+}
+
+// The runtime's source, and in a program with tasks the scheduler (tasks.av `source`).
+function sourceAll(): string || Error {
+    let out = source()
+    out += stdmods.SOURCE()
+    out += libmText()
+    out += gcinc.patchLang(lang.SOURCE())
+    if (tasks.on()) {
+        out += tasks.source()?
+    }
+    if (gcinc.active()) {
+        out += gcinc.source()
+    }
+    // A Map's deletes after everything else, so that the lines before keep their places in panic messages
+    out += "\n"
+    out += gcinc.patchMaps(MAPS_AV())
+    // last: its labels come after every other function's, `joinLinear`
+    if (joinLinearOn()) {
+        out += "\n"
+        out += JOIN_NEW
+    }
+    return out
+}
+
+function bug(diags: Diagnostic[], sources: Sources): Arm64Fail {
+    let msg = ""
+    for (const d of diags) {
+        if (d.level != Level.Error) { continue }
+        let at = ""
+        const s = d.primarySpan()
+        if (s != null) {
+            const f = sources.get(s!.file)
+            const (l, c) = f.lineCol(s!.lo)
+            at = ` at core.av:${l}:${c}`
+        }
+        msg = msg + `\n  ${d.msg}${at}`
+    }
+    return new Arm64Fail([Diagnostic.error(TOOL_FAILED, `the arm64 target's runtime (runtime/thumb/core.av) did not compile:${msg}`).help("this is a bug in Aevium: please report it")])
+}
+
+function hasError(diags: Diagnostic[]): boolean {
+    for (const d of diags) {
+        if (d.level == Level.Error) { return true }
+    }
+    return false
+}
+
+function named(entries: string[]): (string, string)[] {
+    const out: (string, string)[] = []
+    for (const e of entries) {
+        let name = ""
+        for (const l of rustLines(e)) {
+            if (l.endsWith(":") && !l.includes(" ")) {
+                name = l
+                while (name.endsWith(":")) { name = name.slice(0, name.length - 1) }
+                break
+            }
+        }
+        out.push((name, e))
+    }
+    return out
+}
+
+function trimStartAll(s: string, p: string): string {
+    let t = s
+    while (p.length > 0 && t.startsWith(p)) { t = t.slice(p.length) }
+    return t
+}
+
+// Checks and compiles the runtime written in Aevium: every function a paragraph of its own. A function this
+// stage of the backend cannot compile yet is kept aside (`broken`): only a program that reaches it is
+// refused.
+export function compile(opts: Options, labels: integer): RtUnit || Arm64Fail {
+    const path = "<arm64>/core.av"
+    let all = ""
+    switch (sourceAll()) {
+        case why: Error:
+            return new Arm64Fail([Diagnostic.error(TOOL_FAILED, `the arm64 target could not adapt the tasks runtime: ${why.message}`).help("this is a bug in Aevium: please report it")])
+        case s: string:
+            all = s
+            break
+    }
+    const loaded = modules.loadWith(path, all)
+    const sources = loaded.sources
+    const prog = loaded.prog
+    const diags = loaded.diags
+    if (hasError(diags)) {
+        return bug(diags, sources)
+    }
+    modes.take(sources, prog, loaded.ctx)
+    const (info, cdiags) = check(prog, false, loaded.ctx)
+    for (const d of cdiags) { diags.push(d) }
+    if (hasError(diags)) {
+        return bug(diags, sources)
+    }
+    const g = Gen.make(info, sources, opts, true, labels)
+    g.declareGlobals(prog)
+    // No top-level code of the runtime runs: its variables start as zeros, so a `const` of another value must
+    // be one worked out now
+    for (const it of prog.items) {
+        if (it is Item.Stmt(s)) {
+            if (s.kind is StmtKind.Let(_, mutable, name, _, value, _)) {
+                if (!mutable && !g.consts.has(name.name) && g.constInt(value) != 0) {
+                    g.diags.push(Diagnostic.error(TOOL_FAILED, `\`${name.name}\` of the runtime starts with a value that is not a constant known while compiling`).primary(name.span, "this would start as 0"))
+                }
+            }
+        }
+    }
+    const paras: (string, string)[] = []
+    const broken: Map<string, string> = new Map()
+    for (const it of prog.items) {
+        if (!(it is Item.Fn)) { continue }
+        if (it is Item.Fn(f)) {
+            if (f.external) {
+                continue
+            }
+            const sig = info.fns.get(f.name.name)
+            if (sig == null) { continue }
+            const params = normParams(sig!.params)
+            const label = g.flabel(f.name.name)
+            const before = g.diags.length
+            const body = g.function(label, f, params, norm(sig!.ret), null)
+            if (g.diags.length > before) {
+                const what: string[] = []
+                for (let k = before; k < g.diags.length; k++) {
+                    what.push(trimStartAll(g.diags[k].msg, "not supported by the arm64 target yet: "))
+                }
+                while (g.diags.length > before) { g.diags.pop() }
+                broken.set(label, what.join(", "))
+                continue
+            }
+            paras.push((label, body))
+        }
+    }
+    for (const (label, body) of g.takeExtra()) {
+        paras.push((label, body))
+    }
+    if (g.diags.length > 0) {
+        const d = g.diags
+        g.diags = []
+        return bug(d, sources)
+    }
+    const bss: string[] = []
+    for (const b of g.globalsBss) { bss.push(b) }
+    for (const b of g.bss) { bss.push(b) }
+    // AEVIUM_ARM64_BROKEN=1: which functions of the runtime are set aside, and why
+    if (process.env("AEVIUM_ARM64_BROKEN") == "1") {
+        const list: string[] = []
+        for (const (label, _) of broken) { list.push(label) }
+        list.sort()
+        for (const label of list) {
+            process.writeErr(`arm64 runtime: ${label} not compiled yet: ${broken.get(label)!}\n`)
+        }
+    }
+    return RtUnit { paras: paras, rodata: named(g.rodata), bss: named(bss), broken: broken }
+}
+
+// Texts of the heap's runtime: (label, text).
+export const TEXTS: (string, string)[] = [("av_msg_oom", "out of memory (the heap is full)"), ("av_msg_pop", "cannot pop from an empty array"), ("av_msg_error", "error: "), ("av_msg_uncaught", "uncaught value: ")]
+
+// `TEXTS` for a program: under an operating system an uncaught error starts with a blank line, as on x86 and
+// the interpreter.
+export function texts(freestanding: boolean): (string, string)[] {
+    if (freestanding) { return TEXTS }
+    const out: (string, string)[] = []
+    for (const (name, t) of TEXTS) {
+        out.push((name, if (name == "av_msg_error") { "\nerror: " } else { t }))
+    }
+    return out
+}
+
+// The assembly part of the heap's runtime, in paragraphs (no blank line inside one).
+export const ASM: string = [
+    `\n`,
+    `/* av_alloc(x0 = bytes, x1 = flags: 4 = holds no addresses): a zeroed block of the heap */\n`,
+    `.type av_alloc, %function\n`,
+    `av_alloc:\n`,
+    `    b rt_alloc\n`,
+    `\n`,
+    `/* av_collect: every register onto the stack, where the collector looks for addresses */\n`,
+    `.type av_collect, %function\n`,
+    `av_collect:\n`,
+    `    sub sp, sp, #256\n`,
+    `    stp x0, x1, [sp]\n`,
+    `    stp x2, x3, [sp, #16]\n`,
+    `    stp x4, x5, [sp, #32]\n`,
+    `    stp x6, x7, [sp, #48]\n`,
+    `    stp x8, x9, [sp, #64]\n`,
+    `    stp x10, x11, [sp, #80]\n`,
+    `    stp x12, x13, [sp, #96]\n`,
+    `    stp x14, x15, [sp, #112]\n`,
+    `    stp x16, x17, [sp, #128]\n`,
+    `    stp x18, x19, [sp, #144]\n`,
+    `    stp x20, x21, [sp, #160]\n`,
+    `    stp x22, x23, [sp, #176]\n`,
+    `    stp x24, x25, [sp, #192]\n`,
+    `    stp x26, x27, [sp, #208]\n`,
+    `    stp x28, x29, [sp, #224]\n`,
+    `    str x30, [sp, #240]\n`,
+    `    mov x0, sp\n`,
+    `    bl rt_collect\n`,
+    `    ldp x0, x1, [sp]\n`,
+    `    ldp x2, x3, [sp, #16]\n`,
+    `    ldp x4, x5, [sp, #32]\n`,
+    `    ldp x6, x7, [sp, #48]\n`,
+    `    ldp x8, x9, [sp, #64]\n`,
+    `    ldp x10, x11, [sp, #80]\n`,
+    `    ldp x12, x13, [sp, #96]\n`,
+    `    ldp x14, x15, [sp, #112]\n`,
+    `    ldp x16, x17, [sp, #128]\n`,
+    `    ldp x18, x19, [sp, #144]\n`,
+    `    ldp x20, x21, [sp, #160]\n`,
+    `    ldp x22, x23, [sp, #176]\n`,
+    `    ldp x24, x25, [sp, #192]\n`,
+    `    ldp x26, x27, [sp, #208]\n`,
+    `    ldp x28, x29, [sp, #224]\n`,
+    `    ldr x30, [sp, #240]\n`,
+    `    add sp, sp, #256\n`,
+    `    ret\n`,
+    `\n`,
+    `/* a string's parts, and a string from them (the registers are the same: x0 = address, x1 = length) */\n`,
+    `.type av_str_ptr, %function\n`,
+    `av_str_ptr:\n`,
+    `    ret\n`,
+    `\n`,
+    `.type av_str_len, %function\n`,
+    `av_str_len:\n`,
+    `    mov x0, x1\n`,
+    `    ret\n`,
+    `\n`,
+    `.type av_mkstr, %function\n`,
+    `av_mkstr:\n`,
+    `    ret\n`,
+    `\n`,
+    `/* the heap: 64 MiB asked of the system (mmap) the first time, wherever it puts them */\n`,
+    `.type av_heap_start, %function\n`,
+    `av_heap_start:\n`,
+    `    adrp x9, av_heap_base\n`,
+    `    add x9, x9, :lo12:av_heap_base\n`,
+    `    ldr x0, [x9]\n`,
+    `    cbnz x0, 1f\n`,
+    `    mov x10, x9\n`,
+    `    mov x0, #0\n`,
+    `    movz x1, #0x400, lsl #16\n`,
+    `    mov x2, #3\n`,
+    `    mov x3, #0x22\n`,
+    `    mov x4, #-1\n`,
+    `    mov x5, #0\n`,
+    `    mov x8, #222\n`,
+    `    svc #0\n`,
+    `    cmn x0, #4095\n`,
+    `    b.hs av_oom\n`,
+    `    str x0, [x10]\n`,
+    `1:  ret\n`,
+    `\n`,
+    `.type av_heap_end, %function\n`,
+    `av_heap_end:\n`,
+    `    stp x29, x30, [sp, #-16]!\n`,
+    `    bl av_heap_start\n`,
+    `    movz x1, #0x400, lsl #16\n`,
+    `    add x0, x0, x1\n`,
+    `    ldp x29, x30, [sp], #16\n`,
+    `    ret\n`,
+    `\n`,
+    `/* where the stack started (the collector looks at the stack up to there) */\n`,
+    `.type av_stack_top, %function\n`,
+    `av_stack_top:\n`,
+    `    adrp x0, av_argv0\n`,
+    `    ldr x0, [x0, :lo12:av_argv0]\n`,
+    `    ret\n`,
+    `\n`,
+    `.type av_globals_start, %function\n`,
+    `av_globals_start:\n`,
+    `    adrp x0, av_globals\n`,
+    `    add x0, x0, :lo12:av_globals\n`,
+    `    ret\n`,
+    `\n`,
+    `.type av_globals_end, %function\n`,
+    `av_globals_end:\n`,
+    `    adrp x0, av_globals_stop\n`,
+    `    add x0, x0, :lo12:av_globals_stop\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_hash_seed: the secret of the Map / Set hashes: 8 bytes of getrandom mixed with the counter, kept\n`,
+    `   in av_hseed by a compare-and-swap, so every thread gets the first value drawn. */\n`,
+    `.type av_hash_seed, %function\n`,
+    `av_hash_seed:\n`,
+    `    adrp x9, av_hseed\n`,
+    `    add x9, x9, :lo12:av_hseed\n`,
+    `    ldar x0, [x9]\n`,
+    `    cbnz x0, 9f\n`,
+    `    sub sp, sp, #16\n`,
+    `    str xzr, [sp]\n`,
+    `2:  mov x0, sp\n`,
+    `    mov x1, #8\n`,
+    `    mov x2, #0\n`,
+    `    mov x8, #278\n`,
+    `    svc #0\n`,
+    `    cmn x0, #4\n`,
+    `    b.eq 2b\n`,
+    `    cmp x0, #8\n`,
+    `    b.ne av_no_seed\n`,
+    `    ldr x10, [sp]\n`,
+    `    add sp, sp, #16\n`,
+    `    mrs x11, cntvct_el0\n`,
+    `    eor x10, x10, x11\n`,
+    `    orr x10, x10, #1\n`,
+    `1:  ldaxr x0, [x9]\n`,
+    `    cbnz x0, 9f\n`,
+    `    stlxr w11, x10, [x9]\n`,
+    `    cbnz w11, 1b\n`,
+    `    mov x0, x10\n`,
+    `9:  ret\n`,
+    `\n`,
+    `.type av_ascii, %function\n`,
+    `av_ascii:\n`,
+    `    adrp x0, av_ascii_table\n`,
+    `    add x0, x0, :lo12:av_ascii_table\n`,
+    `    ret\n`,
+    `av_ascii_table:\n`,
+    `    .byte 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15\n`,
+    `    .byte 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31\n`,
+    `    .byte 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47\n`,
+    `    .byte 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63\n`,
+    `    .byte 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79\n`,
+    `    .byte 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95\n`,
+    `    .byte 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111\n`,
+    `    .byte 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127\n`,
+    `    .p2align 2\n`,
+    `\n`,
+    `.type av_fmt_area, %function\n`,
+    `av_fmt_area:\n`,
+    `    adrp x0, av_fm_area\n`,
+    `    add x0, x0, :lo12:av_fm_area\n`,
+    `    ret\n`,
+    `\n`,
+    `.type av_mark_stack, %function\n`,
+    `av_mark_stack:\n`,
+    `    adrp x0, av_mark_room\n`,
+    `    add x0, x0, :lo12:av_mark_room\n`,
+    `    ret\n`,
+    `\n`,
+    `/* memory for the runtime written in Aevium: ld(at), st(at, value) (a word, 8 bytes), ld32, st32, ld8,\n`,
+    `   st8, mcopy(to, from, n), mzero(to, n) */\n`,
+    `.type av_ld, %function\n`,
+    `av_ld:\n`,
+    `    ldr x0, [x0]\n`,
+    `    ret\n`,
+    `\n`,
+    `.type av_st, %function\n`,
+    `av_st:\n`,
+    `    str x1, [x0]\n`,
+    `    ret\n`,
+    `\n`,
+    `.type av_ld32, %function\n`,
+    `av_ld32:\n`,
+    `    ldr w0, [x0]\n`,
+    `    ret\n`,
+    `\n`,
+    `.type av_st32, %function\n`,
+    `av_st32:\n`,
+    `    str w1, [x0]\n`,
+    `    ret\n`,
+    `\n`,
+    `.type av_ld8, %function\n`,
+    `av_ld8:\n`,
+    `    ldrb w0, [x0]\n`,
+    `    ret\n`,
+    `\n`,
+    `.type av_st8, %function\n`,
+    `av_st8:\n`,
+    `    strb w1, [x0]\n`,
+    `    ret\n`,
+    `\n`,
+    `.type av_mcopy, %function\n`,
+    `av_mcopy:\n`,
+    `    b av_memmove\n`,
+    `\n`,
+    `.type av_mzero, %function\n`,
+    `av_mzero:\n`,
+    `    mov x2, x1\n`,
+    `    mov x1, #0\n`,
+    `    b av_memset\n`,
+    `\n`,
+    `\n`,
+    `/* av_mem_eq(x0 = a, x2 = b, x3 = bytes): 1 when the bytes are the same */\n`,
+    `.type av_mem_eq, %function\n`,
+    `av_mem_eq:\n`,
+    `    cmp x0, x2\n`,
+    `    b.eq 3f\n`,
+    `1:  cbz x3, 3f\n`,
+    `    ldrb w9, [x0], #1\n`,
+    `    ldrb w10, [x2], #1\n`,
+    `    cmp w9, w10\n`,
+    `    b.ne 2f\n`,
+    `    sub x3, x3, #1\n`,
+    `    b 1b\n`,
+    `2:  mov w0, #0\n`,
+    `    ret\n`,
+    `3:  mov w0, #1\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_panic_at(x0:x1 = message, x2 = the place as text or 0): a panic of the runtime */\n`,
+    `.type av_panic_at, %function\n`,
+    `av_panic_at:\n`,
+    `    b av_panic\n`,
+    `\n`,
+    `/* av_text_object(x0 = object): its text, made by the routine in its class's record */\n`,
+    `.type av_text_object, %function\n`,
+    `av_text_object:\n`,
+    `    ldr x9, [x0]\n`,
+    `    ldr x9, [x9, #16]\n`,
+    `    br x9\n`,
+    `\n`,
+    `/* av_is_class(x0 = object or 0, x1 = a class's record): 1 when the object's class is that class or\n`,
+    `   extends it */\n`,
+    `.type av_is_class, %function\n`,
+    `av_is_class:\n`,
+    `    cbz x0, 2f\n`,
+    `    ldr x0, [x0]\n`,
+    `1:  cmp x0, x1\n`,
+    `    b.eq 3f\n`,
+    `    ldr x0, [x0]\n`,
+    `    cbnz x0, 1b\n`,
+    `2:  mov w0, #0\n`,
+    `    ret\n`,
+    `3:  mov w0, #1\n`,
+    `    ret\n`,
+    `\n`,
+    `/* always fatal, also inside a \`try\`: making the \`Error\` would need memory too */\n`,
+    `.type av_oom, %function\n`,
+    `av_oom:\n`,
+    `    bl av_panic_begin\n`,
+    `    adrp x0, av_msg_oom\n`,
+    `    add x0, x0, :lo12:av_msg_oom\n`,
+    `    mov x1, #av_msg_oom_len\n`,
+    `    bl av_write_err\n`,
+    `    mov x0, #0\n`,
+    `    b av_panic_end\n`,
+    `\n`,
+    `/* av_hash_seed without random bytes: fatal as av_oom is */\n`,
+    `.type av_no_seed, %function\n`,
+    `av_no_seed:\n`,
+    `    bl av_panic_begin\n`,
+    `    adrp x0, av_msg_seed\n`,
+    `    add x0, x0, :lo12:av_msg_seed\n`,
+    `    mov x1, #av_msg_seed_len\n`,
+    `    bl av_write_err\n`,
+    `    mov x0, #0\n`,
+    `    b av_panic_end\n`,
+].join("")
+
+// Errors: `try` keeps a record of 16 words in its frame and puts it first on the list av_handler: (0) the
+// record before it, (8) sp, (16) x29, (24) where to go on, (32 ...) x19-x28.
+export const ERRORS_ASM: string = [
+    `\n`,
+    `.type av_try, %function\n`,
+    `av_try:\n`,
+    `    adrp x1, av_handler\n`,
+    `    add x1, x1, :lo12:av_handler\n`,
+    `    ldr x2, [x1]\n`,
+    `    str x2, [x0]\n`,
+    `    str x0, [x1]\n`,
+    `    mov x9, sp\n`,
+    `    str x9, [x0, #8]\n`,
+    `    stp x29, x30, [x0, #16]\n`,
+    `    stp x19, x20, [x0, #32]\n`,
+    `    stp x21, x22, [x0, #48]\n`,
+    `    stp x23, x24, [x0, #64]\n`,
+    `    stp x25, x26, [x0, #80]\n`,
+    `    stp x27, x28, [x0, #96]\n`,
+    `    mov x0, #0\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_throw(x0 = the object, x2 = the place as text) */\n`,
+    `.type av_throw, %function\n`,
+    `av_throw:\n`,
+    `    adrp x1, av_thrown\n`,
+    `    add x1, x1, :lo12:av_thrown\n`,
+    `    str x0, [x1]\n`,
+    `    adrp x1, av_thrown_at\n`,
+    `    add x1, x1, :lo12:av_thrown_at\n`,
+    `    str x2, [x1]\n`,
+    `    b av_rethrow\n`,
+    `\n`,
+    `.type av_rethrow, %function\n`,
+    `av_rethrow:\n`,
+    `    adrp x1, av_handler\n`,
+    `    add x1, x1, :lo12:av_handler\n`,
+    `    ldr x0, [x1]\n`,
+    `    cbz x0, av_uncaught\n`,
+    `    ldr x2, [x0]\n`,
+    `    str x2, [x1]\n`,
+    `    ldr x9, [x0, #8]\n`,
+    `    mov sp, x9\n`,
+    `    ldp x29, x30, [x0, #16]\n`,
+    `    ldp x19, x20, [x0, #32]\n`,
+    `    ldp x21, x22, [x0, #48]\n`,
+    `    ldp x23, x24, [x0, #64]\n`,
+    `    ldp x25, x26, [x0, #80]\n`,
+    `    ldp x27, x28, [x0, #96]\n`,
+    `    mov x0, #1\n`,
+    `    ret\n`,
+    `av_uncaught:\n`,
+    `    /* a panic thrown from inside a \`try\` and not caught: "panic: ", as on the other targets; its place has\n`,
+    `       bit 63 set, av_panic_throw. */\n`,
+    `    adrp x0, av_msg_error\n`,
+    `    add x0, x0, :lo12:av_msg_error\n`,
+    `    mov x1, #av_msg_error_len\n`,
+    `    adrp x2, av_thrown_at\n`,
+    `    ldr x2, [x2, :lo12:av_thrown_at]\n`,
+    `    tbz x2, #63, 5f\n`,
+    `    adrp x0, av_msg_panic\n`,
+    `    add x0, x0, :lo12:av_msg_panic\n`,
+    `    mov x1, #av_msg_panic_len\n`,
+    `5:  bl av_write_err\n`,
+    `    adrp x2, av_thrown\n`,
+    `    ldr x2, [x2, :lo12:av_thrown]\n`,
+    `    /* an \`Error\` or an object of a class that extends it: its message; anything else thrown (an \`any\`):\n`,
+    `       "uncaught value: " and the value */\n`,
+    `    cbz x2, 3f\n`,
+    `    ldr x3, [x2]\n`,
+    `    adrp x4, av_ty_object\n`,
+    `    add x4, x4, :lo12:av_ty_object\n`,
+    `    cmp x3, x4\n`,
+    `    b.ne 3f\n`,
+    `    ldr x2, [x2, #8]\n`,
+    `    ldr x3, [x2]\n`,
+    `1:  cbz x3, 3f\n`,
+    `    adrp x4, cls_Error\n`,
+    `    add x4, x4, :lo12:cls_Error\n`,
+    `    cmp x3, x4\n`,
+    `    b.eq 2f\n`,
+    `    ldr x3, [x3]\n`,
+    `    b 1b\n`,
+    `3:  adrp x0, av_msg_uncaught\n`,
+    `    add x0, x0, :lo12:av_msg_uncaught\n`,
+    `    mov x1, #av_msg_uncaught_len\n`,
+    `    bl av_write_err\n`,
+    `    adrp x0, av_thrown\n`,
+    `    ldr x0, [x0, :lo12:av_thrown]\n`,
+    `    bl av_any_text\n`,
+    `    bl av_write_err\n`,
+    `    b 4f\n`,
+    `2:  ldp x0, x1, [x2, #8]\n`,
+    `    bl av_write_err\n`,
+    `4:\n`,
+    `    adrp x0, av_thrown_at\n`,
+    `    ldr x0, [x0, :lo12:av_thrown_at]\n`,
+    `    and x0, x0, #0x7fffffffffffffff\n`,
+    `    b av_panic_end\n`,
+    `\n`,
+    `/* a panic while a \`try\` is around: an \`Error\` with the message, thrown (x0:x1 = the message, x2 = the\n`,
+    `   place); an \`Error\` is [record, message (2 words), cause] */\n`,
+    `av_panic_throw:\n`,
+    `    sub sp, sp, #32\n`,
+    `    stp x0, x1, [sp]\n`,
+    `    str x2, [sp, #16]\n`,
+    `    mov x0, #32\n`,
+    `    mov x1, #0\n`,
+    `    bl av_alloc\n`,
+    `    adrp x3, cls_Error\n`,
+    `    add x3, x3, :lo12:cls_Error\n`,
+    `    str x3, [x0]\n`,
+    `    ldp x1, x2, [sp]\n`,
+    `    stp x1, x2, [x0, #8]\n`,
+    `    str x0, [sp]\n`,
+    `    mov x0, #24\n`,
+    `    mov x1, #0\n`,
+    `    bl av_alloc\n`,
+    `    adrp x3, av_ty_object\n`,
+    `    add x3, x3, :lo12:av_ty_object\n`,
+    `    ldr x1, [sp]\n`,
+    `    stp x3, x1, [x0]\n`,
+    `    str xzr, [x0, #16]\n`,
+    `    ldr x2, [sp, #16]\n`,
+    `    /* the place with bit 63 set: it was a panic, av_uncaught */\n`,
+    `    orr x2, x2, #0x8000000000000000\n`,
+    `    add sp, sp, #32\n`,
+    `    b av_throw\n`,
+].join("")
+
+// The panics of the runtime as they are in a program that has `try`: each makes its message as a string and
+// goes through av_panic, which throws it as an `Error` when a `try` is around.
+const PANICS_WITH_ERRORS: string = [
+    `\n`,
+    `.type av_panic_index, %function\n`,
+    `av_panic_index:\n`,
+    `    sub sp, sp, #16\n`,
+    `    str x2, [sp]\n`,
+    `    bl rt_index_error\n`,
+    `    ldr x2, [sp]\n`,
+    `    add sp, sp, #16\n`,
+    `    b av_panic\n`,
+    `\n`,
+    `av_panic_div0:\n`,
+    `    mov x2, x17\n`,
+    `    adrp x0, av_msg_div0\n`,
+    `    add x0, x0, :lo12:av_msg_div0\n`,
+    `    mov x1, #av_msg_div0_len\n`,
+    `    b av_panic\n`,
+    `\n`,
+    `av_panic_rem0:\n`,
+    `    mov x2, x17\n`,
+    `    adrp x0, av_msg_rem0\n`,
+    `    add x0, x0, :lo12:av_msg_rem0\n`,
+    `    mov x1, #av_msg_rem0_len\n`,
+    `    b av_panic\n`,
+    `\n`,
+    `av_panic_negpow:\n`,
+    `    sub sp, sp, #16\n`,
+    `    str x17, [sp]\n`,
+    `    mov x0, x2\n`,
+    `    bl rt_negpow_error\n`,
+    `    ldr x2, [sp]\n`,
+    `    add sp, sp, #16\n`,
+    `    b av_panic\n`,
+].join("")
+
+// A program with `try`: panics become errors that a `try` can catch.
+export function errorsOn(paras: (string, string)[]) {
+    const replaced = paragraphs(PANICS_WITH_ERRORS)
+    for (let i = 0; i < paras.length; i++) {
+        const (name, p0) = paras[i]
+        let p = p0
+        if (name == "av_panic") {
+            p = replaceFirst(p, "av_panic:\n", "av_panic:\n    adrp x9, av_handler\n    ldr x9, [x9, :lo12:av_handler]\n    cbnz x9, av_panic_throw\n")
+        }
+        for (const (n, nw) of replaced) {
+            if (n == name) {
+                p = nw
+                break
+            }
+        }
+        paras[i] = (name, p)
+    }
+}
+
+// The paragraphs of a runtime text: (label, text).
+export function paragraphs(text: string): (string, string)[] {
+    const out: (string, string)[] = []
+    for (const p of text.split("\n\n")) {
+        if (p.trim() == "") { continue }
+        let name = ""
+        for (const l of rustLines(p)) {
+            if (l.endsWith(":") && !l.includes(" ")) {
+                name = l
+                while (name.endsWith(":")) { name = name.slice(0, name.length - 1) }
+                break
+            }
+        }
+        out.push((name, p))
+    }
+    return out
+}
+
+// The labels a text uses (words that could be labels).
+export function words(text: string): Set<string> {
+    const out: Set<string> = new Set()
+    const b = toBytes(text)
+    let start = -1
+    for (let i = 0; i <= b.length; i++) {
+        const c = if (i < b.length) { integer(b[i]) } else { 32 }
+        const w = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+        if (w) {
+            if (start < 0) { start = i }
+        } else if (start >= 0) {
+            out.add(fromBytes(b.slice(start, i)))
+            start = -1
+        }
+    }
+    return out
+}
+
+// The tables of `upper()` / `lower()` for characters outside ASCII: `av_case_table(x0 = 1: upper)` gives the
+// address of [count: .long, rows of: .long x 3, the text of the results].
+export function caseParagraph(): (string, string) {
+    // 2, 3: the runs of cased and case-ignorable characters, for a final sigma: core.av `word_final`
+    const out: string[] = ["av_case_table:\n    cmp x0, #2\n    b.eq av_case_table_cased\n    cmp x0, #3\n    b.eq av_case_table_ign\n    cbnz x0, av_case_table_up\n    adrp x0, av_case_low\n    add x0, x0, :lo12:av_case_low\n    ret\nav_case_table_up:\n    adrp x0, av_case_up\n    add x0, x0, :lo12:av_case_up\n    ret\nav_case_table_cased:\n    adrp x0, av_case_cased\n    add x0, x0, :lo12:av_case_cased\n    ret\nav_case_table_ign:\n    adrp x0, av_case_ign\n    add x0, x0, :lo12:av_case_ign\n    ret\n"]
+    const tables: (string, boolean)[] = [("av_case_up", true), ("av_case_low", false)]
+    for (const (name, up) of tables) {
+        const (rows, text) = caseRows(up)
+        out.push(`.p2align 2\n${name}:\n    .long ${rows.length}\n`)
+        for (const (c, at, n) of rows) {
+            out.push(`    .long ${c}, ${at}, ${n}\n`)
+        }
+        out.push(`    .ascii ${asmString(text)}\n`)
+    }
+    const runs2 = sigmaRuns()
+    const sets: (string, (integer, integer)[])[] = [("av_case_cased", runs2[0]), ("av_case_ign", runs2[1])]
+    for (const (name, runs) of sets) {
+        out.push(`.p2align 2\n${name}:\n    .long ${runs.length}\n`)
+        for (const (a, b) of runs) {
+            out.push(`    .long ${a}, ${b}\n`)
+        }
+    }
+    out.push(".p2align 2\n")
+    return ("av_case_table", out.join(""))
+}
+
+// core.av's `case_other`, `is_cased` and `is_ign` become searches of the full tables. The text must be
+// core.av's exactly (`case_compact_is_core_text` checks it).
+export const CASE_COMPACT: string = `function case_other(p: usize, c: usize, up: boolean): usize {\n    return put_cp(p, case_cp(c, up))\n}\nfunction is_cased(c: usize): boolean => if (c < 0x80) { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) } else { case_cp(c, true) != c || case_cp(c, false) != c || c == 0xDF || c == 0xAA || c == 0xBA }\nfunction is_ign(c: usize): boolean => c == 0x27 || c == 0x2E || c == 0x3A || c == 0x5E || c == 0x60 || c == 0xA8 || c == 0xAD || c == 0xAF || c == 0xB4 || c == 0xB7 || c == 0xB8 || (c >= 0x2B0 && c <= 0x36F) || c == 0x374 || c == 0x375 || c == 0x37A || c == 0x384 || c == 0x385 || c == 0x387 || (c >= 0x200B && c <= 0x200F) || c == 0x2018 || c == 0x2019`
+export const CASE_FULL: string = [
+    `extern function av_case_table(up: usize): usize\n`,
+    `\n`,
+    `/* * * Whether \`c\` is in one of the runs of table \`k\` (2 cased, 3 case-ignorable: a count, then * pairs first, last; in order) */\n`,
+    `function in_runs(k: usize, c: usize): boolean {\n`,
+    `    const t = av_case_table(k)\n`,
+    `    const n = rd32(t)\n`,
+    `    let lo: usize = 0\n`,
+    `    let hi = n\n`,
+    `    while (lo < hi) {\n`,
+    `        const mid = (lo + hi) / 2\n`,
+    `        if (rd32(t + 8 + 8 * mid) < c) { lo = mid + 1 } else { hi = mid }\n`,
+    `    }\n`,
+    `    return lo < n && rd32(t + 4 + 8 * lo) <= c\n`,
+    `}\n`,
+    `function is_cased(c: usize): boolean => in_runs(2, c)\n`,
+    `function is_ign(c: usize): boolean => in_runs(3, c)\n`,
+    `\n`,
+    `function rd32(a: usize): usize => usize(av_ld8(a)) | (usize(av_ld8(a + 1)) << 8) | (usize(av_ld8(a + 2)) << 16) | (usize(av_ld8(a + 3)) << 24)\n`,
+    `\n`,
+    `function case_other(p: usize, c: usize, up: boolean): usize {\n`,
+    `    if (c < 0x80) { return put_cp(p, case_cp(c, up)) }\n`,
+    `    let u: usize = 0\n`,
+    `    if (up) { u = 1 }\n`,
+    `    const t = av_case_table(u)\n`,
+    `    let lo: usize = 0\n`,
+    `    let hi = rd32(t)\n`,
+    `    while (lo < hi) {\n`,
+    `        const mid = (lo + hi) / 2\n`,
+    `        const r = t + 4 + 12 * mid\n`,
+    `        const k = rd32(r)\n`,
+    `        if (k == c) {\n`,
+    `            const len = rd32(r + 8)\n`,
+    `            if (p != 0) { av_mcopy(p, t + 4 + 12 * rd32(t) + rd32(r + 4), len) }\n`,
+    `            return len\n`,
+    `        }\n`,
+    `        if (k < c) { lo = mid + 1 } else { hi = mid }\n`,
+    `    }\n`,
+    `    return put_cp(p, c)\n`,
+    `}`,
+].join("")
+
+// The heap of a Linux program grows: 64 GiB of addresses are reserved at the first request and the first 64
+// MiB made usable. Not for kernels, tasks (a heap per thread) or macOS / Windows (os.av).
+export function heapGrows(paras: (string, string)[], withTasks: boolean, osCalls: boolean) {
+    let counted = false
+    for (const (n, p) of paras) {
+        if (n == "av_alloc" && p.includes("    b rt_alloc")) { counted = true }
+    }
+    let found = false
+    for (let k = 0; k < paras.length; k++) {
+        const (name, p0) = paras[k]
+        let p = p0
+        if (name == "av_heap_start") {
+            p = if (osCalls) { heapSize(HEAP_START_OS, withTasks) } else { heapSize(HEAP_START, withTasks) }
+        }
+        if (name == "av_heap_free") {
+            // Linux: munmap; macOS: munmap through av_os_unmap
+            p = p.replaceAll("    movz x1, #0x400, lsl #16\n    mov x8, #215", "    movz x1, #0x1, lsl #32\n    mov x8, #215").replaceAll("    movz x1, #0x400, lsl #16\n    bl av_os_unmap", "    movz x1, #0x1, lsl #32\n    bl av_os_unmap")
+        }
+        if (name == "rt_alloc" && p.includes("    bl av_oom") && p.includes("    bl av_collect")) {
+            p = p.replaceAll("    bl av_oom", "    bl av_heap_more")
+            if (counted) {
+                p = p.replaceAll("    bl av_collect", "    bl av_collect_grow")
+            }
+            found = true
+        }
+        paras[k] = (name, p)
+    }
+    if (found) {
+        for (let k = 0; k < paras.length; k++) {
+            const (name, p) = paras[k]
+            if (name == "av_alloc") {
+                paras[k] = (name, p.replaceAll("    b rt_alloc", COUNT_ALLOC))
+            }
+        }
+        paras.push(("av_heap_more", heapSys(heapSize(HEAP_MORE, withTasks), osCalls)))
+        if (counted) {
+            paras.push(("av_collect_grow", heapSys(heapSize(COLLECT_GROW, withTasks), osCalls)))
+        }
+    }
+}
+
+// macOS / Windows: the system's routines (os.av `av_os_reserve` /
+// `av_os_commit`) in place of mmap / mprotect.
+function heapSys(t: string, osCalls: boolean): string {
+    if (osCalls) {
+        return t.replaceAll("    mov x2, #3\n    mov x8, #226\n    svc #0\n", "    stp x29, x30, [sp, #-16]!\n    bl av_os_commit\n    ldp x29, x30, [sp], #16\n")
+    }
+    return t
+}
+
+// A program with tasks has a heap per thread and per message: 4 GiB of
+// addresses each, its own `av_heap_base` (tasks.av HEAP), given back whole by av_heap_free.
+function heapSize(t: string, withTasks: boolean): string {
+    if (withTasks) {
+        return t.replaceAll("#0x10, lsl #32", "#0x1, lsl #32")
+    }
+    return t
+}
+
+const HEAP_START: string = [
+    `/* the heap: 64 GiB of addresses reserved the first time, 64 MiB of them usable (av_heap_more) */\n`,
+    `.type av_heap_start, %function\n`,
+    `av_heap_start:\n`,
+    `    adrp x9, av_heap_base\n`,
+    `    add x9, x9, :lo12:av_heap_base\n`,
+    `    ldr x0, [x9]\n`,
+    `    cbnz x0, 1f\n`,
+    `    mov x10, x9\n`,
+    `    mov x0, #0\n`,
+    `    movz x1, #0x10, lsl #32\n`,
+    `    mov x2, #0\n`,
+    `    movz x3, #0x4022\n`,
+    `    mov x4, #-1\n`,
+    `    mov x5, #0\n`,
+    `    mov x8, #222\n`,
+    `    svc #0\n`,
+    `    cmn x0, #4095\n`,
+    `    b.hs av_oom\n`,
+    `    mov x11, x0\n`,
+    `    movz x1, #0x400, lsl #16\n`,
+    `    mov x2, #3\n`,
+    `    mov x8, #226\n`,
+    `    svc #0\n`,
+    `    cbnz x0, av_oom\n`,
+    `    mov x0, x11\n`,
+    `    str x0, [x10]\n`,
+    `1:  ret`,
+].join("")
+
+// The panic / the collector is reached with `b` (128 MiB) from a `1:` at the end: these come after the
+// program's code and a b.cond / cbnz reaches only 1 MiB.
+const HEAP_MORE: string = [
+    `/* av_heap_more: the heap is full after a collection: as much again usable (at least 1 MiB), up to the\n`,
+    `   end of the reservation; else the panic */\n`,
+    `.type av_heap_more, %function\n`,
+    `av_heap_more:\n`,
+    `    adrp x9, rg_heap_end\n`,
+    `    add x9, x9, :lo12:rg_heap_end\n`,
+    `    ldr x0, [x9]\n`,
+    `    adrp x10, rg_bins\n`,
+    `    add x10, x10, :lo12:rg_bins\n`,
+    `    ldr x1, [x10]\n`,
+    `    sub x1, x0, x1\n`,
+    `    movz x2, #0x10, lsl #16\n`,
+    `    cmp x1, x2\n`,
+    `    csel x1, x1, x2, hs\n`,
+    `    adrp x10, av_heap_base\n`,
+    `    add x10, x10, :lo12:av_heap_base\n`,
+    `    ldr x10, [x10]\n`,
+    `    movz x11, #0x10, lsl #32\n`,
+    `    add x10, x10, x11\n`,
+    `    add x11, x0, x1\n`,
+    `    cmp x11, x10\n`,
+    `    b.hi 1f\n`,
+    `    mov x2, #3\n`,
+    `    mov x8, #226\n`,
+    `    svc #0\n`,
+    `    cbnz x0, 1f\n`,
+    `    str x11, [x9]\n`,
+    `    ret\n`,
+    `1:  b av_oom`,
+].join("")
+
+// av_alloc: the bytes asked since the last collection are counted, av_heap_since.
+const COUNT_ALLOC: string = [
+    `    adrp x9, av_heap_since\n`,
+    `    add x9, x9, :lo12:av_heap_since\n`,
+    `    ldr x10, [x9]\n`,
+    `    add x10, x10, x0\n`,
+    `    str x10, [x9]\n`,
+    `    b rt_alloc`,
+].join("")
+
+// The panic / the collector is reached with `b` (128 MiB) from a `1:` at the end: these come after the
+// program's code and a b.cond / cbnz reaches only 1 MiB.
+const COLLECT_GROW: string = [
+    `/* av_collect_grow: rt_alloc finds the heap full. */\n`,
+    `.type av_collect_grow, %function\n`,
+    `av_collect_grow:\n`,
+    `    adrp x9, av_heap_since\n`,
+    `    add x9, x9, :lo12:av_heap_since\n`,
+    `    ldr x12, [x9]\n`,
+    `    str xzr, [x9]\n`,
+    `    adrp x10, rg_heap_end\n`,
+    `    add x10, x10, :lo12:rg_heap_end\n`,
+    `    ldr x0, [x10]\n`,
+    `    adrp x11, rg_bins\n`,
+    `    add x11, x11, :lo12:rg_bins\n`,
+    `    ldr x1, [x11]\n`,
+    `    sub x1, x0, x1\n`,
+    `    lsr x14, x1, #1\n`,
+    `    cmp x12, x14\n`,
+    `    b.hs 1f\n`,
+    `    adrp x11, av_heap_base\n`,
+    `    add x11, x11, :lo12:av_heap_base\n`,
+    `    ldr x11, [x11]\n`,
+    `    movz x13, #0x10, lsl #32\n`,
+    `    add x11, x11, x13\n`,
+    `    add x13, x0, x1\n`,
+    `    cmp x13, x11\n`,
+    `    b.hi 1f\n`,
+    `    mov x2, #3\n`,
+    `    mov x8, #226\n`,
+    `    svc #0\n`,
+    `    cbnz x0, 1f\n`,
+    `    str x13, [x10]\n`,
+    `    ret\n`,
+    `1:  b av_collect\n`,
+    `.data\n`,
+    `.p2align 3\n`,
+    `av_heap_since:\n`,
+    `    .quad 0\n`,
+    `.text`,
+].join("")
+
+const HEAP_START_OS: string = [
+    `/* the heap (macOS, Windows): 64 GiB of addresses reserved the first time, 64 MiB of them usable */\n`,
+    `.type av_heap_start, %function\n`,
+    `av_heap_start:\n`,
+    `    adrp x9, av_heap_base\n`,
+    `    add x9, x9, :lo12:av_heap_base\n`,
+    `    ldr x0, [x9]\n`,
+    `    cbnz x0, 1f\n`,
+    `    stp x29, x30, [sp, #-16]!\n`,
+    `    movz x0, #0x10, lsl #32\n`,
+    `    bl av_os_reserve\n`,
+    `    cbz x0, 2f\n`,
+    `    mov x11, x0\n`,
+    `    movz x1, #0x400, lsl #16\n`,
+    `    bl av_os_commit\n`,
+    `    cbnz x0, 2f\n`,
+    `    mov x0, x11\n`,
+    `    str x0, [x9]\n`,
+    `    ldp x29, x30, [sp], #16\n`,
+    `1:  ret\n`,
+    `2:  ldp x29, x30, [sp], #16\n`,
+    `    b av_oom`,
+].join("")

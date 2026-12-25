@@ -1,0 +1,708 @@
+// Shared libraries written in Aevium: `av build lib.av -t x86 --shared` makes a Windows DLL (`--os windows`)
+// or a Linux `.so` (`--os linux`), 32-bit and the real 64-bit model.
+
+import { Program, Item, Ident } from "../ast.av"
+import { Span } from "../source.av"
+import { Diagnostic } from "../diag.av"
+import { Ty, NumKind } from "../check.av"
+import { Gen, Os, sym } from "../x86.av"
+import * as m64 from "./m64.av"
+import { realExport } from "./m64_gen.av"
+import * as tasks from "./tasks.av"
+import * as m64Tasks from "./m64_tasks.av"
+import { DYNAMIC_MORE } from "./os.av"
+
+let ON = false
+let EXPORTS: string[] = []
+let UEFI = false
+let HOSTED = false
+// A 32-bit `.so` with tasks: `av link` makes its thread-local word (`--tls-slot av_tls_off`).
+let TLS = false
+
+// `--module`: a kernel module without a runtime of its own.
+export function setHosted(isOn: boolean) {
+    HOSTED = isOn
+}
+
+export function hosted(): boolean {
+    return HOSTED
+}
+
+// `--shared` was given (set by the driver before `generate`).
+export function set(isOn: boolean) {
+    ON = isOn
+}
+
+export function on(): boolean {
+    return ON
+}
+
+// `--uefi` was given: a UEFI application (64-bit model, freestanding).
+export function setUefi(isOn: boolean) {
+    UEFI = isOn
+}
+
+export function uefi(): boolean {
+    return UEFI
+}
+
+// The arguments for `av link` of a shared library: `--export a,b,c` (and the format).
+export function linkArgs(os: Os): string[] {
+    const names = EXPORTS.join(",")
+    const args: string[] = ["--format", if (os == Os.Windows) { "dll" } else { "so" }, "--export", names]
+    if (TLS) {
+        args.push("--tls-slot")
+        args.push("av_tls_off")
+    }
+    return args
+}
+
+// `av_os_more` of Linux for a shared library: a heap region of its own (`mmap2`), because the program that
+// loaded the library may use `brk` (its C library's `malloc` does).
+export function linuxRuntime(rt: string): string {
+    const more = rt.indexOf("/* av_os_more(n)")
+    if (more >= 0) {
+        return `${rt.slice(0, more)}${DYNAMIC_MORE}`
+    }
+    return rt
+}
+
+function isNum(t: Ty, kind: NumKind): boolean {
+    if (t is Ty.Num(k)) { return k == kind }
+    return false
+}
+
+function wide(t: Ty): boolean {
+    return t is Ty.Int || t is Ty.Float || isNum(t, NumKind.U64)
+}
+
+// Does code of the 64-bit model call out and get called by the Microsoft x64 convention (Windows, UEFI)?
+export function msX64(g: Gen): boolean {
+    return g.opts.os == Os.Windows || uefi()
+}
+
+function fail(g: Gen, sp: Span, what: string) {
+    g.diags.push(
+        Diagnostic.error("E0944", `this cannot be exported from a shared library: ${what}`)
+            .primary(sp, "a shared library offers functions that C can call")
+            .help("export `function`s whose parameters and result are numbers, `boolean` or raw pointers (the types `extern \"lib\" function` passes without a copy); keep everything else inside")
+    )
+}
+
+function rawType(g: Gen, t: Ty): boolean {
+    if (t is Ty.Struct(s)) {
+        return g.info.rawTypes.has(s)
+    }
+    return false
+}
+
+function simpleType(t: Ty): boolean {
+    return t is Ty.Int || t is Ty.Float || t is Ty.Bool || t is Ty.Num
+}
+
+// The C entry points of the entry file's exported functions, and the runtime start they share. Refuses what C
+// cannot take (E0944).
+export function sharedExports(g: Gen, prog: Program): string {
+    EXPORTS = []
+    TLS = false
+    let text = ""
+    const names: string[] = []
+    const exports: Ident[] = []
+    for (const e of prog.exports) {
+        if (e.span.file == 0) { exports.push(e) }
+    }
+    if (exports.length == 0) {
+        g.diags.push(Diagnostic.error("E0944", "a shared library needs at least one `export function`").help("write `export function name(...)` for each function the library offers"))
+        return text
+    }
+    if (uefi()) {
+        let hasMain = false
+        for (const e of exports) {
+            if (e.name == "efi_main") { hasMain = true }
+        }
+        if (!hasMain) {
+            g.diags.push(Diagnostic.error("E0944", "a UEFI application needs `export function efi_main(image: usize, table: usize): usize`").help("the firmware calls it with the image handle and the system table, and takes the status it gives back (0 = success)"))
+            return text
+        }
+    }
+    for (const e of exports) {
+        let isFn = false
+        for (const it of prog.items) {
+            if (it is Item.Fn(f) && f.name.name == e.name && !f.external) { isFn = true }
+        }
+        if (!isFn) {
+            fail(g, e.span, `\`${e.name}\` is not a function (only functions are exported)`)
+            continue
+        }
+        if (e.name.startsWith("av_") || e.name.includes("$") || names.includes(e.name)) {
+            fail(g, e.span, `the name \`${e.name}\` (names starting with \`av_\` belong to the runtime)`)
+            continue
+        }
+        const sig0 = g.info.fns.get(e.name)
+        if (sig0 == null) { continue }
+        const sig = sig0!
+        if (sig.tparams.length > 0) {
+            fail(g, e.span, `\`${e.name}\` is generic`)
+            continue
+        }
+        let anyRef = false
+        for (const r of sig.refs) {
+            if (r) { anyRef = true }
+        }
+        if (sig.variadic || anyRef) {
+            fail(g, e.span, `\`${e.name}\` takes \`ref\` or rest parameters`)
+            continue
+        }
+        const params: Ty[] = []
+        for (const (_, t) of sig.params) { params.push(g.norm(t)) }
+        const ret = g.norm(sig.ret)
+        let bad = false
+        for (let i = 0; i < sig.params.length; i++) {
+            const t = params[i]
+            if (!simpleType(t) && !rawType(g, t)) {
+                fail(g, e.span, `the parameter \`${sig.params[i].0}\` of \`${e.name}\` has the type \`${t.show()}\``)
+                bad = true
+                break
+            }
+        }
+        if (bad) { continue }
+        if (!(simpleType(ret) || ret is Ty.Void)) {
+            fail(g, e.span, `\`${e.name}\` gives back \`${ret.show()}\``)
+            continue
+        }
+        names.push(e.name)
+        if (m64.on()) {
+            // The model: a System V or Microsoft x64 entry; its text is native, `m64 ` lines
+            const t = realExport(g, e.name)
+            if (t != null) {
+                text += `.global ${e.name}\n${t!}`
+            } else {
+                fail(g, e.span, `\`${e.name}\` (its parameters or result cannot cross)`)
+            }
+            continue
+        }
+        text += thunk(e.name, params, ret)
+    }
+    EXPORTS = names
+    return text
+}
+
+function thunk(name: string, params: Ty[], ret: Ty): string {
+    let s = `.global ${name}\n${name}:\n    pushl %ebp\n    movl %esp, %ebp\n    pushl %ebx\n    pushl %esi\n    pushl %edi\n    call avsh_enter\n`
+    let at = 8
+    const places: integer[] = []
+    for (const t of params) {
+        places.push(at)
+        at += if (wide(t)) { 8 } else { 4 }
+    }
+    let bytes = 0
+    for (let i = params.length - 1; i >= 0; i--) {
+        const t = params[i]
+        const o = places[i]
+        if (wide(t)) {
+            s += `    pushl ${o + 4}(%ebp)\n    pushl ${o}(%ebp)\n`
+            bytes += 8
+            continue
+        }
+        // C hands a small number or a `bool` in a whole word whose upper bytes may be anything
+        let widen = ""
+        if (t is Ty.Bool || isNum(t, NumKind.U8)) {
+            widen = "    movzbl %al, %eax\n"
+        } else if (isNum(t, NumKind.I8)) {
+            widen = "    movsbl %al, %eax\n"
+        } else if (isNum(t, NumKind.U16)) {
+            widen = "    movzwl %ax, %eax\n"
+        } else if (isNum(t, NumKind.I16)) {
+            widen = "    movswl %ax, %eax\n"
+        }
+        s += `    movl ${o}(%ebp), %eax\n${widen}    pushl %eax\n`
+        bytes += 4
+    }
+    s += `    call f_${sym(name)}\n`
+    if (bytes > 0) {
+        s += `    addl $${bytes}, %esp\n`
+    }
+    s += "    call avsh_leave\n"
+    if (ret is Ty.Float) {
+        s += "    pushl %edx\n    pushl %eax\n    fldl (%esp)\n    addl $8, %esp\n"
+    } else if (isNum(ret, NumKind.F32)) {
+        s += "    pushl %eax\n    flds (%esp)\n    addl $4, %esp\n"
+    } else if (ret is Ty.Bool || isNum(ret, NumKind.U8)) {
+        s += "    movzbl %al, %eax\n"
+    } else if (isNum(ret, NumKind.I8)) {
+        s += "    movsbl %al, %eax\n"
+    } else if (isNum(ret, NumKind.U16)) {
+        s += "    movzwl %ax, %eax\n"
+    } else if (isNum(ret, NumKind.I16)) {
+        s += "    movswl %ax, %eax\n"
+    }
+    s += "    popl %edi\n    popl %esi\n    popl %ebx\n    popl %ebp\n    ret\n"
+    return s
+}
+
+// The shared start in the real 64-bit model (`--arch x86_64`): native lines.
+export function startReal(os: Os, hooks: string, room: integer): string {
+    const limit = if (room == 0) { "" } else { `    m64 subq $${room}, %r11\n    m64 movq %r11, av_stack_limit(%rip)\n` }
+    const self = if (os == Os.Windows) { "%gs:0x48" } else { "%fs:0" }
+    const locked = os != Os.Freestanding
+    let take = "    m64 cmpq $0, avsh_depth(%rip)\n    m64 jne 2f\n"
+    let drop = ""
+    if (locked) {
+        take = `    m64 movq ${self}, %r11
+    m64 cmpq %r11, avsh_owner(%rip)
+    m64 je 2f
+${if (os == Os.Windows) { srwCall64("Acquire") } else { "    m64 call avsh_lock_take\n" }}    m64 movq ${self}, %r11
+    m64 movq %r11, avsh_owner(%rip)
+`
+        drop = `    m64 jnz 9f
+    m64 movq $0, avsh_owner(%rip)
+    m64 pushq %rax
+${if (os == Os.Windows) { srwCall64("Release") } else { "    m64 call avsh_lock_drop\n" }}    m64 popq %rax
+9:
+`
+    }
+    let s = ""
+    if (os == Os.Windows) {
+        // DllMain: nothing to do; the runtime starts at the first call
+        s += `.global avsh_dll_main
+avsh_dll_main:
+    m64 movl $1, %eax
+    m64 ret
+`
+    }
+    s += `avsh_enter:
+${take}    m64 leaq 8(%rsp), %r11
+    m64 movq %r11, av_stack_base(%rip)
+    m64 movq %r11, av_main_sp(%rip)
+${limit}2:  m64 incq avsh_depth(%rip)
+    m64 cmpq $0, avsh_ready(%rip)
+    m64 jne 3f
+    m64 movq $1, avsh_ready(%rip)
+${hooks}    m64 call av_top
+3:  m64 ret
+avsh_leave:
+    m64 decq avsh_depth(%rip)
+${drop}    m64 ret
+.bss
+avsh_depth:
+    w .skip 8
+avsh_ready:
+    w .skip 8
+avsh_owner:
+    w .skip 8
+avsh_lock:
+    w .skip 8
+.text
+`
+    if (os == Os.Linux) {
+        s += futexLock64()
+    }
+    return s
+}
+
+// `AcquireSRWLockExclusive(&avsh_lock)` or `ReleaseSRWLockExclusive(&avsh_lock)` with the stack the Microsoft
+// x64 convention wants; only the registers a call may change do.
+function srwCall64(what: string): string {
+    return `    m64 pushq %rbp
+    m64 movq %rsp, %rbp
+    m64 andq $-16, %rsp
+    m64 subq $32, %rsp
+    m64 leaq avsh_lock(%rip), %rcx
+    m64 call *__imp_${what}SRWLockExclusive(%rip)
+    m64 movq %rbp, %rsp
+    m64 popq %rbp
+`
+}
+
+// The start of a module: the stack the module runs on and the collector's bounds are the kernel's, so a call
+// only runs the module's top-level code once.
+export function startHosted(real: boolean): string {
+    if (real) {
+        return `avsh_enter:
+    m64 cmpq $0, avsh_ready(%rip)
+    m64 jne 3f
+    m64 movq $1, avsh_ready(%rip)
+    m64 call av_top
+3:  m64 ret
+avsh_leave:
+    m64 ret
+.bss
+avsh_ready:
+    w .skip 8
+.text
+`
+    }
+    return `avsh_enter:
+    cmpl $0, avsh_ready
+    jne 3f
+    movl $1, avsh_ready
+    call av_top
+3:  ret
+avsh_leave:
+    ret
+.bss
+avsh_ready:
+    .skip 4
+.text
+`
+}
+
+// The table a kernel carries for the modules it loads: the number of names, the address of the names and one
+// address per name, in the model's word size.
+export function ktable(names: string[], real: boolean): string[] {
+    const blob: string[] = []
+    for (const n of names) {
+        blob.push(n)
+        blob.push("\\000")
+    }
+    const word = if (real) { ".quad" } else { ".long" }
+    const pre = if (real) { "m64 " } else { "" }
+    const rows: string[] = []
+    for (const n of names) {
+        rows.push(`    ${pre}${word} ${n}\n`)
+    }
+    const code = if (real) {
+        "av_ktable_addr:\n    m64 leaq av_ktable(%rip), %rax\n    m64 ret\n"
+    } else {
+        "av_ktable_addr:\n    movl $av_ktable, %eax\n    xorl %edx, %edx\n    ret\n"
+    }
+    const data = `.align 8\nav_ktable:\n    ${pre}${word} ${names.length}, av_ktable_names\n${rows.join("")}av_ktable_names:\n    .ascii "${blob.join("")}"\n`
+    return [code, data]
+}
+
+// The shared start of a library with tasks (32-bit code), `avsh_enter` / `avsh_leave`.
+export function startTasks(os: Os, hooks: string, room: integer): string {
+    const own = tasks.contextHeapOffset()
+    const limit = if (room == 0) { "" } else { `    subl $${room}, %ecx\n    movl %ecx, av_stack_limit\n` }
+    let isSet = ""
+    let setText = ""
+    let restore = ""
+    let lock = ""
+    let unlock = ""
+    if (os == Os.Windows) {
+        isSet = "    movl %fs:0x14, %ecx\n    cmpl $av_ctx_main, %ecx\n"
+        setText = "    movl %fs:0x14, %ecx\n    movl %ecx, avsh_saved\n    movl $av_ctx_main, %fs:0x14\n"
+        restore = "    movl avsh_saved, %ecx\n    movl %ecx, %fs:0x14\n"
+        lock = "    pushl $avsh_lock\n    call *__imp_AcquireSRWLockExclusive\n"
+        unlock = "    pushl $avsh_lock\n    call *__imp_ReleaseSRWLockExclusive\n"
+    } else {
+        isSet = "    movl av_tls_off, %ecx\n    movl %gs:(%ecx), %ecx\n    cmpl $av_ctx_main, %ecx\n"
+        setText = "    movl av_tls_off, %ecx\n    movl %gs:(%ecx), %eax\n    movl %eax, avsh_saved\n    movl $av_ctx_main, %eax\n    movl %eax, %gs:(%ecx)\n"
+        restore = "    movl av_tls_off, %ecx\n    movl avsh_saved, %eax\n    movl %eax, %gs:(%ecx)\n"
+        lock = "    call avsh_lock_take\n"
+        unlock = "    call avsh_lock_drop\n"
+    }
+    let s = ""
+    TLS = os == Os.Linux
+    if (os == Os.Windows) {
+        s += ".global avsh_dll_main\navsh_dll_main:\n    movl $1, %eax\n    ret $12\n"
+    }
+    // A task thread of this library, calling out to the host and back in, already has a block of its own
+    const taskStack = tasks.TASK_STACK
+    const tag = tasks.contextTagOffset()
+    s += `avsh_enter:
+${isSet}    je 2f
+    testl %ecx, %ecx
+    jz 4f
+    cmpl %esp, %ecx
+    jbe 4f
+    movl %ecx, %edx
+    subl %esp, %edx
+    cmpl $${taskStack}, %edx
+    ja 4f
+    cmpl $av_ctx_main, ${tag}(%ecx)
+    je 2f
+4:
+${lock}${setText}    movl $av_ctx_main, %eax
+    movl %eax, (%eax)
+    movl %eax, ${tag}(%eax)
+    leal ${own}(%eax), %ecx
+    movl %ecx, 4(%eax)
+    leal 4(%esp), %ecx
+    movl %ecx, av_stack_base
+    movl %ecx, av_main_sp
+${limit}    cmpl $0, avsh_ready
+    jne 2f
+    movl $1, avsh_ready
+    movl $1, av_is_main
+${hooks}    call av_tk_start
+    call av_top
+2:  lock incl avsh_depth
+    ret
+avsh_leave:
+    lock decl avsh_depth
+    jnz 9f
+    pushl %eax
+    pushl %edx
+    call av_tk_end
+    popl %edx
+    popl %eax
+    pushl %eax
+    pushl %edx
+${restore}${unlock}    popl %edx
+    popl %eax
+9:  ret
+`
+    if (os == Os.Linux) {
+        s += tlsSlot() + futexLock32()
+    }
+    s += ".bss\n.align 4\navsh_depth:\n    .skip 4\navsh_ready:\n    .skip 4\navsh_saved:\n    .skip 4\navsh_lock:\n    .skip 4\n.text\n"
+    return s
+}
+
+// `startTasks` in the real 64-bit model (`--arch x86_64`), native lines.
+export function startRealTasks(os: Os, hooks: string, room: integer): string {
+    const own = m64Tasks.contextHeapOffset()
+    const tag = m64Tasks.contextTagOffset()
+    const limit = if (room == 0) { "" } else { `    m64 subq $${room}, %r11\n    m64 movq %r11, av_stack_limit(%rip)\n` }
+    const windows = os == Os.Windows
+    // afterwards: %r11 = the block's address, the lock is held, the host's slot content is in avsh_saved
+    let take = ""
+    let drop = ""
+    if (windows) {
+        take = `    m64 leaq av_ctx_main(%rip), %r11
+    m64 cmpq %r11, %gs:0x28
+    m64 je 2f
+    m64 movq %gs:0x28, %r11
+    m64 testq %r11, %r11
+    m64 jz 4f
+    m64 cmpq %rsp, %r11
+    m64 jbe 4f
+    m64 movq %r11, %rax
+    m64 subq %rsp, %rax
+    m64 cmpq $@STACK@, %rax
+    m64 ja 4f
+    m64 leaq av_ctx_main(%rip), %rax
+    m64 cmpq %rax, @TAG@(%r11)
+    m64 je 2f
+4:
+@LOCK@    m64 movq %gs:0x28, %r11
+    m64 movq %r11, avsh_saved(%rip)
+    m64 leaq av_ctx_main(%rip), %r11
+    m64 movq %r11, %gs:0x28
+`.replaceAll("@STACK@", `${m64Tasks.STACK}`).replaceAll("@TAG@", `${m64Tasks.contextTagOffset()}`).replaceAll("@LOCK@", srwCall64("Acquire"))
+        drop = `    m64 movq avsh_saved(%rip), %r11
+    m64 movq %r11, %gs:0x28
+${srwCall64("Release")}`
+    } else {
+        take = `    m64 subq $8, %rsp
+    m64 movl $0x1004, %edi
+    m64 movq %rsp, %rsi
+    m64 movl $158, %eax
+    m64 syscall
+    m64 movq (%rsp), %rax
+    m64 addq $8, %rsp
+    m64 leaq av_ctx_main(%rip), %r11
+    m64 cmpq %r11, %rax
+    m64 je 2f
+    m64 testq %rax, %rax
+    m64 jz 4f
+    m64 cmpq %rsp, %rax
+    m64 jbe 4f
+    m64 movq %rax, %r11
+    m64 subq %rsp, %r11
+    m64 cmpq $@STACK@, %r11
+    m64 ja 4f
+    m64 leaq av_ctx_main(%rip), %r11
+    m64 cmpq %r11, @TAG@(%rax)
+    m64 je 2f
+4:
+    m64 pushq %rax
+    m64 call avsh_lock_take
+    m64 popq %rax
+    m64 movq %rax, avsh_saved(%rip)
+    m64 leaq av_ctx_main(%rip), %rsi
+    m64 movl $0x1001, %edi
+    m64 movl $158, %eax
+    m64 syscall
+`.replaceAll("@STACK@", `${m64Tasks.STACK}`).replaceAll("@TAG@", `${m64Tasks.contextTagOffset()}`)
+        drop = `    m64 movq avsh_saved(%rip), %rsi
+    m64 movl $0x1001, %edi
+    m64 movl $158, %eax
+    m64 syscall
+    m64 call avsh_lock_drop
+`
+    }
+    let s = ""
+    if (windows) {
+        s += ".global avsh_dll_main\navsh_dll_main:\n    m64 movl $1, %eax\n    m64 ret\n"
+    }
+    s += `avsh_enter:
+${take}    m64 leaq av_ctx_main(%rip), %rax
+    m64 movq %rax, (%rax)
+    m64 movq %rax, ${tag}(%rax)
+    m64 leaq ${own}(%rax), %rcx
+    m64 movq %rcx, 8(%rax)
+    m64 leaq 8(%rsp), %r11
+    m64 movq %r11, av_stack_base(%rip)
+    m64 movq %r11, av_main_sp(%rip)
+${limit}    m64 cmpq $0, avsh_ready(%rip)
+    m64 jne 2f
+    m64 movq $1, avsh_ready(%rip)
+    movl $1, av_is_main
+${hooks}    call av_tk_start
+    m64 call av_top
+2:  m64 lock incq avsh_depth(%rip)
+    m64 ret
+avsh_leave:
+    m64 lock decq avsh_depth(%rip)
+    m64 jnz 9f
+    m64 pushq %rax
+    m64 pushq %rax
+    call av_tk_end
+${drop}    m64 popq %rax
+    m64 popq %rax
+9:  m64 ret
+`
+    if (!windows) {
+        s += futexLock64()
+    }
+    s += ".bss\n.align 8\navsh_depth:\n    w .skip 8\navsh_ready:\n    w .skip 8\navsh_saved:\n    w .skip 8\navsh_lock:\n    w .skip 8\n.text\n"
+    return s
+}
+
+// The futex lock of a 64-bit Linux library (see `startRealTasks`): `avsh_lock` is 0 free, 1 taken, 2 taken
+// with waiters. Only %rax, %rcx, %rdx, %rsi, %rdi, %r8-%r11 change.
+function futexLock64(): string {
+    return `avsh_lock_take:
+    m64 movl $1, %ecx
+    m64 xorl %eax, %eax
+    m64 lock cmpxchgl %ecx, avsh_lock(%rip)
+    m64 jz 9f
+2:  m64 movl $2, %eax
+    m64 xchgl %eax, avsh_lock(%rip)
+    m64 testl %eax, %eax
+    m64 jz 9f
+    m64 leaq avsh_lock(%rip), %rdi
+    m64 movl $128, %esi
+    m64 movl $2, %edx
+    m64 xorl %r10d, %r10d
+    m64 movl $202, %eax
+    m64 syscall
+    m64 jmp 2b
+9:  m64 ret
+avsh_lock_drop:
+    m64 xorl %eax, %eax
+    m64 xchgl %eax, avsh_lock(%rip)
+    m64 cmpl $2, %eax
+    m64 jne 9f
+    m64 leaq avsh_lock(%rip), %rdi
+    m64 movl $129, %esi
+    m64 movl $1, %edx
+    m64 movl $202, %eax
+    m64 syscall
+9:  m64 ret
+`
+}
+
+// Linux `.so` with tasks: the library's per-thread word holding the thread's context block, reached by the
+// initial-exec model.
+function tlsSlot(): string {
+    return `.data
+.align 4
+.global av_tls_off
+av_tls_off:
+    .long 0
+.text
+`
+}
+
+// The futex lock of a 32-bit Linux library (`avsh_lock`: 0 free, 1 taken, 2 taken with waiters).
+function futexLock32(): string {
+    return `avsh_lock_take:
+    pushl %ebx
+    pushl %esi
+    pushl %edi
+1:  movl $1, %ecx
+    xorl %eax, %eax
+    lock cmpxchgl %ecx, avsh_lock
+    jz 9f
+2:  movl $2, %eax
+    xchgl %eax, avsh_lock
+    testl %eax, %eax
+    jz 9f
+    movl $240, %eax
+    movl $avsh_lock, %ebx
+    movl $128, %ecx
+    movl $2, %edx
+    xorl %esi, %esi
+    int $0x80
+    jmp 2b
+9:  popl %edi
+    popl %esi
+    popl %ebx
+    ret
+avsh_lock_drop:
+    pushl %ebx
+    pushl %esi
+    pushl %edi
+    movl $0, %eax
+    xchgl %eax, avsh_lock
+    cmpl $2, %eax
+    jne 9f
+    movl $240, %eax
+    movl $avsh_lock, %ebx
+    movl $129, %ecx
+    movl $1, %edx
+    int $0x80
+9:  popl %edi
+    popl %esi
+    popl %ebx
+    ret
+`
+}
+
+// The shared start: `avsh_enter` / `avsh_leave`, and for Windows the DLL's entry point.
+export function start(os: Os, hooks: string, room: integer): string {
+    // A kernel module: its stack is the kernel's, whose size the module does not know
+    const limit = if (room == 0) { "" } else { `    subl $${room}, %ecx\n    movl %ecx, av_stack_limit\n` }
+    let s = ""
+    if (os == Os.Windows) {
+        // DllMain(instance, reason, reserved): nothing to do; the runtime starts at the first call
+        s += ".global avsh_dll_main\navsh_dll_main:\n    movl $1, %eax\n    ret $12\n"
+    }
+    // (the lock of `startReal`: the thread is named by its number in the TEB, or by the address of its C library block)
+    const windows = os == Os.Windows
+    const self = if (windows) { "%fs:0x24" } else { "%gs:0" }
+    const take = if (windows) { "    pushl $avsh_lock\n    call *__imp_AcquireSRWLockExclusive\n" } else { "    call avsh_lock_take\n" }
+    const drop = if (windows) { "    pushl $avsh_lock\n    call *__imp_ReleaseSRWLockExclusive\n" } else { "    call avsh_lock_drop\n" }
+    s += `avsh_enter:
+    movl ${self}, %ecx
+    cmpl %ecx, avsh_owner
+    je 2f
+${take}    movl ${self}, %ecx
+    movl %ecx, avsh_owner
+    leal 4(%esp), %ecx
+    movl %ecx, av_stack_base
+    movl %ecx, av_main_sp
+${limit}2:  incl avsh_depth
+    cmpl $0, avsh_ready
+    jne 3f
+    movl $1, avsh_ready
+${hooks}    call av_top
+3:  ret
+avsh_leave:
+    decl avsh_depth
+    jnz 9f
+    movl $0, avsh_owner
+    pushl %eax
+    pushl %edx
+${drop}    popl %edx
+    popl %eax
+9:  ret
+.bss
+avsh_depth:
+    .skip 4
+avsh_ready:
+    .skip 4
+avsh_owner:
+    .skip 4
+avsh_lock:
+    .skip 4
+.text
+`
+    if (!windows) {
+        s += futexLock32()
+    }
+    return s
+}

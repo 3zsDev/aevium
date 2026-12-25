@@ -1,0 +1,1354 @@
+// Tasks in the real 64-bit model: the same design as the 32-bit tasks of `tasks.av` (a context block per
+// thread, a heap of segments per thread, messages copied twice, the scheduler in runtime/x86/tasks.av), with
+// words of 8 bytes.
+
+import { RUNTIME_FLOAT_BSS, RUNTIME_BSS, avNames } from "../x86.av"
+import { CTX_HEAD, HEAP, SHARED, Class, Layout, roundUp, parseU32, parseU32Or0, operands, ThreadFail } from "./tasks.av"
+import * as m64 from "./m64.av"
+import * as m64Mac from "./m64_mac.av"
+import * as m64Win from "./m64_win.av"
+import * as os from "./os.av"
+import * as bigstack from "./bigstack.av"
+import { parseWhole } from "./pins.av"
+
+// A task's stack in this model: frames are twice as large as in 32-bit code.
+export const STACK: integer = 0x40_0000
+// The part of a task's stack kept for the runtime below the "stack overflow" point.
+const STACK_SPARE: integer = 0x2_0000
+
+// A variable's size in this model: what `m64.BSS` says for it, else its 32-bit size with words of 8 bytes.
+function size64(name: string, size32: integer): integer {
+    const own = m64.BSS
+    const at = own.indexOf(`\n${name}:\n`)
+    if (at >= 0) {
+        const rest = own.slice(at + name.length + 3).trimStart()
+        if (rest.startsWith("w .skip ")) {
+            const r = rest.slice(8).trimStart()
+            let k = 0
+            while (k < r.length && r[k] != " " && r[k] != "\n" && r[k] != "\t" && r[k] != "\r") { k += 1 }
+            const n = parseU32(r.slice(0, k))
+            if (n != null) {
+                return n!
+            }
+        }
+    }
+    if (name == "av_line") { return size32 }
+    return size32 * 2
+}
+
+// Where a per-thread variable of the context block is in it.
+export function ctxOffset(name: string): integer || null {
+    const s = layout().syms.get(name)
+    if (s == null) { return null }
+    const (c, off) = s!
+    return if (c == Class.Ctx) { off } else { null }
+}
+
+let LAYOUT: Layout || null = null
+
+function layout(): Layout {
+    if (LAYOUT != null) { return LAYOUT! }
+    const syms: Map<string, (Class, integer)> = new Map()
+    let at = 0
+    for (const (n, size) of CTX_HEAD) {
+        syms.set(n, (Class.Ctx, at))
+        at += roundUp(size64(n, size), 8)
+    }
+    syms.set("av_ctx_roots", (Class.Ctx, at))
+    const heapNames: string[] = []
+    for (const (n, _) of HEAP) { heapNames.push(n) }
+    const seen: string[] = []
+    for (const pool of [RUNTIME_FLOAT_BSS, RUNTIME_BSS, m64.BSS]) {
+        let current: string || null = null
+        for (const line of pool.lines()) {
+            const l = line.trim()
+            if (l.endsWith(":") && !l.includes(" ")) {
+                const name = l.slice(0, l.length - 1)
+                // This model's own variables that are one for the program: as in 32-bit code
+                const shared = SHARED.includes(name) || heapNames.includes(name) || name == "av_lib_state" || name == "av_stk_table_end"
+                current = if (!shared && !seen.includes(name)) { name } else { null }
+            } else if (l.startsWith("w .skip ") || l.startsWith(".skip ")) {
+                const n = if (l.startsWith("w .skip ")) { l.slice(8) } else { l.slice(6) }
+                if (current != null) {
+                    const name = current!
+                    current = null
+                    const size = size64(name, parseU32Or0(n.trim()))
+                    syms.set(name, (Class.Ctx, at))
+                    at += roundUp(size, 8)
+                    seen.push(name)
+                }
+            }
+        }
+    }
+    syms.set("av_thrown", (Class.Ctx, at))
+    at += 8
+    syms.set("av_ctx_roots_end", (Class.Ctx, at))
+    at = roundUp(at, 16)
+    syms.set("av_ctx_own_heap", (Class.Ctx, at))
+    let h = 0
+    for (const (n, size) of HEAP) {
+        syms.set(n, (Class.Heap, h))
+        h += size64(n, size)
+    }
+    const heapSize = roundUp(h, 16)
+    LAYOUT = new Layout(syms, roundUp(at + heapSize, 16), heapSize)
+    return LAYOUT!
+}
+
+// `@name@` in this file's assembly: an offset in the context (or a heap state) or a size.
+function fill(text: string): string {
+    const lay = layout()
+    let out = ""
+    let rest = text
+    while (true) {
+        const a = rest.indexOf("@")
+        if (a < 0) { break }
+        out += rest.slice(0, a)
+        const b = rest.slice(a + 1).indexOf("@")
+        if (b < 0) {
+            rest = rest.slice(a)
+            break
+        }
+        const name = rest.slice(a + 1, a + 1 + b)
+        let value: integer || null = null
+        if (name == "ctx_size") {
+            value = lay.ctxSize
+        } else if (name == "heap_size") {
+            value = lay.heapSize
+        } else if (name == "stack") {
+            value = STACK
+        } else if (name == "stack_spare") {
+            value = STACK_SPARE
+        } else {
+            const s = lay.syms.get(name)
+            if (s != null) {
+                const (_, off) = s!
+                value = off
+            }
+        }
+        if (value != null) {
+            out += `${value!}`
+            rest = rest.slice(a + b + 2)
+        } else {
+            out += "@"
+            rest = rest.slice(a + 1)
+        }
+    }
+    return out + rest
+}
+
+// The routines of `m64.RUNTIME` that a program with tasks has in another form (`RUNTIME`).
+export const REPLACED: string[] = ["av_is_block", "av_collect", "av_os_more", "av_write", "av_exit"]
+
+function firstAvLabel(para: string): string {
+    for (const l of para.lines()) {
+        if (l.startsWith("av_")) { return l.split(":")[0] }
+    }
+    return ""
+}
+
+// The runtime of a program with tasks (this model's text, `m64.native` makes it final).
+export function runtime(windows: boolean): string {
+    // macOS: threads by `pthread_create`, the block in a TSD slot, libSystem's routines: `m64_mac`
+    if (!windows && m64Mac.on()) {
+        return fill(m64Mac.tasks(RUNTIME, PTHREAD))
+    }
+    if (!windows) {
+        if (!os.dynamic()) {
+            return fill(RUNTIME)
+        }
+        // A dynamic program: threads by the C library's `pthread_create`, `PTHREAD`
+        const out: string[] = []
+        for (const para of RUNTIME.split("\n\n")) {
+            if (firstAvLabel(para) == "av_tk_clone") {
+                out.push(PTHREAD)
+            } else {
+                out.push(para)
+            }
+            out.push("\n\n")
+        }
+        return fill(out.join(""))
+    }
+    // `m64_win.TASKS` in place of the Linux routines
+    const out: string[] = []
+    for (const para of RUNTIME.split("\n\n")) {
+        if (m64Win.TASKS_SWAPPED.includes(firstAvLabel(para))) {
+            continue
+        }
+        out.push(para)
+        out.push("\n\n")
+    }
+    out.push(m64Win.TASKS)
+    return fill(out.join(""))
+}
+
+// `av_tk_clone` of a dynamic Linux program: the thread comes from the C library's `pthread_create`.
+const PTHREAD: string = [
+    `/* av_tk_clone(task): a thread for the task (%rax: 0 when that failed) */\n`,
+    `av_tk_clone:\n`,
+    `    pushq %rbx\n`,
+    `    pushq %rsi\n`,
+    `    pushq %rdi\n`,
+    `    pushq %rbp\n`,
+    `    movq %rsp, %rbp\n`,
+    `    movq 40(%rsp), %rbx\n`,
+    `    subq $128, %rsp\n`,
+    `    andq $-16, %rsp\n`,
+    `    movq %rsp, %rdi\n`,
+    `    call *__imp_pthread_attr_init(%rip)\n`,
+    `    movq %rsp, %rdi\n`,
+    `    movl $@stack@, %esi\n`,
+    `    addq $0x10000, %rsi\n`,
+    `    call *__imp_pthread_attr_setstacksize(%rip)\n`,
+    `    leaq 64(%rsp), %rdi\n`,
+    `    movq %rsp, %rsi\n`,
+    `    leaq av_tk_pthread(%rip), %rdx\n`,
+    `    movq %rbx, %rcx\n`,
+    `    call *__imp_pthread_create(%rip)\n`,
+    `    movl %eax, %ebx\n`,
+    `    movq %rsp, %rdi\n`,
+    `    call *__imp_pthread_attr_destroy(%rip)\n`,
+    `    testl %ebx, %ebx\n`,
+    `    jnz 8f\n`,
+    `    movq 64(%rsp), %rdi\n`,
+    `    call *__imp_pthread_detach(%rip)\n`,
+    `    movl $1, %eax\n`,
+    `    jmp 9f\n`,
+    `8:  xorl %eax, %eax\n`,
+    `9:  movq %rbp, %rsp\n`,
+    `    popq %rbp\n`,
+    `    popq %rdi\n`,
+    `    popq %rsi\n`,
+    `    popq %rbx\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_tk_pthread: what \`pthread_create\` starts (%rdi: the task) */\n`,
+    `av_tk_pthread:\n`,
+    `    pushq %rbx\n`,
+    `    pushq %rbp\n`,
+    `    pushq %r12\n`,
+    `    pushq %r13\n`,
+    `    pushq %r14\n`,
+    `    pushq %r15\n`,
+    `    movq %rdi, %rbx\n`,
+    `    movq %rsp, %rbp\n`,
+    `    subq $@ctx_size@, %rsp\n`,
+    `    andq $-16, %rsp\n`,
+    `    movq %rsp, %rdi\n`,
+    `    movl $@ctx_size@, %ecx\n`,
+    `    shrl $3, %ecx\n`,
+    `    xorl %eax, %eax\n`,
+    `    cld\n`,
+    `    rep stosq\n`,
+    `    movq %rsp, %rsi\n`,
+    `    movl $0x1001, %edi\n`,
+    `    movl $158, %eax\n`,
+    `    syscall\n`,
+    `    movq %rsp, %rax\n`,
+    `    movq %rax, (%rax)\n`,
+    `    leaq av_ctx_main(%rip), %rcx\n`,
+    `    movq %rcx, @av_ctx_tag@(%rax)\n`,
+    `    leaq @av_ctx_own_heap@(%rax), %rcx\n`,
+    `    movq %rcx, 8(%rax)\n`,
+    `    movq %rsp, av_stack_base(%rip)\n`,
+    `    movq %rsp, %rcx\n`,
+    `    subq $@stack@, %rcx\n`,
+    `    addq $@stack_spare@, %rcx\n`,
+    `    movq %rcx, av_stack_limit(%rip)\n`,
+    `    pushq %rbx\n`,
+    `    call av_tk_body\n`,
+    `    addq $8, %rsp\n`,
+    `    call av_heap_free\n`,
+    `    call av_tk_reap\n`,
+    `    call av_line_flush\n`,
+    `    movq %rbp, %rsp\n`,
+    `    popq %r15\n`,
+    `    popq %r14\n`,
+    `    popq %r13\n`,
+    `    popq %r12\n`,
+    `    popq %rbp\n`,
+    `    popq %rbx\n`,
+    `    xorl %eax, %eax\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_tk_fenter: a callback from C on a thread the C library made gets a fresh one, the old base kept\n`,
+    `   in av_ctx_prev; r10 = the entry's rsp, rax = the block or 0 */\n`,
+    `av_tk_fenter:\n`,
+    `    pushq %rdi\n`,
+    `    pushq %rsi\n`,
+    `    pushq %rdx\n`,
+    `    pushq %rcx\n`,
+    `    pushq %r8\n`,
+    `    pushq %r9\n`,
+    `    pushq %r10\n`,
+    `    subq $16, %rsp\n`,
+    `    movq %rsp, %rsi\n`,
+    `    movl $0x1004, %edi\n`,
+    `    movl $158, %eax\n`,
+    `    syscall\n`,
+    `    movq (%rsp), %rax\n`,
+    `    addq $16, %rsp\n`,
+    `    pushq %rax\n`,
+    `    testq %rax, %rax\n`,
+    `    jz 6f\n`,
+    `    leaq av_ctx_main(%rip), %rcx\n`,
+    `    cmpq %rcx, %rax\n`,
+    `    je 5f\n`,
+    `    cmpq %rcx, @av_ctx_tag@(%rax)\n`,
+    `    jne 6f\n`,
+    `5:  movq 8(%rsp), %rcx\n`,
+    `    cmpq av_stack_base(%rip), %rcx\n`,
+    `    ja 6f\n`,
+    `    cmpq av_stack_limit(%rip), %rcx\n`,
+    `    jae 8f\n`,
+    `6:  xorl %edi, %edi\n`,
+    `    movl $@ctx_size@, %esi\n`,
+    `    addl $4095, %esi\n`,
+    `    andl $-4096, %esi\n`,
+    `    movl $3, %edx\n`,
+    `    movl $0x22, %r10d\n`,
+    `    movq $-1, %r8\n`,
+    `    xorl %r9d, %r9d\n`,
+    `    movl $9, %eax\n`,
+    `    syscall\n`,
+    `    cmpq $-4096, %rax\n`,
+    `    jbe 7f\n`,
+    `    ud2\n`,
+    `7:  movq %rax, %rsi\n`,
+    `    movq %rax, (%rax)\n`,
+    `    leaq av_ctx_main(%rip), %rcx\n`,
+    `    movq %rcx, @av_ctx_tag@(%rax)\n`,
+    `    leaq @av_ctx_own_heap@(%rax), %rcx\n`,
+    `    movq %rcx, 8(%rax)\n`,
+    `    pushq %rsi\n`,
+    `    movl $0x1001, %edi\n`,
+    `    movl $158, %eax\n`,
+    `    syscall\n`,
+    `    popq %rax\n`,
+    `    popq %rcx\n`,
+    `    testq %rcx, %rcx\n`,
+    `    jz 3f\n`,
+    `    leaq av_ctx_main(%rip), %rdx\n`,
+    `    cmpq %rdx, %rcx\n`,
+    `    je 2f\n`,
+    `    cmpq %rdx, @av_ctx_tag@(%rcx)\n`,
+    `    jne 3f\n`,
+    `2:  xorl %ecx, %ecx\n`,
+    `3:  movq %rcx, @av_ctx_prev@(%rax)\n`,
+    `    movq (%rsp), %rcx\n`,
+    `    movq %rcx, av_stack_base(%rip)\n`,
+    `    subq $0x40000, %rcx\n`,
+    `    addq $@stack_spare@, %rcx\n`,
+    `    movq %rcx, av_stack_limit(%rip)\n`,
+    `    jmp 9f\n`,
+    `8:  addq $8, %rsp\n`,
+    `    xorl %eax, %eax\n`,
+    `9:  popq %r10\n`,
+    `    popq %r9\n`,
+    `    popq %r8\n`,
+    `    popq %rcx\n`,
+    `    popq %rdx\n`,
+    `    popq %rsi\n`,
+    `    popq %rdi\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_tk_fleave: the end of such a callback (rdi = the block, 0: nothing to do): heap freed, gs base back to what it was (av_ctx_prev), block unmapped; keeps rax and xmm0 */\n`,
+    `av_tk_fleave:\n`,
+    `    testq %rdi, %rdi\n`,
+    `    jnz 1f\n`,
+    `    ret\n`,
+    `1:  pushq %rax\n`,
+    `    subq $16, %rsp\n`,
+    `    movdqu %xmm0, (%rsp)\n`,
+    `    pushq %rdi\n`,
+    `    cmpq $0, av_tk_me(%rip)\n`,
+    `    je 4f\n`,
+    `    call av_tk_fdone\n`,
+    `4:  call av_heap_free\n`,
+    `    call av_tk_reap\n`,
+    `    call av_line_flush\n`,
+    `    movq av_ctx_prev(%rip), %rsi\n`,
+    `    movl $0x1001, %edi\n`,
+    `    movl $158, %eax\n`,
+    `    syscall\n`,
+    `    movq (%rsp), %rdi\n`,
+    `    movl $@ctx_size@, %esi\n`,
+    `    addl $4095, %esi\n`,
+    `    andl $-4096, %esi\n`,
+    `    movl $11, %eax\n`,
+    `    syscall\n`,
+    `    addq $8, %rsp\n`,
+    `    movdqu (%rsp), %xmm0\n`,
+    `    addq $16, %rsp\n`,
+    `    popq %rax\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_ml_take: waits until no thread runs as the main task, then marks this one as it */\n`,
+    `av_ml_take:\n`,
+    `    pushq %rax\n`,
+    `    pushq %rcx\n`,
+    `    pushq %rdx\n`,
+    `    pushq %rsi\n`,
+    `    pushq %rdi\n`,
+    `    pushq %r8\n`,
+    `    pushq %r10\n`,
+    `    pushq %r11\n`,
+    `    movq %rdi, %r8\n`,
+    `    testq %r8, %r8\n`,
+    `    jnz 1f\n`,
+    `    cmpq $0, av_ml_wait(%rip)\n`,
+    `    je 1f\n`,
+    `    lock incq av_ml_wait(%rip)\n`,
+    `    movl av_ml_gen(%rip), %edx\n`,
+    `    subq $16, %rsp\n`,
+    `    movq $0, (%rsp)\n`,
+    `    movq $1000000, 8(%rsp)\n`,
+    `    leaq av_ml_gen(%rip), %rdi\n`,
+    `    movl $128, %esi\n`,
+    `    movq %rsp, %r10\n`,
+    `    movl $202, %eax\n`,
+    `    syscall\n`,
+    `    addq $16, %rsp\n`,
+    `    lock decq av_ml_wait(%rip)\n`,
+    `1:  movl $1, %eax\n`,
+    `    lock cmpxchgq %r8, av_ml_lock(%rip)\n`,
+    `    je 3f\n`,
+    `    lock incq av_ml_wait(%rip)\n`,
+    `    movl av_ml_gen(%rip), %edx\n`,
+    `    cmpq $1, av_ml_lock(%rip)\n`,
+    `    je 2f\n`,
+    `    leaq av_ml_gen(%rip), %rdi\n`,
+    `    movl $128, %esi\n`,
+    `    xorl %r10d, %r10d\n`,
+    `    movl $202, %eax\n`,
+    `    syscall\n`,
+    `2:  lock decq av_ml_wait(%rip)\n`,
+    `    jmp 1b\n`,
+    `3:  popq %r11\n`,
+    `    popq %r10\n`,
+    `    popq %r8\n`,
+    `    popq %rdi\n`,
+    `    popq %rsi\n`,
+    `    popq %rdx\n`,
+    `    popq %rcx\n`,
+    `    popq %rax\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_ml_give: no thread runs as the main task now; the ones that wait for it are woken; keeps every register */\n`,
+    `av_ml_give:\n`,
+    `    pushq %rax\n`,
+    `    pushq %rcx\n`,
+    `    pushq %rdx\n`,
+    `    pushq %rsi\n`,
+    `    pushq %rdi\n`,
+    `    pushq %r10\n`,
+    `    pushq %r11\n`,
+    `    movl $1, %eax\n`,
+    `    xchgq %rax, av_ml_lock(%rip)\n`,
+    `    lock incl av_ml_gen(%rip)\n`,
+    `    cmpq $0, av_ml_wait(%rip)\n`,
+    `    je 1f\n`,
+    `    leaq av_ml_gen(%rip), %rdi\n`,
+    `    movl $129, %esi\n`,
+    `    movl $0x7fffffff, %edx\n`,
+    `    movl $202, %eax\n`,
+    `    syscall\n`,
+    `1:  popq %r11\n`,
+    `    popq %r10\n`,
+    `    popq %rdi\n`,
+    `    popq %rsi\n`,
+    `    popq %rdx\n`,
+    `    popq %rcx\n`,
+    `    popq %rax\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_ml_in: a callback that uses top-level variables runs as the main task (rax = what av_tk_fenter\n`,
+    `   gave: a fresh block on a thread C made, 0 on a thread of this program). */\n`,
+    `av_ml_in:\n`,
+    `    testq %rax, %rax\n`,
+    `    jz av_ml_own\n`,
+    `    cmpq $0, av_tk_ml(%rip)\n`,
+    `    je av_ml_own\n`,
+    `    pushq %rdi\n`,
+    `    pushq %rsi\n`,
+    `    pushq %rdx\n`,
+    `    pushq %rcx\n`,
+    `    pushq %r8\n`,
+    `    pushq %r9\n`,
+    `    pushq %r10\n`,
+    `    pushq %r11\n`,
+    `    movq %rax, %r8\n`,
+    `    movq %fs:0, %rdi\n`,
+    `    cmpq %rdi, av_ml_lock(%rip)\n`,
+    `    je 5f\n`,
+    `    call av_ml_take\n`,
+    `    leaq av_ctx_main(%rip), %rsi\n`,
+    `    movq @av_stack_base@(%rsi), %rax\n`,
+    `    movq @av_stack_base@(%r8), %rcx\n`,
+    `    movq %rcx, @av_stack_base@(%rsi)\n`,
+    `    movq %rax, @av_stack_base@(%r8)\n`,
+    `    movq %rax, av_ml_hi(%rip)\n`,
+    `    movq @av_stack_limit@(%rsi), %rax\n`,
+    `    movq @av_stack_limit@(%r8), %rcx\n`,
+    `    movq %rcx, @av_stack_limit@(%rsi)\n`,
+    `    movq %rax, @av_stack_limit@(%r8)\n`,
+    `    movq @av_handler@(%rsi), %rax\n`,
+    `    movq @av_handler@(%r8), %rcx\n`,
+    `    movq %rcx, @av_handler@(%rsi)\n`,
+    `    movq %rax, @av_handler@(%r8)\n`,
+    `    movq @av_ctx_prev@(%r8), %rax\n`,
+    `    movq %rax, @av_ctx_prev@(%rsi)\n`,
+    `    movl $0x1001, %edi\n`,
+    `    movl $158, %eax\n`,
+    `    syscall\n`,
+    `7:  movq %r8, %rax\n`,
+    `    popq %r11\n`,
+    `    popq %r10\n`,
+    `    popq %r9\n`,
+    `    popq %r8\n`,
+    `    popq %rcx\n`,
+    `    popq %rdx\n`,
+    `    popq %rsi\n`,
+    `    popq %rdi\n`,
+    `    ret\n`,
+    `5:  leaq av_ctx_main(%rip), %rsi\n`,
+    `    movq @av_stack_limit@(%rsi), %rax\n`,
+    `    movq @av_stack_limit@(%r8), %rcx\n`,
+    `    movq %rcx, @av_stack_limit@(%rsi)\n`,
+    `    movq %rax, @av_stack_limit@(%r8)\n`,
+    `    movq @av_handler@(%rsi), %rax\n`,
+    `    movq @av_handler@(%r8), %rcx\n`,
+    `    movq %rcx, @av_handler@(%rsi)\n`,
+    `    movq %rax, @av_handler@(%r8)\n`,
+    `    cmpq $0, @av_ctx_prev@(%r8)\n`,
+    `    jne 6f\n`,
+    `    movq %rsi, @av_ctx_prev@(%r8)\n`,
+    `6:  movl $0x1001, %edi\n`,
+    `    movl $158, %eax\n`,
+    `    syscall\n`,
+    `    orq $1, %r8\n`,
+    `    jmp 7b\n`,
+    `\n`,
+    `/* av_ml_own: any callback on a thread of this program: on the main block while no thread runs as the\n`,
+    `   main task, it waits to be it again. rax = 1 when it did, else 0; keeps every other register */\n`,
+    `av_ml_own:\n`,
+    `    xorl %eax, %eax\n`,
+    `    cmpq $0, av_tk_ml(%rip)\n`,
+    `    je 1f\n`,
+    `    pushq %rcx\n`,
+    `    leaq av_ctx_main(%rip), %rcx\n`,
+    `    cmpq %rcx, av_ctx_self(%rip)\n`,
+    `    jne 2f\n`,
+    `    movq av_ml_lock(%rip), %rcx\n`,
+    `    testq %rcx, %rcx\n`,
+    `    jz 2f\n`,
+    `    cmpq %fs:0, %rcx\n`,
+    `    je 2f\n`,
+    `    pushq %rdi\n`,
+    `    xorl %edi, %edi\n`,
+    `    call av_ml_take\n`,
+    `    popq %rdi\n`,
+    `    movl $1, %eax\n`,
+    `2:  popq %rcx\n`,
+    `1:  ret\n`,
+    `\n`,
+    `/* av_ml_out: undoes av_ml_in / av_ml_own (rdi = what it gave; the block + 1: nested, the main task is kept); keeps rax and xmm0 */\n`,
+    `av_ml_out:\n`,
+    `    testq %rdi, %rdi\n`,
+    `    jnz 1f\n`,
+    `    ret\n`,
+    `1:  cmpq $1, %rdi\n`,
+    `    je av_ml_give\n`,
+    `    testq $1, %rdi\n`,
+    `    jnz 5f\n`,
+    `    pushq %rax\n`,
+    `    pushq %rdi\n`,
+    `    leaq av_ctx_main(%rip), %rsi\n`,
+    `    movq @av_stack_base@(%rsi), %rax\n`,
+    `    movq @av_stack_base@(%rdi), %rcx\n`,
+    `    movq %rcx, @av_stack_base@(%rsi)\n`,
+    `    movq %rax, @av_stack_base@(%rdi)\n`,
+    `    movq @av_stack_limit@(%rsi), %rax\n`,
+    `    movq @av_stack_limit@(%rdi), %rcx\n`,
+    `    movq %rcx, @av_stack_limit@(%rsi)\n`,
+    `    movq %rax, @av_stack_limit@(%rdi)\n`,
+    `    movq @av_handler@(%rsi), %rax\n`,
+    `    movq @av_handler@(%rdi), %rcx\n`,
+    `    movq %rcx, @av_handler@(%rsi)\n`,
+    `    movq %rax, @av_handler@(%rdi)\n`,
+    `    movq $0, @av_ctx_prev@(%rsi)\n`,
+    `    movq $0, av_ml_hi(%rip)\n`,
+    `    movq %rdi, %rsi\n`,
+    `    movl $0x1001, %edi\n`,
+    `    movl $158, %eax\n`,
+    `    syscall\n`,
+    `    call av_ml_give\n`,
+    `    popq %rdi\n`,
+    `    popq %rax\n`,
+    `    ret\n`,
+    `5:  pushq %rax\n`,
+    `    andq $-2, %rdi\n`,
+    `    leaq av_ctx_main(%rip), %rsi\n`,
+    `    movq @av_stack_limit@(%rsi), %rax\n`,
+    `    movq @av_stack_limit@(%rdi), %rcx\n`,
+    `    movq %rcx, @av_stack_limit@(%rsi)\n`,
+    `    movq %rax, @av_stack_limit@(%rdi)\n`,
+    `    movq @av_handler@(%rsi), %rax\n`,
+    `    movq @av_handler@(%rdi), %rcx\n`,
+    `    movq %rcx, @av_handler@(%rsi)\n`,
+    `    movq %rax, @av_handler@(%rdi)\n`,
+    `    movq %rdi, %rsi\n`,
+    `    movl $0x1001, %edi\n`,
+    `    movl $158, %eax\n`,
+    `    syscall\n`,
+    `    popq %rax\n`,
+    `    ret`,
+].join("")
+
+// Where a block holds `av_ctx_main`'s address (the tag of this runtime's blocks).
+export function contextTagOffset(): integer {
+    const (_, off) = layout().syms.get("av_ctx_tag")!
+    return off
+}
+
+// The size of a context block (a multiple of 16).
+export function contextSize(): integer {
+    return layout().ctxSize
+}
+
+// Where the heap state of a thread's own heap is in its context block (a shared library with tasks makes the
+// main block itself).
+export function contextHeapOffset(): integer {
+    const (_, off) = layout().syms.get("av_ctx_own_heap")!
+    return off
+}
+
+// The start of a program with tasks (32-bit dialect + final lines, lowered by `m64.lower`).
+export function start(hooks: string, room: integer, windows: boolean): string {
+    const sub = bigstack.subRoom(room)
+    const (_, own) = layout().syms.get("av_ctx_own_heap")!
+    const base = if (windows) {
+        "    m64 leaq av_ctx_main(%rip), %rax\n    m64 movq %rax, %gs:0x28\n"
+    } else {
+        "    m64 leaq av_ctx_main(%rip), %rsi\n    m64 movl $0x1001, %edi\n    m64 movl $158, %eax\n    m64 syscall\n"
+    }
+    return `.global _start\n_start:\n${base}    m64 leaq av_ctx_main(%rip), %rax\n    m64 movq %rax, (%rax)\n    m64 leaq ${own}(%rax), %rcx\n    m64 movq %rcx, 8(%rax)\n    movl %esp, av_stack_base\n    movl %esp, av_main_sp\n    movl %esp, %eax\n${sub}    movl %eax, av_stack_limit\n    movl $1, av_is_main\n${hooks}    call av_tk_start\n    call av_top\n    call av_tk_end\n    pushl $0\n    call av_exit\n`
+}
+
+// The variables of the tasks' runtime that are one for the program.
+export const BSS: string = [
+    `\n`,
+    `av_tk_state:\n`,
+    `    w .skip 512\n`,
+    `\n`,
+    `av_tk_cs:\n`,
+    `    w .skip 64\n`,
+    `\n`,
+    `av_ml_lock:\n`,
+    `    w .skip 8\n`,
+    `\n`,
+    `av_ml_lo:\n`,
+    `    w .skip 8\n`,
+    `\n`,
+    `av_ml_hi:\n`,
+    `    w .skip 8\n`,
+    `\n`,
+    `av_ml_gen:\n`,
+    `    w .skip 8\n`,
+    `\n`,
+    `av_ml_wait:\n`,
+    `    w .skip 8\n`,
+].join("")
+
+// The tasks' runtime for this model (see `tasks_common.S` and `tasks_linux.S` for what each routine does; the
+// layouts are the 32-bit ones with words of 8 bytes).
+const RUNTIME: string = [
+    `\n`,
+    `/* av_is_block: %rax = any number -> %rcx the header word of the block in use whose contents start\n`,
+    `   there in a segment of this thread's heap, or 0 */\n`,
+    `av_is_block:\n`,
+    `    xorl %ecx, %ecx\n`,
+    `    testq $15, %rax\n`,
+    `    jnz 1f\n`,
+    `    cmpq $0x10000, %rax\n`,
+    `    jb 1f\n`,
+    `    pushq %rdx\n`,
+    `    movq av_heap_segs(%rip), %rdx\n`,
+    `2:  testq %rdx, %rdx\n`,
+    `    jz 3f\n`,
+    `    cmpq %rdx, %rax\n`,
+    `    jbe 4f\n`,
+    `    cmpq 8(%rdx), %rax\n`,
+    `    jb 5f\n`,
+    `4:  movq (%rdx), %rdx\n`,
+    `    jmp 2b\n`,
+    `5:  movq %rax, %rcx\n`,
+    `    xorq $0x5AFEB10C, %rcx\n`,
+    `    cmpq -8(%rax), %rcx\n`,
+    `    movl $0, %ecx\n`,
+    `    jne 3f\n`,
+    `    movq -16(%rax), %rcx\n`,
+    `    testq $1, %rcx\n`,
+    `    jnz 3f\n`,
+    `    xorl %ecx, %ecx\n`,
+    `3:  popq %rdx\n`,
+    `1:  ret\n`,
+    `\n`,
+    `/* av_collect: this thread's heap: its stack, its context's roots, the top-level variables in the main\n`,
+    `   thread; then the handles not reached; then every segment is swept */\n`,
+    `av_collect:\n`,
+    `    pushq %rax\n`,
+    `    pushq %rbx\n`,
+    `    pushq %rcx\n`,
+    `    pushq %rdx\n`,
+    `    pushq %rsi\n`,
+    `    pushq %rdi\n`,
+    `    pushq %rbp\n`,
+    `    pushq %r8\n`,
+    `    pushq %r9\n`,
+    `    pushq %r10\n`,
+    `    pushq %r11\n`,
+    `    cmpq $0, av_gc_off(%rip)\n`,
+    `    jne 8f\n`,
+    `    movq av_heap_segs(%rip), %rax\n`,
+    `    testq %rax, %rax\n`,
+    `    jz 8f\n`,
+    `    movq av_heap_top(%rip), %rcx\n`,
+    `    movq %rcx, 16(%rax)\n`,
+    `    movq %rsp, %rsi\n`,
+    `    movq av_stack_base(%rip), %rdi\n`,
+    `    call av_mark_range\n`,
+    `    leaq av_ctx_roots(%rip), %rsi\n`,
+    `    leaq av_ctx_roots_end(%rip), %rdi\n`,
+    `    call av_mark_range\n`,
+    `    cmpq $0, av_is_main(%rip)\n`,
+    `    je 6f\n`,
+    `    leaq av_globals(%rip), %rsi\n`,
+    `    leaq av_globals_end(%rip), %rdi\n`,
+    `    call av_mark_range\n`,
+    `    movq av_ml_hi(%rip), %rdi\n`,
+    `    testq %rdi, %rdi\n`,
+    `    jz 6f\n`,
+    `    movq av_ml_lo(%rip), %rsi\n`,
+    `    call av_mark_range\n`,
+    `6:  call av_handles_sweep\n`,
+    `    leaq av_free_lists(%rip), %rdi\n`,
+    `    movl $81, %ecx\n`,
+    `    xorl %eax, %eax\n`,
+    `    cld\n`,
+    `    rep stosq\n`,
+    `    movq %rax, av_heap_freed(%rip)\n`,
+    `    movq av_heap_segs(%rip), %rbp\n`,
+    `7:  testq %rbp, %rbp\n`,
+    `    jz 8f\n`,
+    `    leaq 48(%rbp), %rsi\n`,
+    `    xorl %edi, %edi\n`,
+    `1:  cmpq 16(%rbp), %rsi\n`,
+    `    jae 9f\n`,
+    `    movq (%rsi), %rax\n`,
+    `    movq %rax, %rbx\n`,
+    `    andq $-16, %rbx\n`,
+    `    testq $1, %rax\n`,
+    `    jz 2f\n`,
+    `    testq $8, %rax\n`,
+    `    jnz 4f\n`,
+    `    testq $2, %rax\n`,
+    `    jz 2f\n`,
+    `    andq $-3, (%rsi)\n`,
+    `4:  call av_run_done\n`,
+    `    jmp 3f\n`,
+    `2:  testq %rdi, %rdi\n`,
+    `    jnz 5f\n`,
+    `    movq %rsi, %rdi\n`,
+    `    movq %rbx, (%rsi)\n`,
+    `    jmp 3f\n`,
+    `5:  addq %rbx, (%rdi)\n`,
+    `    movq $0, 8(%rsi)\n`,
+    `3:  addq %rbx, %rsi\n`,
+    `    jmp 1b\n`,
+    `9:  call av_run_done\n`,
+    `    movq (%rbp), %rbp\n`,
+    `    jmp 7b\n`,
+    `8:  popq %r11\n`,
+    `    popq %r10\n`,
+    `    popq %r9\n`,
+    `    popq %r8\n`,
+    `    popq %rbp\n`,
+    `    popq %rdi\n`,
+    `    popq %rsi\n`,
+    `    popq %rdx\n`,
+    `    popq %rcx\n`,
+    `    popq %rbx\n`,
+    `    popq %rax\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_handle_new(record): a new handle in this heap (the caller has counted it) */\n`,
+    `av_handle_new:\n`,
+    `    pushq $16\n`,
+    `    call av_alloc_bytes\n`,
+    `    addq $8, %rsp\n`,
+    `    movq 8(%rsp), %rcx\n`,
+    `    movq %rcx, (%rax)\n`,
+    `    movq av_heap_handles(%rip), %rcx\n`,
+    `    movq %rcx, 8(%rax)\n`,
+    `    movq %rax, av_heap_handles(%rip)\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_handles_sweep: the handles the collector did not reach leave the list, their records are counted\n`,
+    `   off */\n`,
+    `av_handles_sweep:\n`,
+    `    pushq %rbx\n`,
+    `    leaq av_heap_handles(%rip), %rbx\n`,
+    `1:  movq (%rbx), %rax\n`,
+    `    testq %rax, %rax\n`,
+    `    jz 3f\n`,
+    `    testq $2, -16(%rax)\n`,
+    `    jz 2f\n`,
+    `    leaq 8(%rax), %rbx\n`,
+    `    jmp 1b\n`,
+    `2:  movq 8(%rax), %rcx\n`,
+    `    movq %rcx, (%rbx)\n`,
+    `    pushq (%rax)\n`,
+    `    call av_shared_drop\n`,
+    `    addq $8, %rsp\n`,
+    `    jmp 1b\n`,
+    `3:  popq %rbx\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_shared_drop(record): one handle less; a record nobody holds goes on av_dead */\n`,
+    `av_shared_drop:\n`,
+    `    movq 8(%rsp), %rax\n`,
+    `    lock decq (%rax)\n`,
+    `    jnz 1f\n`,
+    `    movq av_dead(%rip), %rcx\n`,
+    `    movq %rcx, 16(%rax)\n`,
+    `    movq %rax, av_dead(%rip)\n`,
+    `1:  ret\n`,
+    `\n`,
+    `av_shared_keep:\n`,
+    `    movq 8(%rsp), %rax\n`,
+    `    lock incq (%rax)\n`,
+    `    ret\n`,
+    `\n`,
+    `av_dead_take:\n`,
+    `    movq av_dead(%rip), %rax\n`,
+    `    testq %rax, %rax\n`,
+    `    jz 1f\n`,
+    `    movq 16(%rax), %rcx\n`,
+    `    movq %rcx, av_dead(%rip)\n`,
+    `1:  ret\n`,
+    `\n`,
+    `/* av_os_more(n): a new segment for a block that needs n more bytes than the newest one has. */\n`,
+    `av_os_more:\n`,
+    `    pushq %rbx\n`,
+    `    pushq %rsi\n`,
+    `    movq 24(%rsp), %rbx\n`,
+    `    movq av_heap_end(%rip), %rax\n`,
+    `    subq av_heap_top(%rip), %rax\n`,
+    `    addq %rax, %rbx\n`,
+    `    jc 8f\n`,
+    `    addq $111, %rbx\n`,
+    `    jc 8f\n`,
+    `    andq $-16, %rbx\n`,
+    `    cmpq $0, av_heap_kind(%rip)\n`,
+    `    jne 3f\n`,
+    `    addq $0xFFFF, %rbx\n`,
+    `    jc 8f\n`,
+    `    andq $-65536, %rbx\n`,
+    `    movq av_heap_total(%rip), %rax\n`,
+    `    shrq $3, %rax\n`,
+    `    cmpq $0x1000000, %rax\n`,
+    `    jbe 5f\n`,
+    `    movl $0x1000000, %eax\n`,
+    `5:  andq $-65536, %rax\n`,
+    `    cmpq %rbx, %rax\n`,
+    `    jbe 6f\n`,
+    `    pushq %rbx\n`,
+    `    movq %rax, %rbx\n`,
+    `    pushq %rbx\n`,
+    `    call av_os_map\n`,
+    `    addq $8, %rsp\n`,
+    `    testq %rax, %rax\n`,
+    `    jnz 7f\n`,
+    `    popq %rbx\n`,
+    `6:  pushq %rbx\n`,
+    `    call av_os_map\n`,
+    `    addq $8, %rsp\n`,
+    `    jmp 4f\n`,
+    `7:  addq $8, %rsp\n`,
+    `    jmp 4f\n`,
+    `3:  pushq %rbx\n`,
+    `    call av_shared_get\n`,
+    `    addq $8, %rsp\n`,
+    `4:  testq %rax, %rax\n`,
+    `    jz 8f\n`,
+    `    movq av_heap_segs(%rip), %rdx\n`,
+    `    testq %rdx, %rdx\n`,
+    `    jz 2f\n`,
+    `    movq av_heap_top(%rip), %rcx\n`,
+    `    movq av_heap_end(%rip), %rsi\n`,
+    `    subq %rcx, %rsi\n`,
+    `    jz 1f\n`,
+    `    movq %rsi, (%rcx)\n`,
+    `    movq $0, 8(%rcx)\n`,
+    `    pushq %rdx\n`,
+    `    leaq 16(%rcx), %rdx\n`,
+    `    call av_free_put\n`,
+    `    popq %rdx\n`,
+    `1:  movq av_heap_end(%rip), %rcx\n`,
+    `    movq %rcx, 16(%rdx)\n`,
+    `2:  movq %rdx, (%rax)\n`,
+    `    movq %rbx, 32(%rax)\n`,
+    `    leaq -16(%rax,%rbx,1), %rcx\n`,
+    `    movq %rcx, 8(%rax)\n`,
+    `    movq %rcx, av_heap_end(%rip)\n`,
+    `    leaq 48(%rax), %rcx\n`,
+    `    movq %rcx, 16(%rax)\n`,
+    `    movq %rcx, av_heap_top(%rip)\n`,
+    `    movq %rax, av_heap_segs(%rip)\n`,
+    `    addq %rbx, av_heap_total(%rip)\n`,
+    `    movq av_heap_end(%rip), %rcx\n`,
+    `    subq av_heap_total(%rip), %rcx\n`,
+    `    movq %rcx, av_heap_lo(%rip)\n`,
+    `    movl $1, %eax\n`,
+    `    popq %rsi\n`,
+    `    popq %rbx\n`,
+    `    ret\n`,
+    `8:  xorl %eax, %eax\n`,
+    `    popq %rsi\n`,
+    `    popq %rbx\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_heap_free: the end of a heap: its handles are counted off, its segments given back */\n`,
+    `av_heap_free:\n`,
+    `    pushq %rbx\n`,
+    `    movq av_heap_handles(%rip), %rbx\n`,
+    `1:  testq %rbx, %rbx\n`,
+    `    jz 2f\n`,
+    `    pushq (%rbx)\n`,
+    `    call av_shared_drop\n`,
+    `    addq $8, %rsp\n`,
+    `    movq 8(%rbx), %rbx\n`,
+    `    jmp 1b\n`,
+    `2:  movq av_heap_segs(%rip), %rbx\n`,
+    `    movq $0, av_heap_segs(%rip)\n`,
+    `    movq $0, av_heap_handles(%rip)\n`,
+    `3:  testq %rbx, %rbx\n`,
+    `    jz 4f\n`,
+    `    pushq 32(%rbx)\n`,
+    `    pushq %rbx\n`,
+    `    movq (%rbx), %rbx\n`,
+    `    cmpq $0, av_heap_kind(%rip)\n`,
+    `    jne 5f\n`,
+    `    call av_os_unmap\n`,
+    `    jmp 6f\n`,
+    `5:  call av_shared_free\n`,
+    `6:  addq $16, %rsp\n`,
+    `    jmp 3b\n`,
+    `4:  movq $0, av_heap_top(%rip)\n`,
+    `    movq $0, av_heap_end(%rip)\n`,
+    `    movq $0, av_heap_lo(%rip)\n`,
+    `    movq $0, av_heap_total(%rip)\n`,
+    `    pushq %rdi\n`,
+    `    leaq av_free_lists(%rip), %rdi\n`,
+    `    movl $81, %ecx\n`,
+    `    xorl %eax, %eax\n`,
+    `    cld\n`,
+    `    rep stosq\n`,
+    `    popq %rdi\n`,
+    `    popq %rbx\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_write(ptr, len): a thread's output is gathered up to the end of its line */\n`,
+    `av_write:\n`,
+    `    cmpq $2, av_to_stderr(%rip)\n`,
+    `    je av_write_hook_go\n`,
+    `    cmpq $0, av_to_stderr(%rip)\n`,
+    `    jne 5f\n`,
+    `    movq 16(%rsp), %rcx\n`,
+    `    movq av_line_len(%rip), %rax\n`,
+    `    addq %rcx, %rax\n`,
+    `    jc 5f\n`,
+    `    cmpq $512, %rax\n`,
+    `    ja 5f\n`,
+    `    pushq %rsi\n`,
+    `    pushq %rdi\n`,
+    `    leaq av_line(%rip), %rdi\n`,
+    `    addq av_line_len(%rip), %rdi\n`,
+    `    movq 24(%rsp), %rsi\n`,
+    `    cld\n`,
+    `    rep movsb\n`,
+    `    movq %rax, av_line_len(%rip)\n`,
+    `    popq %rdi\n`,
+    `    popq %rsi\n`,
+    `    movq 8(%rsp), %rdx\n`,
+    `    movq 16(%rsp), %rcx\n`,
+    `    testq %rcx, %rcx\n`,
+    `    jz 9f\n`,
+    `    cmpb $10, -1(%rdx,%rcx,1)\n`,
+    `    je av_line_flush\n`,
+    `9:  ret\n`,
+    `5:  call av_line_flush\n`,
+    `    pushq av_to_stderr(%rip)\n`,
+    `    pushq 24(%rsp)\n`,
+    `    pushq 24(%rsp)\n`,
+    `    call av_write_fd\n`,
+    `    addq $24, %rsp\n`,
+    `    ret\n`,
+    `\n`,
+    `av_line_flush:\n`,
+    `    movq av_line_len(%rip), %rax\n`,
+    `    testq %rax, %rax\n`,
+    `    jz 1f\n`,
+    `    movq $0, av_line_len(%rip)\n`,
+    `    pushq $0\n`,
+    `    pushq %rax\n`,
+    `    leaq av_line(%rip), %rax\n`,
+    `    pushq %rax\n`,
+    `    call av_write_fd\n`,
+    `    addq $24, %rsp\n`,
+    `1:  ret\n`,
+    `\n`,
+    `av_tk_heap_bytes:\n`,
+    `    movl $@heap_size@, %eax\n`,
+    `    ret\n`,
+    `\n`,
+    `av_tk_stack_bytes:\n`,
+    `    movl $@stack@, %eax\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_tk_call_into(code, args, words, out): calls a task's lambda with the words at args (and 0 as its\n`,
+    `   own block); its result (%rax, %rdx) goes to the two words at out */\n`,
+    `av_tk_call_into:\n`,
+    `    pushq %rbp\n`,
+    `    movq %rsp, %rbp\n`,
+    `    pushq $0\n`,
+    `    movq 32(%rbp), %rcx\n`,
+    `    movq 24(%rbp), %rdx\n`,
+    `1:  testq %rcx, %rcx\n`,
+    `    jz 2f\n`,
+    `    decq %rcx\n`,
+    `    pushq (%rdx,%rcx,8)\n`,
+    `    jmp 1b\n`,
+    `2:  call *16(%rbp)\n`,
+    `    movq 40(%rbp), %rcx\n`,
+    `    movq %rax, (%rcx)\n`,
+    `    movq %rdx, 8(%rcx)\n`,
+    `    movq %rbp, %rsp\n`,
+    `    popq %rbp\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_write_fd(ptr, len, which): to the standard output (0) or the error output */\n`,
+    `av_write_fd:\n`,
+    `    pushq %rsi\n`,
+    `    pushq %rdi\n`,
+    `    movl $1, %edi\n`,
+    `    cmpq $0, 40(%rsp)\n`,
+    `    je 1f\n`,
+    `    movl $2, %edi\n`,
+    `1:  movq 24(%rsp), %rsi\n`,
+    `    movq 32(%rsp), %rdx\n`,
+    `    movl $1, %eax\n`,
+    `    syscall\n`,
+    `    popq %rdi\n`,
+    `    popq %rsi\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_exit(code): every thread ends (\`exit_group\`) */\n`,
+    `av_exit:\n`,
+    `    call av_line_flush\n`,
+    `    movq 8(%rsp), %rdi\n`,
+    `    movl $231, %eax\n`,
+    `    syscall\n`,
+    `\n`,
+    `/* av_os_map(size): zeroed memory (\`mmap\`; 0 when there is none); av_os_unmap(address, size) */\n`,
+    `av_os_map:\n`,
+    `    pushq %rsi\n`,
+    `    pushq %rdi\n`,
+    `    xorl %edi, %edi\n`,
+    `    movq 24(%rsp), %rsi\n`,
+    `    movl $3, %edx\n`,
+    `    movl $0x22, %r10d\n`,
+    `    movq $-1, %r8\n`,
+    `    xorl %r9d, %r9d\n`,
+    `    movl $9, %eax\n`,
+    `    syscall\n`,
+    `    cmpq $-4096, %rax\n`,
+    `    jbe 1f\n`,
+    `    xorl %eax, %eax\n`,
+    `1:  popq %rdi\n`,
+    `    popq %rsi\n`,
+    `    ret\n`,
+    `\n`,
+    `av_os_unmap:\n`,
+    `    pushq %rsi\n`,
+    `    pushq %rdi\n`,
+    `    movq 24(%rsp), %rdi\n`,
+    `    movq 32(%rsp), %rsi\n`,
+    `    movl $11, %eax\n`,
+    `    syscall\n`,
+    `    popq %rdi\n`,
+    `    popq %rsi\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_tk_clone(task): a thread for the task (%rax: 0 when that failed). */\n`,
+    `av_tk_clone:\n`,
+    `    pushq %rbx\n`,
+    `    pushq %rsi\n`,
+    `    pushq %rdi\n`,
+    `    pushq %rbp\n`,
+    `    pushq $@stack@\n`,
+    `    call av_os_map\n`,
+    `    addq $8, %rsp\n`,
+    `    testq %rax, %rax\n`,
+    `    jz 9f\n`,
+    `    movq %rax, %rbp\n`,
+    `    movq %rax, %rdi\n`,
+    `    movl $@stack@, %esi\n`,
+    `    movl $15, %edx\n`,
+    `    movl $28, %eax\n`,
+    `    syscall\n`,
+    `    movq %rbp, %rax\n`,
+    `    movq 40(%rsp), %rbx\n`,
+    `    leaq @stack@(%rax), %rsi\n`,
+    `    subq $@ctx_size@, %rsi\n`,
+    `    movl $0x850F00, %edi\n`,
+    `    xorl %edx, %edx\n`,
+    `    xorl %r10d, %r10d\n`,
+    `    xorl %r8d, %r8d\n`,
+    `    movl $56, %eax\n`,
+    `    syscall\n`,
+    `    testq %rax, %rax\n`,
+    `    jz 1f\n`,
+    `    cmpq $-4096, %rax\n`,
+    `    jbe 8f\n`,
+    `    xorl %eax, %eax\n`,
+    `    jmp 9f\n`,
+    `8:  movl $1, %eax\n`,
+    `9:  popq %rbp\n`,
+    `    popq %rdi\n`,
+    `    popq %rsi\n`,
+    `    popq %rbx\n`,
+    `    ret\n`,
+    `1:  movq %rsp, %rsi\n`,
+    `    movl $0x1001, %edi\n`,
+    `    movl $158, %eax\n`,
+    `    syscall\n`,
+    `    movq %rsp, %rax\n`,
+    `    movq %rax, (%rax)\n`,
+    `    leaq av_ctx_main(%rip), %rcx\n`,
+    `    movq %rcx, @av_ctx_tag@(%rax)\n`,
+    `    leaq @av_ctx_own_heap@(%rax), %rcx\n`,
+    `    movq %rcx, 8(%rax)\n`,
+    `    movq %rbp, av_stack_lo(%rip)\n`,
+    `    movq %rsp, av_stack_base(%rip)\n`,
+    `    leaq @stack_spare@(%rbp), %rcx\n`,
+    `    movq %rcx, av_stack_limit(%rip)\n`,
+    `    pushq %rbx\n`,
+    `    call av_tk_body\n`,
+    `    addq $8, %rsp\n`,
+    `    call av_heap_free\n`,
+    `    call av_tk_reap\n`,
+    `    call av_line_flush\n`,
+    `    movq av_stack_lo(%rip), %rdi\n`,
+    `    movl $@stack@, %esi\n`,
+    `    movl $11, %eax\n`,
+    `    syscall\n`,
+    `    xorl %edi, %edi\n`,
+    `    movl $60, %eax\n`,
+    `    syscall\n`,
+].join("")
+
+// `name`, `name+N` or `name-N` before `(%rip)`: the variable and the offset.
+export function ripName(op: string): (string, integer) || null {
+    if (!op.endsWith("(%rip)")) { return null }
+    const inner = op.slice(0, op.length - 6)
+    let i = -1
+    for (let k = 0; k < inner.length; k++) {
+        if (inner[k] == "+" || inner[k] == "-") {
+            i = k
+            break
+        }
+    }
+    if (i > 0) {
+        let num = inner.slice(i)
+        while (num.startsWith("+")) { num = num.slice(1) }
+        const v = parseWhole(num, "9223372036854775807")
+        if (v == null) { return null }
+        return (inner.slice(0, i), v!)
+    }
+    return (inner, 0)
+}
+
+// One instruction of final text that names per-thread variables.
+function rewrite(instr: string, lay: Layout, windows: boolean): string[] || ThreadFail {
+    return rewriteIn(instr, lay, windows, false)
+}
+
+function splitAtSpace(instr: string): (string, string) {
+    let k = 0
+    for (const c of instr.chars()) {
+        if (c == " " || c == "\t" || c == "\n" || c == "\r") {
+            return (instr.slice(0, k), instr.slice(k + 1))
+        }
+        k += 1
+    }
+    return (instr, "")
+}
+
+// `rewrite`; `mac`: a macOS program (the block's address in the thread's TSD slot, `m64_mac`).
+function rewriteIn(instr: string, lay: Layout, windows: boolean, mac: boolean): string[] || ThreadFail {
+    const (m, rest) = splitAtSpace(instr)
+    if (m.startsWith(".")) {
+        return new ThreadFail("a per-thread variable used as data")
+    }
+    if (rest.includes("%r12") || ((windows || mac) && rest.includes("%r13"))) {
+        return new ThreadFail("%r12 or %r13 with a per-thread variable")
+    }
+    if (mac) {
+        return rewriteSlot(m, rest, lay, m64Mac.CTX_LOAD, m64Mac.HEAP_LOAD)
+    }
+    if (windows) {
+        return rewriteWindows(m, rest, lay)
+    }
+    const ops: string[] = operands(rest)
+    const before: string[] = []
+    let found = 0
+    for (let k = 0; k < ops.length; k++) {
+        const op = ops[k]
+        if (!namesKnown(op, lay)) {
+            continue
+        }
+        const star = if (op.startsWith("*")) { "*" } else { "" }
+        const plain = if (op.startsWith("*")) { op.slice(1) } else { op }
+        const rn = ripName(plain)
+        if (rn == null) { return new ThreadFail(`the operand \`${op}\``) }
+        const (name, off0) = rn!
+        const s = lay.syms.get(name)
+        if (s == null) { return new ThreadFail(`the operand \`${op}\``) }
+        const (cls, at) = s!
+        found += 1
+        const off = at + off0
+        // `leaq name(%rip), %reg`: the base into %reg, then the address
+        if (m == "leaq" && k == 0 && ops.length == 2) {
+            const r = ops[1]
+            before.push(`movq %gs:${if (cls == Class.Ctx) { 0 } else { 8 }}, ${r}`)
+            before.push(`leaq ${off}(${r}), ${r}`)
+            return before
+        }
+        if (cls == Class.Ctx) {
+            ops[k] = `${star}%gs:${off}`
+        } else {
+            before.push("movq %gs:8, %r12")
+            ops[k] = `${star}${off}(%r12)`
+        }
+    }
+    if (found != 1) {
+        return new ThreadFail("two per-thread variables in one instruction")
+    }
+    before.push(`${m} ${ops.join(", ")}`)
+    return before
+}
+
+function namesKnown(text: string, lay: Layout): boolean {
+    // Every per-thread variable is an `av_` name
+    for (const n of avNames(text)) {
+        if (lay.syms.has(n)) { return true }
+    }
+    return false
+}
+
+// `rewrite` on Windows: `%gs:0x28` holds the context block's address (X64M-21).
+function rewriteWindows(m: string, rest: string, lay: Layout): string[] || ThreadFail {
+    return rewriteSlot(m, rest, lay, ["movq %gs:0x28, %r13"], ["movq %gs:0x28, %r12", "movq 8(%r12), %r12"])
+}
+
+// `rewrite` when a slot of the thread holds the context block's address: `ctx` loads it into %r13, `heap` the
+// active heap's state into %r12.
+function rewriteSlot(m: string, rest: string, lay: Layout, ctx: string[], heap: string[]): string[] || ThreadFail {
+    const ops: string[] = operands(rest)
+    const before: string[] = []
+    let found = 0
+    for (let k = 0; k < ops.length; k++) {
+        const op = ops[k]
+        if (!namesKnown(op, lay)) {
+            continue
+        }
+        const star = if (op.startsWith("*")) { "*" } else { "" }
+        const plain = if (op.startsWith("*")) { op.slice(1) } else { op }
+        const rn = ripName(plain)
+        if (rn == null) { return new ThreadFail(`the operand \`${op}\``) }
+        const (name, off0) = rn!
+        const s = lay.syms.get(name)
+        if (s == null) { return new ThreadFail(`the operand \`${op}\``) }
+        const (cls, at) = s!
+        found += 1
+        const off = at + off0
+        const reg = if (cls == Class.Ctx) { "%r13" } else { "%r12" }
+        const load = if (cls == Class.Ctx) { ctx } else { heap }
+        for (const l of load) { before.push(l) }
+        ops[k] = `${star}${off}(${reg})`
+    }
+    if (found != 1) {
+        return new ThreadFail("two per-thread variables in one instruction")
+    }
+    before.push(`${m} ${ops.join(", ")}`)
+    return before
+}
+
+// The final text of a program with tasks, every use of a per-thread variable through `%gs`.
+export function threadPass(text: string, windows: boolean): string || ThreadFail {
+    return threadPassIn(text, windows, !windows && m64Mac.on())
+}
+
+// `threadPass`; `mac`: a macOS program (`m64_mac`: the TSD slot's variables follow the main block).
+function threadPassIn(text: string, windows: boolean, mac: boolean): string || ThreadFail {
+    const lay = layout()
+    const out: string[] = []
+    for (const line of text.lines()) {
+        if (!line.includes("av_") || !namesKnown(line, lay)) {
+            out.push(line)
+            out.push("\n")
+            continue
+        }
+        const trimmed = line.trim()
+        let rest = trimmed
+        let labels = ""
+        while (true) {
+            const c = m64.labelEnd(rest)
+            if (c == null) { break }
+            const label = rest.slice(0, c!)
+            if (!lay.syms.has(label)) {
+                labels += rest.slice(0, c! + 1)
+                labels += " "
+            }
+            rest = rest.slice(c! + 1).trimStart()
+        }
+        if (labels.length > 0) {
+            out.push(labels)
+            out.push("\n")
+        }
+        if (rest.length == 0 || !namesKnown(rest, lay)) {
+            if (rest.length > 0) {
+                out.push(`    ${rest}\n`)
+            }
+            continue
+        }
+        const r = rewriteIn(rest, lay, windows, mac)
+        // `case ls: string[]:` does not parse; the error is handled first, then `?`
+        switch (r) {
+            case f: ThreadFail:
+                return new ThreadFail(`${f.why} in \`${trimmed}\``)
+            default:
+                break
+        }
+        for (const l of r?) {
+            out.push(`    ${l}\n`)
+        }
+    }
+    out.push(`.bss\n.align 16\nav_ctx_main:\n    .skip ${lay.ctxSize}\n`)
+    if (mac) {
+        out.push(m64Mac.TSD_BSS)
+    }
+    return out.join("")
+}

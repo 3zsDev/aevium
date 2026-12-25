@@ -1,0 +1,1552 @@
+//! The thumb target's own runtime, written in Aevium and compiled by the thumb backend itself (a firmware
+//! image gets only the functions it reaches). It may use only what the backend compiles without a heap of its
+//! own: numbers, `internal.mem`, loops, functions. Routines in assembly that it calls.
+"use manual memory"
+import * as mem from internal.mem
+
+extern function av_alloc(n: usize, flags: usize): usize
+extern function av_collect()
+extern function av_oom()
+extern function av_str_ptr(s: string): usize
+extern function av_str_len(s: string): usize
+extern function av_mkstr(p: usize, n: usize): string
+extern function av_heap_start(): usize
+extern function av_heap_end(): usize
+extern function av_stack_top(): usize
+extern function av_globals_start(): usize
+extern function av_globals_end(): usize
+extern function av_mark_stack(): usize
+// Memory a word at a time (`internal.mem` takes `integer` addresses).
+extern function av_ld(at: usize): usize
+extern function av_st(at: usize, value: usize)
+extern function av_ld8(at: usize): u8
+extern function av_st8(at: usize, value: u8)
+extern function av_mcopy(to: usize, from: usize, n: usize)
+extern function av_mzero(to: usize, n: usize)
+
+// The heap is one stretch of RAM: heap_lo .. heap_top is cut into blocks, heap_top .. heap_end has never been
+// used (still zero).
+
+const MAGIC: usize = 0x5AFEB10C
+const MARK_ROOM: usize = 64
+// List k: pieces of (4W << k) bytes up to twice that; 4W = 1 << CLS_SHIFT; a word = 1 << W_SHIFT bytes.
+const CLS_SHIFT: usize = (target.pointerBits >> 5) + 3
+const W_SHIFT: usize = (target.pointerBits >> 5) + 1
+
+let heap_lo: usize = 0
+let heap_top: usize = 0
+let heap_end: usize = 0
+let free_bits: usize = 0
+let bins: usize = 0
+let bump: usize = 0
+let mark_count: usize = 0
+let overflowed: usize = 0
+
+/**
+ * The heap's first use: the table of lists (one word per list, enough lists for the heap's size, a multiple
+ * of 8 bytes), then the blocks.
+ */
+function heap_init() {
+    bins = av_heap_start()
+    heap_end = av_heap_end()
+    let lists = log2((heap_end - bins) >> CLS_SHIFT) + 1
+    if (lists < 2) { lists = 2 }
+    heap_lo = bins + ((lists * W + 7) & SIZE_MASK)
+    heap_top = heap_lo
+    free_bits = 0
+    bump = 0
+}
+
+/** The whole number part of log2(v) (0 for v = 0): one step per bit (small sizes: a step or two). */
+function log2(v: usize): usize {
+    let s = v >> 1
+    let k: usize = 0
+    while (s != 0) {
+        s = s >> 1
+        k += 1
+    }
+    return k
+}
+
+/** The list of a piece of `size` bytes. */
+function list_of(size: usize): usize {
+    const k = log2(size >> CLS_SHIFT)
+    const last = ((heap_lo - bins) >> W_SHIFT) - 1
+    return if (k < last) { k } else { last }
+}
+
+/** Files the piece at `p` (its size is in its header) on the list of its size. */
+function put(p: usize) {
+    const k = list_of(av_ld(p - 2 * W))
+    const at = bins + (k << W_SHIFT)
+    av_st(p, av_ld(at))
+    av_st(at, p)
+    free_bits = free_bits | (usize(1) << k)
+}
+
+/**
+ * Takes the piece `p` of list `k` off it, and gives a block of `size` bytes cut from its end; the rest
+ * becomes bump when there is none, else it is filed again.
+ */
+function split(at: usize, p: usize, k: usize, size: usize): usize {
+    av_st(at, av_ld(p))
+    if (av_ld(bins + (k << W_SHIFT)) == 0) { free_bits = free_bits & ~(usize(1) << k) }
+    const left = av_ld(p - 2 * W) - size
+    if (left < 4 * W) { return p }
+    const b = p + left
+    av_st(b - 2 * W, size)
+    av_st(p - 2 * W, left)
+    if (bump == 0) { bump = p } else { put(p) }
+    return b
+}
+
+/**
+ * The piece `p` (off its list) becomes a block of `size` bytes, or of all of it when the rest could not be a
+ * block; the rest is filed again.
+ */
+function cut(p: usize, size: usize): usize {
+    const have = av_ld(p - 2 * W) & SIZE_MASK
+    if (have - size >= 4 * W) {
+        const rest = p + size
+        av_st(rest - 2 * W, have - size)
+        av_st(rest - W, 0)
+        put(rest)
+        av_st(p - 2 * W, size)
+    }
+    return p
+}
+
+/**
+ * A block of at least `size` bytes when bump has no room: the first piece of the size's list c when it is
+ * large enough, else the first of the lowest non-empty list above c, or 0.
+ */
+function take(size: usize): usize {
+    const near = take_any(size, 16)
+    if (near != 0) { return near }
+    const c = list_of(size)
+    let k = c
+    let p = av_ld(bins + (c << W_SHIFT))
+    if (p == 0 || av_ld(p - 2 * W) < size) {
+        if (c + 1 >= W * 8) { return 0 }
+        let above = free_bits >> (c + 1)
+        if (above == 0) { return 0 }
+        k = c + 1
+        while ((above & 1) == 0) {
+            above = above >> 1
+            k += 1
+        }
+        p = av_ld(bins + (k << W_SHIFT))
+    }
+    return split(bins + (k << W_SHIFT), p, k, size)
+}
+
+/**
+ * The first piece of the size's list that is large enough, as `take` cuts it, or 0: a walk of one list, at
+ * most `most` pieces.
+ */
+function take_any(size: usize, most: usize): usize {
+    const c = list_of(size)
+    let prev = bins + (c << W_SHIFT)
+    let p = av_ld(prev)
+    let seen: usize = 0
+    while (p != 0 && seen < most) {
+        if (av_ld(p - 2 * W) >= size) { return split(prev, p, c, size) }
+        prev = p
+        p = av_ld(p)
+        seen += 1
+    }
+    return 0
+}
+
+/** `n` zeroed bytes; `flags` 4: they hold no addresses of blocks. */
+function alloc(n: usize, flags: usize): usize {
+    if (heap_lo == 0) { heap_init() }
+    if (n > heap_end - heap_lo) { av_oom() }
+    let size = (n + (2 * W + 7)) & SIZE_MASK
+    if (size < 4 * W) { size = 4 * W }
+    let tries: usize = 0
+    while (true) {
+        let b: usize = 0
+        const bp = bump
+        if (bp != 0) {
+            const have = av_ld(bp - 2 * W)
+            if (have >= size + 4 * W) {
+                b = bp + (have - size)
+                av_st(b - 2 * W, size)
+                av_st(bp - 2 * W, have - size)
+            } else if (have >= size) {
+                b = bp
+                bump = 0
+            }
+        }
+        if (b == 0 && free_bits != 0) { b = take(size) }
+        if (b != 0) {
+            const got = av_ld(b - 2 * W)
+            av_mzero(b, got - 2 * W)
+            return finish(b, got, flags)
+        }
+        if (heap_end - heap_top >= size) {
+            b = heap_top + 2 * W
+            heap_top += size
+            return finish(b, size, flags)
+        }
+        if (free_bits != 0) { b = take_any(size, heap_end - heap_lo) }
+        if (b != 0) {
+            const got = av_ld(b - 2 * W)
+            av_mzero(b, got - 2 * W)
+            return finish(b, got, flags)
+        }
+        if (tries == 1) { av_oom() }
+        tries = 1
+        av_collect()
+    }
+    return 0
+}
+
+/**
+ * Like `alloc`, but the contents start at a multiple of `align`: the stretch in front of it becomes a free
+ * piece of its own.
+ */
+function alloc_aligned(n: usize, flags: usize, align: usize): usize {
+    if (heap_lo == 0) { heap_init() }
+    if (align <= 8) { return alloc(n, flags) }
+    if (n > heap_end - heap_lo) { av_oom() }
+    let size = (n + (2 * W + 7)) & SIZE_MASK
+    if (size < 4 * W) { size = 4 * W }
+    const lists = (heap_lo - bins) >> W_SHIFT
+    let tries: usize = 0
+    while (true) {
+        // Bump is searched with the lists: filed first, also after the collection made it again
+        if (bump != 0) {
+            put(bump)
+            bump = 0
+        }
+        let k = list_of(size)
+        while (k < lists) {
+            let prev = bins + (k << W_SHIFT)
+            let b = av_ld(prev)
+            while (b != 0) {
+                const have = av_ld(b - 2 * W) & SIZE_MASK
+                const next = av_ld(b)
+                let c = (b + align - 1) & ~(align - 1)
+                while (c != b && c - b < 4 * W) { c += align }
+                if (c - b + size <= have) {
+                    // C - b: the piece left in front; the one behind is cut off only when it can be a block
+                    av_st(prev, next)
+                    if (av_ld(bins + (k << W_SHIFT)) == 0) { free_bits = free_bits & ~(usize(1) << k) }
+                    if (c != b) {
+                        av_st(b - 2 * W, c - b)
+                        av_st(b - W, 0)
+                        put(b)
+                    }
+                    av_st(c - 2 * W, have - (c - b))
+                    cut(c, size)
+                    const got = av_ld(c - 2 * W)
+                    av_mzero(c, got - 2 * W)
+                    return finish(c, got, flags)
+                }
+                prev = b
+                b = next
+            }
+            k += 1
+        }
+        const g = heap_top + 2 * W
+        let c = (g + align - 1) & ~(align - 1)
+        while (c != g && c - g < 4 * W) { c += align }
+        if (heap_end - heap_top >= c - g + size) {
+            if (c != g) {
+                av_st(g - 2 * W, c - g)
+                av_st(g - W, 0)
+                put(g)
+            }
+            heap_top = c - 2 * W + size
+            return finish(c, size, flags)
+        }
+        if (tries == 1) { av_oom() }
+        tries = 1
+        av_collect()
+    }
+    return 0
+}
+
+function finish(b: usize, size: usize, flags: usize): usize {
+    av_st(b - 2 * W, size | 1 | flags)
+    av_st(b - W, b ^ MAGIC)
+    return b
+}
+
+function is_block(w: usize): boolean {
+    if ((w & 7) != 0 || w <= heap_lo || w >= heap_top) { return false }
+    if (av_ld(w - W) != (w ^ MAGIC)) { return false }
+    return (av_ld(w - 2 * W) & 1) != 0
+}
+
+function mark(w: usize) {
+    if (!is_block(w)) { return }
+    const h = av_ld(w - 2 * W)
+    if ((h & 2) != 0) { return }
+    av_st(w - 2 * W, h | 2)
+    if ((h & 4) != 0) { return }
+    if (mark_count == MARK_ROOM) {
+        overflowed = 1
+        return
+    }
+    av_st(av_mark_stack() + mark_count * W, w)
+    mark_count += 1
+}
+
+/** Looks into the blocks on the list until it is empty. */
+function drain() {
+    while (mark_count > 0) {
+        mark_count -= 1
+        const b = av_ld(av_mark_stack() + mark_count * W)
+        const end = b + (av_ld(b - 2 * W) & SIZE_MASK) - 2 * W
+        let p = b
+        while (p < end) {
+            mark(av_ld(p))
+            p += W
+        }
+    }
+}
+
+function roots(lo: usize, hi: usize) {
+    let p = lo
+    while (p < hi) {
+        mark(av_ld(p))
+        drain()
+        p += W
+    }
+}
+
+/** Gives back the blocks nothing can reach (`sp`: where the pushed registers start). */
+function collect(sp: usize) {
+    if (heap_lo == 0) { return }
+    overflowed = 0
+    sx_gen += 1
+    mark_count = 0
+    roots(sp, av_stack_top())
+    roots(av_globals_start(), av_globals_end())
+    while (overflowed != 0) {
+        overflowed = 0
+        let b = heap_lo + 2 * W
+        while (b < heap_top) {
+            const h = av_ld(b - 2 * W)
+            if ((h & 7) == 3) {
+                const end = b + (h & SIZE_MASK) - 2 * W
+                let p = b
+                while (p < end) {
+                    mark(av_ld(p))
+                    drain()
+                    p += W
+                }
+            }
+            b += h & SIZE_MASK
+        }
+    }
+    // sweep: blocks not marked are free; free neighbours become one piece, filed by its size
+    av_mzero(bins, heap_lo - bins)
+    free_bits = 0
+    bump = 0
+    let run: usize = 0
+    let b = heap_lo + 2 * W
+    while (b < heap_top) {
+        const h = av_ld(b - 2 * W)
+        const size = h & SIZE_MASK
+        if ((h & 3) == 3) {
+            av_st(b - 2 * W, h & ~2)
+            if (run != 0) {
+                file_run(run)
+                run = 0
+            }
+        } else if (run == 0) {
+            run = b
+            av_st(b - 2 * W, size)
+            av_st(b - W, 0)
+        } else {
+            av_st(run - 2 * W, av_ld(run - 2 * W) + size)
+            av_st(b - W, 0)
+        }
+        b += size
+    }
+    if (run != 0) { file_run(run) }
+}
+
+/** (the sweep) A run of free blocks, made one piece: it becomes bump, the one before is filed. */
+function file_run(p: usize) {
+    if (bump != 0) { put(bump) }
+    bump = p
+}
+
+/**
+ * The heap is sane: every block's header, every list's pieces, free_bits, and the bytes on the lists are the
+ * bytes of the free pieces met walking the heap.
+ */
+function heap_check() {
+    if (heap_lo == 0) { return }
+    let freed: usize = 0
+    let pieces: usize = 0
+    let b = heap_lo + 2 * W
+    while (b < heap_top) {
+        const h = av_ld(b - 2 * W)
+        const size = h & SIZE_MASK
+        if (size < 4 * W || b - 2 * W + size > heap_top) { panic("heap check: a block's size is wrong") }
+        if ((h & 2) != 0) { panic("heap check: a block is still marked") }
+        if ((h & 1) != 0) {
+            if (av_ld(b - W) != (b ^ MAGIC)) { panic("heap check: a block's second word is wrong") }
+        } else {
+            if (av_ld(b - W) != 0) { panic("heap check: a free piece looks like a block") }
+            freed += size
+            pieces += 1
+        }
+        b += size
+    }
+    const lists = (heap_lo - bins) >> W_SHIFT
+    let listed: usize = 0
+    let count: usize = 0
+    let k: usize = 0
+    while (k < lists) {
+        let p = av_ld(bins + (k << W_SHIFT))
+        const bit = (free_bits >> k) & 1
+        if ((p != 0) != (bit != 0)) { panic("heap check: free_bits does not match the lists") }
+        while (p != 0) {
+            if ((p & 7) != 0 || p <= heap_lo || p >= heap_top) { panic("heap check: a list holds an address outside the heap") }
+            const h = av_ld(p - 2 * W)
+            if ((h & 7) != 0) { panic("heap check: a list holds a block in use") }
+            if (list_of(h) != k) { panic("heap check: a piece is on the list of another size") }
+            listed += h
+            count += 1
+            if (count > pieces) { panic("heap check: the lists hold more pieces than the heap") }
+            p = av_ld(p)
+        }
+        k += 1
+    }
+    if (bump != 0) {
+        const h = av_ld(bump - 2 * W)
+        if ((bump & 7) != 0 || bump <= heap_lo || bump >= heap_top || (h & 7) != 0) { panic("heap check: bump is not a free piece") }
+        listed += h
+        count += 1
+    }
+    if (listed != freed || count != pieces) { panic("heap check: free pieces are missing from the lists") }
+}
+
+/** How many bytes of the heap are in use (blocks that are not free), for tests. */
+function heap_used(): usize {
+    let used: usize = 0
+    let b = heap_lo + 2 * W
+    while (b < heap_top) {
+        const h = av_ld(b - 2 * W)
+        if ((h & 1) != 0) { used += h & SIZE_MASK }
+        b += h & SIZE_MASK
+    }
+    return used
+}
+
+// A string is (address, length in bytes): r0, r1.
+
+function concat(a: string, b: string): string {
+    const na = av_str_len(a)
+    const nb = av_str_len(b)
+    if (na == 0) { return b }
+    if (nb == 0) { return a }
+    // The length of both must be an address: in WASI's 4 GiB one long string added to itself could go past it
+    if (comptime target.freestanding == false) { if (na + nb < na) { av_oom() } }
+    const p = cat_block(av_str_ptr(a), na, nb)
+    if (p != av_str_ptr(a)) { av_mcopy(p, av_str_ptr(a), na) }
+    av_mcopy(p + na, av_str_ptr(b), nb)
+    return av_mkstr(p, na + nb)
+}
+
+/** The decimal digits of a whole number. */
+function str_u64(v: u64): string => digits(v, false)
+
+function str_i64(v: integer): string {
+    if (v < 0) { return digits(u64(0) - u64(v), true) }
+    return digits(u64(v), false)
+}
+
+function digits(v: u64, negative: boolean): string {
+    const p = av_alloc(24, 4)
+    let i: usize = 24
+    let x = v
+    if (x <= 0xFFFFFFFF) {
+        let y = usize(x)
+        while (true) {
+            i -= 1
+            av_st8(p + i, u8(y % 10) + 48)
+            y = y / 10
+            if (y == 0) { break }
+        }
+    } else {
+        while (true) {
+            i -= 1
+            av_st8(p + i, u8(x % 10) + 48)
+            x = x / 10
+            if (x == 0) { break }
+        }
+    }
+    if (negative) {
+        i -= 1
+        av_st8(p + i, 45)
+    }
+    av_mcopy(p, p + i, 24 - i)
+    return av_mkstr(p, 24 - i)
+}
+
+function str_eq(a: string, b: string): boolean {
+    const n = av_str_len(a)
+    if (n != av_str_len(b)) { return false }
+    const pa = av_str_ptr(a)
+    const pb = av_str_ptr(b)
+    if (pa == pb) { return true }
+    let i: usize = 0
+    while (i < n) {
+        if (av_ld8(pa + i) != av_ld8(pb + i)) { return false }
+        i += 1
+    }
+    return true
+}
+
+/** -1, 0 or 1 as `a` is before, the same as, or after `b` (byte by byte). */
+function str_cmp(a: string, b: string): i32 {
+    const na = av_str_len(a)
+    const nb = av_str_len(b)
+    const pa = av_str_ptr(a)
+    const pb = av_str_ptr(b)
+    let i: usize = 0
+    while (i < na && i < nb) {
+        const x = av_ld8(pa + i)
+        const y = av_ld8(pb + i)
+        if (x != y) { return if (x < y) { -1 } else { 1 } }
+        i += 1
+    }
+    if (na == nb) { return 0 }
+    return if (na < nb) { -1 } else { 1 }
+}
+
+/** How many characters (UTF-8 sequences) a string has. */
+function str_len(s: string): usize {
+    const p = av_str_ptr(s)
+    const n = av_str_len(s)
+    if (comptime target.freestanding == false) { if (n >= 64) { return sx_count(p, n) } }
+    let count: usize = 0
+    let i: usize = 0
+    while (i < n) {
+        if ((av_ld8(p + i) & 0xC0) != 0x80) { count += 1 }
+        i += 1
+    }
+    return count
+}
+
+/**
+ * `"..."` around a string, with `\` before `"` and `\`, and escapes for line breaks and tabs (how a string
+ * inside an array or object is written).
+ */
+function quote(s: string): string {
+    const p = av_str_ptr(s)
+    const n = av_str_len(s)
+    let extra: usize = 2
+    let i: usize = 0
+    while (i < n) {
+        const c = av_ld8(p + i)
+        if (c == 34 || c == 92 || c == 10 || c == 13 || c == 9) { extra += 1 } else if (c < 32) { extra += 5 }
+        i += 1
+    }
+    const q = av_alloc(n + extra, 4)
+    av_st8(q, 34)
+    let o: usize = 1
+    i = 0
+    while (i < n) {
+        const c = av_ld8(av_str_ptr(s) + i)
+        if (c < 32 && c != 10 && c != 13 && c != 9) {
+            // The other control characters as a escape with four hex digits, like the interpreter
+            av_st8(q + o, 92)
+            av_st8(q + o + 1, 117)
+            av_st8(q + o + 2, 48)
+            av_st8(q + o + 3, 48)
+            av_st8(q + o + 4, if (c >= 16) { 49 } else { 48 })
+            av_st8(q + o + 5, if ((c & 15) < 10) { 48 + (c & 15) } else { 87 + (c & 15) })
+            o += 5
+        } else if (c == 34 || c == 92 || c == 10 || c == 13 || c == 9) {
+            av_st8(q + o, 92)
+            o += 1
+            av_st8(q + o, if (c == 10) { 110 } else if (c == 13) { 114 } else if (c == 9) { 116 } else { c })
+        } else {
+            av_st8(q + o, c)
+        }
+        o += 1
+        i += 1
+    }
+    av_st8(q + o, 34)
+    return av_mkstr(q, o + 1)
+}
+
+/** The bytes `from` . */
+function bytes_of(s: string, from: usize, to: usize): string {
+    if (to <= from) { return "" }
+    if (from == 0 && to == av_str_len(s)) { return s }
+    const p = av_alloc(to - from, 4)
+    av_mcopy(p, av_str_ptr(s) + from, to - from)
+    return av_mkstr(p, to - from)
+}
+
+/** Where character `k` starts (a byte offset; the length when there are fewer characters). */
+function byte_at(s: string, k: usize): usize {
+    const p = av_str_ptr(s)
+    const n = av_str_len(s)
+    if (comptime target.freestanding == false) { if (n >= 64 && k >= 32) { return sx_byte(p, n, k) } }
+    let i: usize = 0
+    let c: usize = 0
+    while (i < n) {
+        if ((av_ld8(p + i) & 0xC0) != 0x80) {
+            if (c == k) { return i }
+            c += 1
+        }
+        i += 1
+    }
+    return n
+}
+
+/** How many characters the first `b` bytes of a string hold. */
+function chars_before(s: string, b: usize): usize {
+    const p = av_str_ptr(s)
+    let count: usize = 0
+    let i: usize = 0
+    while (i < b) {
+        if ((av_ld8(p + i) & 0xC0) != 0x80) { count += 1 }
+        i += 1
+    }
+    return count
+}
+
+/** Where `part` first is in `s` at or after byte `from` (a byte offset), or 0xFFFFFFFF. */
+function find(s: string, part: string, from: usize): usize {
+    const n = av_str_len(s)
+    const m = av_str_len(part)
+    if (m > n) { return 0xFFFFFFFF }
+    const p = av_str_ptr(s)
+    const q = av_str_ptr(part)
+    let i = from
+    while (i + m <= n) {
+        let k: usize = 0
+        while (k < m && av_ld8(p + i + k) == av_ld8(q + k)) { k += 1 }
+        if (k == m) { return i }
+        i += 1
+    }
+    return 0xFFFFFFFF
+}
+
+function str_contains(s: string, part: string): boolean => find(s, part, 0) != 0xFFFFFFFF
+
+function str_startsWith(s: string, part: string): boolean {
+    const m = av_str_len(part)
+    if (m > av_str_len(s)) { return false }
+    return str_eq(bytes_of(s, 0, m), part)
+}
+
+function str_endsWith(s: string, part: string): boolean {
+    const n = av_str_len(s)
+    const m = av_str_len(part)
+    if (m > n) { return false }
+    return str_eq(bytes_of(s, n - m, n), part)
+}
+
+function str_indexOf(s: string, part: string): integer {
+    const b = find(s, part, 0)
+    if (b == 0xFFFFFFFF) { return -1 }
+    return integer(chars_before(s, b))
+}
+
+function str_lastIndexOf(s: string, part: string): integer {
+    let last: usize = 0xFFFFFFFF
+    let b = find(s, part, 0)
+    while (b != 0xFFFFFFFF) {
+        last = b
+        b = find(s, part, b + 1)
+    }
+    if (last == 0xFFFFFFFF) { return -1 }
+    return integer(chars_before(s, last))
+}
+
+/** A place counted from the end when negative, kept within 0 .. len. */
+function clamp(i: integer, len: usize): usize {
+    let k = i
+    if (k < 0) { k += integer(len) }
+    if (k < 0) { return 0 }
+    if (k > integer(len)) { return len }
+    return usize(k)
+}
+
+function str_slice(s: string, from: integer, to: integer): string {
+    const len = str_len(s)
+    const a = clamp(from, len)
+    let b = clamp(to, len)
+    if (b < a) { b = a }
+    return bytes_of(s, byte_at(s, a), byte_at(s, b))
+}
+
+extern function av_panic_at(message: string, place: usize)
+
+function index_message(len: usize, i: integer): string {
+    return concat(concat(concat("string index out of bounds: the length is ", str_i64(integer(len))), " but the index is "), str_i64(i))
+}
+
+/** `s[i]`; `place` is where it is written, for the panic. */
+function str_at(s: string, i: integer, place: usize): string {
+    const len = str_len(s)
+    let k = i
+    if (k < 0 || k >= integer(len)) { av_panic_at(index_message(len, k), place) }
+    const a = byte_at(s, usize(k))
+    return bytes_of(s, a, byte_at(s, usize(k) + 1))
+}
+
+function str_codeAt(s: string, i: integer): integer {
+    const len = str_len(s)
+    if (i < 0 || i >= integer(len)) { av_panic_at(index_message(len, i), 0) }
+    const p = av_str_ptr(s) + byte_at(s, usize(i))
+    const b = usize(av_ld8(p))
+    if (b < 0x80) { return integer(b) }
+    const c1 = usize(av_ld8(p + 1)) & 0x3F
+    if (b < 0xE0) { return integer(((b & 0x1F) << 6) | c1) }
+    const c2 = usize(av_ld8(p + 2)) & 0x3F
+    if (b < 0xF0) { return integer(((b & 0x0F) << 12) | (c1 << 6) | c2) }
+    const c3 = usize(av_ld8(p + 3)) & 0x3F
+    return integer(((b & 0x07) << 18) | (c1 << 12) | (c2 << 6) | c3)
+}
+
+/** The upper- (`up`) or lower-case partner of a character that has one single character. */
+function case_cp(c: usize, up: boolean): usize {
+    if (c < 0x80) {
+        if (up && c >= 97 && c <= 122) { return c - 32 }
+        if (!up && c >= 65 && c <= 90) { return c + 32 }
+        return c
+    }
+    if (up) {
+        if (c >= 0xE0 && c <= 0xFE && c != 0xF7) { return c - 32 }
+        if (c == 0xFF) { return 0x178 }
+        if (c == 0xB5) { return 0x39C }
+        if (c == 0x3C2) { return 0x3A3 }
+        if (c == 0x131) { return 0x49 }
+        if (c == 0x17F) { return 0x53 }
+        if (c >= 0x3B1 && c <= 0x3CB) { return c - 32 }
+        if (c == 0x3AC) { return 0x386 }
+        if (c >= 0x3AD && c <= 0x3AF) { return c - 37 }
+        if (c == 0x3CC) { return 0x38C }
+        if (c == 0x3CD || c == 0x3CE) { return c - 63 }
+        if (c >= 0x430 && c <= 0x44F) { return c - 32 }
+        if (c >= 0x450 && c <= 0x45F) { return c - 80 }
+        if (c >= 0x561 && c <= 0x586) { return c - 48 }
+        if (c >= 0xFF41 && c <= 0xFF5A) { return c - 32 }
+    } else {
+        if (c >= 0xC0 && c <= 0xDE && c != 0xD7) { return c + 32 }
+        if (c == 0x178) { return 0xFF }
+        if (c >= 0x391 && c <= 0x3AB && c != 0x3A2) { return c + 32 }
+        if (c == 0x386) { return 0x3AC }
+        if (c >= 0x388 && c <= 0x38A) { return c + 37 }
+        if (c == 0x38C) { return 0x3CC }
+        if (c == 0x38E || c == 0x38F) { return c + 63 }
+        if (c >= 0x410 && c <= 0x42F) { return c + 32 }
+        if (c >= 0x400 && c <= 0x40F) { return c + 80 }
+        if (c >= 0x531 && c <= 0x556) { return c + 48 }
+        if (c >= 0xFF21 && c <= 0xFF3A) { return c + 32 }
+    }
+    // Pairs, the capital first (even), or the other way round where `odd_upper`
+    if (c >= 0x100 && c <= 0x17F && c != 0x130 && c != 0x131 && c != 0x138 && c != 0x149 && c != 0x178 && c != 0x17F) {
+        const odd_upper = (c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17E)
+        const is_upper = if (odd_upper) { c % 2 == 1 } else { c % 2 == 0 }
+        if (up && !is_upper) { return c - 1 }
+        if (!up && is_upper) { return c + 1 }
+        return c
+    }
+    if ((c >= 0x460 && c <= 0x481) || (c >= 0x48A && c <= 0x4BF) || (c >= 0x4D0 && c <= 0x52F) || (c >= 0x1E00 && c <= 0x1E95) || (c >= 0x1EA0 && c <= 0x1EFF)) {
+        if (up && c % 2 == 1) { return c - 1 }
+        if (!up && c % 2 == 0) { return c + 1 }
+    }
+    return c
+}
+
+function cp_len(b: usize): usize => if (b < 0xC0) { 1 } else if (b < 0xE0) { 2 } else if (b < 0xF0) { 3 } else { 4 }
+
+function cp_dec(p: usize): usize {
+    const b = usize(av_ld8(p))
+    if (b < 0x80) { return b }
+    const c1 = usize(av_ld8(p + 1)) & 0x3F
+    if (b < 0xE0) { return ((b & 0x1F) << 6) | c1 }
+    const c2 = usize(av_ld8(p + 2)) & 0x3F
+    if (b < 0xF0) { return ((b & 0x0F) << 12) | (c1 << 6) | c2 }
+    const c3 = usize(av_ld8(p + 3)) & 0x3F
+    return ((b & 0x07) << 18) | (c1 << 12) | (c2 << 6) | c3
+}
+
+/** Writes the UTF-8 of `c` at `p` (nothing when `p` is 0); returns its length. */
+function put_cp(p: usize, c: usize): usize {
+    if (c < 0x80) {
+        if (p != 0) { av_st8(p, u8(c)) }
+        return 1
+    }
+    if (c < 0x800) {
+        if (p != 0) {
+            av_st8(p, u8(0xC0 | (c >> 6)))
+            av_st8(p + 1, u8(0x80 | (c & 0x3F)))
+        }
+        return 2
+    }
+    if (c < 0x10000) {
+        if (p != 0) {
+            av_st8(p, u8(0xE0 | (c >> 12)))
+            av_st8(p + 1, u8(0x80 | ((c >> 6) & 0x3F)))
+            av_st8(p + 2, u8(0x80 | (c & 0x3F)))
+        }
+        return 3
+    }
+    if (p != 0) {
+        av_st8(p, u8(0xF0 | (c >> 18)))
+        av_st8(p + 1, u8(0x80 | ((c >> 12) & 0x3F)))
+        av_st8(p + 2, u8(0x80 | ((c >> 6) & 0x3F)))
+        av_st8(p + 3, u8(0x80 | (c & 0x3F)))
+    }
+    return 4
+}
+
+function nz(p: usize, k: usize): usize {
+    if (p == 0) { return 0 }
+    return p + k
+}
+
+/** This part keeps its count of lines. */
+function case_other(p: usize, c: usize, up: boolean): usize {
+    return put_cp(p, case_cp(c, up))
+}
+function is_cased(c: usize): boolean => if (c < 0x80) { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) } else { case_cp(c, true) != c || case_cp(c, false) != c || c == 0xDF || c == 0xAA || c == 0xBA }
+function is_ign(c: usize): boolean => c == 0x27 || c == 0x2E || c == 0x3A || c == 0x5E || c == 0x60 || c == 0xA8 || c == 0xAD || c == 0xAF || c == 0xB4 || c == 0xB7 || c == 0xB8 || (c >= 0x2B0 && c <= 0x36F) || c == 0x374 || c == 0x375 || c == 0x37A || c == 0x384 || c == 0x385 || c == 0x387 || (c >= 0x200B && c <= 0x200F) || c == 0x2018 || c == 0x2019
+
+/**
+ * The case-changed text of `c` (one to three characters: ß is SS, and so on) at `p` (0: only measure);
+ * `last`: a capital sigma that ends a word (`word_final`).
+ */
+function put_case(p: usize, c: usize, up: boolean, last: boolean): usize {
+    if (up) {
+        if (c == 0xDF) { return put_cp(p, 0x53) + put_cp(nz(p, 1), 0x53) }
+        if (c == 0x149) { return put_cp(p, 0x2BC) + put_cp(nz(p, 2), 0x4E) }
+        if (c == 0x1F0) { return put_cp(p, 0x4A) + put_cp(nz(p, 1), 0x30C) }
+    } else {
+        if (c == 0x130) { return put_cp(p, 0x69) + put_cp(nz(p, 1), 0x307) }
+        if (c == 0x3A3) {
+            if (last) { return put_cp(p, 0x3C2) }
+            return put_cp(p, 0x3C3)
+        }
+    }
+    return case_other(p, c, up)
+}
+
+/**
+ * Letters changed (`up`: to capitals) like the interpreter does: ASCII, Latin, Greek, Cyrillic, Armenian,
+ * fullwidth; other characters stay.
+ */
+function change_case(s: string, up: boolean): string {
+    const n = av_str_len(s)
+    if (n == 0) { return s }
+    const src = av_str_ptr(s)
+    let total: usize = 0
+    let pass = 0
+    let p: usize = 0
+    while (pass < 2) {
+        let i: usize = 0
+        let o: usize = 0
+        while (i < n) {
+            const c = cp_dec(src + i)
+            const w = cp_len(usize(av_ld8(src + i)))
+            let at: usize = 0
+            if (pass == 1) { at = p + o }
+            o += put_case(at, c, up, c == 0x3A3 && !up && word_final(src, n, i, w))
+            i += w
+        }
+        if (pass == 0) {
+            total = o
+            p = av_alloc(total, 4)
+        }
+        pass += 1
+    }
+    return av_mkstr(p, total)
+}
+
+function str_upper(s: string): string => change_case(s, true)
+function str_lower(s: string): string => change_case(s, false)
+
+function is_space(c: u8): boolean => c == 32 || (c >= 9 && c <= 13)
+
+function str_trim(s: string): string => str_trimEnd(str_trimStart(s))
+
+/**
+ * The bytes of the white space character that starts at `i` (0: none): ASCII, U+0085, U+00A0, U+1680,
+ * U+2000-200A, U+2028, U+2029, U+202F, U+205F, U+3000.
+ */
+function ws_at(p: usize, i: usize, n: usize): usize {
+    const c = av_ld8(p + i)
+    if (is_space(c)) { return 1 }
+    if (c == 0xC2 && i + 1 < n) {
+        const d = av_ld8(p + i + 1)
+        if (d == 0x85 || d == 0xA0) { return 2 }
+    }
+    if (i + 2 < n) {
+        const d = av_ld8(p + i + 1)
+        const e = av_ld8(p + i + 2)
+        if (c == 0xE1 && d == 0x9A && e == 0x80) { return 3 }
+        if (c == 0xE2 && d == 0x80 && ((e >= 0x80 && e <= 0x8A) || e == 0xA8 || e == 0xA9 || e == 0xAF)) { return 3 }
+        if (c == 0xE2 && d == 0x81 && e == 0x9F) { return 3 }
+        if (c == 0xE3 && d == 0x80 && e == 0x80) { return 3 }
+    }
+    return 0
+}
+
+/** The bytes of the white space character that ends at `b` (0: none). */
+function ws_before(p: usize, b: usize): usize {
+    if (b >= 1 && is_space(av_ld8(p + b - 1))) { return 1 }
+    if (b >= 2 && ws_at(p, b - 2, b) == 2) { return 2 }
+    if (b >= 3 && ws_at(p, b - 3, b) == 3) { return 3 }
+    return 0
+}
+
+function str_trimStart(s: string): string {
+    const p = av_str_ptr(s)
+    const n = av_str_len(s)
+    let a: usize = 0
+    while (a < n && ws_at(p, a, n) > 0) { a += ws_at(p, a, n) }
+    return bytes_of(s, a, n)
+}
+
+function str_trimEnd(s: string): string {
+    const p = av_str_ptr(s)
+    let b = av_str_len(s)
+    while (b > 0 && ws_before(p, b) > 0) { b -= ws_before(p, b) }
+    return bytes_of(s, 0, b)
+}
+
+function str_repeat(s: string, times: integer): string {
+    if (times < 0) { av_panic_at(concat(concat("cannot repeat a string a negative number of times (", str_i64(times)), ")"), 0) }
+    const n = av_str_len(s)
+    if (times == 0 || n == 0) { return "" }
+    const total = array_bytes(array_count(times), n)
+    const p = av_alloc(total, 4)
+    let i: usize = 0
+    while (i < total) {
+        av_mcopy(p + i, av_str_ptr(s), n)
+        i += n
+    }
+    return av_mkstr(p, total)
+}
+
+function str_replace(s: string, from: string, to: string): string {
+    if (av_str_len(from) == 0) { return s }
+    let out = ""
+    let at: usize = 0
+    let b = find(s, from, 0)
+    while (b != 0xFFFFFFFF) {
+        out = concat(concat(out, bytes_of(s, at, b)), to)
+        at = b + av_str_len(from)
+        b = find(s, from, at)
+    }
+    return concat(out, bytes_of(s, at, av_str_len(s)))
+}
+
+function str_pad(s: string, want: integer, fill: string, start: boolean): string {
+    const have = integer(str_len(s))
+    if (want <= have || av_str_len(fill) == 0) { return s }
+    let pad = ""
+    while (integer(str_len(pad)) < want - have) { pad = concat(pad, fill) }
+    pad = str_slice(pad, 0, want - have)
+    return if (start) { concat(pad, s) } else { concat(s, pad) }
+}
+
+function str_padStart(s: string, want: integer, fill: string): string => str_pad(s, want, fill, true)
+function str_padEnd(s: string, want: integer, fill: string): string => str_pad(s, want, fill, false)
+
+function str_split(s: string, sep: string): string[] {
+    if (av_str_len(sep) == 0) { return str_chars(s) }
+    const out: string[] = []
+    let at: usize = 0
+    let b = find(s, sep, 0)
+    while (b != 0xFFFFFFFF) {
+        out.push(bytes_of(s, at, b))
+        at = b + av_str_len(sep)
+        b = find(s, sep, at)
+    }
+    out.push(bytes_of(s, at, av_str_len(s)))
+    return out
+}
+
+function str_chars(s: string): string[] {
+    const out: string[] = []
+    const n = av_str_len(s)
+    let i: usize = 0
+    while (i < n) {
+        let j = i + 1
+        while (j < n && (av_ld8(av_str_ptr(s) + j) & 0xC0) == 0x80) { j += 1 }
+        out.push(bytes_of(s, i, j))
+        i = j
+    }
+    return out
+}
+
+function str_lines(s: string): string[] {
+    const out = str_split(s, "\n")
+    let k = 0
+    while (k < out.length) {
+        if (str_endsWith(out[k], "\r")) { out[k] = bytes_of(out[k], 0, av_str_len(out[k]) - 1) }
+        k += 1
+    }
+    if (out.length > 0 && av_str_len(out[out.length - 1]) == 0) { out.pop() }
+    return out
+}
+
+// An array is a block [length, room, address of the block of the elements], a word each.
+
+// The largest size of one block: half the addresses (with more, sums of sizes could wrap to a small number).
+function half_size(): usize => (~usize(0)) >> 1
+
+/**
+ * The bytes of `n` elements of `size` bytes each. A size that memory cannot have is "out of memory", instead
+ * of coming out small in the word and being written past.
+ */
+function array_bytes(n: usize, size: usize): usize {
+    if (size == 0) { return 0 }
+    let most = half_size()
+    let s = size - 1
+    while (s > 0) {
+        most = most >> 1
+        s = s >> 1
+    }
+    if (n > most) { av_oom() }
+    return n * size
+}
+
+/** A count of the program (64 bits) as a word. */
+function array_count(n: integer): usize {
+    if (n > integer(half_size())) { av_oom() }
+    return usize(n)
+}
+
+/** A new array of `n` zeroed elements of `size` bytes (`flags` 4: they hold no addresses). */
+function arr_new(n: usize, size: usize, flags: usize): usize {
+    const a = av_alloc(3 * W, 0)
+    let room = n
+    if (room < 4) { room = 4 }
+    const d = av_alloc(array_bytes(room, size), flags)
+    av_st(a, n)
+    av_st(a + W, room)
+    av_st(a + 2 * W, d)
+    return a
+}
+
+/** Room for one more element at the end (the length grows by one): its address. */
+function arr_add(a: usize, size: usize, flags: usize): usize {
+    const n = av_ld(a)
+    const room = av_ld(a + W)
+    if (n == room) {
+        const d = av_alloc(array_bytes(room * 2, size), flags)
+        av_mcopy(d, av_ld(a + 2 * W), n * size)
+        av_st(a + W, room * 2)
+        av_st(a + 2 * W, d)
+    }
+    av_st(a, n + 1)
+    return av_ld(a + 2 * W) + n * size
+}
+
+// Array methods the backends call (shared by thumb, riscv, arm64; `rt_lang_arr_*`).
+
+/** `a.concat(b)`: a new array (elements of `size` bytes; `flags` 4: they hold no addresses). */
+function std_arr_concat(a: usize, b: usize, size: usize, flags: usize): usize {
+    const na = av_ld(a)
+    const nb = av_ld(b)
+    const c = arr_new(na + nb, size, flags)
+    av_mcopy(av_ld(c + 2 * W), av_ld(a + 2 * W), na * size)
+    av_mcopy(av_ld(c + 2 * W) + na * size, av_ld(b + 2 * W), nb * size)
+    return c
+}
+
+/**
+ * `a.insert(i, v)` (0 <= i <= length, checked by the caller): room for one element at `i`, the ones from
+ * there move up one place.
+ */
+function lang_arr_insert(a: usize, i: usize, size: usize, flags: usize): usize {
+    const n = av_ld(a)
+    arr_add(a, size, flags)
+    const d = av_ld(a + 2 * W)
+    let k = (n - i) * size
+    while (k > 0) {
+        k -= 1
+        av_st8(d + (i + 1) * size + k, av_ld8(d + i * size + k))
+    }
+    return d + i * size
+}
+
+/** `a.remove(i)`: the elements after `i` move down one place. */
+function lang_arr_remove(a: usize, i: usize, size: usize, flags: usize) {
+    const n = av_ld(a)
+    const d = av_ld(a + 2 * W)
+    const bytes = (n - i - 1) * size
+    let k: usize = 0
+    while (k < bytes) {
+        av_st8(d + i * size + k, av_ld8(d + (i + 1) * size + k))
+        k += 1
+    }
+    // The slot left behind: the collector scans the block whole, an address there keeps its object
+    if ((flags & 4) == 0) { av_mzero(d + (n - 1) * size, size) }
+    av_st(a, n - 1)
+}
+
+/** `a.clear()` of elements that may hold addresses: the used slots zero, then no elements. */
+function lang_arr_clear(a: usize, size: usize) {
+    av_mzero(av_ld(a + 2 * W), av_ld(a) * size)
+    av_st(a, 0)
+}
+
+/** `a.reserve(n)`: room for at least `n` elements (`place`: where it is written, for the panic). */
+function lang_arr_reserve(a: usize, n: integer, size: usize, flags: usize, place: usize) {
+    if (n < 0) { av_panic_at(concat("the capacity of an array cannot be negative, not ", str_i64(n)), place) }
+    const room = av_ld(a + W)
+    const want = array_count(n)
+    if (want <= room) { return }
+    const d = av_alloc(array_bytes(want, size), flags)
+    av_mcopy(d, av_ld(a + 2 * W), av_ld(a) * size)
+    av_st(a + W, want)
+    av_st(a + 2 * W, d)
+}
+
+/** Where the string `s` is in an array of strings, or -1. */
+function arr_str_index(a: usize, s: string): i32 {
+    const n = av_ld(a)
+    let i: usize = 0
+    while (i < n) {
+        const at = av_ld(a + 2 * W) + i * (2 * W)
+        if (str_eq(av_mkstr(av_ld(at), av_ld(at + W)), s)) { return i32(i) }
+        i += 1
+    }
+    return -1
+}
+
+/** Where the word `w` is in an array of words (objects: the same object), or -1. */
+function arr_word_index(a: usize, w: usize): i32 {
+    const n = av_ld(a)
+    let i: usize = 0
+    while (i < n) {
+        if (av_ld(av_ld(a + 2 * W) + i * W) == w) { return i32(i) }
+        i += 1
+    }
+    return -1
+}
+
+function arr_join(a: usize, sep: string): string {
+    const n = av_ld(a)
+    let out = ""
+    let i: usize = 0
+    while (i < n) {
+        if (i > 0) { out = concat(out, sep) }
+        const at = av_ld(a + 2 * W) + i * (2 * W)
+        out = concat(out, av_mkstr(av_ld(at), av_ld(at + W)))
+        i += 1
+    }
+    return out
+}
+
+/** The elements in the other order (the array itself changes). */
+function arr_reverse(a: usize, size: usize) {
+    const n = av_ld(a)
+    if (n < 2) { return }
+    const d = av_ld(a + 2 * W)
+    let i: usize = 0
+    let j = n - 1
+    while (i < j) {
+        let k: usize = 0
+        while (k < size) {
+            const x = av_ld8(d + i * size + k)
+            av_st8(d + i * size + k, av_ld8(d + j * size + k))
+            av_st8(d + j * size + k, x)
+            k += 1
+        }
+        i += 1
+        j -= 1
+    }
+}
+
+/** Elements `from` . */
+function arr_slice(a: usize, from: integer, to: integer, code: usize): usize {
+    const n = av_ld(a)
+    const s = clamp(from, n)
+    let e = clamp(to, n)
+    if (e < s) { e = s }
+    const size = code & 0xFF
+    const out = arr_new(e - s, size, if ((code & 0x100) != 0) { 4 } else { 0 })
+    av_mcopy(av_ld(out + 2 * W), av_ld(a + 2 * W) + s * size, (e - s) * size)
+    return out
+}
+
+/**
+ * Element `i` of an array of numbers as a whole number (`size` bytes; `signed`); unsigned 8-byte numbers come
+ * with their top bit flipped, so that they compare in order.
+ */
+function num_at(a: usize, i: usize, size: usize, signed: boolean): integer { if (comptime target.pointerBits == 64) { return num_at_w64(a, i, size, signed) }
+    const p = av_ld(a + 8) + i * size
+    if (size == 8) {
+        const v = (integer(av_ld(p + 4)) << 32) | integer(av_ld(p))
+        return if (signed) { v } else { v ^ (1 << 63) }
+    }
+    if (size == 4) {
+        const w = av_ld(p)
+        return if (signed) { integer(i32(w)) } else { integer(w) }
+    }
+    if (size == 2) {
+        const h = usize(av_ld8(p)) | (usize(av_ld8(p + 1)) << 8)
+        return if (signed) { integer(i16(h)) } else { integer(h) }
+    }
+    const b = av_ld8(p)
+    return if (signed) { integer(i8(b)) } else { integer(b) }
+}
+
+function str_elem(a: usize, i: usize): string {
+    const p = av_ld(a + 2 * W) + i * (2 * W)
+    return av_mkstr(av_ld(p), av_ld(p + W))
+}
+
+/** Is element `i` before element `j`? */
+function before(a: usize, i: usize, j: usize, kind: usize, size: usize): boolean {
+    if (kind == 3) { return str_cmp(str_elem(a, i), str_elem(a, j)) < 0 }
+    return num_at(a, i, size, kind == 1) < num_at(a, j, size, kind == 1)
+}
+
+/** Swaps elements i and j of the elements at `d` (whole words when the size is a multiple of one). */
+function swap(d: usize, i: usize, j: usize, size: usize) {
+    let k: usize = 0
+    if (size % W == 0) {
+        while (k < size) {
+            const x = av_ld(d + i * size + k)
+            av_st(d + i * size + k, av_ld(d + j * size + k))
+            av_st(d + j * size + k, x)
+            k += W
+        }
+        return
+    }
+    while (k < size) {
+        const x = av_ld8(d + i * size + k)
+        av_st8(d + i * size + k, av_ld8(d + j * size + k))
+        av_st8(d + j * size + k, x)
+        k += 1
+    }
+}
+
+/** `before`, with 64-bit signed integers read straight on a 64-bit target. */
+function sort_before(a: usize, d: usize, i: usize, j: usize, kind: usize, size: usize): boolean {
+    if (comptime target.pointerBits == 64) {
+        if (kind == 1 && size == 8) { return integer(av_ld(d + i * 8)) < integer(av_ld(d + j * 8)) }
+    }
+    return before(a, i, j, kind, size)
+}
+
+/** Moves element `from` down the heap of the first `end` elements. */
+function sort_down(a: usize, d: usize, from: usize, end: usize, kind: usize, size: usize) {
+    let root = from
+    while (true) {
+        let child = 2 * root + 1
+        if (child >= end) { return }
+        if (child + 1 < end && sort_before(a, d, child, child + 1, kind, size)) { child += 1 }
+        if (!sort_before(a, d, root, child, kind, size)) { return }
+        swap(d, root, child, size)
+        root = child
+    }
+}
+
+/** Sorts an array of numbers or strings in place, smallest first: a heap sort. */
+function arr_sort(a: usize, code: usize) {
+    const n = av_ld(a)
+    const kind = code & 0xFF
+    const size = code >> 8
+    if (n < 2) { return }
+    const d = av_ld(a + 2 * W)
+    let start = n / 2
+    while (start > 0) {
+        start -= 1
+        sort_down(a, d, start, n, kind, size)
+    }
+    let end = n
+    while (end > 1) {
+        end -= 1
+        swap(d, 0, end, size)
+        sort_down(a, d, 0, end, kind, size)
+    }
+}
+
+function index_error(i: integer, len: usize): string {
+    return concat(concat(concat("index out of bounds: the length is ", str_u64(u64(len))), " but the index is "), str_i64(i))
+}
+
+function negpow_error(p: integer): string => concat(concat("cannot raise an integer to a negative power (", str_i64(p)), ")")
+
+extern function av_ascii(): usize
+
+/**
+ * The character that starts at byte `i` of a string, as a string (one of ASCII is in a constant table:
+ * nothing is allocated).
+ */
+function str_char_at_byte(s: string, i: usize): string {
+    const c = av_ld8(av_str_ptr(s) + i)
+    if (c < 0x80) { return av_mkstr(av_ascii() + usize(c), 1) }
+    const n: usize = if (c >= 0xF0) { 4 } else if (c >= 0xE0) { 3 } else { 2 }
+    return bytes_of(s, i, i + n)
+}
+
+// A Map or a Set is a block of seven words.
+
+function map_new(kind: usize): usize {
+    const m = av_alloc(7 * W, 0)
+    av_st(m + 5 * W, kind)
+    return m
+}
+
+function map_hash(kind: usize, lo: usize, hi: usize): usize {
+    if (kind == 2) { return akey_hash(lo) } else if (kind == 0) {
+        return map_mix(map_mix(lo ^ map_seed()) ^ hi)
+    }
+    // strings: FNV-1a from the process's secret (`map_seed` of maps.av), then mixed
+    let h: usize = map_seed()
+    let i: usize = 0
+    while (i < hi) {
+        h = (h ^ usize(av_ld8(lo + i))) * 16777619
+        i += 1
+    }
+    return map_mix(h)
+}
+
+function map_key_eq(kind: usize, at: usize, lo: usize, hi: usize): boolean {
+    if (kind == 2) { return akey_same(av_ld(at), lo) } else if (kind == 0) { return av_ld(at) == lo && av_ld(at + W) == hi }
+    return str_eq(av_mkstr(av_ld(at), av_ld(at + W)), av_mkstr(lo, hi))
+}
+
+/** The address of the entry of this key, or 0. */
+function map_entry(m: usize, lo: usize, hi: usize): usize {
+    const slots = av_ld(m + 4 * W)
+    if (slots == 0) { return akey_empty(av_ld(m + 5 * W), lo) }
+    const kind = av_ld(m + 5 * W)
+    const index = av_ld(m + 3 * W)
+    let s = map_hash(kind, lo, hi) & (slots - 1)
+    while (true) {
+        const e = av_ld(index + s * W)
+        if (e == 0) { return 0 }
+        if (e > 1 && map_key_eq(kind, av_ld(m + 2 * W) + (e - 2) * (4 * W), lo, hi)) { return av_ld(m + 2 * W) + (e - 2) * (4 * W) }
+        s = (s + 1) & (slots - 1)
+    }
+    return 0
+}
+
+/** Puts entry `e` (from 0) into the index. */
+function map_slot(m: usize, e: usize) {
+    const slots = av_ld(m + 4 * W)
+    const at = av_ld(m + 2 * W) + e * (4 * W)
+    let s = map_hash(av_ld(m + 5 * W), av_ld(at), av_ld(at + W)) & (slots - 1)
+    const index = av_ld(m + 3 * W)
+    while (av_ld(index + s * W) != 0) {
+        s = (s + 1) & (slots - 1)
+    }
+    av_st(index + s * W, e + 2)
+}
+
+/** A new index of `slots` slots for the entries there are. */
+function map_reindex(m: usize, slots: usize) {
+    const index = av_alloc(array_bytes(slots, W), 4)
+    av_st(m + 3 * W, index)
+    av_st(m + 4 * W, slots)
+    const n = av_ld(m)
+    let e: usize = 0
+    while (e < n) {
+        map_slot(m, e)
+        e += 1
+    }
+}
+
+function map_set(m: usize, lo: usize, hi: usize, vlo: usize, vhi: usize) {
+    const found = map_entry(m, lo, hi)
+    if (found != 0) {
+        av_st(found + 2 * W, vlo)
+        av_st(found + 3 * W, vhi)
+        return
+    }
+    if (av_ld(m + 6 * W) != av_ld(m) && (av_ld(m + 6 * W) == av_ld(m + W) || (av_ld(m + 6 * W) + 1) * 2 >= av_ld(m + 4 * W))) { map_make_room(m) }
+    const used = av_ld(m + 6 * W)
+    const room = av_ld(m + W)
+    if (used == room) {
+        let more = room * 2
+        if (more < 4) { more = 4 }
+        const d = av_alloc(array_bytes(more, 4 * W), 0)
+        if (used > 0) { av_mcopy(d, av_ld(m + 2 * W), used * (4 * W)) }
+        av_st(m + 2 * W, d)
+        av_st(m + W, more)
+    }
+    const at = av_ld(m + 2 * W) + used * (4 * W)
+    av_st(at, lo)
+    av_st(at + W, hi)
+    av_st(at + 2 * W, vlo)
+    av_st(at + 3 * W, vhi)
+    av_st(m, av_ld(m) + 1)
+    av_st(m + 6 * W, used + 1)
+    const slots = av_ld(m + 4 * W)
+    if ((used + 1) * 2 >= slots) {
+        let s = slots * 2
+        if (s < 8) { s = 8 }
+        while ((used + 1) * 2 >= s) { s = s * 2 }
+        map_reindex(m, s)
+    } else { map_slot(m, used) }
+}
+
+function map_delete(m: usize, lo: usize, hi: usize): boolean {
+    const at = map_entry(m, lo, hi)
+    if (at == 0) { return false }
+    av_st(map_slot_of(m, (at - av_ld(m + 2 * W)) / (4 * W)), 1)
+    av_mzero(at, 4 * W)
+    const n = av_ld(m) - 1
+    av_st(m, n)
+    if (av_ld(m + 6 * W) - n > n + 16) { map_dense(m) }
+    return true
+}
+
+function map_clear(m: usize) {
+    av_st(m, 0)
+    av_st(m + W, 0)
+    av_st(m + 2 * W, 0)
+    av_st(m + 3 * W, 0)
+    av_st(m + 4 * W, 0)
+    av_st(m + 6 * W, 0)
+}
+
+/** The keys (`part` 0) or values (`part` 2W) as a new array of elements of `size` bytes. */
+function map_column(m: usize, part: usize, size: usize, flags: usize): usize { if (comptime target.pointerBits == 64) { return map_column_w64(m, part, size, flags) }
+    const n = av_ld(m)
+    const a = arr_new(n, size, flags)
+    const d = av_ld(a + 8)
+    let i: usize = 0
+    while (i < n) {
+        const at = av_ld(m + 8) + i * 16 + part
+        const w = av_ld(at)
+        if (size == 8) {
+            av_st(d + i * 8, w)
+            av_st(d + i * 8 + 4, av_ld(at + 4))
+        } else if (size == 4) {
+            av_st(d + i * 4, w)
+        } else if (size == 2) {
+            av_st8(d + i * 2, u8(w & 0xFF))
+            av_st8(d + i * 2 + 1, u8((w >> 8) & 0xFF))
+        } else {
+            av_st8(d + i, u8(w & 0xFF))
+        }
+        i += 1
+    }
+    return a
+}
+
+/** `new Set(array)`: adds the elements (`size` bytes each; whole numbers become `integer`s). */
+function set_add_all(m: usize, a: usize, size: usize, signed: boolean) { if (comptime target.pointerBits == 64) { return set_add_all_w64(m, a, size, signed) }
+    const n = av_ld(a)
+    let i: usize = 0
+    while (i < n) {
+        if (size == 8) {
+            const p = av_ld(a + 8) + i * 8
+            map_set(m, av_ld(p), av_ld(p + 4), 0, 0)
+        } else {
+            const v = num_at(a, i, size, signed)
+            map_set(m, usize(v & 0xFFFFFFFF), usize((v >> 32) & 0xFFFFFFFF), 0, 0)
+        }
+        i += 1
+    }
+}
+
+// Long strings walked by character index (the C route's design).
+let sx_gen: usize = 0
+let sx_p: usize = 0
+let sx_n: usize = 0
+let sx_k: usize = 0
+let sx_i: usize = 0
+let sx_c: usize = 0
+let sx_g: usize = 0
+let sx_p2: usize = 0
+let sx_n2: usize = 0
+let sx_k2: usize = 0
+let sx_i2: usize = 0
+let sx_c2: usize = 0
+let sx_g2: usize = 0
+
+/** Makes the string at `p` (`n` bytes) the first kept one: the second moved to the front, or a new place. */
+function sx_take(p: usize, n: usize) {
+    if (sx_p == p && sx_n == n && sx_g == sx_gen) { return }
+    const k = sx_k2
+    const i = sx_i2
+    const c = sx_c2
+    const fits = sx_p2 == p && sx_n2 == n && sx_g2 == sx_gen
+    sx_p2 = sx_p
+    sx_n2 = sx_n
+    sx_k2 = sx_k
+    sx_i2 = sx_i
+    sx_c2 = sx_c
+    sx_g2 = sx_g
+    sx_p = p
+    sx_n = n
+    sx_g = sx_gen
+    if (fits) {
+        sx_k = k
+        sx_i = i
+        sx_c = c
+    } else {
+        sx_k = 0
+        sx_i = 0
+        sx_c = 0
+    }
+}
+
+/** `str_len` of a long string. */
+function sx_count(p: usize, n: usize): usize {
+    sx_take(p, n)
+    if (sx_c == 0) {
+        let count: usize = 0
+        let i: usize = 0
+        while (i < n) {
+            if ((av_ld8(p + i) & 0xC0) != 0x80) { count += 1 }
+            i += 1
+        }
+        sx_c = count + 1
+    }
+    return sx_c - 1
+}
+
+/**
+ * `byte_at` of a long string, walked from the place kept: forward, or backward when that is nearer than the
+ * start.
+ */
+function sx_byte(p: usize, n: usize, k: usize): usize {
+    sx_take(p, n)
+    let c = sx_k
+    let i = sx_i
+    if (k < c) {
+        if (c - k < k) {
+            while (c > k) {
+                i -= 1
+                if ((av_ld8(p + i) & 0xC0) != 0x80) { c -= 1 }
+            }
+            sx_k = c
+            sx_i = i
+            return i
+        }
+        c = 0
+        i = 0
+    }
+    while (i < n) {
+        if ((av_ld8(p + i) & 0xC0) != 0x80) {
+            if (c == k) {
+                sx_k = c
+                sx_i = i
+                return i
+            }
+            c += 1
+        }
+        i += 1
+    }
+    sx_k = c
+    sx_i = n
+    sx_c = c + 1
+    return n
+}

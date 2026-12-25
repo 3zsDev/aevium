@@ -1,0 +1,1765 @@
+//! A PostgreSQL client, written in Aevium over `internal.net`: the frontend/backend protocol version 3.
+
+import * as net from internal.net
+import * as text from internal.text
+import * as digest from internal.digest
+import * as random from internal.random
+import * as fs from internal.fs
+import * as tls from internal.tls
+import * as x509 from internal.x509
+import * as time from internal.time
+
+/**
+ * One value of a column or a parameter. Columns are decoded by their type: `boolean` gives `Bool`;
+ * `smallint`, `integer`, `bigint` and `oid` give `Integer`; `real` and `double precision` give `Real`;
+ * `bytea` gives `Bytes`; every other type (`numeric`, `text`, dates, JSON, ...) its text as `Text`.
+ */
+export enum Value {
+    Null,
+    Bool(value: boolean),
+    Integer(value: integer),
+    Real(value: number),
+    Text(value: string),
+    Bytes(value: u8[]),
+}
+
+/**
+ * What the server reported, or a failure of the connection: `message` is the server's text after
+ * `postgres: `, `code` the SQLSTATE, `severity` (`ERROR`, `FATAL`), `detail` and `hint`.
+ */
+export class PgError extends Error {
+    declare {
+        code: string
+        severity: string
+        detail: string
+        hint: string
+    }
+
+    constructor(message: string, code: string, severity: string = "ERROR", detail: string = "", hint: string = "") {
+        super(`postgres: ${message}`)
+        this.code = code
+        this.severity = severity
+        this.detail = detail
+        this.hint = hint
+    }
+}
+
+/** A notification from `NOTIFY channel, 'payload'` on a channel this connection `listen`s to. */
+export class Notification {
+    declare {
+        channel: string
+        payload: string
+        /** The process number of the server session that sent it. */
+        sender: integer
+    }
+}
+
+/**
+ * What one statement gave: the column names and rows (empty for statements without rows), the command tag
+ * (`"SELECT 2"`, `"INSERT 0 1"`, `"UPDATE 3"`), and the number in it.
+ */
+export class Result {
+    declare {
+        columns: string[]
+        rows: Value[][]
+        command: string
+    }
+
+    constructor(columns: string[], rows: Value[][], command: string) {
+        this.columns = columns
+        this.rows = rows
+        this.command = command
+    }
+
+    /** The rows the command changed or gave: the last number of the command tag (0 if none). */
+    function affected(): integer {
+        const words = this.command.split(" ")
+        const last = words[words.length - 1]
+        if (last == "" || !text.isDigit(last.slice(0, 1))) {
+            return 0
+        }
+        integer(last)
+    }
+}
+
+/** A value as SQL would write it, for printing: `NULL`, `true`, `42`, `2.5`, `'it''s'`, `'\x01ff'`. */
+export function show(v: Value): string {
+    switch (v) {
+        case Value.Null: return "NULL"
+        case Value.Bool(b): return if (b) { "true" } else { "false" }
+        case Value.Integer(n): return `${n}`
+        case Value.Real(x): return realText(x)
+        case Value.Text(s): return "'" + s.replaceAll("'", "''") + "'"
+        case Value.Bytes(b): return "'\\x" + text.toHex(b) + "'"
+    }
+}
+
+function realText(x: number): string {
+    if (x != x) {
+        return "NaN"
+    }
+    if (x > 1.7976931348623157e308) {
+        return "Infinity"
+    }
+    if (x < -1.7976931348623157e308) {
+        return "-Infinity"
+    }
+    `${x}`
+}
+
+// What a server may make this client do. SCRAM: PostgreSQL's own default is 4096 iterations; libpq, as far as
+// I know (not checked), takes the count the server names, so `i=2147483647` is hours of CPU inside `connect`.
+const MAX_SCRAM_ITERATIONS = 1000000
+const MAX_SCRAM_SALT = 1024
+// A message other than DataRow / CopyData has no reason to be large (1 MiB); those two are held to
+// `Connection.maxMessage`.
+const MAX_SMALL_MESSAGE = 1048576
+const DEFAULT_MAX_MESSAGE = 67108864
+// The DataRow bytes one `simple` / `run` call may take in all, over every statement and row
+// (`Connection.maxResult`): 256 MiB unless changed.
+const DEFAULT_MAX_RESULT = 268435456
+// Notices and notifications nobody takes are dropped, oldest first, beyond these; a session names at most
+// this many different parameters.
+const MAX_NOTICES = 100
+const MAX_PENDING = 1000
+const MAX_PARAMETERS = 256
+
+/** Where and how to connect. `connect(url)` fills it from a URL; `connectWith(config)` takes one made by hand. */
+export class Config {
+    declare {
+        host: string
+        port: integer
+        user: string
+        password: string
+        database: string
+        /**
+         * `disable`: never TLS. `prefer` (the default): ask the server for TLS and use it when it agrees, a
+         * plain connection when it answers no (or with an error, as servers from before TLS do). `allow`: a
+         * plain connection first, and TLS only when the server refuses that one (a `pg_hba.conf` with only
+         * `hostssl` lines).
+         */
+        sslmode: string
+        /**
+         * A PEM file of the root certificates trusted by `verify-ca` and `verify-full`; "" (the default): the
+         * roots `internal.tls` trusts by default (the system's).
+         */
+        sslrootcert: string
+        /**
+         * `postgres` (default): ask with an SSLRequest first. `direct` (PostgreSQL 17): start the TLS
+         * handshake at once with ALPN `postgresql`; needs `sslmode` `require` or stricter.
+         */
+        sslnegotiation: string
+        /**
+         * A PEM file with this client's certificate (and the intermediates after it), shown when the server
+         * asks for one (`clientcert=verify-ca` / `verify-full`, or the `cert` sign-in method in
+         * `pg_hba.conf`); "" (the default): none. Needs `sslkey`.
+         */
+        sslcert: string
+        /**
+         * The PEM file of `sslcert`'s private key (PKCS#8, `EC PRIVATE KEY` or `RSA PRIVATE KEY`; not
+         * encrypted).
+         */
+        sslkey: string
+        /**
+         * "" (the default): `scram-sha-256`, and `none` when no `password` is given. The server cannot talk
+         * this client into another method: that is an error, and nothing of the password has been sent.
+         */
+        requireAuth: string
+        /**
+         * Whether the SCRAM sign-in is bound to the TLS connection (`SCRAM-SHA-256-PLUS` with
+         * `tls-server-end-point`), so that nobody between the two can pass the sign-in on (in a URL
+         * `channel_binding`). `prefer` (the default): when the server offers it. `require`: it or an error
+         * (needs TLS).
+         */
+        channelBinding: string
+        /**
+         * The most milliseconds the server may take at each step of connecting: the TCP connection, the
+         * answer to the SSLRequest, each wait of the TLS handshake, and the sign-in as a whole. A second
+         * attempt (`prefer` after an old server's error, `allow` after a refusal) has its own. In a URL,
+         * `connect_timeout` is in seconds, as libpq's.
+         */
+        connectTimeout: integer
+        applicationName: string
+        /**
+         * The SCRAM client nonce; "" (the default) picks 18 random bytes. Only for tests that replay a
+         * recorded sign-in.
+         */
+        nonce: string
+    }
+
+    constructor(host: string = "localhost", port: integer = 5432, user: string = "postgres", password: string = "", database: string = "") {
+        this.host = host
+        this.port = port
+        this.user = user
+        this.password = password
+        this.database = database
+        this.sslmode = "prefer"
+        this.sslrootcert = ""
+        this.sslnegotiation = "postgres"
+        this.sslcert = ""
+        this.sslkey = ""
+        this.requireAuth = ""
+        this.channelBinding = "prefer"
+        this.connectTimeout = 30000
+        this.applicationName = "aevium"
+        this.nonce = ""
+    }
+}
+
+/** Decodes `%XX` in a part of a URL. */
+function urlDecode(s: string): string {
+    if (!s.includes("%")) {
+        return s
+    }
+    const b = text.toBytes(s)
+    let out: u8[] = []
+    let i = 0
+    while (i < b.length) {
+        if (b[i] == u8(37) && i + 2 < b.length) {
+            out.push(u8(text.fromBase(text.fromBytes(b.slice(i + 1, i + 3)), 16)))
+            i += 3
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    text.fromBytes(out)
+}
+
+/**
+ * Reads a URL `postgres://user:password@host:port/database?sslmode=disable&applicationName=x` (or
+ * `postgresql://`); a part left out keeps `Config`'s default. An IPv6 host is written in brackets:
+ * `postgres://u@[::1]:5432/db`.
+ */
+export function parseUrl(url: string): Config {
+    let rest = ""
+    if (url.startsWith("postgres://")) {
+        rest = url.slice(11)
+    } else if (url.startsWith("postgresql://")) {
+        rest = url.slice(13)
+    } else {
+        throw new PgError(`not a PostgreSQL URL: \`${url}\` (it starts with \`postgres://\`)`, "08001", "FATAL")
+    }
+    const c = new Config()
+    let query = ""
+    const q = rest.indexOf("?")
+    if (q >= 0) {
+        query = rest.slice(q + 1)
+        rest = rest.slice(0, q)
+    }
+    const slash = rest.indexOf("/")
+    if (slash >= 0) {
+        c.database = urlDecode(rest.slice(slash + 1))
+        rest = rest.slice(0, slash)
+    }
+    const at = rest.lastIndexOf("@")
+    if (at >= 0) {
+        const who = rest.slice(0, at)
+        rest = rest.slice(at + 1)
+        const colon = who.indexOf(":")
+        if (colon >= 0) {
+            c.user = urlDecode(who.slice(0, colon))
+            c.password = urlDecode(who.slice(colon + 1))
+        } else {
+            c.user = urlDecode(who)
+        }
+    }
+    let host = rest
+    if (rest.startsWith("[")) {
+        const close = rest.indexOf("]")
+        host = rest.slice(1, close)
+        if (close + 1 < rest.length && rest.slice(close + 1, close + 2) == ":") {
+            c.port = integer(rest.slice(close + 2))
+        }
+    } else {
+        const colon = rest.lastIndexOf(":")
+        if (colon >= 0) {
+            host = rest.slice(0, colon)
+            c.port = integer(rest.slice(colon + 1))
+        }
+    }
+    if (host != "") {
+        c.host = urlDecode(host)
+    }
+    if (query != "") {
+        for (const pair of query.split("&")) {
+            const eq = pair.indexOf("=")
+            if (eq < 0) {
+                continue
+            }
+            const key = pair.slice(0, eq)
+            const value = urlDecode(pair.slice(eq + 1))
+            if (key == "sslmode") {
+                c.sslmode = value
+            } else if (key == "sslrootcert") {
+                c.sslrootcert = value
+            } else if (key == "sslnegotiation") {
+                c.sslnegotiation = value
+            } else if (key == "sslcert") {
+                c.sslcert = value
+            } else if (key == "sslkey") {
+                c.sslkey = value
+            } else if (key == "require_auth") {
+                c.requireAuth = value
+            } else if (key == "channel_binding") {
+                c.channelBinding = value
+            } else if (key == "connect_timeout") {
+                // Seconds, as libpq's; a value that is not a number is refused when connecting
+                const seconds = integer(value) else -1
+                c.connectTimeout = if (seconds < 0) { -1 } else { seconds * 1000 }
+            } else if (key == "application_name") {
+                c.applicationName = value
+            } else if (key == "user") {
+                c.user = value
+            } else if (key == "password") {
+                c.password = value
+            } else if (key == "dbname") {
+                c.database = value
+            }
+        }
+    }
+    if (c.database == "") {
+        c.database = c.user
+    }
+    c
+}
+
+/** Builds the body of a message. */
+class Out {
+    declare {
+        data: u8[]
+    }
+
+    constructor() {
+        this.data = []
+    }
+    function byte(b: integer) {
+        this.data.push(u8(b & 255))
+    }
+    function int16(n: integer) {
+        this.byte(n >> 8)
+        this.byte(n)
+    }
+    function int32(n: integer) {
+        this.byte(n >> 24)
+        this.byte(n >> 16)
+        this.byte(n >> 8)
+        this.byte(n)
+    }
+    function bytes(b: u8[]) {
+        for (const x of b) {
+            this.data.push(x)
+        }
+    }
+    /**
+     * Text with a 0 byte after it. One inside would end the text early and let the rest be read as the next
+     * field, so it is refused (nothing has been sent then: a message goes out whole).
+     */
+    function cstr(s: string) {
+        const b = text.toBytes(s)
+        if (b.includes(u8(0))) {
+            throw new PgError("text for the server must not hold a 0 byte", "22021")
+        }
+        this.bytes(b)
+        this.byte(0)
+    }
+    /** The whole message: its type byte (0: none, as for the startup message), its length, the body. */
+    function message(kind: integer): u8[] {
+        let m: u8[] = []
+        if (kind != 0) {
+            m.push(u8(kind))
+        }
+        const n = this.data.length + 4
+        m.push(u8((n >> 24) & 255))
+        m.push(u8((n >> 16) & 255))
+        m.push(u8((n >> 8) & 255))
+        m.push(u8(n & 255))
+        m.concat(this.data)
+    }
+}
+
+/** Reads the body of a message. */
+class In {
+    declare {
+        data: u8[]
+        at: integer
+    }
+
+    constructor(data: u8[]) {
+        this.data = data
+        this.at = 0
+    }
+    function byte(): integer {
+        if (this.at >= this.data.length) {
+            throw new PgError("the server sent a message that ends too early", "08P01", "FATAL")
+        }
+        const b = integer(this.data[this.at])
+        this.at += 1
+        b
+    }
+    function int16(): integer {
+        const n = this.byte() * 256 + this.byte()
+        if (n >= 32768) {
+            return n - 65536
+        }
+        n
+    }
+    function int32(): integer {
+        const n = this.byte() * 16777216 + this.byte() * 65536 + this.byte() * 256 + this.byte()
+        if (n >= 2147483648) {
+            return n - 4294967296
+        }
+        n
+    }
+    function bytes(n: integer): u8[] {
+        if (n < 0 || this.at + n > this.data.length) {
+            throw new PgError("the server sent a message that ends too early", "08P01", "FATAL")
+        }
+        const b = this.data.slice(this.at, this.at + n)
+        this.at += n
+        b
+    }
+    function cstr(): string {
+        let end = this.at
+        while (end < this.data.length && this.data[end] != u8(0)) {
+            end += 1
+        }
+        const s = text.fromBytes(this.data.slice(this.at, end))
+        this.at = end + 1
+        s
+    }
+    function left(): integer => this.data.length - this.at
+}
+
+/** The fields of an ErrorResponse or NoticeResponse as a `PgError`. */
+function errorOf(body: u8[]): PgError {
+    const r = new In(body)
+    let severity = "ERROR"
+    let code = ""
+    let message = ""
+    let detail = ""
+    let hint = ""
+    while (r.left() > 0) {
+        const field = r.byte()
+        if (field == 0) {
+            break
+        }
+        const value = r.cstr()
+        if (field == 86 || (field == 83 && severity == "ERROR")) {
+            // V (not translated) or S
+            severity = value
+        } else if (field == 67) {
+            code = value
+        } else if (field == 77) {
+            message = value
+        } else if (field == 68) {
+            detail = value
+        } else if (field == 72) {
+            hint = value
+        }
+    }
+    new PgError(message, code, severity, detail, hint)
+}
+
+// SCRAM-SHA-256 (RFC 5802, RFC 7677).
+
+function xor(a: u8[], b: u8[]): u8[] {
+    let out: u8[] = []
+    for (const i of 0..a.length) {
+        out.push(a[i] ^ b[i])
+    }
+    out
+}
+
+/** A user name as SCRAM writes it (`=` as `=3D`, `,` as `=2C`). */
+function saslName(s: string): string => s.replaceAll("=", "=3D").replaceAll(",", "=2C")
+
+/** The value of attribute `key` (`r`, `s`, `i`, `v`, `e`) in a SCRAM message, or "". */
+function scramAttr(message: string, key: string): string {
+    for (const part of message.split(",")) {
+        if (part.startsWith(key + "=")) {
+            return part.slice(key.length + 1)
+        }
+    }
+    ""
+}
+
+/**
+ * The client's side of SCRAM-SHA-256 after the server's first message: the client's final message, and the
+ * server signature the server's final message must carry (Base64).
+ */
+export function scramFinal(password: string, clientFirstBare: string, serverFirst: string, binding: u8[] = [u8(110), u8(44), u8(44)]): (string, string) {
+    const nonce = scramAttr(serverFirst, "r")
+    const salt = text.fromBase64(scramAttr(serverFirst, "s"))
+    const iterations = integer(scramAttr(serverFirst, "i")) else 0
+    if (!nonce.startsWith(scramAttr(clientFirstBare, "r")) || iterations < 1 || salt.length > MAX_SCRAM_SALT) {
+        throw new PgError("the server's SCRAM message is not valid", "08P01", "FATAL")
+    }
+    if (iterations > MAX_SCRAM_ITERATIONS) {
+        throw new PgError(`the server asks for ${iterations} SCRAM iterations (more than ${MAX_SCRAM_ITERATIONS}): refused`, "08P01", "FATAL")
+    }
+    const withoutProof = "c=" + text.toBase64(binding) + ",r=" + nonce
+    const auth = digest.utf8(clientFirstBare + "," + serverFirst + "," + withoutProof)
+    const salted = digest.pbkdf2("sha256", digest.utf8(password), salt, iterations, 32)
+    const clientKey = digest.hmac("sha256", salted, digest.utf8("Client Key"))
+    const storedKey = digest.sha256(clientKey)
+    const proof = xor(clientKey, digest.hmac("sha256", storedKey, auth))
+    const serverKey = digest.hmac("sha256", salted, digest.utf8("Server Key"))
+    const serverSignature = digest.hmac("sha256", serverKey, auth)
+    return (withoutProof + ",p=" + text.toBase64(proof), text.toBase64(serverSignature))
+}
+
+/**
+ * The `tls-server-end-point` data of a server's certificate (RFC 5929): its hash, with the hash of its
+ * signature (SHA-256 in place of MD5 and SHA-1). Empty when that signature has no hash.
+ */
+function endPoint(cert: x509.Certificate): u8[] {
+    const name = cert.signatureHash()
+    if (name == "") {
+        return []
+    }
+    digest.digest(if (name == "sha1") { "sha256" } else { name }, cert.der)
+}
+
+/**
+ * Opens a connection from a URL (`parseUrl`) and signs in. Throws a `PgError` when nobody listens there, the
+ * sign-in fails, or the server refuses.
+ */
+export function connect(url: string): Connection => connectWith(parseUrl(url))
+
+/** Opens a connection with the settings of `config` and signs in. */
+export function connectWith(config: Config): Connection {
+    const mode = config.sslmode
+    if (mode != "disable" && mode != "allow" && mode != "prefer" && mode != "require" && mode != "verify-ca" && mode != "verify-full") {
+        throw new PgError(`unknown sslmode \`${mode}\` (expected disable, allow, prefer, require, verify-ca or verify-full)`, "08001", "FATAL")
+    }
+    const strict = mode == "require" || mode == "verify-ca" || mode == "verify-full"
+    const direct = config.sslnegotiation == "direct"
+    if (!direct && config.sslnegotiation != "postgres") {
+        throw new PgError(`unknown sslnegotiation \`${config.sslnegotiation}\` (expected postgres or direct)`, "08001", "FATAL")
+    }
+    if (direct && !strict) {
+        throw new PgError(`sslnegotiation=direct needs sslmode=require, verify-ca or verify-full (not ${mode})`, "08001", "FATAL")
+    }
+    if (config.connectTimeout < 0) {
+        throw new PgError("connect_timeout is not a number of seconds (0 or more)", "08001", "FATAL")
+    }
+    if (!["prefer", "require", "disable"].includes(config.channelBinding)) {
+        throw new PgError(`unknown channel_binding \`${config.channelBinding}\` (expected prefer, require or disable)`, "08001", "FATAL")
+    }
+    if (config.channelBinding == "require" && (mode == "disable" || mode == "allow")) {
+        throw new PgError(`channel_binding=require needs TLS from the start: not with sslmode=${mode}`, "08001", "FATAL")
+    }
+    allowedMethods(config)
+    for (const (what, value) of [("user", config.user), ("database", config.database), ("application name", config.applicationName), ("password", config.password)]) {
+        if (text.toBytes(value).includes(u8(0))) {
+            throw new PgError(`the ${what} must not hold a 0 byte`, "08001", "FATAL")
+        }
+    }
+    // Files are read before connecting: a bad file is no reason to open a socket
+    let roots: x509.Certificate[] || null = null
+    if (config.sslrootcert != "" && (mode == "verify-ca" || mode == "verify-full")) {
+        roots = readRoots(config.sslrootcert)
+    }
+    const creds = readCredentials(config)
+    if (mode == "allow") {
+        // Plain first; TLS only when the server refused that connection
+        try {
+            return attemptConnect(config, "plain", roots, creds)
+        } catch (e: PgError) {
+            if (e.severity != "FATAL" || e.code.startsWith("08")) {
+                throw e
+            }
+            try {
+                return attemptConnect(config, "ask", roots, creds)
+            } catch (e2: PgError) {
+                // A server without TLS: the first refusal says why
+                if (e2.detail == SAID_NO || e2.detail == OLD_SERVER) {
+                    throw e
+                }
+                throw e2
+            }
+        }
+    }
+    if (mode == "disable") {
+        return attemptConnect(config, "plain", roots, creds)
+    }
+    if (direct) {
+        return attemptConnect(config, "direct", roots, creds)
+    }
+    try {
+        return attemptConnect(config, "ask", roots, creds)
+    } catch (e: PgError) {
+        // A server from before TLS answers the SSLRequest with an error: `prefer` tries again without asking,
+        // on a new connection, as libpq does
+        if (e.detail == OLD_SERVER && !strict) {
+            return attemptConnect(config, "plain", roots, creds)
+        }
+        throw e
+    }
+}
+
+/** The sign-in methods `Config.requireAuth` lets the server ask for. */
+function allowedMethods(config: Config): string[] {
+    if (config.requireAuth == "") {
+        return if (config.password == "") { ["scram-sha-256", "none"] } else { ["scram-sha-256"] }
+    }
+    const names = config.requireAuth.split(",").map((s) => s.trim())
+    for (const name of names) {
+        if (!["scram-sha-256", "md5", "password", "none"].includes(name)) {
+            throw new PgError(`unknown sign-in method \`${name}\` in require_auth (expected scram-sha-256, md5, password or none)`, "08001", "FATAL")
+        }
+    }
+    names
+}
+
+// The `detail` of the "no TLS here" refusals of `attemptConnect`: the server said N, or answered with an
+// error as servers from before TLS do.
+const SAID_NO = "the server answered the SSLRequest with N"
+const OLD_SERVER = "the server answered the SSLRequest with an error message"
+
+/**
+ * One connection and sign-in. `how`: `plain` (no TLS), `ask` (an SSLRequest; TLS when the server agrees,
+ * plain when it says no and `sslmode` allows that), `direct` (the handshake at once).
+ */
+function attemptConnect(config: Config, how: string, roots: x509.Certificate[] || null, creds: tls.Credentials || null): Connection {
+    const mode = config.sslmode
+    const strict = mode == "require" || mode == "verify-ca" || mode == "verify-full"
+    let socket = 0
+    try {
+        if (config.connectTimeout > 0) {
+            socket = net.connectWithin(config.host, config.port, config.connectTimeout) ?? throw new PgError(`could not connect to the server within ${config.connectTimeout} ms`, "08001", "FATAL")
+        } else {
+            socket = net.connect(config.host, config.port)
+        }
+    } catch (e: PgError) {
+        throw e
+    } catch (e) {
+        throw new PgError(`could not connect to the server: ${e.message}`, "08001", "FATAL")
+    }
+    let useTls = how == "direct"
+    if (how == "ask") {
+        useTls = askForTls(socket, config.connectTimeout)
+        if (!useTls && (strict || mode == "allow")) {
+            net.close(socket)
+            throw new PgError(`the server does not support TLS, and sslmode=${mode} needs it`, "08001", "FATAL", SAID_NO)
+        }
+    }
+    const c = new Connection(socket)
+    if (useTls) {
+        // The handshake closes the socket itself when it fails
+        c.secure = startTls(socket, config, roots, creds)
+    }
+    c.signIn(config, config.connectTimeout)
+    return c
+}
+
+/** The certificates of a PEM file, for `sslrootcert`. */
+function readRoots(path: string): x509.Certificate[] {
+    let pem = ""
+    try {
+        pem = fs.readFile(path)
+    } catch (e) {
+        throw new PgError(`sslrootcert: ${e.message}`, "08001", "FATAL")
+    }
+    switch (x509.parsePem(pem)) {
+        case certs: x509.Certificate[]:
+            if (certs.length == 0) {
+                throw new PgError(`sslrootcert: \`${path}\` holds no certificate`, "08001", "FATAL")
+            }
+            return certs
+        case e: Error:
+            throw new PgError(`sslrootcert: \`${path}\` cannot be read: ${e.message}`, "08001", "FATAL")
+    }
+}
+
+/** This client's certificate and key (`sslcert`, `sslkey`), or null when none is given. */
+function readCredentials(config: Config): tls.Credentials || null {
+    if (config.sslcert == "" && config.sslkey == "") {
+        return null
+    }
+    if (config.sslcert == "" || config.sslkey == "") {
+        throw new PgError("sslcert and sslkey go together: give both or neither", "08001", "FATAL")
+    }
+    let chain = ""
+    let key = ""
+    try {
+        chain = fs.readFile(config.sslcert)
+    } catch (e) {
+        throw new PgError(`sslcert: ${e.message}`, "08001", "FATAL")
+    }
+    try {
+        key = fs.readFile(config.sslkey)
+    } catch (e) {
+        throw new PgError(`sslkey: ${e.message}`, "08001", "FATAL")
+    }
+    switch (tls.credentials(chain, key)) {
+        case c: tls.Credentials:
+            return c
+        case e: Error:
+            throw new PgError(`sslcert / sslkey cannot be used: ${e.message}`, "08001", "FATAL")
+    }
+}
+
+/**
+ * Sends an SSLRequest (length 8, code 80877103 = 1234.5679) and reads the answer: true for `S` (the server
+ * will speak TLS: the handshake is next), false for `N`.
+ */
+function askForTls(socket: integer, limit: integer): boolean {
+    let answer: u8[] = []
+    try {
+        net.writeBytes(socket, [u8(0), u8(0), u8(0), u8(8), u8(4), u8(210), u8(22), u8(47)])
+        if (limit > 0) {
+            const got = net.readWithin(socket, 65536, limit)
+            if (got == null) {
+                net.close(socket)
+                throw new PgError(`the server did not answer the SSLRequest within ${limit} ms`, "08001", "FATAL")
+            }
+            answer = got
+        } else {
+            answer = net.readBytes(socket, 65536)
+        }
+    } catch (e: PgError) {
+        throw e
+    } catch (e) {
+        net.close(socket)
+        throw new PgError(`the connection broke while asking for TLS: ${e.message}`, "08001", "FATAL")
+    }
+    if (answer.length == 0) {
+        net.close(socket)
+        throw new PgError("the server closed the connection when asked for TLS", "08001", "FATAL")
+    }
+    if (answer[0] == u8(69)) {
+        net.close(socket)
+        throw new PgError("the server does not support TLS: it answered the SSLRequest with an error (not shown: nothing checked who sent it)", "08001", "FATAL", OLD_SERVER)
+    }
+    if (answer.length > 1) {
+        net.close(socket)
+        throw new PgError(`the server sent ${answer.length} bytes in answer to the SSLRequest instead of one: refused (it may be an attack)`, "08001", "FATAL")
+    }
+    if (answer[0] == u8(83)) {
+        if (net.waitAny([socket], 0).length > 0) {
+            net.close(socket)
+            throw new PgError("the server sent more bytes after its `S` than the TLS handshake can have asked for: refused (it may be an attack)", "08001", "FATAL")
+        }
+        return true
+    }
+    if (answer[0] == u8(78)) {
+        return false
+    }
+    net.close(socket)
+    throw new PgError(`the server answered the SSLRequest with 0x${text.toHex(answer)} (expected S or N)`, "08001", "FATAL")
+}
+
+/**
+ * The TLS handshake on `socket` as `config.sslmode` asks, checked before anything of the protocol is sent
+ * (the user name is not sent to an unchecked server).
+ */
+function startTls(socket: integer, config: Config, roots: x509.Certificate[] || null, creds: tls.Credentials || null): tls.Connection {
+    const mode = config.sslmode
+    const o = tls.Options {
+        roots: roots,
+        verify: mode == "verify-full",
+        serverName: config.host,
+        alpn: if (config.sslnegotiation == "direct") { ["postgresql"] } else { [] },
+        certificate: creds,
+        readTimeout: config.connectTimeout,
+    }
+    let conn: tls.Connection || null = null
+    try {
+        conn = tls.clientOn(socket, config.host, o)
+    } catch (e) {
+        throw new PgError(`the TLS handshake with the server failed: ${e.message}`, "08001", "FATAL")
+    }
+    if (conn == null) {
+        throw new PgError("the TLS handshake with the server failed", "08001", "FATAL")
+    }
+    if (config.sslnegotiation == "direct" && conn.alpn != "postgresql") {
+        conn.close()
+        throw new PgError("the server did not agree to ALPN `postgresql` (direct TLS needs PostgreSQL 17 or later)", "08001", "FATAL")
+    }
+    if (mode == "verify-ca") {
+        // The chain, not the name (the handshake ran with `verify` off, so this is the only check)
+        let trusted: x509.Certificate[] = []
+        if (roots != null) {
+            trusted = roots
+        } else {
+            switch (tls.defaultRoots()) {
+                case rs: x509.Certificate[]:
+                    trusted = rs
+                    break
+                case e: Error:
+                    conn.close()
+                    throw new PgError(`sslmode=verify-ca: no trusted roots (${e.message}); give sslrootcert`, "08001", "FATAL")
+            }
+        }
+        const certs = conn.peerCertificates
+        switch (x509.verifyChain(certs[0], certs.slice(1), trusted, "", 0, "serverAuth")) {
+            case chain: x509.Certificate[]:
+                break
+            case e: Error:
+                conn.close()
+                throw new PgError(`the server's certificate is not trusted: ${e.message}`, "08001", "FATAL")
+        }
+    }
+    return conn
+}
+
+/** An open connection, made by `connect`. Used by one task at a time. */
+export class Connection {
+    declare {
+        /** The connection's socket (an `internal.net` handle), 0 once closed. */
+        socket: integer
+        /** The server's settings it reported (`server_version`, `client_encoding`, `TimeZone`, ...). */
+        parameters: Map<string, string>
+        /** The process number of this session on the server. */
+        processId: integer
+        /**
+         * The state the server reported last: `"I"` idle, `"T"` in a transaction, `"E"` in a failed
+         * transaction.
+         */
+        status: string
+        /** Notifications received and not yet taken (`notifications()`). */
+        private pending: Notification[]
+        /** Notices (warnings) the server sent, as `PgError`s, the latest last. */
+        notices: PgError[]
+        /** The longest DataRow or CopyData message accepted, in bytes (any other message: 1 MiB). */
+        maxMessage: integer
+        /**
+         * The most DataRow bytes (as the server sent them) one `simple` or `run` call keeps, over all its
+         * statements (default 256 MiB). More drops the connection and throws a `PgError` (`"54000"`); read a
+         * large table in pieces (`LIMIT`, `OFFSET`) or raise this.
+         */
+        maxResult: integer
+        /** The TLS connection over `socket` when the server agreed to TLS, else `null`. */
+        secure: tls.Connection || null
+        private buffer: u8[]
+        private at: integer
+        // While connecting or checking: a `time.clock()` reading reads must end by, 0 = none
+        private deadline: number
+        private waitText: string
+    }
+
+    constructor(socket: integer) {
+        this.socket = socket
+        this.secure = null
+        this.deadline = 0.0
+        this.waitText = ""
+        this.parameters = new Map()
+        this.processId = 0
+        this.status = "I"
+        this.pending = []
+        this.notices = []
+        this.maxMessage = DEFAULT_MAX_MESSAGE
+        this.maxResult = DEFAULT_MAX_RESULT
+        this.buffer = []
+        this.at = 0
+    }
+
+    private function send(m: u8[]) {
+        if (this.socket == 0) {
+            throw new PgError("the connection is closed", "08003", "FATAL")
+        }
+        try {
+            const s = this.secure
+            if (s != null) {
+                s.writeBytes(m)
+            } else {
+                net.writeBytes(this.socket, m)
+            }
+        } catch (e) {
+            // A broken socket ends the connection (a pool drops it)
+            this.drop()
+            throw new PgError(`the connection broke: ${e.message}`, "08006", "FATAL")
+        }
+    }
+
+    /** Exactly `n` bytes from the connection. */
+    private function take(n: integer): u8[] {
+        while (this.buffer.length - this.at < n) {
+            let part: u8[] = []
+            let late = false
+            try {
+                const s = this.secure
+                if (this.deadline > 0.0) {
+                    const left = integer(Math.ceil(this.deadline - time.clock()))
+                    if (left <= 0) {
+                        late = true
+                    } else if (s != null) {
+                        s.readTimeout = left
+                        part = s.readBytes(65536)
+                    } else {
+                        const got = net.readWithin(this.socket, 65536, left)
+                        if (got == null) {
+                            late = true
+                        } else {
+                            part = got
+                        }
+                    }
+                } else if (s != null) {
+                    part = s.readBytes(65536)
+                } else {
+                    part = net.readBytes(this.socket, 65536)
+                }
+            } catch (e) {
+                if (!e.message.includes("no data within")) {
+                    this.drop()
+                    throw new PgError(`the connection broke: ${e.message}`, "08006", "FATAL")
+                }
+                late = true
+            }
+            if (late) {
+                // A message cut off by the wait leaves the connection out of step: it is dropped
+                this.drop()
+                throw new PgError(`the server did not answer within ${this.waitText}`, "08006", "FATAL")
+            }
+            if (part.length == 0) {
+                this.drop()
+                throw new PgError("the server closed the connection", "08006", "FATAL")
+            }
+            if (this.at > 0) {
+                this.buffer = this.buffer.slice(this.at)
+                this.at = 0
+            }
+            // Appended in place: a message of many reads costs its size, not the square
+            for (const x of part) {
+                this.buffer.push(x)
+            }
+        }
+        const b = this.buffer.slice(this.at, this.at + n)
+        this.at += n
+        b
+    }
+
+    /**
+     * The next message: (its type byte, its body). Notices, notifications and parameter changes are kept on
+     * the way and not given (with `notify`, a notification is kept and given too).
+     */
+    private function next(notify: boolean = false): (integer, u8[]) {
+        while (true) {
+            const head = new In(this.take(5))
+            const kind = head.byte()
+            const length = head.int32()
+            if (length < 4 || length > 0x4000_0000) {
+                this.drop()
+                throw new PgError("the server sent a message of an impossible length", "08P01", "FATAL")
+            }
+            if (length - 4 > (if (kind == 68 || kind == 100) { this.maxMessage } else { MAX_SMALL_MESSAGE })) {
+                this.drop()
+                throw new PgError(`the server sent a message of ${length - 4} bytes (the limit for this kind is ${if (kind == 68 || kind == 100) { this.maxMessage } else { MAX_SMALL_MESSAGE }})`, "08P01", "FATAL")
+            }
+            const body = this.take(length - 4)
+            if (kind == 78) {
+                // N: NoticeResponse
+                this.notices.push(errorOf(body))
+                if (this.notices.length > MAX_NOTICES) {
+                    this.notices.remove(0)
+                }
+            } else if (kind == 65) {
+                // A: NotificationResponse
+                const r = new In(body)
+                const sender = r.int32()
+                const channel = r.cstr()
+                this.pending.push(Notification { channel: channel, payload: r.cstr(), sender: sender })
+                if (this.pending.length > MAX_PENDING) {
+                    this.pending.remove(0)
+                }
+                if (notify) {
+                    return (kind, body)
+                }
+            } else if (kind == 83) {
+                // S: ParameterStatus
+                const r = new In(body)
+                const name = r.cstr()
+                if (this.parameters.has(name) || this.parameters.size < MAX_PARAMETERS) {
+                    this.parameters.set(name, r.cstr())
+                }
+            } else if (kind == 69 && (errorOf(body).severity == "FATAL" || errorOf(body).severity == "PANIC")) {
+                // E, FATAL: the server ends the session, e.g. 57P01 when an administrator terminates it: that
+                // error, not "closed the connection"
+                this.drop()
+                throw errorOf(body)
+            } else {
+                return (kind, body)
+            }
+        }
+    }
+
+    private function drop() {
+        const s = this.secure
+        if (s != null) {
+            // close_notify, then the socket
+            s.close()
+            this.secure = null
+            this.socket = 0
+            return
+        }
+        if (this.socket != 0) {
+            net.close(this.socket)
+            this.socket = 0
+        }
+    }
+
+    /**
+     * The startup message and the sign-in (`connect` calls it). `ms`: the most milliseconds the server may
+     * take to let us in (0: no limit; the time this side spends on the SCRAM proof is not counted).
+     */
+    function signIn(config: Config, ms: integer = 0) {
+        this.limitReads(if (ms > 0) { time.clock() + number(ms) } else { 0.0 }, `the connect timeout of ${config.connectTimeout} ms`)
+        try {
+            this.startup(config)
+        } catch (e) {
+            this.limitReads(0.0, "")
+            throw e
+        }
+        this.limitReads(0.0, "")
+    }
+
+    /**
+     * Whether the connection still works: an empty query and its answer within `ms` milliseconds
+     * (notifications and notices that were waiting are kept). On false the connection is closed: it broke,
+     * the server ended the session, or it did not answer in time. A pool asks this before it hands out a
+     * connection that sat idle.
+     */
+    function ping(ms: integer = 10000): boolean {
+        if (this.socket == 0 || this.status != "I") {
+            return false
+        }
+        this.limitReads(time.clock() + number(ms), `${ms} ms`)
+        let ok = true
+        try {
+            this.simple("")
+        } catch (e) {
+            ok = false
+        }
+        this.limitReads(0.0, "")
+        if (!ok) {
+            this.close()
+        }
+        return ok
+    }
+
+    private function limitReads(deadline: number, what: string) {
+        this.deadline = deadline
+        this.waitText = what
+        const s = this.secure
+        if (deadline == 0.0 && s != null) {
+            s.readTimeout = 0
+        }
+    }
+
+    private function startup(config: Config) {
+        const start = new Out()
+        start.int32(196608)
+        start.cstr("user")
+        start.cstr(config.user)
+        if (config.database != "") {
+            start.cstr("database")
+            start.cstr(config.database)
+        }
+        start.cstr("application_name")
+        start.cstr(config.applicationName)
+        start.cstr("client_encoding")
+        start.cstr("UTF8")
+        start.byte(0)
+        this.send(start.message(0))
+        // What the server may ask for, what it asked for (one method, once), and whether it then let us in.
+        const allowed = allowedMethods(config)
+        let method = "none"
+        let bound = false
+        let signedIn = false
+        while (true) {
+            const (kind, body) = this.next()
+            if (kind == 69) {
+                this.drop()
+                throw errorOf(body)
+            }
+            if (kind != 82 && !signedIn) {
+                this.drop()
+                throw new PgError(`unexpected message \`${text.fromBytes([u8(kind)])}\` before the sign-in`, "08P01", "FATAL")
+            }
+            if (kind == 75) {
+                // K: BackendKeyData
+                this.processId = new In(body).int32()
+                continue
+            }
+            if (kind == 90) {
+                this.status = text.fromBytes(body)
+                return
+            }
+            if (kind != 82) {
+                this.drop()
+                throw new PgError(`unexpected message \`${text.fromBytes([u8(kind)])}\` while signing in`, "08P01", "FATAL")
+            }
+            const r = new In(body)
+            const asked = r.int32()
+            if (signedIn || (method != "none" && asked != 0)) {
+                this.drop()
+                throw new PgError("the server asks to sign in a second time", "08P01", "FATAL")
+            }
+            if (asked == 0) {
+                this.allow(method, allowed)
+                if (config.channelBinding == "require" && !bound) {
+                    this.drop()
+                    throw new PgError("the sign-in was not bound to the TLS connection, and channel_binding=require needs that", "08004", "FATAL")
+                }
+                signedIn = true
+            } else if (asked == 3) {
+                // The password in clear text
+                method = "password"
+                this.allow(method, allowed)
+                const p = new Out()
+                p.cstr(config.password)
+                this.send(p.message(112))
+            } else if (asked == 5) {
+                method = "md5"
+                this.allow(method, allowed)
+                const salt = r.bytes(4)
+                const inner = digest.hex(digest.md5(digest.utf8(config.password + config.user)))
+                const p = new Out()
+                p.cstr("md5" + digest.hex(digest.md5(digest.utf8(inner).concat(salt))))
+                this.send(p.message(112))
+            } else if (asked == 10) {
+                method = "scram-sha-256"
+                this.allow(method, allowed)
+                bound = this.scram(config, r)
+            } else {
+                this.drop()
+                throw new PgError(`the server asks for a sign-in method this client does not know (${asked})`, "08004", "FATAL")
+            }
+        }
+    }
+
+    /** Ends the connection when the server's sign-in method is not one of `allowed`. */
+    private function allow(method: string, allowed: string[]) {
+        if (allowed.includes(method)) {
+            return
+        }
+        this.drop()
+        const what = if (method == "none") { "lets this client in without asking for the password" } else if (method == "password") { "asks for the password in clear text" } else if (method == "md5") { "asks for an MD5 password" } else { `asks for ${method}` }
+        throw new PgError(`the server ${what}, and only ${allowed.join(", ")} is allowed here: no password was sent (\`require_auth=${method}\` in the URL, or Config.requireAuth, allows it)`, "08004", "FATAL")
+    }
+
+    /** The SCRAM exchange; whether it was bound to the TLS connection. */
+    private function scram(config: Config, r: In): boolean {
+        let offered = false
+        let plus = false
+        while (r.left() > 0) {
+            const m = r.cstr()
+            if (m == "") {
+                break
+            }
+            if (m == "SCRAM-SHA-256") {
+                offered = true
+            } else if (m == "SCRAM-SHA-256-PLUS") {
+                plus = true
+            }
+        }
+        if (!offered) {
+            this.drop()
+            throw new PgError("the server offers no SASL method this client knows (only SCRAM-SHA-256)", "08004", "FATAL")
+        }
+        // Channel binding (RFC 5802, section 6).
+        let header = "n,,"
+        let channel: u8[] = []
+        const s = this.secure
+        if (s != null && config.channelBinding != "disable") {
+            if (!plus) {
+                header = "y,,"
+            } else {
+                channel = endPoint(s.peerCertificates[0])
+                if (channel.length > 0) {
+                    header = "p=tls-server-end-point,,"
+                }
+            }
+        }
+        const bound = channel.length > 0
+        if (config.channelBinding == "require" && !bound) {
+            this.drop()
+            const why = if (s == null) { "the connection is not over TLS" } else if (!plus) { "the server does not offer it" } else { "the server's certificate has a signature without a hash, for which it is not defined" }
+            throw new PgError(`channel_binding=require: ${why}`, "08004", "FATAL")
+        }
+        const nonce = if (config.nonce != "") { config.nonce } else { text.toBase64(random.bytes(18)) }
+        const firstBare = "n=" + saslName(config.user) + ",r=" + nonce
+        const first = digest.utf8(header + firstBare)
+        const p = new Out()
+        p.cstr(if (bound) { "SCRAM-SHA-256-PLUS" } else { "SCRAM-SHA-256" })
+        p.int32(first.length)
+        p.bytes(first)
+        this.send(p.message(112))
+        const (k1, b1) = this.next()
+        if (k1 == 69) {
+            this.drop()
+            throw errorOf(b1)
+        }
+        const r1 = new In(b1)
+        if (k1 != 82 || r1.int32() != 11) {
+            this.drop()
+            throw new PgError("the server did not continue the SCRAM sign-in", "08P01", "FATAL")
+        }
+        const serverFirst = text.fromBytes(r1.bytes(r1.left()))
+        const began = time.clock()
+        const (final, signature) = scramFinal(config.password, firstBare, serverFirst, digest.utf8(header).concat(channel))
+        if (this.deadline > 0.0) {
+            // The server is not waited for while this side works out the proof
+            this.deadline += time.clock() - began
+        }
+        const p2 = new Out()
+        p2.bytes(digest.utf8(final))
+        this.send(p2.message(112))
+        const (k2, b2) = this.next()
+        if (k2 == 69) {
+            this.drop()
+            throw errorOf(b2)
+        }
+        const r2 = new In(b2)
+        if (k2 != 82 || r2.int32() != 12) {
+            this.drop()
+            throw new PgError("the server did not finish the SCRAM sign-in", "08P01", "FATAL")
+        }
+        const serverFinal = text.fromBytes(r2.bytes(r2.left()))
+        if (scramAttr(serverFinal, "v") != signature) {
+            this.drop()
+            throw new PgError("the server's SCRAM signature is wrong: it does not know the password (or is not the server it claims to be)", "28000", "FATAL")
+        }
+        return bound
+    }
+
+    /**
+     * Runs SQL that may hold several statements separated by `;` (the simple query protocol: no parameters).
+     * Gives one `Result` per statement. If one fails, the error is thrown after the server has finished (in a
+     * transaction block, the rest is not run).
+     */
+    function simple(sql: string): Result[] {
+        const q = new Out()
+        q.cstr(sql)
+        this.send(q.message(81))
+        let results: Result[] = []
+        let columns: string[] = []
+        let types: integer[] = []
+        let rows: Value[][] = []
+        let failed: PgError || null = null
+        let taken = 0
+        while (true) {
+            const (kind, body) = this.next()
+            if (kind == 84) {
+                try {
+                    const (names, oids) = describe(body)
+                    columns = names
+                    types = oids
+                } catch (e: Error) {
+                    failed = failed ?? badData(e)
+                }
+                rows = []
+            } else if (kind == 68) {
+                taken += body.length
+                this.checkResult(taken)
+                // A value that does not fit its type: keep reading to ReadyForQuery, then throw
+                try {
+                    rows.push(decodeRow(body, types))
+                } catch (e: Error) {
+                    failed = failed ?? badData(e)
+                }
+            } else if (kind == 67) {
+                results.push(new Result(columns, rows, new In(body).cstr()))
+                columns = []
+                types = []
+                rows = []
+            } else if (kind == 73) {
+                // I: EmptyQueryResponse
+            } else if (kind == 69) {
+                failed = errorOf(body)
+            } else if (kind == 71 || kind == 72) {
+                failed = failed ?? this.refuseCopy(kind)
+            } else if (kind == 90) {
+                this.status = text.fromBytes(body)
+                break
+            }
+        }
+        if (failed != null) {
+            throw failed
+        }
+        results
+    }
+
+    /** Drops the connection and throws when the DataRows of one call add up to more than `maxResult`. */
+    private function checkResult(taken: integer) {
+        if (taken > this.maxResult) {
+            this.drop()
+            throw new PgError(`the result is larger than ${this.maxResult} bytes (Connection.maxResult)`, "54000", "FATAL")
+        }
+    }
+
+    /**
+     * COPY is not supported, and refused so that no side waits for the other. G
+     * (CopyInResponse): the client says CopyFail, and the server's error and ReadyForQuery follow. H
+     * (CopyOutResponse): its CopyData and CopyDone messages are read and ignored.
+     */
+    private function refuseCopy(kind: integer): PgError {
+        if (kind == 71) {
+            const f = new Out()
+            f.cstr("COPY FROM STDIN is not supported by internal.postgres (use INSERT)")
+            this.send(f.message(102))
+            return new PgError("COPY FROM STDIN is not supported (use INSERT)", "0A000", "ERROR")
+        }
+        return new PgError("COPY TO STDOUT is not supported (use SELECT)", "0A000", "ERROR")
+    }
+
+    /**
+     * Runs one statement with parameters (the extended query protocol): `$1`, `$2`, ... in `sql` take
+     * `params` in order, sent apart from the SQL (text, `Bytes` as binary), so a value is never read as SQL.
+     * Gives the `Result`.
+     */
+    function run(sql: string, params: Value[] = []): Result {
+        const parse = new Out()
+        parse.cstr("")
+        parse.cstr(sql)
+        parse.int16(0)
+        const bind = new Out()
+        bind.cstr("")
+        bind.cstr("")
+        bind.int16(params.length)
+        for (const p of params) {
+            switch (p) {
+                case Value.Bytes(_):
+                    bind.int16(1)
+                    break
+                default:
+                    bind.int16(0)
+            }
+        }
+        bind.int16(params.length)
+        for (const p of params) {
+            switch (p) {
+                case Value.Null:
+                    bind.int32(-1)
+                    break
+                case Value.Bytes(b):
+                    bind.int32(b.length)
+                    bind.bytes(b)
+                    break
+                default:
+                    const b = digest.utf8(paramText(p))
+                    bind.int32(b.length)
+                    bind.bytes(b)
+            }
+        }
+        bind.int16(0)
+        const describePortal = new Out()
+        describePortal.byte(80)
+        describePortal.cstr("")
+        const execute = new Out()
+        execute.cstr("")
+        execute.int32(0)
+        const sync = new Out()
+        this.send(parse.message(80).concat(bind.message(66)).concat(describePortal.message(68)).concat(execute.message(69)).concat(sync.message(83)))
+        let columns: string[] = []
+        let types: integer[] = []
+        let rows: Value[][] = []
+        let command = ""
+        let failed: PgError || null = null
+        let taken = 0
+        while (true) {
+            const (kind, body) = this.next()
+            if (kind == 84) {
+                try {
+                    const (names, oids) = describe(body)
+                    columns = names
+                    types = oids
+                } catch (e: Error) {
+                    failed = failed ?? badData(e)
+                }
+            } else if (kind == 68) {
+                taken += body.length
+                this.checkResult(taken)
+                try {
+                    rows.push(decodeRow(body, types))
+                } catch (e: Error) {
+                    failed = failed ?? badData(e)
+                }
+            } else if (kind == 67) {
+                command = new In(body).cstr()
+            } else if (kind == 69) {
+                failed = errorOf(body)
+            } else if (kind == 71 || kind == 72) {
+                failed = failed ?? this.refuseCopy(kind)
+            } else if (kind == 90) {
+                this.status = text.fromBytes(body)
+                break
+            }
+            // 1 ParseComplete, 2 BindComplete, n NoData, s PortalSuspended, I EmptyQueryResponse
+        }
+        if (failed != null) {
+            throw failed
+        }
+        new Result(columns, rows, command)
+    }
+
+    /**
+     * The rows of a query with parameters (`run(sql, params).rows`): one `Value[]` per row, in the order of
+     * the `SELECT`'s columns.
+     */
+    function query(sql: string, params: Value[] = []): Value[][] => this.run(sql, params).rows
+
+    /** Runs a statement with parameters that gives no rows; gives the number of rows changed. */
+    function execute(sql: string, params: Value[] = []): integer => this.run(sql, params).affected()
+
+    /** The column names a query gives. */
+    function columns(sql: string, params: Value[] = []): string[] => this.run(sql, params).columns
+
+    function begin() {
+        this.simple("BEGIN")
+    }
+    function commit() {
+        this.simple("COMMIT")
+    }
+    function rollback() {
+        this.simple("ROLLBACK")
+    }
+
+    /** Whether a transaction is open (also a failed one, which only `rollback` ends). */
+    function inTransaction(): boolean => this.status != "I"
+
+    /** Starts receiving notifications sent with `NOTIFY channel` (or `pg_notify`). */
+    function listen(channel: string) {
+        this.simple("LISTEN " + quoteName(channel))
+    }
+
+    function unlisten(channel: string) {
+        this.simple("UNLISTEN " + quoteName(channel))
+    }
+
+    /** Notifications that arrived with earlier answers, oldest first; they are given once. */
+    function notifications(): Notification[] {
+        const out = this.pending
+        this.pending = []
+        out
+    }
+
+    /** Waits until a notification arrives (after those already received) and gives it. */
+    function waitNotification(): Notification {
+        while (this.pending.length == 0) {
+            const (kind, body) = this.next(true)
+            if (kind == 69) {
+                throw errorOf(body)
+            }
+        }
+        const n = this.pending[0]
+        this.pending = this.pending.slice(1)
+        n
+    }
+
+    /** Says goodbye to the server and closes the connection (a second call does nothing). */
+    function close() {
+        if (this.socket != 0) {
+            const bye = new Out()
+            try {
+                this.send(bye.message(88))
+            } catch (e) {
+            }
+            this.drop()
+        }
+    }
+}
+
+/** A name in double quotes, as SQL writes an identifier (`"my channel"`). */
+export function quoteName(name: string): string => "\"" + name.replaceAll("\"", "\"\"") + "\""
+
+/** The text form of a parameter. */
+function paramText(v: Value): string {
+    switch (v) {
+        case Value.Null: return ""
+        case Value.Bool(b): return if (b) { "true" } else { "false" }
+        case Value.Integer(n): return `${n}`
+        case Value.Real(x): return realText(x)
+        case Value.Text(s): return s
+        case Value.Bytes(b): return "\\x" + text.toHex(b)
+    }
+}
+
+/** A RowDescription: the column names and their type numbers. */
+function describe(body: u8[]): (string[], integer[]) {
+    const r = new In(body)
+    const n = r.int16()
+    let names: string[] = []
+    let types: integer[] = []
+    for (const _ of 0..n) {
+        names.push(r.cstr())
+        r.int32()
+        r.int16()
+        types.push(r.int32())
+        r.int16()
+        r.int32()
+        r.int16()
+    }
+    return (names, types)
+}
+
+function badData(e: Error): PgError {
+    if (e is PgError) {
+        return e
+    }
+    return new PgError(`the server sent data that does not fit its type: ${e.message}`, "08P01", "ERROR")
+}
+
+/** A DataRow, its text values decoded by the column types. */
+function decodeRow(body: u8[], types: integer[]): Value[] {
+    const r = new In(body)
+    const n = r.int16()
+    let row: Value[] = []
+    for (const i of 0..n) {
+        const length = r.int32()
+        if (length < 0) {
+            row.push(Value.Null)
+            continue
+        }
+        const raw = r.bytes(length)
+        const t = if (i < types.length) { types[i] } else { 25 }
+        row.push(decode(t, raw))
+    }
+    row
+}
+
+/** One value in text format, by its type number (`pg_type.oid`). */
+export function decode(oid: integer, raw: u8[]): Value {
+    const s = text.fromBytes(raw)
+    if (oid == 16) {
+        return Value.Bool(s == "t" || s == "true")
+    }
+    if (oid == 20 || oid == 21 || oid == 23 || oid == 26) {
+        return Value.Integer(integer(s))
+    }
+    if (oid == 700 || oid == 701) {
+        if (s == "NaN") {
+            return Value.Real(0.0 / 0.0)
+        }
+        if (s == "Infinity") {
+            return Value.Real(1.0 / 0.0)
+        }
+        if (s == "-Infinity") {
+            return Value.Real(-1.0 / 0.0)
+        }
+        return Value.Real(number(s))
+    }
+    if (oid == 17 && s.startsWith("\\x")) {
+        return Value.Bytes(text.fromHex(s.slice(2)))
+    }
+    Value.Text(s)
+}
+
+/**
+ * Runs `f` in a transaction: committed when `f` returns, rolled back when it throws (and the error goes on to
+ * the caller). Inside an open transaction it uses a savepoint, so only `f`'s own changes are undone.
+ */
+export function transaction(c: Connection, f: () => void) {
+    const nested = c.inTransaction()
+    if (nested) {
+        c.simple("SAVEPOINT aevium_tx")
+    } else {
+        c.begin()
+    }
+    try {
+        f()
+    } catch (e) {
+        if (nested) {
+            c.simple("ROLLBACK TO SAVEPOINT aevium_tx; RELEASE SAVEPOINT aevium_tx")
+        } else {
+            c.rollback()
+        }
+        throw e
+    }
+    if (nested) {
+        c.simple("RELEASE SAVEPOINT aevium_tx")
+    } else {
+        c.commit()
+    }
+}
+
+/** One place in a pool: an idle connection, or `null` for "you may open one". */
+class Slot {
+    declare {
+        conn: Connection || null
+        // The `time.clock()` reading when it was given back
+        since: number
+    }
+}
+
+/**
+ * Opens a pool of at most `max` connections (default 4) to the server at `url`. Nothing is opened yet:
+ * connections are made when they are first needed. `waitMs` is how long `take` waits when all of them are in
+ * use (default 30000).
+ */
+export function pool(url: string, max: integer = 4, waitMs: integer = 30000): Pool => poolWith(parseUrl(url), max, waitMs)
+
+/** The same with settings made by hand. */
+export function poolWith(config: Config, max: integer = 4, waitMs: integer = 30000): Pool => new Pool(config, max, waitMs)
+
+/**
+ * A fixed number of connections that tasks share. The pool object is copied into every task that uses it, but
+ * its channels are shared, so all the copies are one pool. A connection is used by one task at a time: `take`
+ * it, use it, `give` it back; or let `use` do both.
+ */
+export class Pool {
+    declare {
+        config: Config
+        max: integer
+        waitMs: integer
+        /**
+         * An idle connection is checked (`Connection.ping`) before `take` hands it out when it sat idle this
+         * many milliseconds or more, or when the server sent something while it was idle. One that fails is
+         * replaced by a new connection, so `take` does not give out a dead one. New connections are limited
+         * by the config's `connectTimeout`.
+         */
+        idleCheckMs: integer
+        /** The most milliseconds the check of an idle connection may take (default 5000). */
+        pingMs: integer
+        // Idle connections, and the empty places of connections that were dropped
+        private idle: Channel<Slot>
+        // How many places were handed out so far (never more than `max`); -1 once closed.
+        private made: Channel<integer>
+    }
+
+    constructor(config: Config, max: integer, waitMs: integer) {
+        if (max < 1) {
+            throw new PgError("a pool needs room for at least 1 connection", "08001", "FATAL")
+        }
+        this.config = config
+        this.max = max
+        this.waitMs = waitMs
+        this.idleCheckMs = 5000
+        this.pingMs = 5000
+        this.idle = Channel<Slot>()
+        this.made = Channel<integer>(1)
+        this.made.send(0)
+    }
+
+    /** Opens a connection for an empty place; the place is given up again when that fails. */
+    private function open(): Connection {
+        try {
+            return connectWith(this.config)
+        } catch (e) {
+            this.free()
+            throw e
+        }
+    }
+
+    /** Gives an empty place to the next task that waits (or keeps it for the next `take`). */
+    private function free() {
+        try {
+            this.idle.send(Slot { conn: null, since: 0.0 })
+        } catch (e) {
+            // The pool is closed
+        }
+    }
+
+    /**
+     * A connection that nobody else uses: an idle one, a new one while fewer than `max` exist, or else the
+     * next one given back. Throws a `PgError` `"53300"` when none came back within `waitMs`, and `"08003"`
+     * when the pool is closed or the server cannot be reached (the error of `connect`). Give it back with
+     * `give`.
+     */
+    function take(): Connection {
+        const quick = this.idle.tryReceive()
+        if (quick != null) {
+            return this.fromSlot(quick)
+        }
+        const n = this.made.receive()
+        if (n < 0) {
+            this.made.send(n)
+            throw new PgError("the pool is closed", "08003", "FATAL")
+        }
+        if (n < this.max) {
+            this.made.send(n + 1)
+            return this.open()
+        }
+        this.made.send(n)
+        const waited = this.idle.receiveWithin(this.waitMs)
+        if (waited == null) {
+            // A closed pool wakes the waiters too
+            const m = this.made.receive()
+            this.made.send(m)
+            if (m < 0) {
+                throw new PgError("the pool is closed", "08003", "FATAL")
+            }
+            throw new PgError(`all ${this.max} connections of the pool are in use (waited ${this.waitMs} ms)`, "53300", "ERROR")
+        }
+        return this.fromSlot(waited)
+    }
+
+    private function fromSlot(s: Slot): Connection {
+        const c = s.conn
+        if (c == null) {
+            return this.open()
+        }
+        // An idle connection that the server spoke on, or that sat long enough, is checked
+        const spoke = c.socket != 0 && net.waitAny([c.socket], 0).length > 0
+        if (c.socket == 0 || spoke || time.clock() - s.since >= number(this.idleCheckMs)) {
+            if (!c.ping(this.pingMs)) {
+                c.close()
+                return this.open()
+            }
+        }
+        return c
+    }
+
+    /**
+     * Gives a connection back. One that broke or was closed is dropped (its place can be used for a new
+     * connection); one left in a transaction is rolled back first; one in a closed pool is closed. Do not use
+     * `c` after this.
+     */
+    function give(c: Connection) {
+        if (c.socket != 0 && c.status != "I") {
+            try {
+                c.rollback()
+            } catch (e) {
+                c.close()
+            }
+        }
+        if (c.socket == 0 || c.status != "I") {
+            c.close()
+            this.free()
+            return
+        }
+        try {
+            this.idle.send(Slot { conn: c, since: time.clock() })
+        } catch (e) {
+            c.close()
+        }
+    }
+
+    /** Runs `f` with a connection and gives it back, also when `f` throws (the error goes on). */
+    function use<T>(f: (Connection) => T): T {
+        const c = this.take()
+        try {
+            const r = f(c)
+            this.give(c)
+            return r
+        } catch (e) {
+            this.give(c)
+            throw e
+        }
+    }
+
+    /**
+     * Closes the idle connections and the pool: `take` fails from now on, and connections that are given back
+     * later are closed. A second call does nothing.
+     */
+    function close() {
+        const n = this.made.receive()
+        this.made.send(-1)
+        if (n < 0) {
+            return
+        }
+        this.idle.close()
+        while (true) {
+            const s = this.idle.tryReceive()
+            if (s == null) {
+                break
+            }
+            const c = s.conn
+            if (c != null) {
+                c.close()
+            }
+        }
+    }
+}

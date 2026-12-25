@@ -1,0 +1,3497 @@
+"use manual memory"
+// `av profile -t native`, `-t x86` and `-t arm64`: sampling a compiled program, with the callers of each
+// function.
+
+import { fromBytes, toBytes, fromBase } from internal.text
+import * as mem from internal.mem
+import * as process from internal.process
+import * as fs from internal.fs
+import * as time from internal.time
+import { Outputs, NativeHooks, nativeHooks as hooks, fromSamples, thousands, fixed, fail } from "./profile.av"
+import { Frontend, FrontFail, Opts, frontend, report as reportDiags, writeAtomic } from "./main_shared.av"
+import { Diagnostic } from "./diag.av"
+import { Sources, demangle } from "./source.av"
+import * as check from "./check.av"
+import * as cgen from "./cgen.av"
+import { CgFail } from "./cgen.av"
+import * as modules from "./modules.av"
+import * as pathbuf from "./pathbuf.av"
+import * as arm64 from "./arm64.av"
+import * as arm64os from "./arm64/os.av"
+
+// Which compiled program is profiled.
+export enum Route {
+    // `-t native`: through C.
+    C
+    // `-t x86`: the own backend (`wide`: 64-bit code).
+    X86(wide: boolean)
+    // `-t arm64`: the own arm64 backend (Linux; sampled on an arm64 Linux computer).
+    Arm64
+}
+
+// What a run gave.
+export class Run {
+    declare {
+        // The call chains (return addresses, innermost first) and how often each was seen.
+        stacks: StackSet
+        rounds: integer
+        // How long the program ran, in milliseconds.
+        ranMs: number
+        code: integer
+        threads: integer
+        // Where the program was loaded, minus where its symbols say.
+        bias: u64
+    }
+}
+
+// A set of call chains with counts (the key is the chain as text).
+export class Counted {
+    declare {
+        stack: u64[]
+        n: integer
+    }
+}
+
+export class StackSet {
+    declare {
+        map: Map<string, Counted> = new Map<string, Counted>()
+    }
+    function add(stack: u64[], n: integer) {
+        const key = stackKey(stack)
+        const c = self.map.get(key)
+        if (c == null) {
+            self.map.set(key, Counted { stack: stack, n: n })
+        } else {
+            c!.n += n
+        }
+    }
+    function total(): integer {
+        let t = 0
+        for (const c of self.map.values()) { t += c.n }
+        return t
+    }
+    function items(): Counted[] {
+        const out: Counted[] = []
+        for (const c of self.map.values()) { out.push(c) }
+        return out
+    }
+}
+
+function stackKey(stack: u64[]): string {
+    const parts: string[] = []
+    for (const a of stack) { parts.push(`${a}`) }
+    return parts.join(",")
+}
+
+// A program, as the sampler needs to know it.
+export class Prog {
+    declare {
+        syms: Symbols
+        // Bytes of an address: 8, or 4 for 32-bit code.
+        word: integer
+        // Unwind with the `.pdata` of the modules first (Windows, Microsoft's compiler).
+        pdata: boolean
+        // The image may be loaded anywhere (the symbols are for `syms.imageBase`).
+        aslr: boolean
+        // A program of the arm64 backend: frames by x29 / x30 (`Walk.walkA64`).
+        a64: boolean
+    }
+}
+
+// The functions of the program, by address.
+export class Symbols {
+    declare {
+        // (address, name), sorted.
+        fns: (u64, string)[]
+        // The program's code: no function is outside it.
+        text: (u64, u64)
+        // The address the image prefers (a Windows image; 0 when it is loaded where it says).
+        imageBase: u64
+    }
+
+    function find(ip: u64): integer || null {
+        if (ip < self.text.0 || ip >= self.text.1) {
+            return null
+        }
+        // The entry at `ip`, or the one before the place it would go
+        let lo = 0
+        let hi = self.fns.length
+        while (lo < hi) {
+            const mid = lo + div(hi - lo, 2)
+            const a = self.fns[mid].0
+            if (a == ip) { return mid }
+            if (a < ip) { lo = mid + 1 } else { hi = mid }
+        }
+        if (lo == 0) { return null }
+        return lo - 1
+    }
+
+    // The routine label `i` is in: itself, or for a label inside a callback entry the entry's own label,
+    // where its frame is made.
+    function routine(i: integer): integer {
+        const name = self.fns[i].1
+        if (!(name.startsWith("cb_") || name.startsWith("cbm_"))) {
+            return i
+        }
+        let j = i
+        while (j > 0 && (self.fns[j - 1].1.startsWith("cb_") || self.fns[j - 1].1.startsWith("cbm_"))) {
+            j -= 1
+            const head = self.fns[j].1
+            if (name.startsWith(head)) {
+                const rest = name.slice(head.length)
+                if (rest.length == 2 && rest.startsWith("_")) {
+                    return j
+                }
+            }
+        }
+        return i
+    }
+}
+
+function parseHex(s0: string): u64 || null {
+    let s = s0
+    if (s.startsWith("+")) { s = s.slice(1) }
+    if (s.length == 0) { return null }
+    let v: u64 = 0
+    for (const ch of s.chars()) {
+        const c = ch.codePointAt(0)
+        let digit = 0
+        if (c >= 48 && c <= 57) {
+            digit = c - 48
+        } else if (c >= 97 && c <= 102) {
+            digit = c - 87
+        } else if (c >= 65 && c <= 70) {
+            digit = c - 55
+        } else {
+            return null
+        }
+        if (v > 0x0FFFFFFFFFFFFFFF) { return null }
+        v = (v << 4) | u64(digit)
+    }
+    return v
+}
+
+function splitWhitespace(s: string): string[] {
+    return s.replaceAll("\t", " ").replaceAll("\r", " ").replaceAll("\n", " ").replaceAll("\u{b}", " ").replaceAll("\u{c}", " ").split(" ").filter((w) => w.length > 0)
+}
+
+function textLines(s: string): string[] {
+    const out: string[] = []
+    const parts = s.split("\n")
+    for (let i = 0; i < parts.length; i++) {
+        if (i + 1 == parts.length && parts[i].length == 0) { break }
+        const l = parts[i]
+        out.push(if (l.endsWith("\r")) { l.slice(0, l.length - 1) } else { l })
+    }
+    return out
+}
+
+// By address, then by name.
+function compareFn(a: (u64, string), b: (u64, string)): integer {
+    if (a.0 < b.0) { return -1 }
+    if (a.0 > b.0) { return 1 }
+    if (a.1 < b.1) { return -1 }
+    if (a.1 > b.1) { return 1 }
+    return 0
+}
+
+// `fns.dedup_by_key(|f| f.0)`: of equal addresses the first stays.
+function dedupByAddress(fns: (u64, string)[]): (u64, string)[] {
+    const out: (u64, string)[] = []
+    for (const f of fns) {
+        if (out.length > 0 && out[out.length - 1].0 == f.0) { continue }
+        out.push(f)
+    }
+    return out
+}
+
+// Reads a map file of Microsoft's linker: the lines of `Publics by Value` and `Static symbols` whose fourth
+// column says `f` (a function).
+export function symbolsFromMap(text: string): Symbols {
+    let fns: (u64, string)[] = []
+    let end: u64 = 0
+    for (const line of textLines(text)) {
+        const w = splitWhitespace(line)
+        if (w.length < 4 || !w[0].includes(":")) {
+            continue
+        }
+        const addr = parseHex(w[2])
+        if (addr == null) { continue }
+        if (w[0].startsWith("0001:")) {
+            if (addr! > end) { end = addr! }
+        }
+        if (w[3] == "f") {
+            fns.push((addr!, w[1]))
+        }
+    }
+    fns.sort(compareFn)
+    fns = dedupByAddress(fns)
+    const start: u64 = if (fns.length > 0) { fns[0].0 } else { 0 }
+    return Symbols { fns: fns, text: (start, end + 4096), imageBase: 0 }
+}
+
+// The symbol table of an ELF program (kept by the own linker unless `-s`, and by `cc`).
+export function symbolsFromElf(d: u8[]): Symbols || null {
+    const e = elfParse(d)
+    if (e == null) { return null }
+    const l = e!.functions(0)
+    if (l == null) { return null }
+    return Symbols { fns: l!.fns, text: l!.text, imageBase: 0 }
+}
+
+// The own backend's Windows program: it has no symbol table, the object file it was made from has one.
+export function symbolsFromObjectAndPe(obj: u8[], pe: u8[]): Symbols || null {
+    const e = elfParse(obj)
+    if (e == null) { return null }
+    const p = peParse(pe)
+    if (p == null) { return null }
+    const l = e!.functions(p!.imageBase + p!.textRva)
+    if (l == null) { return null }
+    const text = (p!.imageBase + p!.textRva, p!.imageBase + p!.textRva + p!.textSize)
+    return Symbols { fns: l!.fns, text: text, imageBase: p!.imageBase }
+}
+
+// Reads little-endian numbers of a byte array; a read outside it gives 0 and sets `bad`.
+export class Cur {
+    declare {
+        d: u8[]
+        bad: boolean = false
+    }
+    function u8(o: integer): u64 {
+        if (o < 0 || o >= self.d.length) {
+            self.bad = true
+            return 0
+        }
+        return u64(self.d[o])
+    }
+    function u16(o: integer): u64 {
+        if (o < 0 || o > self.d.length - 2) {
+            self.bad = true
+            return 0
+        }
+        return u64(self.d[o]) | (u64(self.d[o + 1]) << 8)
+    }
+    function u32(o: integer): u64 {
+        if (o < 0 || o > self.d.length - 4) {
+            self.bad = true
+            return 0
+        }
+        return u64(self.d[o]) | (u64(self.d[o + 1]) << 8) | (u64(self.d[o + 2]) << 16) | (u64(self.d[o + 3]) << 24)
+    }
+    function u64(o: integer): u64 {
+        if (o < 0 || o > self.d.length - 8) {
+            self.bad = true
+            return 0
+        }
+        let v: u64 = 0
+        for (let k = 7; k >= 0; k -= 1) {
+            v = (v << 8) | u64(self.d[o + k])
+        }
+        return v
+    }
+}
+
+// The labels of an ELF file: (address, name) pairs and the extent of the code.
+export class Labels {
+    declare {
+        fns: (u64, string)[]
+        text: (u64, u64)
+    }
+}
+
+// One section header of an ELF file (type, flags, address, offset, size, link).
+class Sec {
+    declare {
+        typ: u64
+        flags: u64
+        addr: u64
+        off: u64
+        size: u64
+        link: u64
+    }
+}
+
+// The parts of an ELF file the profiler reads: its sections and symbols.
+export class Elf {
+    declare {
+        d: u8[]
+        is64: boolean
+        secs: Sec[]
+    }
+
+    // The labels in code sections, sorted and one for each address (`add` to each address; for an object file
+    // the offset in its first code section), and the extent of the code.
+    function functions(add: u64): Labels || null {
+        const l = self.labels(add)
+        if (l == null) { return null }
+        const fns = l!.fns
+        fns.sort(compareFn)
+        return Labels { fns: dedupByAddress(fns), text: l!.text }
+    }
+
+    // The same, every label (several at one address too), in no order.
+    function labels(add: u64): Labels || null {
+        const d = self.d
+        const c = Cur { d: d }
+        // An object file has no addresses: its first code section starts at 0
+        let nonzero = 0
+        for (const s of self.secs) {
+            if ((s.flags & 4) != 0 && s.addr != 0) { nonzero += 1 }
+        }
+        const relocatable = nonzero == 0
+        const exec: integer[] = []
+        for (let i = 0; i < self.secs.length; i++) {
+            if ((self.secs[i].flags & 4) != 0 && self.secs[i].size > 0) { exec.push(i) }
+        }
+        if (exec.length == 0) { return null }
+        const first = exec[0]
+        let text: (u64, u64) = (0, 0)
+        if (relocatable) {
+            text = (add, add + self.secs[first].size)
+        } else {
+            let lo = self.secs[exec[0]].addr
+            let hi = self.secs[exec[0]].addr + self.secs[exec[0]].size
+            for (const i of exec) {
+                if (self.secs[i].addr < lo) { lo = self.secs[i].addr }
+                if (self.secs[i].addr + self.secs[i].size > hi) { hi = self.secs[i].addr + self.secs[i].size }
+            }
+            text = (lo, hi)
+        }
+        let symtab: Sec || null = null
+        for (const s of self.secs) {
+            if (s.typ == 2) {
+                symtab = s
+                break
+            }
+        }
+        if (symtab == null) { return null }
+        const st = symtab!
+        if (st.link >= u64(self.secs.length)) { return null }
+        const strtab = self.secs[integer(st.link)]
+        const esz = if (self.is64) { 24 } else { 16 }
+        const fns: (u64, string)[] = []
+        const count = div(integer(st.size), esz)
+        for (let k = 0; k < count; k++) {
+            const o = integer(st.off) + k * esz
+            let name: u64 = 0
+            let info: u64 = 0
+            let shndx: u64 = 0
+            let value: u64 = 0
+            if (self.is64) {
+                name = c.u32(o)
+                info = c.u8(o + 4)
+                shndx = c.u16(o + 6)
+                value = c.u64(o + 8)
+            } else {
+                name = c.u32(o)
+                info = c.u8(o + 12)
+                shndx = c.u16(o + 14)
+                value = c.u32(o + 4)
+            }
+            if (c.bad) { return null }
+            const kind = info & 0xf
+            if (shndx == 0 || shndx >= 0xff00 || !(kind == 0 || kind == 2) || !exec.includes(integer(shndx))) {
+                continue
+            }
+            if (relocatable && integer(shndx) != first) {
+                continue
+            }
+            const at = integer(strtab.off + name)
+            if (at < 0 || at > d.length) { return null }
+            let end = -1
+            for (let p = at; p < d.length; p++) {
+                if (d[p] == 0) {
+                    end = p - at
+                    break
+                }
+            }
+            if (end < 0) { return null }
+            const nm = fromBytes(d.slice(at, at + end))
+            // `<label>$fe`: the end of an arm64 function for the stack guard's table, at the same address as
+            // the next function's start
+            if (nm.length == 0 || nm.startsWith(".") || nm.startsWith("$") || nm.endsWith("$fe")) {
+                continue
+            }
+            fns.push((add + value, nm))
+        }
+        return Labels { fns: fns, text: text }
+    }
+}
+
+export function elfParse(d: u8[]): Elf || null {
+    if (d.length < 4 || d[0] != 0x7f || d[1] != 0x45 || d[2] != 0x4c || d[3] != 0x46) {
+        return null
+    }
+    const c = Cur { d: d }
+    const is64 = c.u8(4) == 2
+    if (c.bad) { return null }
+    let shoff: u64 = 0
+    let shent: u64 = 0
+    let shnum: u64 = 0
+    if (is64) {
+        shoff = c.u64(40)
+        shent = c.u16(58)
+        shnum = c.u16(60)
+    } else {
+        shoff = c.u32(32)
+        shent = c.u16(46)
+        shnum = c.u16(48)
+    }
+    if (c.bad) { return null }
+    const secs: Sec[] = []
+    for (let i: u64 = 0; i < shnum; i++) {
+        const h = integer(shoff + i * shent)
+        if (is64) {
+            secs.push(Sec { typ: c.u32(h + 4), flags: c.u64(h + 8), addr: c.u64(h + 16), off: c.u64(h + 24), size: c.u64(h + 32), link: c.u32(h + 40) })
+        } else {
+            secs.push(Sec { typ: c.u32(h + 4), flags: c.u32(h + 8), addr: c.u32(h + 12), off: c.u32(h + 16), size: c.u32(h + 20), link: c.u32(h + 24) })
+        }
+        if (c.bad) { return null }
+    }
+    return Elf { d: d, is64: is64, secs: secs }
+}
+
+// What the profiler reads of a PE file: where it prefers to be and where its code is.
+export class Pe {
+    declare {
+        imageBase: u64
+        textRva: u64
+        textSize: u64
+        machine: u64
+    }
+}
+
+export function peParse(d: u8[]): Pe || null {
+    const c = Cur { d: d }
+    const nt = integer(c.u32(0x3c))
+    if (c.bad) { return null }
+    if (nt < 0 || nt > d.length - 4) { return null }
+    if (d[nt] != 0x50 || d[nt + 1] != 0x45 || d[nt + 2] != 0 || d[nt + 3] != 0) {
+        return null
+    }
+    const machine = c.u16(nt + 4)
+    const nsec = integer(c.u16(nt + 6))
+    const osz = integer(c.u16(nt + 20))
+    const opt = nt + 24
+    let imageBase: u64 = 0
+    const magic = c.u16(opt)
+    if (c.bad) { return null }
+    if (magic == 0x20b) {
+        imageBase = c.u64(opt + 24)
+    } else {
+        imageBase = c.u32(opt + 28)
+    }
+    if (c.bad) { return null }
+    for (let i = 0; i < nsec; i++) {
+        const s = opt + osz + i * 40
+        const chars = c.u32(s + 36)
+        if (c.bad) { return null }
+        if ((chars & 0x20) != 0) {
+            const rva = c.u32(s + 12)
+            const size = c.u32(s + 8)
+            if (c.bad) { return null }
+            return Pe { imageBase: imageBase, textRva: rva, textSize: size, machine: machine }
+        }
+    }
+    return null
+}
+
+// A C name as the program's author knows it: `f_fib` -> `fib`, `m_Point_area` -> `Point.area`, the runtime's
+// and the C library's names marked as such.
+export function shown(c0: string): string {
+    // What the C compiler made of a function: `f_inner.constprop.0`, `f_inner.cold`: still `f_inner`
+    const dot = c0.indexOf(".")
+    const c1 = if (dot >= 0) { c0.slice(0, dot) } else { c0 }
+    // A body that gives its result back by value, `f_name$r`, cgen `byValueFns`
+    const c = if (c1.endsWith("$r")) { c1.slice(0, c1.length - 2) } else { c1 }
+    if (c.startsWith("f_")) {
+        return demangle(c.slice(2))
+    }
+    if (c.startsWith("m_")) {
+        const m = c.slice(2)
+        const us = m.indexOf("_")
+        if (us >= 0) {
+            return demangle(`${m.slice(0, us)}.${m.slice(us + 1)}`)
+        }
+    }
+    // arm64: `rt_` is the runtime written in Aevium, `avs_` its system calls; no x86 route has them
+    if (c.startsWith("av_") || c.startsWith("AV_") || c.startsWith("rt_") || c.startsWith("avs_")) {
+        return `(runtime) ${c}`
+    }
+    if (c == "main" || c == "_start" || c == "__image_start" || c == "mainCRTStartup") {
+        return `(program start) ${c}`
+    }
+    return `(C) ${c}`
+}
+
+function outside(): string => "(system libraries)"
+
+// Memory of the sampled program, read in windows so that a deep stack costs a few reads.
+// `raw(address, count)` reads `count` bytes of the program's memory (null: it could not).
+export class Reader {
+    declare {
+        raw: (u64, integer) => u8[] || null
+        base: u64 = 0
+        // The window (`len` bytes, 0: none).
+        buf: u8[] = []
+        len: integer = 0
+        word: integer
+    }
+
+    function fill(addr: u64): boolean {
+        for (const n of [16384, 2048, 256, 32]) {
+            const got = self.raw(addr, n)
+            if (got != null) {
+                self.buf = got!
+                self.base = addr
+                self.len = n
+                return true
+            }
+        }
+        self.buf = []
+        self.len = 0
+        return false
+    }
+
+    // Every address a walk produces is untrusted: one near the top of the address space must not wrap.
+    function inside(addr: u64, n: integer): boolean {
+        if (self.len == 0 || addr < self.base) { return false }
+        const off = addr - self.base
+        const un = u64(n)
+        if (off > 0xFFFFFFFFFFFFFFFF - un) { return false }
+        return off + un <= u64(self.len)
+    }
+
+    // `out.length` bytes at `addr` into `out`.
+    function bytes(addr: u64, out: u8[]): boolean {
+        const n = out.length
+        if (!self.inside(addr, n) && !self.fill(addr)) {
+            return self.direct(addr, out)
+        }
+        if (self.inside(addr, n)) {
+            const at = integer(addr - self.base)
+            for (let i = 0; i < n; i++) { out[i] = self.buf[at + i] }
+            return true
+        }
+        return self.direct(addr, out)
+    }
+
+    function direct(addr: u64, out: u8[]): boolean {
+        const got = self.raw(addr, out.length)
+        if (got == null) { return false }
+        for (let i = 0; i < out.length; i++) { out[i] = got![i] }
+        return true
+    }
+
+    function wordAt(addr: u64): u64 || null {
+        const n = self.word
+        const b: u8[] = []
+        for (let i = 0; i < n; i++) { b.push(0) }
+        if (!self.bytes(addr, b)) {
+            return null
+        }
+        let v: u64 = 0
+        for (let k = n - 1; k >= 0; k -= 1) {
+            v = (v << 8) | u64(b[k])
+        }
+        return v
+    }
+}
+
+export function newReader(raw: (u64, integer) => u8[] || null, word: integer): Reader => Reader { raw: raw, word: word }
+
+// The registers a walk needs: the instruction and stack pointers, and the general registers in the numbering
+// of x86-64 unwind data.
+export class Regs {
+    declare {
+        ip: u64
+        sp: u64
+        gp: u64[]
+    }
+    function copy(): Regs => Regs { ip: self.ip, sp: self.sp, gp: self.gp.copy() }
+}
+
+export enum Step {
+    // The chain ends here.
+    Done
+    // `Regs` now describe the caller.
+    Went
+    // The unwinder knows nothing about this address.
+    NoInfo
+}
+
+// An unwinder that knows more than frame pointers (Windows `.pdata`).
+export interface Unwind {
+    // `first`: `r.ip` is where the thread is, not a return address.
+    function step(rd: Reader, r: Regs, first: boolean): Step
+    // Is `ip` in code this unwinder describes (a C library)?
+    function knows(ip: u64): boolean
+}
+
+// The registers of an arm64 thread a walk needs: pc, sp and x0..x30 (DWARF numbers 0..30; 31 is sp).
+export class A64Regs {
+    declare {
+        pc: u64
+        sp: u64
+        x: u64[]
+    }
+    function copy(): A64Regs => A64Regs { pc: self.pc, sp: self.sp, x: self.x.copy() }
+}
+
+// An unwinder of arm64 code that is not the program's (Linux: the C libraries' `.eh_frame`).
+export interface UnwindA64 {
+    // `first`: `r.pc` is where the thread is, not a return address.
+    function step(rd: Reader, r: A64Regs, first: boolean): Step
+    function knows(ip: u64): boolean
+}
+
+function maxFrames(): integer => 4096
+
+function le32(i: integer): u32 => u32(i)
+
+// The code as words of 4 bytes, lowest byte first.
+function wordsOf(code: u8[], limit: integer): u32[] {
+    const out: u32[] = []
+    let k = 0
+    while (k + 4 <= code.length && out.length < limit) {
+        out.push(u32(code[k]) | (u32(code[k + 1]) << 8) | (u32(code[k + 2]) << 16) | (u32(code[k + 3]) << 24))
+        k += 4
+    }
+    return out
+}
+
+// The bytes the frame of an arm64 routine takes below its saved x29 / x30, from its first instructions, and
+// the prologue's bytes (before its end x29 is still the caller's).
+export class A64Prologue {
+    declare {
+        size: u64
+        len: u64
+    }
+}
+
+export function a64Prologue(code: u8[]): A64Prologue || null {
+    const ins = wordsOf(code, 1000000)
+    if (ins.length == 0 || ins[0] != 0xa9bf7bfd) {
+        return null
+    }
+    let size: u64 = 0
+    let x16: u64 = 0
+    for (let k = 1; k < ins.length; k++) {
+        const i = ins[k]
+        if (i == 0x910003fd) {
+            // `mov x29, sp`
+            return A64Prologue { size: size, len: u64(4 * (k + 1)) }
+        } else if ((i & 0xff8003ff) == 0xd10003ff) {
+            // Sub sp, sp, #imm{, lsl #12}
+            size = u64((i >> 10) & 0xfff) << u64(12 * integer((i >> 22) & 1))
+        } else if ((i & 0xff80001f) == 0xd2800010) {
+            // Movz x16, #imm{, lsl #16 * hw}
+            x16 = u64((i >> 5) & 0xffff) << u64(16 * integer((i >> 21) & 3))
+        } else if ((i & 0xff80001f) == 0xf2800010) {
+            // Movk x16, #imm, lsl #16 * hw
+            const sh = u64(16 * integer((i >> 21) & 3))
+            x16 = (x16 & ~(u64(0xffff) << sh)) | (u64((i >> 5) & 0xffff) << sh)
+        } else if ((i & 0xffe0ffff) == 0xcb2063ff && ((i >> 16) & 31) == 16) {
+            // Sub sp, sp, x16 (extended register, uxtx)
+            size = x16
+        } else if ((i & 0xff8003ff) == 0xd10003f0 || i == 0x8b3063f0) {
+            // Sub x16, sp, #imm{, lsl #12} / add x16, sp, x16 (extended register, uxtx): an address to touch
+        } else if (i == 0xf940021f || i == 0xf900021f || (i & 0xffc003ff) == 0xf90003ff) {
+            // Ldr xzr, [x16] / str xzr, [x16] / str xzr, [sp, #off]: the touch
+        } else {
+            return null
+        }
+    }
+    return null
+}
+
+// The most bytes of a routine's start `a64Prologue` looks at: room for the stack touches of frames up to
+// about 100 KiB.
+export const A64_PROLOGUE_BYTES: integer = 256
+export const A64_PROLOGUE_SHORT: integer = 48
+
+// (pair, entry, len): where the saved x29 / x30 pair is above x29, where the caller's sp is above x29, the
+// prologue's bytes.
+export class A64Shape {
+    declare {
+        pair: u64
+        entry: u64
+        len: u64
+    }
+}
+
+// The frame of an arm64 routine from its first instructions.
+export function a64Shape(code: u8[]): A64Shape || null {
+    const p = a64Prologue(code)
+    if (p != null) {
+        return A64Shape { pair: p!.size, entry: p!.size + 16, len: p!.len }
+    }
+    const ins = wordsOf(code, 2)
+    if (ins.length == 2) {
+        const stp = ins[0]
+        const mov = ins[1]
+        // Stp x29, x30, [sp, #imm7 * 8]! with a negative imm7
+        let imm = integer((stp >> 15) & 0x7f)
+        if ((stp & (1 << 21)) != 0) { imm -= 128 }
+        if ((stp & 0xFFC07FFF) == 0xA9807BFD && mov == 0x910003FD && imm < 0) {
+            return A64Shape { pair: 0, entry: u64(-imm * 8), len: 8 }
+        }
+    }
+    return null
+}
+
+// What a map of frames keeps: one cached answer (the key is an address).
+class FrameSlot {
+    declare {
+        shape: A64Shape || null
+    }
+}
+
+export class Walk {
+    declare {
+        syms: Symbols
+        bias: u64
+        word: integer
+        unwind: Unwind || null
+        framed: Map<integer, boolean> = new Map<integer, boolean>()
+        // arm64: each routine's frame (`a64Shape`), by its start.
+        sizes: Map<integer, FrameSlot> = new Map<integer, FrameSlot>()
+    }
+
+    // arm64: the frame of the routine at `start` (`a64Shape`, cached).
+    function a64Frame(rd: Reader, start: u64): A64Shape || null {
+        const key = integer(start)
+        const hit = self.sizes.get(key)
+        if (hit != null) {
+            return hit!.shape
+        }
+        // The longest prologue first; a routine near the end of the text, a short read
+        let v: A64Shape || null = null
+        for (const n of [A64_PROLOGUE_BYTES, A64_PROLOGUE_SHORT]) {
+            const b: u8[] = []
+            for (let i = 0; i < n; i++) { b.push(0) }
+            if (rd.bytes(start, b)) {
+                v = a64Shape(b)
+                break
+            }
+        }
+        self.sizes.set(key, FrameSlot { shape: v })
+        return v
+    }
+
+    // The call chain of a sample of an arm64 program, the innermost address first (`x29`, `x30`: the thread's
+    // frame pointer and link register).
+    function walkA64(rd: Reader, ip: u64, x29: u64, x30: u64): u64[] {
+        const x: u64[] = []
+        for (let i = 0; i < 31; i++) { x.push(0) }
+        x[29] = x29
+        x[30] = x30
+        return self.walkA64With(rd, A64Regs { pc: ip, sp: 0, x: x }, null)
+    }
+
+    // `walkA64` with an unwinder of the code outside the program: a sample inside the C library, or in a
+    // function of the program it calls back, keeps the callers.
+    function walkA64With(rd: Reader, r: A64Regs, unwind: UnwindA64 || null): u64[] {
+        const out: u64[] = [r.pc]
+        let first = true
+        while (out.length < maxFrames()) {
+            const code = if (first) { r.pc } else { r.pc - 4 }
+            if (!self.inText(code)) {
+                if (unwind != null) {
+                    const st = unwind!.step(rd, r, first)
+                    if (st == Step.Went) {
+                        out.push(r.pc)
+                        first = false
+                        continue
+                    }
+                    if (st == Step.Done) { break }
+                }
+            }
+            let start: u64 || null = null
+            if (self.inText(code)) { start = self.fnStart(code) }
+            let frame: A64Shape || null = null
+            if (start != null) { frame = self.a64Frame(rd, start!) }
+            let made = false
+            let pair: u64 = 0
+            let entry: u64 = 0
+            if (start != null && frame != null) {
+                if (!(first && code < start! + frame!.len)) {
+                    made = true
+                    pair = frame!.pair
+                    entry = frame!.entry
+                }
+            }
+            let ret: u64 = 0
+            if (made) {
+                const bp = r.x[29]
+                const next = rd.wordAt(bp + pair)
+                const rr = rd.wordAt(bp + (pair + 8))
+                if (next == null || rr == null) { break }
+                if (next! != 0 && next! <= bp) {
+                    break
+                }
+                r.x[29] = next!
+                r.sp = bp + entry
+                ret = rr!
+            } else if (first) {
+                // In the prologue: what it has taken off sp so far: the `stp x29, x30, [sp, #-16]!` first,
+                // all of it just before `mov x29, sp`
+                if (frame != null && start != null) {
+                    if (code > start!) {
+                        r.sp = r.sp + (if (code + 4 >= start! + frame!.len) { frame!.entry } else { 16 })
+                    }
+                }
+                ret = r.x[30]
+            } else {
+                break
+            }
+            let known = self.inText(ret)
+            if (!known && unwind != null) { known = unwind!.knows(ret) }
+            if (ret == 0 || !known) {
+                break
+            }
+            r.x[30] = ret
+            r.pc = ret
+            out.push(ret)
+            first = false
+        }
+        return out
+    }
+
+    function inText(a0: u64): boolean {
+        const a = a0 - self.bias
+        return a >= self.syms.text.0 && a < self.syms.text.1
+    }
+
+    function fnStart(a: u64): u64 || null {
+        const i = self.syms.find(a - self.bias)
+        if (i == null) { return null }
+        return self.syms.fns[self.syms.routine(i!)].0 + self.bias
+    }
+
+    // Does the function at `start` begin with `push bp; mov bp, sp` (maybe after a stack check)?
+    function hasFrame(rd: Reader, start: u64): boolean {
+        const key = integer(start)
+        if (self.framed.has(key)) {
+            return self.framed.get(key)!
+        }
+        const b: u8[] = []
+        for (let i = 0; i < 28; i++) { b.push(0) }
+        let v = false
+        if (rd.bytes(start, b)) {
+            for (let k = 0; k + 3 <= 28 && !v; k++) {
+                if (b[k] == 0x55 && ((b[k + 1] == 0x89 && b[k + 2] == 0xE5) || (b[k + 1] == 0x8B && b[k + 2] == 0xEC))) { v = true }
+            }
+            for (let k = 0; k + 4 <= 28 && !v; k++) {
+                if (b[k] == 0x55 && b[k + 1] == 0x48 && ((b[k + 2] == 0x89 && b[k + 3] == 0xE5) || (b[k + 2] == 0x8B && b[k + 3] == 0xEC))) { v = true }
+            }
+        }
+        self.framed.set(key, v)
+        return v
+    }
+
+    // Is `ret` the address after a `call`?
+    function callSite(rd: Reader, ret: u64): boolean {
+        const b: u8[] = []
+        for (let i = 0; i < 8; i++) { b.push(0) }
+        if (!rd.bytes(ret - 8, b)) {
+            return false
+        }
+        return b[3] == 0xE8 // call rel32
+            || (b[6] == 0xFF && (b[7] & 0xF8) == 0xD0) // call reg
+            || (b[5] == 0xFF && (b[6] & 0xF8) == 0x50) // call [reg+disp8]
+            || (b[2] == 0xFF && (b[3] == 0x15 || (b[3] & 0xF8) == 0x90)) // call [rip+disp32], [reg+disp32]
+    }
+
+    // The call chain of a sample, the innermost address first.
+    function walk(rd: Reader, r: Regs): u64[] {
+        return self.walkWith(rd, r, self.unwind)
+    }
+
+    // `walk` with an unwinder of the caller's (Linux: the shared libraries' `.eh_frame`).
+    function walkWith(rd: Reader, r: Regs, unwind: Unwind || null): u64[] {
+        const w = u64(self.word)
+        const out: u64[] = [r.ip]
+        let first = true
+        while (out.length < maxFrames()) {
+            if (unwind != null) {
+                const st = unwind!.step(rd, r, first)
+                if (st == Step.Done) { break }
+                if (st == Step.Went) {
+                    out.push(r.ip)
+                    first = false
+                    continue
+                }
+            }
+            if (first) {
+                // The instruction the thread is at: the very start of a function, or its `ret`
+                const one: u8[] = [0]
+                const atRet = rd.bytes(r.ip, one) && one[0] == 0xC3
+                const start = self.fnStart(r.ip)
+                const pop = atRet || (start != null && start! == r.ip)
+                const framed = !pop && start != null && self.hasFrame(rd, start!)
+                if (pop) {
+                    const ret = rd.wordAt(r.sp)
+                    if (ret == null) { break }
+                    r.sp = r.sp + w
+                    r.ip = ret!
+                    out.push(ret!)
+                    first = false
+                    continue
+                }
+                if (!framed) {
+                    // The first return address: into the program, or, with an unwinder, into a library it
+                    // knows
+                    let have = false
+                    let fa: u64 = 0
+                    let fv: u64 = 0
+                    for (let i = 0; i < 256; i++) {
+                        const a = r.sp + u64(i) * w
+                        const v = rd.wordAt(a)
+                        if (v == null) { break }
+                        let ours = self.inText(v!)
+                        if (!ours && start != null && unwind != null) { ours = unwind!.knows(v!) }
+                        if (ours && self.callSite(rd, v!)) {
+                            have = true
+                            fa = a
+                            fv = v!
+                            break
+                        }
+                    }
+                    if (!have) { break }
+                    r.sp = fa + w
+                    r.gp[4] = r.sp
+                    r.ip = fv
+                    out.push(fv)
+                    first = false
+                    continue
+                }
+            }
+            // The usual frame: the caller's frame pointer and the return address are saved at the frame
+            // pointer
+            const bp = r.gp[5]
+            let haveFp = false
+            let next: u64 = 0
+            let ret: u64 = 0
+            if (!(bp == 0 || bp % w != 0 || bp < r.sp)) {
+                const n1 = rd.wordAt(bp)
+                const n2 = rd.wordAt(bp + w)
+                if (n1 != null && n2 != null) {
+                    if (n2! != 0 && !(n1! != 0 && (n1! <= bp || n1! - bp > (u64(1) << 26)))) {
+                        haveFp = true
+                        next = n1!
+                        ret = n2!
+                    }
+                }
+            }
+            if (!haveFp) {
+                // No frame pointer here: a function a C library called back without one, such as the
+                // program's C trampoline of a callback
+                if (unwind == null) { break }
+                let have = false
+                let fa: u64 = 0
+                let fv: u64 = 0
+                for (let i = 0; i < 256; i++) {
+                    const a = r.sp + u64(i) * w
+                    const v = rd.wordAt(a)
+                    if (v == null) { break }
+                    if (unwind!.knows(v!) && self.callSite(rd, v!)) {
+                        have = true
+                        fa = a
+                        fv = v!
+                        break
+                    }
+                }
+                if (!have) { break }
+                r.sp = fa + w
+                r.gp[4] = r.sp
+                r.ip = fv
+                out.push(fv)
+                first = false
+                continue
+            }
+            r.sp = bp + 2 * w
+            r.gp[5] = next
+            r.ip = ret
+            out.push(ret)
+            first = false
+        }
+        return out
+    }
+}
+
+export function newWalk(syms: Symbols, bias: u64, word: integer, unwind: Unwind || null): Walk {
+    return Walk { syms: syms, bias: bias, word: word, unwind: unwind }
+}
+
+// An UNWIND_INFO of a Windows x86-64 module (read once: `Pdata` keeps them by address).
+export class UnwindInfo {
+    declare {
+        version: integer
+        // The prologue's size in bytes.
+        prolog: u64
+        // The frame register (0: none) and what was taken off %rsp when it was set.
+        frameReg: integer
+        frameOff: u64
+        // The unwind codes, two bytes each, the prologue's last operation first.
+        codes: u8[]
+        // UNW_FLAG_CHAININFO: the RUNTIME_FUNCTION whose codes come after these.
+        chain: u32[] || null
+    }
+
+    // The slots code `i` takes (UWOP_EPILOG of version 2 one slot at a time: every one of them says 6).
+    function slots(i: integer): integer || null {
+        const op = integer(self.codes[2 * i + 1] & 0xF)
+        const inf = integer(self.codes[2 * i + 1] >> 4)
+        if (op == 0 || op == 2 || op == 3 || op == 10) { return 1 }
+        if (op == 1) { return 2 + (if (inf != 0) { 1 } else { 0 }) }
+        if (op == 4 || op == 8) { return 2 }
+        if (op == 6) { return if (self.version >= 2) { 1 } else { 2 } }
+        if (op == 5 || op == 7 || op == 9) { return 3 }
+        return null
+    }
+}
+
+// The RUNTIME_FUNCTION at the start of 12 bytes.
+function entryOf(c: u8[]): u32[] {
+    const out: u32[] = []
+    for (const o of [0, 4, 8]) {
+        out.push(u32(c[o]) | (u32(c[o + 1]) << 8) | (u32(c[o + 2]) << 16) | (u32(c[o + 3]) << 24))
+    }
+    return out
+}
+
+// Reads an UNWIND_INFO at `at` with `bytes(address, out)` (reads `out.length` bytes).
+export function unwindInfoRead(bytes: (u64, u8[]) => boolean, at: u64): UnwindInfo || null {
+    const h: u8[] = [0, 0, 0, 0]
+    if (!bytes(at, h)) {
+        return null
+    }
+    const count = integer(h[2])
+    const codes: u8[] = []
+    for (let i = 0; i < count * 2; i++) { codes.push(0) }
+    if (count > 0 && !bytes(at + 4, codes)) {
+        return null
+    }
+    let chain: u32[] || null = null
+    if (((h[0] >> 3) & 4) != 0) {
+        const c: u8[] = []
+        for (let i = 0; i < 12; i++) { c.push(0) }
+        if (!bytes(at + u64(4 + integer(u64(count + 1) & ~u64(1)) * 2), c)) {
+            return null
+        }
+        chain = entryOf(c)
+    }
+    return UnwindInfo { version: integer(h[0] & 7), prolog: u64(h[1]), frameReg: integer(h[3] & 0xF), frameOff: u64(h[3] >> 4) * 16, codes: codes, chain: chain }
+}
+
+// A loaded module's bytes (its code and unwind data do not change while the program runs) and its
+// UNWIND_INFOs, kept once read.
+export interface Image {
+    function bytes(addr: u64, out: u8[]): boolean
+    function info(addr: u64): UnwindInfo || null
+}
+
+// What an epilogue at the sampled address still does.
+enum EpStep {
+    Add(n: u64)
+    Lea(reg: integer, n: u64)
+    Pop(reg: integer)
+    Ret(extra: u64)
+}
+
+// A sign-extended 32-bit value.
+function d32(b: u8[], at: integer): u64 {
+    const v = u32(b[at]) | (u32(b[at + 1]) << 8) | (u32(b[at + 2]) << 16) | (u32(b[at + 3]) << 24)
+    return u64(integer(i32(v)))
+}
+
+function d8(b: u8[], at: integer): u64 => u64(integer(i8(b[at])))
+
+// 16 bytes, or as many as can be read: code may end at the end of its pages.
+function readCode(img: Image, at: u64, b: u8[]): boolean {
+    if (img.bytes(at, b)) {
+        return true
+    }
+    for (let i = 0; i < 16; i++) { b[i] = 0 }
+    let n = 0
+    const one: u8[] = [0]
+    while (n < 16 && img.bytes(at + u64(n), one)) {
+        b[n] = one[0]
+        n += 1
+    }
+    return n > 0
+}
+
+// The epilogue the instruction at `pc` is in, by Windows' rule: `add rsp, n` or `lea rsp, [reg + n]` (with
+// REX.W), pops of registers, then `ret`, or a jump out of the function after any of these.
+function epilogue(img: Image, pc: u64, begin: u64, end: u64): EpStep[] || null {
+    const b: u8[] = []
+    for (let i = 0; i < 16; i++) { b.push(0) }
+    if (!readCode(img, pc, b)) {
+        return null
+    }
+    const steps: EpStep[] = []
+    let at = pc
+    if ((b[0] & 0xF8) == 0x48) {
+        if (b[1] == 0x81 && b[0] == 0x48 && b[2] == 0xC4) {
+            steps.push(EpStep.Add(d32(b, 3)))
+            at = at + 7
+        } else if (b[1] == 0x83 && b[0] == 0x48 && b[2] == 0xC4) {
+            steps.push(EpStep.Add(d8(b, 3)))
+            at = at + 4
+        } else if (b[1] == 0x8D) {
+            const m = b[2]
+            // rex.R / rex.X clear, the destination %rsp, no SIB byte
+            if ((b[0] & 0x06) != 0 || ((m >> 3) & 7) != 4 || (m & 7) == 4) {
+                return null
+            }
+            const reg = integer(m & 7) + integer(b[0] & 1) * 8
+            const md = m >> 6
+            if (md == 1) {
+                steps.push(EpStep.Lea(reg, d8(b, 3)))
+                at = at + 4
+            } else if (md == 2) {
+                steps.push(EpStep.Lea(reg, d32(b, 3)))
+                at = at + 7
+            } else {
+                return null
+            }
+        }
+    }
+    for (let round = 0; round < 64; round++) {
+        if (!readCode(img, at, b)) {
+            return null
+        }
+        let i = 0
+        let rex = 0
+        if ((b[0] & 0xF0) == 0x40) {
+            i = 1
+            rex = integer(b[0] & 0xF)
+        }
+        const op = b[i]
+        if (op >= 0x58 && op <= 0x5F) {
+            steps.push(EpStep.Pop(integer(op - 0x58) + (rex & 1) * 8))
+            at = at + u64(i + 1)
+        } else if (op == 0xC3) {
+            steps.push(EpStep.Ret(0))
+            return steps
+        } else if (op == 0xC2) {
+            steps.push(EpStep.Ret(u64(b[i + 1]) | (u64(b[i + 2]) << 8)))
+            return steps
+        } else if (op == 0xF3 && b[i + 1] == 0xC3) {
+            steps.push(EpStep.Ret(0))
+            return steps
+        } else if (op == 0xE9 || op == 0xEB) {
+            let len = 2
+            let d: u64 = 0
+            if (op == 0xE9) {
+                len = 5
+                d = d32(b, i + 1)
+            } else {
+                d = d8(b, i + 1)
+            }
+            const to = at + u64(i + len) + d
+            if (to >= begin && to < end) {
+                at = to
+                continue
+            }
+            // A jump out of the function right where the code stands may be to a part of it kept elsewhere:
+            // an epilogue only after its first instruction
+            if (steps.length == 0) {
+                return null
+            }
+            steps.push(EpStep.Ret(0))
+            return steps
+        } else if (op == 0xFF && b[i + 1] == 0x25) {
+            steps.push(EpStep.Ret(0))
+            return steps
+        } else {
+            return null
+        }
+    }
+    return null
+}
+
+// The caller's return address is on top of the stack now.
+function popReturn(rd: Reader, r: Regs, sp0: u64): Step {
+    const ret = rd.wordAt(r.sp)
+    if (ret == null) { return Step.Done }
+    r.sp = r.sp + 8
+    r.gp[4] = r.sp
+    r.ip = ret!
+    // A stack that wraps or goes back ends the walk
+    if (ret! == 0 || r.sp <= sp0) {
+        return Step.Done
+    }
+    return Step.Went
+}
+
+function uwWord(info: UnwindInfo, j: integer): u64 => u64(info.codes[2 * j]) | (u64(info.codes[2 * j + 1]) << 8)
+
+function uwLong(info: UnwindInfo, j: integer): u64 => uwWord(info, j) | (uwWord(info, j + 1) << 16)
+
+// `done`: the operation has been done at the sampled offset: all of a chained entry's.
+function uwDone(info: UnwindInfo, chained: boolean, offset: u64, j: integer): boolean => chained || offset >= u64(info.codes[2 * j])
+
+// `RuntimeFunction` entry of an indirect one (RUNTIME_FUNCTION_INDIRECT).
+function indirect(img: Image, base: u64, f: u32[]): u32[] || null {
+    if ((f[2] & 1) == 0) {
+        return f
+    }
+    const c: u8[] = []
+    for (let i = 0; i < 12; i++) { c.push(0) }
+    if (img.bytes(base + u64(f[2] & ~u32(1)), c)) {
+        return entryOf(c)
+    }
+    return null
+}
+
+// One frame of Windows x86-64 unwinding, as `RtlVirtualUnwind` does it, for code of a module loaded at `base`
+// whose `.pdata` is `table` (sorted).
+export function peStep(img: Image, base: u64, table: u32[][], rd: Reader, r: Regs, first: boolean): Step {
+    const pc = r.ip
+    const sp0 = r.sp
+    r.gp[4] = r.sp
+    const rva = u32((if (first) { pc } else { pc - 1 }) - base)
+    let lo = 0
+    let hi = table.length
+    while (lo < hi) {
+        const mid = lo + div(hi - lo, 2)
+        if (table[mid][0] <= rva) { lo = mid + 1 } else { hi = mid }
+    }
+    const at = lo
+    if (!(at > 0 && rva < table[at - 1][1])) {
+        return popReturn(rd, r, sp0)
+    }
+    // An entry that names another one: RUNTIME_FUNCTION_INDIRECT
+    const f = indirect(img, base, table[at - 1])
+    if (f == null) { return Step.Done }
+    const func = f!
+    const begin = base + u64(func[0])
+    const end = base + u64(func[1])
+    let offset = pc - begin
+    const primary = img.info(base + u64(func[2]))
+    if (primary == null) { return Step.Done }
+    // A return address at the very end of its function follows a call that does not come back
+    if (offset >= primary!.prolog && (first || pc != end)) {
+        const steps = epilogue(img, pc, begin, end)
+        if (steps != null) {
+            for (const s of steps!) {
+                if (s is EpStep.Add(n)) {
+                    r.sp = r.sp + n
+                } else if (s is EpStep.Lea(g, n)) {
+                    r.sp = r.gp[g] + n
+                } else if (s is EpStep.Pop(g)) {
+                    const v = rd.wordAt(r.sp)
+                    if (v == null) { return Step.Done }
+                    r.gp[g] = v!
+                    r.sp = r.sp + 8
+                } else if (s is EpStep.Ret(extra)) {
+                    const ret = rd.wordAt(r.sp)
+                    if (ret == null) { return Step.Done }
+                    r.sp = r.sp + (8 + extra)
+                    r.gp[4] = r.sp
+                    r.ip = ret!
+                    return if (ret! == 0 || r.sp <= sp0) { Step.Done } else { Step.Went }
+                }
+            }
+            return Step.Done
+        }
+    }
+    let info = primary!
+    let chained = false
+    for (let round = 0; round < 32; round++) {
+        const n = div(info.codes.length, 2)
+        // The frame base: %rsp after the prologue, from the frame register once it is set, else %rsp less
+        // what the prologue has still to push and allocate
+        let fpSet = false
+        let pending: u64 = 0
+        let i = 0
+        while (i < n) {
+            const k = info.slots(i)
+            if (k == null) { return Step.Done }
+            const op = integer(info.codes[2 * i + 1] & 0xF)
+            const inf = u64(info.codes[2 * i + 1] >> 4)
+            const dn = uwDone(info, chained, offset, i)
+            if (op == 3 && dn) {
+                fpSet = true
+            } else if (op == 0 && !dn) {
+                pending += 8
+            } else if (op == 2 && !dn) {
+                pending += inf * 8 + 8
+            } else if (op == 1 && !dn && i + k! <= n) {
+                pending += if (inf == 0) { uwWord(info, i + 1) * 8 } else { uwLong(info, i + 1) }
+            }
+            i += k!
+        }
+        let frame: u64 = 0
+        if (info.frameReg != 0 && fpSet) {
+            frame = r.gp[info.frameReg] - info.frameOff
+        } else {
+            frame = r.sp - pending
+        }
+        i = 0
+        while (i < n) {
+            const k = info.slots(i)
+            if (k == null) { return Step.Done }
+            if (i + k! > n) {
+                return Step.Done
+            }
+            const op = integer(info.codes[2 * i + 1] & 0xF)
+            const inf = integer(info.codes[2 * i + 1] >> 4)
+            if (uwDone(info, chained, offset, i)) {
+                if (op == 0) {
+                    const v = rd.wordAt(r.sp)
+                    if (v == null) { return Step.Done }
+                    r.gp[inf] = v!
+                    r.sp = r.sp + 8
+                } else if (op == 1) {
+                    r.sp = r.sp + (if (inf == 0) { uwWord(info, i + 1) * 8 } else { uwLong(info, i + 1) })
+                } else if (op == 2) {
+                    r.sp = r.sp + u64(inf) * 8 + 8
+                } else if (op == 3) {
+                    r.sp = frame
+                } else if (op == 4 || op == 5) {
+                    const o = if (op == 4) { uwWord(info, i + 1) * 8 } else { uwLong(info, i + 1) }
+                    const v = rd.wordAt(frame + o)
+                    if (v == null) { return Step.Done }
+                    r.gp[inf] = v!
+                } else if (op == 10) {
+                    // (an interrupt's or exception's frame: rip, cs, flags, rsp, ss; an error code first when info is 1)
+                    const a = r.sp + (if (inf == 1) { 8 } else { 0 })
+                    const ip = rd.wordAt(a)
+                    const sp = rd.wordAt(a + 24)
+                    if (ip == null || sp == null) { return Step.Done }
+                    r.ip = ip!
+                    r.sp = sp!
+                    r.gp[4] = sp!
+                    return if (ip! == 0) { Step.Done } else { Step.Went }
+                }
+                // 8, 9: XMM saves; 6: version 2's epilogue list
+            }
+            i += k!
+        }
+        if (info.chain == null) { break }
+        const c = indirect(img, base, info.chain!)
+        if (c == null) { return Step.Done }
+        const next = img.info(base + u64(c![2]))
+        if (next == null) { return Step.Done }
+        info = next!
+        chained = true
+        offset = 0xFFFFFFFFFFFFFFFF
+    }
+    return popReturn(rd, r, sp0)
+}
+
+// The names of a stack's frames, outermost first; runs of frames outside the program are one.
+export function frameNames(stack: u64[], prog: Prog, bias: u64): string[] {
+    const names: string[] = []
+    for (let i = 0; i < stack.length; i++) {
+        // A return address is after the call: look up the call
+        const at = stack[i] - bias - (if (i > 1) { u64(1) } else { u64(i) })
+        const k = prog.syms.find(at)
+        const name = if (k == null) { outside() } else { shown(prog.syms.fns[prog.syms.routine(k!)].1) }
+        if (names.length == 0 || names[names.length - 1] != name || name != outside()) {
+            names.push(name)
+        }
+    }
+    names.reverse()
+    return names
+}
+
+function compareNames(a: string[], b: string[]): integer {
+    const n = if (a.length < b.length) { a.length } else { b.length }
+    for (let i = 0; i < n; i++) {
+        if (a[i] < b[i]) { return -1 }
+        if (a[i] > b[i]) { return 1 }
+    }
+    if (a.length < b.length) { return -1 }
+    if (a.length > b.length) { return 1 }
+    return 0
+}
+
+class Named {
+    declare {
+        names: string[]
+        n: integer
+    }
+}
+
+function reportRun(out: Outputs, run: Run, prog: Prog, route: string, buildMs: integer): integer {
+    const samples = run.stacks.total()
+    const ranNs = integer(run.ranMs * 1000000.0)
+    const rounds = if (run.rounds > 1) { run.rounds } else { 1 }
+    const nsPer = number(ranNs) / number(rounds)
+    const merged = new Map<string, Named>()
+    for (const c of run.stacks.items()) {
+        const names = frameNames(c.stack, prog, run.bias)
+        const key = names.join("\u{0}")
+        const hit = merged.get(key)
+        if (hit == null) {
+            merged.set(key, Named { names: names, n: c.n })
+        } else {
+            hit!.n += c.n
+        }
+    }
+    const list: Named[] = []
+    for (const m of merged.values()) { list.push(m) }
+    list.sort((a, b) => {
+        const c = compareNames(a.names, b.names)
+        if (c != 0) { return c }
+        return if (a.n < b.n) { -1 } else if (a.n > b.n) { 1 } else { 0 }
+    })
+    const stacks: (string[], integer)[] = []
+    for (const m of list) { stacks.push((m.names, m.n)) }
+    const info = `${route}, ${div(ranNs, 1000000)} ms; ${thousands(samples)} samples of ${run.threads} thread${if (run.threads == 1) { "" } else { "s" }}, one round every ${fixed(nsPer / 1e6, 1)} ms; built in ${buildMs} ms`
+    const notes: string[] = ["callers come from the frame pointers, through the system's libraries by their unwind data (64-bit Windows `.pdata`, the C route's program too; Linux `.eh_frame`; 32-bit Windows libraries by their frame pointers); the system's libraries show as `(system libraries)`"]
+    if (route.startsWith("native")) {
+        notes.push("a function the C compiler put inside its caller counts for the caller")
+    }
+    const code = run.code
+    const p = fromSamples(out, stacks, nsPer, info, notes)
+    p.finish(Sources {}, code)
+    return if (code < 0) { 0 } else if (code > 255) { 255 } else { code }
+}
+
+// Walking out of the shared libraries a Linux program loaded: C libraries keep no frame pointer, so a sample
+// inside one lost the program's callers.
+
+export class Cie {
+    declare {
+        codeAlign: u64
+        dataAlign: integer
+        ra: integer
+        // The pointer encoding of the descriptions (`R` of the augmentation).
+        enc: integer
+        initFrom: integer
+        initTo: integer
+    }
+}
+
+export class Fde {
+    declare {
+        lo: u64
+        hi: u64
+        cie: integer
+        insFrom: integer
+        insTo: integer
+    }
+}
+
+export class EhModule {
+    declare {
+        lo: u64
+        hi: u64
+        data: u8[]
+        cies: Cie[]
+        fdes: Fde[]
+        // Where `.eh_frame` is in the program's memory (its pointers are relative to that).
+        at: u64
+    }
+}
+
+export enum Rule {
+    Same
+    Offset(off: integer)
+    Other
+}
+
+// A position in a byte array that may not be read past `lim`.
+export class Pos {
+    declare {
+        d: u8[]
+        p: integer
+        lim: integer
+        bad: boolean = false
+    }
+
+    function uleb(): u64 {
+        let v: u64 = 0
+        let s = 0
+        while (true) {
+            if (self.p < 0 || self.p >= self.lim) {
+                self.bad = true
+                return 0
+            }
+            const b = self.d[self.p]
+            self.p += 1
+            if (s < 64) {
+                v = v | (u64(b & 0x7f) << u64(s))
+            }
+            s += 7
+            if ((b & 0x80) == 0) {
+                return v
+            }
+        }
+        return v
+    }
+
+    function sleb(): integer {
+        let v = 0
+        let s = 0
+        while (true) {
+            if (self.p < 0 || self.p >= self.lim) {
+                self.bad = true
+                return 0
+            }
+            const b = self.d[self.p]
+            self.p += 1
+            if (s < 64) {
+                v = v | (integer(b & 0x7f) << s)
+            }
+            s += 7
+            if ((b & 0x80) == 0) {
+                if (s < 64 && (b & 0x40) != 0) {
+                    v = v | (-1 << s)
+                }
+                return v
+            }
+        }
+        return v
+    }
+
+    function uint(n: integer): u64 {
+        if (self.p < 0 || self.p + n > self.lim) {
+            self.bad = true
+            return 0
+        }
+        let v: u64 = 0
+        for (let k = n - 1; k >= 0; k -= 1) {
+            v = (v << 8) | u64(self.d[self.p + k])
+        }
+        self.p += n
+        return v
+    }
+
+    function byte(): integer {
+        if (self.p < 0 || self.p >= self.lim) {
+            self.bad = true
+            return 0
+        }
+        const b = integer(self.d[self.p])
+        self.p += 1
+        return b
+    }
+
+    // A pointer of encoding `enc` (`DW_EH_PE_*`) at the position; `at` is where `d` is in memory.
+    function pointer(enc: integer, at: u64, wide: boolean): u64 {
+        const here = at + u64(self.p)
+        const kind = enc & 0x0f
+        let v: u64 = 0
+        if (kind == 0x00) {
+            v = self.uint(if (wide) { 8 } else { 4 })
+        } else if (kind == 0x01) {
+            v = self.uleb()
+        } else if (kind == 0x02) {
+            v = self.uint(2)
+        } else if (kind == 0x03) {
+            v = self.uint(4)
+        } else if (kind == 0x04) {
+            v = self.uint(8)
+        } else if (kind == 0x09) {
+            v = u64(self.sleb())
+        } else if (kind == 0x0a) {
+            v = u64(integer(i16(self.uint(2))))
+        } else if (kind == 0x0b) {
+            v = u64(integer(i32(self.uint(4))))
+        } else if (kind == 0x0c) {
+            v = self.uint(8)
+        } else {
+            self.bad = true
+            return 0
+        }
+        const rel = enc & 0x70
+        if (rel == 0x10) {
+            v = here + v
+        } else if (rel != 0x00) {
+            self.bad = true
+            return 0
+        }
+        return if (wide) { v } else { v & 0xffffffff }
+    }
+}
+
+export class Parsed {
+    declare {
+        cies: Cie[]
+        fdes: Fde[]
+    }
+}
+
+function parseCie(data: u8[], p0: integer, end: integer, at: u64, wide: boolean): Cie || null {
+    const c = Pos { d: data, p: p0, lim: data.length }
+    const version = c.byte()
+    if (c.bad) { return null }
+    if (c.p > end) { return null }
+    let augEnd = -1
+    for (let i = c.p; i < end; i++) {
+        if (data[i] == 0) {
+            augEnd = i
+            break
+        }
+    }
+    if (augEnd < 0) { return null }
+    const aug = data.slice(c.p, augEnd)
+    c.p = augEnd + 1
+    const codeAlign = c.uleb()
+    const dataAlign = c.sleb()
+    let ra = 0
+    if (version == 1) {
+        ra = c.byte()
+    } else {
+        ra = integer(c.uleb())
+    }
+    if (c.bad) { return null }
+    let enc = 0
+    if (aug.length > 0 && aug[0] == 0x7a) {
+        const n = integer(c.uleb())
+        if (c.bad) { return null }
+        const q = Pos { d: data, p: c.p, lim: data.length }
+        for (let i = 1; i < aug.length; i++) {
+            const ch = aug[i]
+            if (ch == 0x52) {
+                enc = q.byte()
+                if (q.bad) { return null }
+            } else if (ch == 0x50) {
+                const e = q.byte()
+                if (q.bad) { return null }
+                q.pointer(e & 0x7f, at, wide)
+                if (q.bad) { return null }
+            } else if (ch == 0x4c) {
+                q.p += 1
+            }
+        }
+        c.p = if (n < 0 || c.p > 0x3FFFFFFFFFFFFFFF - n) { 0x3FFFFFFFFFFFFFFF } else { c.p + n }
+    }
+    return Cie { codeAlign: codeAlign, dataAlign: dataAlign, ra: ra, enc: enc, initFrom: c.p, initTo: end }
+}
+
+function parseFde(data: u8[], p0: integer, end: integer, at: u64, wide: boolean, enc: integer, k: integer): Fde || null {
+    const c = Pos { d: data, p: p0, lim: data.length }
+    const lo = c.pointer(enc, at, wide)
+    if (c.bad) { return null }
+    const range = c.pointer(enc & 0x0f, at, wide)
+    if (c.bad) { return null }
+    const n = integer(c.uleb())
+    if (c.bad) { return null }
+    c.p = if (n < 0 || c.p > 0x3FFFFFFFFFFFFFFF - n) { 0x3FFFFFFFFFFFFFFF } else { c.p + n }
+    return Fde { lo: lo, hi: lo + range, cie: k, insFrom: c.p, insTo: end }
+}
+
+// The frame descriptions of `.eh_frame` (`data`, at `at` in memory).
+export function ehParse(data: u8[], at: u64, wide: boolean): Parsed {
+    const cies: Cie[] = []
+    const fdes: Fde[] = []
+    // Where each CIE starts, and its index
+    const cieAt: (integer, integer)[] = []
+    let i = 0
+    while (i + 8 <= data.length) {
+        const len = integer(u32(data[i]) | (u32(data[i + 1]) << 8) | (u32(data[i + 2]) << 16) | (u32(data[i + 3]) << 24))
+        if (len == 0 || len == 0xffffffff) {
+            break
+        }
+        const start = i + 4
+        const end = if (i + 4 + len < data.length) { i + 4 + len } else { data.length }
+        if (start + 4 > data.length) { break }
+        const id = integer(u32(data[start]) | (u32(data[start + 1]) << 8) | (u32(data[start + 2]) << 16) | (u32(data[start + 3]) << 24))
+        const p = start + 4
+        if (id == 0) {
+            const c = parseCie(data, p, end, at, wide)
+            if (c != null) {
+                // A description names its CIE by the distance back to the CIE's length
+                cieAt.push((i, cies.length))
+                cies.push(c!)
+            }
+        } else {
+            let k = -1
+            for (const (s, idx) of cieAt) {
+                if (start - id >= 0 && s == start - id) {
+                    k = idx
+                    break
+                }
+            }
+            if (k >= 0) {
+                const f = parseFde(data, p, end, at, wide, cies[k].enc, k)
+                if (f != null) {
+                    fdes.push(f!)
+                }
+            }
+        }
+        i = end
+    }
+    fdes.sort((a, b) => if (a.lo < b.lo) { -1 } else if (a.lo > b.lo) { 1 } else { 0 })
+    return Parsed { cies: cies, fdes: fdes }
+}
+
+// (address, file offset, size) of an ELF file's `.eh_frame`.
+export class EhSection {
+    declare {
+        addr: u64
+        off: u64
+        size: u64
+    }
+}
+
+export function ehFrameOf(d: u8[]): EhSection || null {
+    if (d.length < 4 || d[0] != 0x7f || d[1] != 0x45 || d[2] != 0x4c || d[3] != 0x46) {
+        return null
+    }
+    const c = Cur { d: d }
+    const is64 = c.u8(4) == 2
+    let shoff: u64 = 0
+    let shent: u64 = 0
+    let shnum: u64 = 0
+    let shstr: u64 = 0
+    if (is64) {
+        shoff = c.u64(40)
+        shent = c.u16(58)
+        shnum = c.u16(60)
+        shstr = c.u16(62)
+    } else {
+        shoff = c.u32(32)
+        shent = c.u16(46)
+        shnum = c.u16(48)
+        shstr = c.u16(50)
+    }
+    if (c.bad) { return null }
+    // (name, address, offset, size) of section i
+    const names = ehSection(c, is64, shoff, shent, shstr)
+    if (names == null) { return null }
+    const nameBase = integer(names!.off)
+    for (let i: u64 = 0; i < shnum; i++) {
+        const s = ehSection(c, is64, shoff, shent, i)
+        if (s == null) { return null }
+        const at = nameBase + integer(s!.name)
+        if (at >= 0 && at + 10 <= d.length) {
+            const want = [0x2e, 0x65, 0x68, 0x5f, 0x66, 0x72, 0x61, 0x6d, 0x65, 0]
+            let same = true
+            for (let k = 0; k < 10; k++) {
+                if (d[at + k] != want[k]) { same = false }
+            }
+            if (same) {
+                return EhSection { addr: s!.addr, off: s!.off, size: s!.size }
+            }
+        }
+    }
+    return null
+}
+
+class EhSec {
+    declare {
+        name: u64
+        addr: u64
+        off: u64
+        size: u64
+    }
+}
+
+function ehSection(c: Cur, is64: boolean, shoff: u64, shent: u64, i: u64): EhSec || null {
+    const q = integer(shoff + i * shent)
+    const name = c.u32(q)
+    let addr: u64 = 0
+    let off: u64 = 0
+    let size: u64 = 0
+    if (is64) {
+        addr = c.u64(q + 16)
+        off = c.u64(q + 24)
+        size = c.u64(q + 32)
+    } else {
+        addr = c.u32(q + 12)
+        off = c.u32(q + 16)
+        size = c.u32(q + 20)
+    }
+    if (c.bad) { return null }
+    return EhSec { name: name, addr: addr, off: off, size: size }
+}
+
+// The register of the frame's rules (DWARF numbers) in `Regs.gp` (x86's own numbers), -1: none.
+function gpOf(reg: integer, wide: boolean): integer {
+    if (reg < 0) { return -1 }
+    if (!wide) {
+        return if (reg < 8) { reg } else { -1 }
+    }
+    const map = [0, 2, 1, 3, 6, 7, 5, 4, 8, 9, 10, 11, 12, 13, 14, 15]
+    return if (reg < 16) { map[reg] } else { -1 }
+}
+
+// The rules at a place: (CFA register, offset, rules, return address column).
+export class Frame {
+    declare {
+        reg: integer
+        off: integer
+        rules: Rule[]
+        ra: integer
+    }
+}
+
+class Saved {
+    declare {
+        reg: integer
+        off: integer
+        rules: Rule[]
+    }
+}
+
+// `DW_CFA_*` set of a rule when the register is in range.
+function setRule(rules: Rule[], r: integer, v: Rule) {
+    if (r >= 0 && r < rules.length) {
+        rules[r] = v
+    }
+}
+
+function ruleOf(rules: Rule[], r: integer): Rule {
+    if (r >= 0 && r < rules.length) { return rules[r] }
+    return Rule.Same
+}
+
+// The maps and libraries of a process: one of these serves both the x86 and the arm64 unwinders (`asUnwind`,
+// `asUnwindA64`).
+export class Libraries {
+    declare {
+        pid: integer
+        wide: boolean
+        // aarch64 code (`stepA64`).
+        a64: boolean
+        mods: EhModule[] = []
+        // Every mapping of the process (an address in one of them needs no new look).
+        maps: (u64, u64)[] = []
+        // When the libraries were last looked at (`time.clock`), -1: never.
+        looked: number = -1.0
+    }
+
+    function asUnwind(): Unwind => LibsX86 { libs: self }
+
+    function asUnwindA64(): UnwindA64 => LibsA64 { libs: self }
+
+    function inMaps(ip: u64): boolean {
+        for (const (a, b) of self.maps) {
+            if (ip >= a && ip < b) { return true }
+        }
+        return false
+    }
+
+    // The libraries mapped now (each one's `.eh_frame` read once).
+    function look() {
+        if (self.looked >= 0.0 && time.clock() - self.looked < 200.0) {
+            return
+        }
+        self.looked = time.clock()
+        const text = procFile(`/proc/${self.pid}/maps`)
+        if (text == null) { return }
+        const exe = readLinkOf(`/proc/${self.pid}/exe`)
+        self.maps = []
+        // Path -> lowest address, and the extent of its code
+        const libs: LibMap[] = []
+        for (const l of textLines(text!)) {
+            const f = splitWhitespace(l)
+            if (f.length == 0) { continue }
+            const dash = f[0].indexOf("-")
+            if (dash < 0) { continue }
+            const a = parseHex(f[0].slice(0, dash))
+            const b = parseHex(f[0].slice(dash + 1))
+            if (a == null || b == null) { continue }
+            self.maps.push((a!, b!))
+            if (f.length < 6) { continue }
+            const perm = f[1]
+            const path = f[5]
+            if (!path.startsWith("/") || (exe != null && exe! == path)) {
+                continue
+            }
+            const exec = perm.includes("x")
+            let found: LibMap || null = null
+            for (const x of libs) {
+                if (x.path == path) {
+                    found = x
+                    break
+                }
+            }
+            if (found != null) {
+                const x = found!
+                if (a! < x.base) { x.base = a! }
+                if (exec) {
+                    x.lo = if (x.lo == 0) { a! } else if (a! < x.lo) { a! } else { x.lo }
+                    if (b! > x.hi) { x.hi = b! }
+                }
+            } else {
+                libs.push(LibMap { path: path, base: a!, lo: if (exec) { a! } else { 0 }, hi: if (exec) { b! } else { 0 } })
+            }
+        }
+        for (const lib of libs) {
+            if (lib.lo == 0) { continue }
+            let known = false
+            for (const m of self.mods) {
+                if (m.lo == lib.lo) { known = true }
+            }
+            if (known) { continue }
+            let file: u8[] = []
+            try {
+                file = fs.readBytes(lib.path)
+            } catch (e) {
+                continue
+            }
+            // The section `.eh_frame`: its address counts from the library's first load, at 0
+            const sec = ehFrameOf(file)
+            if (sec == null) { continue }
+            const off = integer(sec!.off)
+            const end = integer(sec!.off + sec!.size)
+            if (off < 0 || end < off || end > file.length) { continue }
+            const data = file.slice(off, end)
+            const at = lib.base + sec!.addr
+            const parsed = ehParse(data, at, self.wide)
+            self.mods.push(EhModule { lo: lib.lo, hi: lib.hi, data: data, cies: parsed.cies, fdes: parsed.fdes, at: at })
+        }
+    }
+
+    function moduleOf(pc: u64): EhModule || null {
+        for (const m of self.mods) {
+            if (pc >= m.lo && pc < m.hi) { return m }
+        }
+        return null
+    }
+
+    // The rules at `pc` of the description that holds it.
+    function rules(m: EhModule, pc: u64): Frame || null {
+        // `partitionPoint(|f| f.lo <= pc)`, then one back
+        let lo = 0
+        let hi = m.fdes.length
+        while (lo < hi) {
+            const mid = lo + div(hi - lo, 2)
+            if (m.fdes[mid].lo <= pc) { lo = mid + 1 } else { hi = mid }
+        }
+        if (lo == 0) { return null }
+        const f = m.fdes[lo - 1]
+        if (pc >= f.hi) {
+            return null
+        }
+        const c = m.cies[f.cie]
+        const n = if (self.a64) { if (32 > c.ra + 1) { 32 } else { c.ra + 1 } } else { if (17 > c.ra + 1) { 17 } else { c.ra + 1 } }
+        let reg = -1
+        let off = 0
+        let rules: Rule[] = []
+        for (let i = 0; i < n; i++) { rules.push(Rule.Same) }
+        let init: Rule[] = []
+        const saved: Saved[] = []
+        let loc = f.lo
+        for (let part = 0; part < 2; part++) {
+            let s = c.initFrom
+            let e = c.initTo
+            if (part == 1) {
+                init = rules.copy()
+                s = f.insFrom
+                e = f.insTo
+            }
+            const d = Pos { d: m.data, p: s, lim: if (e < m.data.length) { e } else { m.data.length } }
+            while (d.p < e) {
+                const op = integer(m.data[d.p])
+                d.p += 1
+                const hiBits = op >> 6
+                if (hiBits == 1) {
+                    loc = loc + u64(op & 0x3f) * c.codeAlign
+                    if (loc > pc) {
+                        return Frame { reg: reg, off: off, rules: rules, ra: c.ra }
+                    }
+                    continue
+                } else if (hiBits == 2) {
+                    const v = integer(d.uleb()) * c.dataAlign
+                    if (d.bad) { return null }
+                    setRule(rules, op & 0x3f, Rule.Offset(v))
+                    continue
+                } else if (hiBits == 3) {
+                    const r = op & 0x3f
+                    setRule(rules, r, ruleOf(init, r))
+                    continue
+                }
+                let adv: u64 || null = null
+                if (op == 0x00) {
+                    adv = null
+                } else if (op == 0x02) {
+                    adv = d.uint(1)
+                } else if (op == 0x03) {
+                    adv = d.uint(2)
+                } else if (op == 0x04) {
+                    adv = d.uint(4)
+                } else if (op == 0x01) {
+                    loc = d.pointer(c.enc, m.at, self.wide)
+                    if (d.bad) { return null }
+                    if (loc > pc) {
+                        return Frame { reg: reg, off: off, rules: rules, ra: c.ra }
+                    }
+                } else if (op == 0x05 || op == 0x11) {
+                    const r = integer(d.uleb())
+                    let v = 0
+                    if (op == 0x05) {
+                        v = integer(d.uleb()) * c.dataAlign
+                    } else {
+                        v = d.sleb() * c.dataAlign
+                    }
+                    if (d.bad) { return null }
+                    setRule(rules, r, Rule.Offset(v))
+                } else if (op == 0x06) {
+                    const r = integer(d.uleb())
+                    if (d.bad) { return null }
+                    setRule(rules, r, ruleOf(init, r))
+                } else if (op == 0x07 || op == 0x08) {
+                    const r = integer(d.uleb())
+                    if (d.bad) { return null }
+                    setRule(rules, r, if (op == 0x07) { Rule.Other } else { Rule.Same })
+                } else if (op == 0x09) {
+                    const r = integer(d.uleb())
+                    d.uleb()
+                    if (d.bad) { return null }
+                    setRule(rules, r, Rule.Other)
+                } else if (op == 0x0a) {
+                    saved.push(Saved { reg: reg, off: off, rules: rules.copy() })
+                } else if (op == 0x0b) {
+                    if (saved.length == 0) { return null }
+                    const top = saved.pop()!
+                    reg = top.reg
+                    off = top.off
+                    rules = top.rules
+                } else if (op == 0x0c) {
+                    reg = integer(d.uleb())
+                    off = integer(d.uleb())
+                    if (d.bad) { return null }
+                } else if (op == 0x12) {
+                    reg = integer(d.uleb())
+                    off = d.sleb() * c.dataAlign
+                    if (d.bad) { return null }
+                } else if (op == 0x0d) {
+                    reg = integer(d.uleb())
+                    if (d.bad) { return null }
+                } else if (op == 0x0e) {
+                    off = integer(d.uleb())
+                    if (d.bad) { return null }
+                } else if (op == 0x13) {
+                    off = d.sleb() * c.dataAlign
+                    if (d.bad) { return null }
+                } else if (op == 0x0f) {
+                    // The frame is worked out by an expression: a signal's frame, a PLT entry
+                    const n2 = integer(d.uleb())
+                    if (d.bad) { return null }
+                    d.p = if (n2 < 0 || d.p > 0x3FFFFFFFFFFFFFFF - n2) { 0x3FFFFFFFFFFFFFFF } else { d.p + n2 }
+                    reg = -1
+                } else if (op == 0x10 || op == 0x16) {
+                    const r = integer(d.uleb())
+                    const n2 = integer(d.uleb())
+                    if (d.bad) { return null }
+                    d.p = if (n2 < 0 || d.p > 0x3FFFFFFFFFFFFFFF - n2) { 0x3FFFFFFFFFFFFFFF } else { d.p + n2 }
+                    setRule(rules, r, Rule.Other)
+                } else if (op == 0x14 || op == 0x15) {
+                    const r = integer(d.uleb())
+                    const skipped: integer = if (op == 0x14) { integer(d.uleb()) } else { d.sleb() }
+                    if (d.bad) { return null }
+                    setRule(rules, r, Rule.Other)
+                } else if (op == 0x2e) {
+                    d.uleb()
+                    if (d.bad) { return null }
+                } else if (op == 0x2d && self.a64) {
+                    // aarch64: DW_CFA_AARCH64_negate_ra_state, the return address is signed from here:
+                    // `stepA64` clears the signature's bits of every return address
+                } else if (op == 0x2f) {
+                    const r = integer(d.uleb())
+                    const v = (0 - integer(d.uleb())) * c.dataAlign
+                    if (d.bad) { return null }
+                    setRule(rules, r, Rule.Offset(v))
+                } else {
+                    return null
+                }
+                if (d.bad) { return null }
+                if (adv != null) {
+                    loc = loc + adv! * c.codeAlign
+                    if (loc > pc) {
+                        return Frame { reg: reg, off: off, rules: rules, ra: c.ra }
+                    }
+                }
+            }
+        }
+        return Frame { reg: reg, off: off, rules: rules, ra: c.ra }
+    }
+
+    function knows(ip: u64): boolean {
+        if (!self.inMaps(ip)) {
+            self.look()
+        }
+        return self.moduleOf(ip) != null
+    }
+
+    function step(rd: Reader, r: Regs, first: boolean): Step {
+        // A return address is after the call: the call's own row
+        const pc = if (first) { r.ip } else { r.ip - 1 }
+        if (!self.inMaps(pc)) {
+            self.look()
+        }
+        const m = self.moduleOf(pc)
+        if (m == null) { return Step.NoInfo }
+        const fr = self.rules(m!, pc)
+        if (fr == null) { return Step.NoInfo }
+        const g = gpOf(fr!.reg, self.wide)
+        if (g < 0) { return Step.NoInfo }
+        const base = r.gp[g]
+        const cfa = base + u64(fr!.off)
+        const rule = ruleOf(fr!.rules, fr!.ra)
+        let retOff = 0
+        if (rule is Rule.Offset(o)) {
+            retOff = o
+        } else {
+            return Step.NoInfo
+        }
+        if (fr!.ra >= fr!.rules.length) { return Step.NoInfo }
+        const ret = rd.wordAt(cfa + u64(retOff))
+        if (ret == null) { return Step.NoInfo }
+        const next = r.gp.copy()
+        for (let k = 0; k < fr!.rules.length; k++) {
+            const rk = fr!.rules[k]
+            const gk = gpOf(k, self.wide)
+            if (gk >= 0 && rk is Rule.Offset(o)) {
+                const v = rd.wordAt(cfa + u64(o))
+                if (v == null) { return Step.NoInfo }
+                next[gk] = v!
+            }
+        }
+        let spIdx = gpOf(if (self.wide) { 7 } else { 4 }, self.wide)
+        if (spIdx < 0) { spIdx = 4 }
+        next[spIdx] = cfa
+        if (ret! == 0) {
+            return Step.Done
+        }
+        r.gp = next
+        r.sp = cfa
+        r.ip = ret!
+        return Step.Went
+    }
+
+    // One frame of aarch64 code of a library: the CFA from x29 or sp (or any x), the saved registers at their
+    // offsets from it, the return address in its column (30): saved, or still in x30 in a function that calls
+    // nothing.
+    function stepA64(rd: Reader, r: A64Regs, first: boolean): Step {
+        const pc = if (first) { r.pc } else { r.pc - 1 }
+        if (!self.inMaps(pc)) {
+            self.look()
+        }
+        const m = self.moduleOf(pc)
+        if (m == null) { return Step.NoInfo }
+        const fr = self.rules(m!, pc)
+        if (fr == null) { return Step.NoInfo }
+        let base: u64 = 0
+        if (fr!.reg >= 0 && fr!.reg <= 30) {
+            base = r.x[fr!.reg]
+        } else if (fr!.reg == 31) {
+            base = r.sp
+        } else {
+            return Step.NoInfo
+        }
+        const cfa = base + u64(fr!.off)
+        let ret: u64 = 0
+        const rule = if (fr!.ra >= 0 && fr!.ra < fr!.rules.length) { fr!.rules[fr!.ra] } else { Rule.Other }
+        if (fr!.ra >= fr!.rules.length) { return Step.NoInfo }
+        if (rule is Rule.Offset(o)) {
+            const v = rd.wordAt(cfa + u64(o))
+            if (v == null) { return Step.NoInfo }
+            ret = v!
+        } else if (rule is Rule.Same) {
+            if (first && fr!.ra == 30) {
+                ret = r.x[30]
+            } else {
+                return Step.NoInfo
+            }
+        } else {
+            return Step.NoInfo
+        }
+        ret = ret & 0x0000FFFFFFFFFFFF
+        const next = r.x.copy()
+        for (let k = 0; k < fr!.rules.length && k < 31; k++) {
+            const rk = fr!.rules[k]
+            if (rk is Rule.Offset(o)) {
+                const v = rd.wordAt(cfa + u64(o))
+                if (v == null) { return Step.NoInfo }
+                next[k] = v!
+            }
+        }
+        if (ret == 0 || cfa < r.sp) {
+            return Step.Done
+        }
+        next[30] = ret
+        r.x = next
+        r.sp = cfa
+        r.pc = ret
+        return Step.Went
+    }
+}
+
+class LibMap {
+    declare {
+        path: string
+        base: u64
+        lo: u64
+        hi: u64
+    }
+}
+
+class LibsX86 implements Unwind {
+    declare {
+        libs: Libraries
+    }
+    function step(rd: Reader, r: Regs, first: boolean): Step => self.libs.step(rd, r, first)
+    function knows(ip: u64): boolean => self.libs.knows(ip)
+}
+
+class LibsA64 implements UnwindA64 {
+    declare {
+        libs: Libraries
+    }
+    function step(rd: Reader, r: A64Regs, first: boolean): Step => self.libs.stepA64(rd, r, first)
+    function knows(ip: u64): boolean => self.libs.knows(ip)
+}
+
+export function newLibraries(pid: integer, wide: boolean): Libraries => Libraries { pid: pid, wide: wide, a64: false }
+
+// The libraries of an arm64 program.
+export function newLibrariesA64(pid: integer): Libraries => Libraries { pid: pid, wide: true, a64: true }
+
+// What a sampling run can fail with.
+export class SampleError extends Error {
+    declare {
+        text: string
+    }
+    constructor(text: string) {
+        super(text)
+        self.text = text
+    }
+}
+
+// Everything below that calls the system is reached only from `profileHost`, behind `comptime target.name`
+
+// Windows (kernel32, ntdll, winmm).
+extern "kernel32" function CreateToolhelp32Snapshot(flags: u32, pid: u32): integer
+extern "kernel32" function Thread32First(snap: integer, e: integer): i32
+extern "kernel32" function Thread32Next(snap: integer, e: integer): i32
+extern "kernel32" function Module32FirstW(snap: integer, e: integer): i32
+extern "kernel32" function Module32NextW(snap: integer, e: integer): i32
+extern "kernel32" function OpenThread(access: u32, inherit: i32, tid: u32): integer
+extern "kernel32" function SuspendThread(h: integer): u32
+extern "kernel32" function ResumeThread(h: integer): u32
+extern "kernel32" function GetThreadContext(h: integer, c: integer): i32
+extern "kernel32" function Wow64GetThreadContext(h: integer, c: integer): i32
+extern "kernel32" function ReadProcessMemory(p: integer, addr: integer, buf: integer, n: integer, got: integer): i32
+extern "kernel32" function CloseHandle(h: integer): i32
+extern "kernel32" function GetThreadId(h: integer): u32
+extern "kernel32" function CreateProcessW(app: integer, cmd: integer, pa: integer, ta: integer, inherit: i32, flags: u32, env: integer, cwd: integer, si: integer, pi: integer): i32
+extern "kernel32" function WaitForSingleObject(h: integer, ms: u32): u32
+extern "kernel32" function GetExitCodeProcess(h: integer, code: integer): i32
+extern "kernel32" function GetStdHandle(n: u32): integer
+extern "kernel32" function DuplicateHandle(sp: integer, sh: integer, tp: integer, th: integer, access: u32, inherit: i32, opts: u32): i32
+extern "kernel32" function GetCurrentProcess(): integer
+extern "kernel32" function CreateWaitableTimerExW(attrs: integer, name: integer, flags: u32, access: u32): integer
+extern "kernel32" function SetWaitableTimer(h: integer, due: integer, period: i32, routine: integer, arg: integer, resume: i32): i32
+extern "kernel32" function WaitForMultipleObjects(n: u32, handles: integer, all: i32, ms: u32): u32
+extern "ntdll" function NtGetNextThread(process: integer, prev: integer, access: u32, attrs: u32, flags: u32, out: integer): i32
+extern "winmm" function timeBeginPeriod(ms: u32): u32
+extern "winmm" function timeEndPeriod(ms: u32): u32
+
+// Linux (the C library).
+extern "c" function fork(): i32
+extern "c" function execv(path: integer, argv: integer): i32
+extern "c" function _exit(code: i32)
+extern "c" function ptrace(request: i32, pid: i32, addr: integer, data: integer): integer
+extern "c" function waitpid(pid: i32, status: integer, options: i32): i32
+extern "c" function syscall(n: integer, a: integer, b: integer, c: integer): integer
+extern "c" function open(path: string, flags: i32): i32
+extern "c" function read(fd: i32, buf: integer, n: integer): integer
+extern "c" function pread(fd: i32, buf: integer, n: integer, off: integer): integer
+extern "c" function close(fd: i32): i32
+extern "c" function readlink(path: string, buf: integer, n: integer): integer
+
+// `comptime`: a program that is not compiled for this computer's system has no system calls.
+function onSystem(): boolean {
+    if (comptime target.name == "x86" || target.name == "native") {
+        return true
+    } else if (comptime target.name == "arm64" && target.os == "linux") {
+        return true
+    } else {
+        return false
+    }
+}
+
+// Reads a text file of `/proc` (they say they are empty: read until the end).
+function procFile(path: string): string || null {
+    if (comptime target.name == "x86" || target.name == "native") {
+        return procFileNative(path)
+    } else if (comptime target.name == "arm64" && target.os == "linux") {
+        return procFileNative(path)
+    } else {
+        return null
+    }
+}
+
+function procFileNative(path: string): string || null {
+    const fd = open(path, 0)
+    if (fd < 0) { return null }
+    const chunk = 65536
+    const buf = mem.alloc(chunk)
+    const bytes: u8[] = []
+    while (true) {
+        const n = read(fd, buf, chunk)
+        if (n <= 0) { break }
+        const part = mem.bytesAt(buf, n)
+        for (const b of part) { bytes.push(b) }
+    }
+    mem.free(buf)
+    close(fd)
+    return fromBytes(bytes)
+}
+
+function readLinkOf(path: string): string || null {
+    if (comptime target.name == "x86" || target.name == "native") {
+        return readLinkNative(path)
+    } else if (comptime target.name == "arm64" && target.os == "linux") {
+        return readLinkNative(path)
+    } else {
+        return null
+    }
+}
+
+function readLinkNative(path: string): string || null {
+    const buf = mem.alloc(4096)
+    const n = readlink(path, buf, 4096)
+    let r: string || null = null
+    if (n > 0) {
+        r = mem.stringAt(buf, n)
+    }
+    mem.free(buf)
+    return r
+}
+
+function sysTgkill(): integer => if (cgen.hostArch() == "arm64") { 131 } else { 234 }
+
+class LinState {
+    declare {
+        pid: integer
+        fd: integer
+        scratch: integer
+        regsBuf: integer
+        statBuf: integer
+        running: Set<integer> = new Set<integer>()
+        // New threads whose first stop has not come yet.
+        born: Set<integer> = new Set<integer>()
+        // Threads whose first stop came before their parent said they exist.
+        early: Set<integer> = new Set<integer>()
+        // The threads this round has stopped and not yet seen.
+        want: Set<integer> = new Set<integer>()
+        hasExited: boolean = false
+        exitCode: integer = 0
+        stacks: StackSet = new StackSet()
+        walk: Walk
+        seen: Set<integer> = new Set<integer>()
+        // Threads `attachUntraced` could not attach (already traced, or gone).
+        refused: Set<integer> = new Set<integer>()
+        // The C libraries' unwind data: a sample inside one keeps the program's callers.
+        libs: Libraries
+        a64: boolean
+    }
+
+    function cont(t: integer, sig: integer) {
+        ptrace(7, i32(t), 0, sig)
+    }
+
+    // The program's memory from `/proc/<pid>/mem` (a read of `n` bytes at `a`).
+    function readMem(a: u64, n: integer): u8[] || null {
+        if (a >= (u64(1) << 62)) { return null }
+        const got = pread(i32(self.fd), self.scratch, n, integer(a))
+        if (got != n) { return null }
+        return mem.bytesAt(self.scratch, n)
+    }
+
+    function sample(t: integer) {
+        if (self.a64) {
+            // arm64: x0..x30, sp, pc, pstate by GETREGSET NT_PRSTATUS; the walk takes them all.
+            const iov = self.regsBuf + 34 * 8
+            mem.writeU64(iov, u64(self.regsBuf))
+            mem.writeU64(iov + 8, u64(34 * 8))
+            if (ptrace(0x4204, i32(t), 1, iov) < 0) {
+                return
+            }
+            const x: u64[] = []
+            for (let k = 0; k < 31; k++) { x.push(mem.readU64(self.regsBuf + k * 8)) }
+            const sp = mem.readU64(self.regsBuf + 31 * 8)
+            const pc = mem.readU64(self.regsBuf + 32 * 8)
+            const rd = newReader((a, n) => self.readMem(a, n), 8)
+            const stack = self.walk.walkA64With(rd, A64Regs { pc: pc, sp: sp, x: x }, self.libs.asUnwindA64())
+            self.stacks.add(stack, 1)
+            self.seen.add(t)
+        } else {
+            if (ptrace(12, i32(t), 0, self.regsBuf) < 0) {
+                return
+            }
+            const regs: u64[] = []
+            for (let k = 0; k < 27; k++) { regs.push(mem.readU64(self.regsBuf + k * 8)) }
+            // `user_regs_struct` -> x86's numbers: rax rcx rdx rbx rsp rbp rsi rdi r8..r15
+            const from = [10, 11, 12, 5, 19, 4, 13, 14, 9, 8, 7, 6, 3, 2, 1, 0]
+            const gp: u64[] = []
+            for (let k = 0; k < 16; k++) { gp.push(regs[from[k]]) }
+            if (self.walk.word == 4) {
+                for (let k = 0; k < 16; k++) { gp[k] = gp[k] & 0xffffffff }
+            }
+            const r = Regs { ip: regs[16], sp: regs[19], gp: gp }
+            const rd = newReader((a, n) => self.readMem(a, n), self.walk.word)
+            const stack = self.walk.walkWith(rd, r, self.libs.asUnwind())
+            self.stacks.add(stack, 1)
+            self.seen.add(t)
+        }
+    }
+
+    // Threads that `PTRACE_O_TRACECLONE` did not bring: the own backends make theirs with a raw `clone` that
+    // has `CLONE_UNTRACED` (0x800000), which the tracer never hears of.
+    function attachUntraced() {
+        let names: string[] = []
+        try {
+            names = fs.readDir(`/proc/${self.pid}/task`)
+        } catch (e) {
+            return
+        }
+        for (const n of names) {
+            if (n.length == 0 || !n.chars().every((ch) => ch >= "0" && ch <= "9") || n.length > 10) { continue }
+            const t = integer(fromBase(n, 10))
+            if (self.running.has(t) || self.born.has(t) || self.early.has(t) || self.refused.has(t)) {
+                continue
+            }
+            if (ptrace(16, i32(t), 0, 0) < 0) {
+                self.refused.add(t)
+            } else {
+                self.born.add(t)
+            }
+        }
+    }
+
+    // One report of `waitpid`.
+    function event(t: integer, st: integer) {
+        const low = st & 0x7f
+        if (low == 0 || (low != 0x7f && (st & 0xff) != 0x7f)) {
+            // Exited, or killed by a signal
+            self.running.delete(t)
+            self.want.delete(t)
+            self.born.delete(t)
+            if (t == self.pid) {
+                self.hasExited = true
+                self.exitCode = if (low == 0) { (st >> 8) & 0xff } else { 128 + low }
+            }
+            return
+        }
+        const sig = (st >> 8) & 0xff
+        const ev = st >> 16
+        if (ev == 3) {
+            // A thread was made: its first stop brings it into the round
+            mem.writeU64(self.statBuf, 0)
+            ptrace(0x4201, i32(t), 0, self.statBuf)
+            const nw = integer(i32(mem.readU64(self.statBuf)))
+            if (self.early.delete(nw)) {
+                self.running.add(nw)
+                self.cont(nw, 0)
+            } else {
+                self.born.add(nw)
+            }
+            self.cont(t, 0)
+            return
+        }
+        if (ev != 0) {
+            self.cont(t, 0)
+            return
+        }
+        if (sig == 19) {
+            if (self.born.delete(t)) {
+                self.running.add(t)
+                self.cont(t, 0)
+            } else if (!self.running.has(t)) {
+                self.early.add(t)
+            } else if (self.want.delete(t)) {
+                self.sample(t)
+                self.cont(t, 0)
+            } else {
+                self.cont(t, 0)
+            }
+            return
+        }
+        // A signal of the program's: it gets it
+        self.cont(t, if (sig == 5) { 0 } else { sig })
+    }
+}
+
+// The status word of the last `waitpid` into `buf`.
+function statusOf(buf: integer): integer => integer(i32(mem.readU32(buf)))
+
+function linRun(exe: string, args: string[], prog: Prog): Run || SampleError {
+    // Everything the child needs is made before the fork: in the child only `ptrace`, `execv`, `_exit`
+    const exeC = mem.cString(exe)
+    const argv = mem.alloc(8 * (args.length + 2))
+    mem.writeU64(argv, u64(exeC))
+    const argCs: integer[] = []
+    for (let i = 0; i < args.length; i++) {
+        const a = mem.cString(args[i])
+        argCs.push(a)
+        mem.writeU64(argv + 8 * (i + 1), u64(a))
+    }
+    mem.writeU64(argv + 8 * (args.length + 1), 0)
+    const statBuf = mem.alloc(16)
+    const pid = integer(fork())
+    if (pid == 0) {
+        if (ptrace(0, 0, 0, 0) < 0) {
+            _exit(126)
+        }
+        execv(exeC, argv)
+        _exit(127)
+    }
+    mem.free(exeC)
+    for (const a of argCs) { mem.free(a) }
+    mem.free(argv)
+    if (pid < 0) {
+        mem.free(statBuf)
+        return new SampleError(`could not start \`${exe}\`: fork failed`)
+    }
+    const WALL = 0x40000000
+    const WNOHANG = 1
+    const got = integer(waitpid(i32(pid), statBuf, i32(WALL)))
+    if (got != pid || (statusOf(statBuf) & 0xff) != 0x7f) {
+        mem.free(statBuf)
+        return new SampleError(`\`${exe}\` ended before it could be sampled`)
+    }
+    if (ptrace(0x4200, i32(pid), 0, 0x8 | 0x100000) < 0) {
+        mem.free(statBuf)
+        return new SampleError("the system does not let `av` trace its own child (`ptrace`; see /proc/sys/kernel/yama/ptrace_scope)")
+    }
+    const fd = integer(open(`/proc/${pid}/mem`, 0))
+    if (fd < 0) {
+        mem.free(statBuf)
+        return new SampleError("cannot read the memory of the program: Permission denied (os error 13)")
+    }
+    const a64 = cgen.hostArch() == "arm64"
+    const libs = if (a64) { newLibrariesA64(pid) } else { newLibraries(pid, prog.word == 8) }
+    const s = LinState {
+        pid: pid,
+        fd: fd,
+        scratch: mem.alloc(16384),
+        regsBuf: mem.alloc(34 * 8 + 16),
+        statBuf: statBuf,
+        walk: newWalk(prog.syms, 0, prog.word, null),
+        libs: libs,
+        a64: a64,
+    }
+    s.running.add(pid)
+    s.cont(pid, 0)
+    const started = time.clock()
+    let rounds = 0
+    let stop = false
+    while (!stop) {
+        time.sleep(1)
+        while (true) {
+            const t = integer(waitpid(-1, statBuf, i32(WALL | WNOHANG)))
+            if (t <= 0) { break }
+            s.event(t, statusOf(statBuf))
+        }
+        if (s.hasExited) { break }
+        s.attachUntraced()
+        rounds += 1
+        s.want = new Set<integer>()
+        const ids: integer[] = []
+        for (const t of s.running.values()) {
+            s.want.add(t)
+            ids.push(t)
+        }
+        for (const t of ids) {
+            if (syscall(sysTgkill(), pid, t, 19) < 0) {
+                s.want.delete(t)
+            }
+        }
+        while (s.want.size > 0) {
+            const t = integer(waitpid(-1, statBuf, i32(WALL)))
+            if (t < 0) {
+                stop = true
+                break
+            }
+            s.event(t, statusOf(statBuf))
+        }
+        if (stop) { break }
+        if (s.hasExited) { break }
+    }
+    // A program that ended while the last round waited
+    while (!s.hasExited) {
+        const t = integer(waitpid(-1, statBuf, i32(WALL)))
+        if (t < 0) { break }
+        s.event(t, statusOf(statBuf))
+    }
+    const ranMs = time.clock() - started
+    close(i32(fd))
+    mem.free(s.scratch)
+    mem.free(s.regsBuf)
+    mem.free(statBuf)
+    return Run { stacks: s.stacks, rounds: rounds, ranMs: ranMs, code: if (s.hasExited) { s.exitCode } else { 101 }, threads: if (s.seen.size > 1) { s.seen.size } else { 1 }, bias: 0 }
+}
+
+// `ReadProcessMemory` of `n` bytes (null: it did not give them all).
+function readProcessMemory(proc: integer, scratch: integer, addr: u64, n: integer): u8[] || null {
+    const got = scratch + 0
+    mem.writeU64(got, 0)
+    const ok = ReadProcessMemory(proc, integer(addr), scratch + 16, n, got)
+    if (ok == 0 || integer(mem.readU64(got)) != n) {
+        return null
+    }
+    return mem.bytesAt(scratch + 16, n)
+}
+
+// The state of the process being sampled: its handle and the memory the calls use.
+class WinCtx {
+    declare {
+        proc: integer
+        pid: integer
+        // 16 bytes of result and 16 MiB + 16 of read buffer
+        scratch: integer
+        scratchSize: integer
+        // The x86-64 `CONTEXT` (1232 bytes, 16-aligned) and the 32-bit one (716 bytes, 16-aligned).
+        ctx: integer
+        ctx32: integer
+        // A snapshot entry: 1080 bytes of module entry, also used for the 28-byte thread entry
+        entry: integer
+    }
+
+    function read(addr: u64, n: integer): u8[] || null {
+        if (n > self.scratchSize) {
+            mem.free(self.scratch)
+            self.scratchSize = n + 4096
+            self.scratch = mem.alloc(self.scratchSize + 16)
+        }
+        return readProcessMemory(self.proc, self.scratch, addr, n)
+    }
+}
+
+function newWinCtx(proc: integer, pid: integer): WinCtx {
+    const c = WinCtx { proc: proc, pid: pid, scratch: mem.alloc(65536 + 16), scratchSize: 65536, ctx: 0, ctx32: 0, entry: mem.alloc(1100) }
+    const a = mem.alloc(1232 + 16)
+    c.ctx = a + ((16 - a % 16) % 16)
+    const b = mem.alloc(716 + 16)
+    c.ctx32 = b + ((16 - b % 16) % 16)
+    return c
+}
+
+// The ids of the threads of process `pid` (a snapshot of every thread of the system).
+function threadsOf(c: WinCtx): integer[] {
+    const out: integer[] = []
+    const snap = CreateToolhelp32Snapshot(0x4, 0)
+    if (snap == 0 || snap == -1) { return out }
+    const e = c.entry
+    mem.fill(e, 0, 28)
+    mem.writeU32(e, 28)
+    let ok = Thread32First(snap, e)
+    while (ok != 0) {
+        if (integer(mem.readU32(e + 12)) == c.pid) {
+            out.push(integer(mem.readU32(e + 8)))
+        }
+        mem.writeU32(e, 28)
+        ok = Thread32Next(snap, e)
+    }
+    CloseHandle(snap)
+    return out
+}
+
+// Opens every thread of the process that `handles` (by thread id) does not hold yet.
+function openNewThreads(c: WinCtx, handles: Map<integer, integer>): boolean {
+    // Every handle of the walk stays open until the walk is over: each call walks on from the last one
+    const got: integer[] = []
+    let ok = false
+    const out = c.entry
+    while (true) {
+        const prev = if (got.length > 0) { got[got.length - 1] } else { 0 }
+        mem.writeU64(out, 0)
+        const st = NtGetNextThread(c.proc, prev, 0x2 | 0x8 | 0x40, 0, 0, out)
+        const next = integer(mem.readU64(out))
+        if (st < 0 || next == 0 || got.length > 100000) {
+            ok = got.length > 0 || u32(st) == 0x8000001A
+            break
+        }
+        got.push(next)
+    }
+    for (const h of got) {
+        const tid = integer(GetThreadId(h))
+        if (handles.has(tid)) {
+            CloseHandle(h)
+        } else {
+            handles.set(tid, h)
+        }
+    }
+    return ok
+}
+
+// (base, size) of the modules of process `pid`; the first is the program.
+function modulesOf(c: WinCtx): (u64, u64)[] {
+    const out: (u64, u64)[] = []
+    const snap = CreateToolhelp32Snapshot(0x8 | 0x10, u32(c.pid))
+    if (snap == 0 || snap == -1) { return out }
+    const e = c.entry
+    mem.fill(e, 0, 1080)
+    mem.writeU32(e, 1080)
+    let ok = Module32FirstW(snap, e)
+    while (ok != 0) {
+        out.push((mem.readU64(e + 24), u64(mem.readU32(e + 32))))
+        ok = Module32NextW(snap, e)
+    }
+    CloseHandle(snap)
+    return out
+}
+
+// The registers of a suspended thread.
+function registers(c: WinCtx, h: integer, wow: boolean): Regs || null {
+    if (wow) {
+        mem.fill(c.ctx32, 0, 716)
+        mem.writeU32(c.ctx32, 0x00010003)
+        if (Wow64GetThreadContext(h, c.ctx32) == 0) {
+            return null
+        }
+        const gp: u64[] = []
+        for (let i = 0; i < 16; i++) { gp.push(0) }
+        gp[5] = u64(mem.readU32(c.ctx32 + 0xB4))
+        gp[4] = u64(mem.readU32(c.ctx32 + 0xC4))
+        return Regs { ip: u64(mem.readU32(c.ctx32 + 0xB8)), sp: u64(mem.readU32(c.ctx32 + 0xC4)), gp: gp }
+    }
+    mem.fill(c.ctx, 0, 1232)
+    mem.writeU32(c.ctx + 0x30, 0x00100003)
+    if (GetThreadContext(h, c.ctx) == 0) {
+        return null
+    }
+    const gp: u64[] = []
+    for (let i = 0; i < 16; i++) { gp.push(mem.readU64(c.ctx + 0x78 + 8 * i)) }
+    return Regs { ip: mem.readU64(c.ctx + 0xF8), sp: gp[4], gp: gp }
+}
+
+class PageSlot {
+    declare {
+        data: u8[] || null
+    }
+}
+
+class InfoSlot {
+    declare {
+        info: UnwindInfo || null
+    }
+}
+
+// The bytes of the program's modules, read a page at a time and kept, and their UNWIND_INFOs, parsed once: a
+// sample costs reads of its stack only.
+class Pages implements Image {
+    declare {
+        c: WinCtx
+        pages: Map<integer, PageSlot> = new Map<integer, PageSlot>()
+        infos: Map<integer, InfoSlot> = new Map<integer, InfoSlot>()
+    }
+
+    function bytes(addr: u64, out: u8[]): boolean {
+        // A bound on what is kept: 64 MB
+        if (self.pages.size > 16384) {
+            self.pages.clear()
+        }
+        let done = 0
+        while (done < out.length) {
+            const a = addr + u64(done)
+            const page = a & ~u64(4095)
+            const key = integer(page)
+            let slot = self.pages.get(key)
+            if (slot == null) {
+                const got = self.c.read(page, 4096)
+                const fresh = PageSlot { data: got }
+                self.pages.set(key, fresh)
+                slot = fresh
+            }
+            const data = slot!.data
+            if (data == null) {
+                const rest = self.c.read(a, out.length - done)
+                if (rest == null) { return false }
+                for (let i = 0; i < rest!.length; i++) { out[done + i] = rest![i] }
+                return true
+            }
+            const at = integer(a - page)
+            let n = 4096 - at
+            if (out.length - done < n) { n = out.length - done }
+            for (let i = 0; i < n; i++) { out[done + i] = data![at + i] }
+            done += n
+        }
+        return true
+    }
+
+    function info(addr: u64): UnwindInfo || null {
+        const key = integer(addr)
+        const hit = self.infos.get(key)
+        if (hit != null) {
+            return hit!.info
+        }
+        const v = unwindInfoRead((a, b) => self.bytes(a, b), addr)
+        self.infos.set(key, InfoSlot { info: v })
+        return v
+    }
+}
+
+class PdataMod {
+    declare {
+        base: u64
+        size: u64
+        table: u32[][] || null
+    }
+}
+
+// The unwind data (`.pdata`) of the modules of a 64-bit program, read from its memory: the C route walks
+// every frame by it.
+class Pdata implements Unwind {
+    declare {
+        c: WinCtx
+        mods: PdataMod[] = []
+        skip: u64 || null
+        img: Pages
+        // An address was in no known module: the list is read again between rounds, never while a thread is
+        // held.
+        missed: boolean = false
+        looked: number = -1.0
+    }
+
+    // Read the module list again now?
+    function due(round: integer): boolean {
+        return round % 50 == 0 || (self.missed && (self.looked < 0.0 || time.clock() - self.looked > 200.0))
+    }
+
+    function refresh() {
+        self.missed = false
+        self.looked = time.clock()
+        for (const (base, size) of modulesOf(self.c)) {
+            let known = false
+            for (const m of self.mods) {
+                if (m.base == base) { known = true }
+            }
+            if (!known) { self.mods.push(PdataMod { base: base, size: size, table: null }) }
+        }
+    }
+
+    // The module that holds `pc` and has unwind data (read the first time).
+    function module(pc: u64): integer || null {
+        let k = -1
+        for (let i = 0; i < self.mods.length; i++) {
+            if (pc >= self.mods[i].base && pc < self.mods[i].base + self.mods[i].size) {
+                k = i
+                break
+            }
+        }
+        if (k < 0) {
+            self.missed = true
+            return null
+        }
+        if ((self.skip != null && self.mods[k].base == self.skip!) || self.tableOf(k).length == 0) {
+            return null
+        }
+        return k
+    }
+
+    function tableOf(k: integer): u32[][] {
+        const m = self.mods[k]
+        if (m.table == null) {
+            const base = m.base
+            let t: u32[][] = []
+            // headers: e_lfanew, then the exception directory is entry 3 of the data directories
+            const h = self.c.read(base + 0x3c, 4)
+            if (h != null) {
+                const nt = base + (u64(h![0]) | (u64(h![1]) << 8) | (u64(h![2]) << 16) | (u64(h![3]) << 24))
+                const magic = self.c.read(nt + 24, 2)
+                const dd = self.c.read(nt + 24 + 112 + 3 * 8, 8)
+                if (magic != null && dd != null && (u64(magic![0]) | (u64(magic![1]) << 8)) == 0x20b) {
+                    const rva = u64(dd![0]) | (u64(dd![1]) << 8) | (u64(dd![2]) << 16) | (u64(dd![3]) << 24)
+                    let size = integer(u64(dd![4]) | (u64(dd![5]) << 8) | (u64(dd![6]) << 16) | (u64(dd![7]) << 24))
+                    if (size > 33554432) { size = 33554432 }
+                    if (rva != 0) {
+                        const raw = self.c.read(base + rva, size)
+                        if (raw != null) {
+                            let o = 0
+                            while (o + 12 <= raw!.length) {
+                                t.push(entryOf(raw!.slice(o, o + 12)))
+                                o += 12
+                            }
+                        }
+                    }
+                }
+            }
+            m.table = t
+        }
+        return m.table!
+    }
+
+    function step(rd: Reader, r: Regs, first: boolean): Step {
+        // A return address is after the call: look up the call
+        const pc = if (first) { r.ip } else { r.ip - 1 }
+        const k = self.module(pc)
+        if (k == null) { return Step.NoInfo }
+        const base = self.mods[k!].base
+        const table = self.tableOf(k!)
+        return peStep(self.img, base, table, rd, r, first)
+    }
+
+    function knows(ip: u64): boolean => self.module(ip) != null
+}
+
+function appendArg(out: string[], arg: string) {
+    const quote = arg.length == 0 || arg.includes(" ") || arg.includes("\t")
+    if (quote) { out.push("\"") }
+    let backslashes = 0
+    for (const ch of arg.chars()) {
+        if (ch == "\\") {
+            backslashes += 1
+        } else {
+            if (ch == "\"") {
+                // n+1 backslashes to make 2n+1 before an inner quote
+                for (let i = 0; i <= backslashes; i++) { out.push("\\") }
+            }
+            backslashes = 0
+        }
+        out.push(ch)
+    }
+    if (quote) {
+        for (let i = 0; i < backslashes; i++) { out.push("\\") }
+        out.push("\"")
+    }
+}
+
+export function commandLine(exe: string, args: string[]): string {
+    const out: string[] = ["\"", exe, "\""]
+    for (const a of args) {
+        out.push(" ")
+        appendArg(out, a)
+    }
+    return out.join("")
+}
+
+// An inheritable copy of a standard handle of this process.
+export function inheritable(which: integer): integer {
+    const h = GetStdHandle(u32(which))
+    if (h == 0 || h == -1) { return h }
+    const slot = mem.alloc(8)
+    mem.writeU64(slot, 0)
+    const me = GetCurrentProcess()
+    let r = h
+    if (DuplicateHandle(me, h, me, slot, 0, 1, 2) != 0) {
+        r = integer(mem.readU64(slot))
+    }
+    mem.free(slot)
+    return r
+}
+
+function winRun(exe: string, args: string[], prog: Prog): Run || SampleError {
+    // The program: `CreateProcessW`; `process.spawn` gives neither its id nor its handle
+    const app = mem.wideString(exe)
+    const cmd = mem.wideString(commandLine(exe, args))
+    const si = mem.alloc(104)
+    mem.fill(si, 0, 104)
+    mem.writeU32(si, 104)
+    mem.writeU32(si + 60, 0x100)
+    const hin = inheritable(-10)
+    const hout = inheritable(-11)
+    const herr = inheritable(-12)
+    mem.writeU64(si + 80, u64(hin))
+    mem.writeU64(si + 88, u64(hout))
+    mem.writeU64(si + 96, u64(herr))
+    const pi = mem.alloc(24)
+    mem.fill(pi, 0, 24)
+    const ok = CreateProcessW(app, cmd, 0, 0, 1, 0x400, 0, 0, si, pi)
+    mem.free(app)
+    mem.free(cmd)
+    mem.free(si)
+    for (const h of [hin, hout, herr]) {
+        if (h != 0 && h != -1) { CloseHandle(h) }
+    }
+    if (ok == 0) {
+        mem.free(pi)
+        return new SampleError(`could not start \`${exe}\`: the system could not create the process`)
+    }
+    const proc = integer(mem.readU64(pi))
+    CloseHandle(integer(mem.readU64(pi + 8)))
+    const pid = integer(mem.readU32(pi + 16))
+    mem.free(pi)
+    const c = newWinCtx(proc, pid)
+    const wow = prog.word == 4
+    const started = time.clock()
+    // Per thread, to leave out at the end the threads that never ran the program's code
+    const per = new Map<integer, StackSet>()
+    const handles = new Map<integer, integer>()
+    let round = 0
+    let bias: u64 = 0
+    timeBeginPeriod(1)
+    const timer = CreateWaitableTimerExW(0, 0, 2, 0x1F0003)
+    const waitBuf = mem.alloc(32)
+    mem.writeU64(waitBuf, u64(timer))
+    mem.writeU64(waitBuf + 8, u64(proc))
+    mem.writeU64(waitBuf + 16, 0xFFFFFFFFFFFFD8F0)
+    // Where Windows put the program
+    if (prog.aslr) {
+        for (let i = 0; i < 3000; i++) {
+            const ms = modulesOf(c)
+            if (ms.length > 0) {
+                bias = ms[0].0 - prog.syms.imageBase
+                break
+            }
+            time.sleep(1)
+        }
+    }
+    // 64-bit: the DLLs by their `.pdata`, and the C route's program
+    let own: u64 || null = null
+    if (!prog.pdata) { own = prog.syms.imageBase + bias }
+    const pd = Pdata { c: c, skip: own, img: Pages { c: c } }
+    let maxThreads = 0
+    let walkSymsBias = bias
+    while (true) {
+        // New threads: every round at the start, when a program starts its tasks, then every 5th
+        if (round < 40 || round % 5 == 0) {
+            if (!openNewThreads(c, handles)) {
+                // No process walk: the snapshot of the system's threads, at the old rate
+                if (round % 50 == 0) {
+                    for (const tid of threadsOf(c)) {
+                        if (!handles.has(tid)) {
+                            handles.set(tid, OpenThread(0x2 | 0x8 | 0x40, 0, u32(tid)))
+                        }
+                    }
+                }
+            }
+            if (handles.size > maxThreads) { maxThreads = handles.size }
+        }
+        // Modules before the threads stop: the walk only reads
+        if (!wow && pd.due(round)) {
+            pd.refresh()
+        }
+        if (round % 50 == 0) {
+            walkSymsBias = bias
+        }
+        round += 1
+        for (const tid of handles.keys()) {
+            const h = handles.get(tid)!
+            if (h == 0) {
+                continue
+            }
+            if (SuspendThread(h) == 0xFFFFFFFF) {
+                continue
+            }
+            const r = registers(c, h, wow)
+            if (r != null) {
+                const rd = newReader((a, n) => c.read(a, n), prog.word)
+                const unwind: Unwind || null = if (!wow) { pd } else { null }
+                const walk = newWalk(prog.syms, walkSymsBias, prog.word, unwind)
+                const st = walk.walk(rd, r!)
+                let set = per.get(tid)
+                if (set == null) {
+                    const fresh = new StackSet()
+                    per.set(tid, fresh)
+                    set = fresh
+                }
+                set!.add(st, 1)
+            }
+            ResumeThread(h)
+        }
+        // The sleep of 1 ms is the wait for the program's end, 0: it has ended
+        if (timer != 0) {
+            // -10000: 1 ms, relative, in 100 ns
+            SetWaitableTimer(timer, waitBuf + 16, 0, 0, 0, 0)
+            if (WaitForMultipleObjects(2, waitBuf, 0, 0xFFFFFFFF) == 1) {
+                break
+            }
+        } else if (WaitForSingleObject(proc, 1) != 258) {
+            break
+        }
+    }
+    const ranMs = time.clock() - started
+    timeEndPeriod(1)
+    if (timer != 0) { CloseHandle(timer) }
+    mem.free(waitBuf)
+    for (const h of handles.values()) {
+        if (h != 0) { CloseHandle(h) }
+    }
+    // A thread none of whose samples reached the program's own code is the system's: the loader's and the
+    // thread pool's.
+    let any = false
+    for (const m of per.values()) {
+        if (ranProgram(m, prog, bias)) { any = true }
+    }
+    const stacks = new StackSet()
+    let kept = 0
+    for (const m of per.values()) {
+        if (any && !ranProgram(m, prog, bias)) {
+            continue
+        }
+        kept += 1
+        for (const cnt of m.items()) {
+            stacks.add(cnt.stack, cnt.n)
+        }
+    }
+    const threads = if (any) { kept } else { maxThreads }
+    const codeBuf = mem.alloc(8)
+    mem.writeU64(codeBuf, 0)
+    let code = 101
+    if (GetExitCodeProcess(proc, codeBuf) != 0) {
+        code = integer(i32(mem.readU32(codeBuf)))
+    }
+    mem.free(codeBuf)
+    CloseHandle(proc)
+    return Run { stacks: stacks, rounds: round, ranMs: ranMs, code: code, threads: if (threads > 1) { threads } else { 1 }, bias: bias }
+}
+
+// `ours`: does some frame of some stack of the thread lie in the program's own code?
+function ranProgram(m: StackSet, prog: Prog, bias: u64): boolean {
+    for (const cnt of m.items()) {
+        for (let i = 0; i < cnt.stack.length; i++) {
+            const ip = cnt.stack[i]
+            const at = ip - bias - (if (i > 1) { u64(1) } else { u64(i) })
+            if (prog.syms.find(at) != null) { return true }
+        }
+    }
+    return false
+}
+
+// The refusal on a computer the native profiler does not run on yet.
+const NOT_HERE = "`av profile -t native` and `-t x86` work on x86-64 Windows and Linux so far, `-t arm64` on arm64 Linux; profile the program with the interpreter (without `-t`), or with the system's own profiler"
+
+export function profile(file: string, strict: boolean, out: Outputs, rest: string[], route: Route): integer {
+    if (comptime target.name == "x86" || target.name == "native") {
+        return profileHost(file, strict, out, rest, route)
+    } else if (comptime target.name == "arm64" && target.os == "linux") {
+        return profileA64(file, strict, out, rest, route)
+    } else if (comptime target.name == "arm64") {
+        return fail(NOT_HERE)
+    } else {
+        return fail("`av profile -t native`, `-t x86` and `-t arm64` need `av` built for this computer (the interpreter, JavaScript and WebAssembly cannot call the system); profile the program with the interpreter (without `-t`)")
+    }
+}
+
+function profileHost(file: string, strict: boolean, out: Outputs, rest: string[], route: Route): integer {
+    const plat = process.platform()
+    const arch = cgen.hostArch()
+    if (plat == "linux" && arch == "arm64") {
+        return profileA64(file, strict, out, rest, route)
+    }
+    if (!((plat == "windows" || plat == "linux") && arch == "x86_64")) {
+        return fail(NOT_HERE)
+    }
+    return profileX86(file, strict, out, rest, route)
+}
+
+function resetTarget() {
+    check.setBuildTarget(check.buildTarget("interp", null, null, false))
+}
+
+// The folder the program is built in (`<its folder>/.aevium/profile`): an error text, or the path.
+class DirResult {
+    declare {
+        dir: string
+        error: string || null
+    }
+}
+
+function profileDir(fe: Frontend): DirResult {
+    const src = pathbuf.parent(fe.sources.get(0).path) ?? ""
+    const dir = pathbuf.join(pathbuf.join(src, ".aevium"), "profile")
+    try {
+        fs.mkdir(dir)
+    } catch (e) {
+        return DirResult { dir: dir, error: `cannot create \`${dir}\`: ${e.message}` }
+    }
+    // Not through a symbolic link or junction the project brought: as `dist`
+    if (hooks().leadsOut(dir, src)) {
+        return DirResult { dir: dir, error: `cannot create \`${dir}\`: it leads out of the program's folder (a symbolic link?)` }
+    }
+    return DirResult { dir: dir, error: null }
+}
+
+// An arm64 Linux computer: the own arm64 backend's programs (`-t arm64`), sampled as on x86-64 Linux.
+function profileA64(file: string, strict: boolean, out: Outputs, rest: string[], route: Route): integer {
+    if (!(route is Route.Arm64)) {
+        return fail("on an arm64 Linux computer `av profile` samples programs of the arm64 backend (`-t arm64`); `-t native` and `-t x86` work on x86-64 Windows and Linux")
+    }
+    const o = hooks().newOpts()
+    o.color = out.color
+    // As `av build -t arm64`: again with the hidden library modules when the program needs them
+    check.setBuildTarget(check.buildTarget("arm64", null, null, false))
+    arm64os.set(arm64os.Os.Linux)
+    let fe0 = frontend(file, strict)
+    let again = false
+    switch (fe0) {
+        case f1: FrontFail:
+            break
+        case ok1: Frontend:
+            again = arm64.wantsLibs(ok1.info) || arm64.wantsFfi(ok1.prog)
+            break
+    }
+    if (again) {
+        modules.setX86(true)
+        modules.setArm64(true)
+        fe0 = frontend(file, strict)
+        modules.setX86(false)
+        modules.setArm64(false)
+    }
+    modules.shareParse(false)
+    let fe: Frontend || null = null
+    switch (fe0) {
+        case f: FrontFail:
+            reportDiags(f.diags, f.sources, o, file)
+            resetTarget()
+            return 1
+        case ok: Frontend:
+            fe = ok
+            break
+    }
+    const feok = fe!
+    const stem = cgen.fileStem(file)
+    const d = profileDir(feok)
+    if (d.error != null) {
+        resetTarget()
+        return fail(d.error!)
+    }
+    const dir = d.dir
+    const built = time.clock()
+    const exe = pathbuf.join(dir, stem)
+    // The program's `"use stack"` line, as `av build` reads it
+    cgen.setMainStackLine(feok.stack)
+    const diags = hooks().buildArm64(feok, stem, dir, o)
+    if (diags != null) {
+        reportDiags(diags!, feok.sources, o, file)
+        resetTarget()
+        return 1
+    }
+    const own = ownSymbols(exe, pathbuf.join(dir, `${stem}.o`), true)
+    resetTarget()
+    let prog: Prog || null = null
+    switch (own) {
+        case e: SampleError:
+            return fail(e.text)
+        case p: Prog:
+            prog = p
+            break
+    }
+    const a = a64Symbols(exe)
+    const p2 = Prog { syms: if (a != null) { a! } else { prog!.syms }, word: prog!.word, pdata: prog!.pdata, aslr: prog!.aslr, a64: true }
+    const buildMs = integer(time.clock() - built)
+    let run: Run || null = null
+    switch (linRun(exe, rest, p2)) {
+        case e: SampleError:
+            return fail(e.text)
+        case r: Run:
+            run = r
+            break
+    }
+    return reportRun(out, run!, p2, "arm64 backend", buildMs)
+}
+
+// An arm64 program's functions: as `symbolsFromElf`, but where several labels share an address the program's
+// own `f_` / `m_` one names it.
+function a64Symbols(exe: string): Symbols || null {
+    let image: u8[] = []
+    try {
+        image = fs.readBytes(exe)
+    } catch (e) {
+        return null
+    }
+    const elf = elfParse(image)
+    if (elf == null) { return null }
+    const l = elf!.labels(0)
+    if (l == null) { return null }
+    const fns = l!.fns
+    fns.sort((a, b) => {
+        const ra = if (a.1.startsWith("f_") || a.1.startsWith("m_")) { 0 } else { 1 }
+        const rb = if (b.1.startsWith("f_") || b.1.startsWith("m_")) { 0 } else { 1 }
+        if (a.0 < b.0) { return -1 }
+        if (a.0 > b.0) { return 1 }
+        if (ra != rb) { return ra - rb }
+        if (a.1 < b.1) { return -1 }
+        if (a.1 > b.1) { return 1 }
+        return 0
+    })
+    return Symbols { fns: dedupByAddress(fns), text: l!.text, imageBase: 0 }
+}
+
+function profileX86(file: string, strict: boolean, out: Outputs, rest: string[], route: Route): integer {
+    const o = hooks().newOpts()
+    o.color = out.color
+    let wide = true
+    let x86 = false
+    if (route is Route.X86(w)) {
+        wide = w
+        x86 = true
+    } else if (route is Route.Arm64) {
+        return fail("`av profile -t arm64` samples the program on an arm64 Linux computer (it runs it); profile it with the interpreter (without `-t`) here")
+    }
+    // The front end with the target's own library code and `target.*` values
+    check.setBuildTarget(check.buildTarget(if (x86) { "x86" } else { "native" }, if (x86 && wide) { "x86_64" } else { null }, null, false))
+    if (x86) {
+        modules.setX86(true)
+    }
+    const fe0 = frontend(file, strict)
+    modules.setX86(false)
+    let fe: Frontend || null = null
+    switch (fe0) {
+        case f: FrontFail:
+            reportDiags(f.diags, f.sources, o, file)
+            return 1
+        case ok: Frontend:
+            fe = ok
+            break
+    }
+    const feok = fe!
+    const stem = cgen.fileStem(file)
+    const d = profileDir(feok)
+    if (d.error != null) {
+        return fail(d.error!)
+    }
+    const dir = d.dir
+    const built = time.clock()
+    const windows = process.platform() == "windows"
+    const exeName = if (windows) { `${stem}.exe` } else { stem }
+    const exe = pathbuf.join(dir, exeName)
+    let progR: Prog || SampleError = new SampleError("no program")
+    if (x86) {
+        o.arch = if (wide) { "x86_64" } else { null }
+        // The program's `"use stack"` line, as `av build` reads it
+        cgen.setMainStackLine(feok.stack)
+        const diags = hooks().buildX86(feok, stem, dir, o)
+        if (diags != null) {
+            reportDiags(diags!, feok.sources, o, file)
+            resetTarget()
+            return 1
+        }
+        progR = ownSymbols(exe, pathbuf.join(dir, `${stem}.o`), wide)
+    } else {
+        // The program's `"use stack"` line, as `av build` reads it
+        cgen.setMainStackLine(feok.stack)
+        switch (cgen.generate(feok.prog, feok.info, feok.sources)) {
+            case f: CgFail:
+                reportDiags(f.diags, feok.sources, o, file)
+                resetTarget()
+                return 1
+            case c: string:
+                const cPath = pathbuf.join(dir, `${stem}.c`)
+                const w = writeAtomic(cPath, toBytes(c))
+                if (w == null) {
+                    progR = cSymbols(cPath, exe, dir, stem)
+                } else {
+                    progR = new SampleError(`cannot write \`${cPath}\`: ${w!}`)
+                }
+                break
+        }
+    }
+    resetTarget()
+    let prog: Prog || null = null
+    switch (progR) {
+        case e: SampleError:
+            return fail(e.text)
+        case p: Prog:
+            prog = p
+            break
+    }
+    const pg = prog!
+    const buildMs = integer(time.clock() - built)
+    let run: Run || null = null
+    const sampled = if (windows) { winRun(exe, rest, pg) } else { linRun(exe, rest, pg) }
+    switch (sampled) {
+        case e: SampleError:
+            return fail(e.text)
+        case r: Run:
+            run = r
+            break
+    }
+    let name = "arm64 backend"
+    if (route is Route.C) {
+        name = "native, C route"
+    } else if (route is Route.X86(w2)) {
+        name = `x86 backend, ${if (w2) { 64 } else { 32 }}-bit`
+    }
+    return reportRun(out, run!, pg, name, buildMs)
+}
+
+// The own backend's program: symbols from its ELF image (Linux) or its object file (Windows).
+function ownSymbols(exe: string, obj: string, wide: boolean): Prog || SampleError {
+    let image: u8[] = []
+    try {
+        image = fs.readBytes(exe)
+    } catch (e) {
+        return new SampleError(`cannot read \`${exe}\`: ${e.message}`)
+    }
+    const word = if (wide) { 8 } else { 4 }
+    let syms: Symbols || null = null
+    let aslr = false
+    if (process.platform() == "windows") {
+        let o: u8[] = []
+        try {
+            o = fs.readBytes(obj)
+        } catch (e) {
+            return new SampleError(`cannot read \`${obj}\`: ${e.message}`)
+        }
+        const pe = peParse(image)
+        if (pe == null) { return new SampleError("the program is not a PE file") }
+        // 32- and 64-bit programs alike may be loaded elsewhere: their `.reloc` lists the addresses
+        syms = symbolsFromObjectAndPe(o, image)
+        aslr = pe!.machine == 0x8664 || pe!.machine == 0x14C
+    } else {
+        syms = symbolsFromElf(image)
+    }
+    if (syms != null && syms!.fns.length > 0) {
+        return Prog { syms: syms!, word: word, pdata: false, aslr: aslr, a64: false }
+    }
+    return new SampleError(`\`${exe}\` has no symbols to name the functions by`)
+}
+
+// Builds the C program for profiling and reads its symbols.
+function cSymbols(cPath: string, exe: string, dir: string, stem: string): Prog || SampleError {
+    if (process.platform() == "windows") {
+        if (process.env("AEVIUM_CC") != null) {
+            return new SampleError("`av profile -t native` builds with the Microsoft C compiler on Windows (it reads the functions' addresses from its linker's map file); unset AEVIUM_CC for it")
+        }
+        const cl = cgen.findMsvc()
+        if (cl == null) {
+            return new SampleError("`av profile -t native` needs the Microsoft C compiler (Visual Studio Build Tools, \"Desktop development with C++\")")
+        }
+        const map = pathbuf.join(dir, `${stem}.map`)
+        const c = cl!
+        c.addArgs(["/nologo", "/O2", "/Ob1", "/std:c11", "/utf-8", "/W0"])
+        c.arg(cPath)
+        c.arg(`/Fe:${exe}`)
+        c.arg(`/Fo:${dir}\\`)
+        c.addArgs(["/link", "/STACK:16777216", "/DYNAMICBASE:NO", "/FIXED"])
+        c.arg(`/MAP:${map}`)
+        const r = c.output()
+        if (!r.started) {
+            return new SampleError(`could not run the C compiler: ${r.error}`)
+        }
+        if (!r.success) {
+            return new SampleError(`the C compiler could not build the program:\n${r.stdout}${r.stderr}`)
+        }
+        let mapText = ""
+        try {
+            mapText = fs.readFile(map)
+        } catch (e) {
+            mapText = ""
+        }
+        const syms = symbolsFromMap(mapText)
+        if (syms.fns.length == 0) {
+            return new SampleError(`the linker's map file \`${map}\` names no functions`)
+        }
+        return Prog { syms: syms, word: 8, pdata: true, aslr: false, a64: false }
+    }
+    const program = process.env("AEVIUM_CC") ?? "cc"
+    const cc = cgen.CcCommand { program: program }
+    if (cgen.isZig(program)) {
+        cc.arg("cc")
+    }
+    cc.addArgs(["-O2", "-std=gnu11", "-w", "-fsigned-char", "-ffp-contract=off", "-fno-omit-frame-pointer", "-mno-omit-leaf-frame-pointer", "-fno-optimize-sibling-calls", "-fno-inline-functions", "-fno-inline-small-functions", "-fno-inline-functions-called-once", "-fno-pie", "-no-pie", "-o", exe, cPath, "-lm", "-pthread", "-ldl"])
+    const r = cc.output()
+    if (!r.started) {
+        return new SampleError(`could not run the C compiler \`${program}\`: ${r.error} (set AEVIUM_CC to one)`)
+    }
+    if (!r.success) {
+        return new SampleError(`the C compiler could not build the program:\n${r.stdout}${r.stderr}`)
+    }
+    let image: u8[] = []
+    try {
+        image = fs.readBytes(exe)
+    } catch (e) {
+        return new SampleError(`cannot read \`${exe}\`: ${e.message}`)
+    }
+    const syms = symbolsFromElf(image)
+    if (syms != null && syms!.fns.length > 0) {
+        return Prog { syms: syms!, word: 8, pdata: false, aslr: false, a64: false }
+    }
+    return new SampleError(`\`${exe}\` has no symbol table`)
+}

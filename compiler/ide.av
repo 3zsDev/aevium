@@ -1,0 +1,3009 @@
+// Editor support (`av analyze`): hovers, inlay hints, go-to-definition targets and explained diagnostics for
+// one file, as JSON.
+
+import * as strings from internal.strings
+import * as chars from "./chars.av"
+import { isCharBoundary } from "./chars.av"
+import { toBytes, fromBytes } from internal.text
+import {
+    Program, Item, FnDecl, ImplDecl, StructDecl, EnumDecl, InterfaceDecl, UseDecl, UseKind, Stmt, StmtKind, Expr, ExprKind, Block, Arg, Arm, Param,
+    Pattern, InterpPart, Ident, TypeExpr, TypeKind, RawMember, RawMemberKind, NodeId, accessorProperty, CHANNEL_TYPE, TASK_TYPE,
+} from "./ast.av"
+import { Span, Sources, SourceFile, demangle } from "./source.av"
+import { Diagnostic, Level, places } from "./diag.av"
+import { Json, jsonObject, jsonText } from "./json.av"
+import { Refs, Result, Target, textSum } from "./ide_result.av"
+import { Ty, Info, FnSig, StructInfo, CallKind, MethodKind, IdentRes, nonNull, subst, isAdapter, writtenMethod, fitsByType, spanKey, pairKey, sameTy, BUILTINS, NO_SPAN } from "./check.av"
+import { TASK_BUILTINS } from "./check_tasks.av"
+import { isHiddenField } from "./check_genops.av"
+import { writtenForMember } from "./check_lowlevel.av"
+import { StdFn, METHODS, CONSTANTS, FUNCTIONS, MODULES, findFn, findConst, fnSignature, moduleNames, avModuleOf, avModuleDoc, split } from "./stdlib.av"
+import * as names08 from "./names08.av"
+import * as modules from "./modules.av"
+import * as pathbuf from "./pathbuf.av"
+import * as cgen from "./cgen.av"
+import { Visit } from "./cgen.av"
+import { layout, sizeNote } from "./layout.av"
+import { find as explainFind, explainMd } from "./explain.av"
+import * as lexer from "./lexer.av"
+import { isAtomicCell } from "./parser.av"
+import { treeHints } from "./ide_hints.av"
+
+function obj(pairs: (string, Json)[]): Json => Json.Object(jsonObject(pairs))
+function jstr(s: string): Json => Json.Str(s)
+function jnum(n: integer): Json => Json.Int(n)
+
+class Tok {
+    declare {
+        span: Span
+        t: integer
+        m: integer
+    }
+}
+
+// The scope entries of type parameters: name, declaration, hover.
+class TEntry {
+    declare {
+        name: string
+        decl: Span
+        md: string
+    }
+}
+
+function isDefault(sp: Span): boolean => sp.file == 0 && sp.lo == 0 && sp.hi == 0
+
+// The span a `spanKey` was made from.
+function keySpan(k: string): Span {
+    const p = k.split(":")
+    return Span { file: integer(p[0]), lo: integer(p[1]), hi: integer(p[2]) }
+}
+
+function rustLines(s: string): string[] {
+    const out: string[] = []
+    if (s.length == 0) { return out }
+    const parts = s.split("\n")
+    for (let i = 0; i < parts.length; i++) {
+        if (i == parts.length - 1 && parts[i].length == 0) { break }
+        let p = parts[i]
+        if (p.endsWith("\r")) { p = p.slice(0, p.length - 1) }
+        out.push(p)
+    }
+    return out
+}
+
+function trimEndChar(s: string, c: string): string {
+    let e = s.length
+    while (e > 0 && s.slice(e - 1, e) == c) { e -= 1 }
+    return s.slice(0, e)
+}
+
+function utf16Len(s: string): integer {
+    let n = 0
+    for (const c of s.chars()) {
+        n += if (c.codePointAt(0) > 65535) { 2 } else { 1 }
+    }
+    return n
+}
+
+function compareStrings(a: string, b: string): integer {
+    if (a == b) { return 0 }
+    return if (a < b) { -1 } else { 1 }
+}
+
+// Byte places are packed in numbers of 25 bits: a source file of 32 MiB is not analysed for uses.
+const MAX_PLACE = 33554432
+
+// The find-all-uses entries of one file while they are gathered.
+class RefsOf {
+    declare {
+        refs: Refs
+        seen: Set<integer> = new Set()
+        // Index in all targets -> index in `refs.targets`
+        index: Map<integer, integer> = new Map()
+    }
+}
+
+class Ide {
+    declare {
+        info: Info
+        sources: Sources
+        // Only results inside this file are reported.
+        file: integer
+        // Node ids at or above this were created by the compiler (default arguments).
+        synthetic: NodeId
+        hovers: (Span, string)[] = []
+        hints: Json[] = []
+        defs: (Span, Span)[] = []
+        // Type -> the interfaces it fits (made on first use, `typeHover`).
+        fitTable: Map<string, string[]> || null = null
+        // Methods by (type, name) for docs and definitions.
+        methods: Map<string, FnDecl> = new Map()
+        fns: Map<string, FnDecl> = new Map()
+        typeSpans: Map<string, Span> = new Map()
+        // Semantic tokens.
+        tokens: Tok[] = []
+        // Declaration spans of parameters (functions and lambdas).
+        params: Set<string> = new Set()
+        // Initial value of each variable, by declaration span.
+        inits: Map<string, Span> = new Map()
+        // Variables assigned again after their declaration.
+        reassigned: Set<string> = new Set()
+        // Those assigned by code of another file than `file`: (that file, declaration), by `${file}\u{0}${spanKey}`.
+        reassignedOutside: Map<string, (integer, Span)> = new Map()
+        // The files whose find-all-uses entries are wanted (`null`: all; `analyzeModule`).
+        refsOf: Set<integer> || null = null
+        // Hovers on variable uses (index into `hovers`, declaration), completed with the value at the end.
+        varUses: (integer, Span)[] = []
+        // For the language server: every place a name is written -> the place it is declared.
+        refs: i32[] = []
+        // Where fields and interface members are declared, by (type, name).
+        memberSpans: Map<string, Span> = new Map()
+        // Where enum variants are declared, by (enum, index).
+        variantSpans: Map<string, Span> = new Map()
+        // Where top-level variables are declared.
+        globalSpans: Map<string, Span> = new Map()
+        // Declarations other files can use.
+        shared: Set<string> = new Set()
+        // Places a library name is written -> the library name: four numbers for each, the span and the index in `libNames`.
+        libRefs: i32[] = []
+        libNames: string[] = []
+        libIndex: Map<string, integer> = new Map()
+        // The hover texts made so far, by name: the text of a class with many methods is long, and it is
+        // asked for at every use.
+        made: Map<string, string || null> = new Map()
+        // Type parameters in scope.
+        tscopes: TEntry[][] = []
+        // The type parameters of each generic class, enum and interface (for its methods).
+        typeTparams: Map<string, TEntry[]> = new Map()
+        // `import * as lib`: (file, alias) -> (the alias where it is declared, its hover).
+        nsAlias: Map<string, (Span, string)> = new Map()
+    }
+
+    // Are hovers, tokens, hints and definitions at `sp` part of the answer? The code of the other files is
+    // walked for the find-all-uses entries only.
+    function own(sp: Span): boolean => sp.file == self.file
+
+    function text(sp: Span): string {
+        const f = self.sources.get(sp.file)
+        if (sp.lo > sp.hi || sp.hi > f.bytes.length) { return "" }
+        return f.textOf(sp.lo, sp.hi)
+    }
+
+    // The `/** ... */` comment ending on the line directly above the line containing `sp` (its ` * ` prefixes
+    // removed).
+    function docs(sp: Span): string {
+        if (isDefault(sp)) { return "" }
+        const f = self.sources.get(sp.file)
+        const (line, _) = f.lineCol(sp.lo)
+        if (line < 2 || !f.lineText(line - 1).trimEnd().endsWith("*/")) { return "" }
+        let l = line - 1
+        while (true) {
+            const t = f.lineText(l).trimStart()
+            if (t.startsWith("/**") && !t.startsWith("/**/")) { break }
+            // A doc comment holds no other comment: stop at code or at a plain block comment
+            if (l == 1 || t.startsWith("/*") || (l < line - 1 && t.includes("*/"))) { return "" }
+            l -= 1
+        }
+        let text = ""
+        for (let k = l; k < line; k++) {
+            text += f.lineText(k).trim()
+            text += "\n"
+        }
+        let whole = text.trimEnd()
+        let body = ""
+        if (whole.startsWith("/**")) {
+            const rest = whole.slice(3)
+            if (rest.endsWith("*/")) { body = rest.slice(0, rest.length - 2) }
+        }
+        const lines: string[] = []
+        for (const ln0 of rustLines(body)) {
+            let ln = ln0.trim()
+            if (ln.startsWith("*")) { ln = ln.slice(1) }
+            if (ln.startsWith(" ")) { ln = ln.slice(1) }
+            lines.push(ln.trimEnd())
+        }
+        let a = 0
+        let b = lines.length
+        while (a < b && lines[a].length == 0) { a += 1 }
+        while (b > a && lines[b - 1].length == 0) { b -= 1 }
+        return lines.slice(a, b).join("\n")
+    }
+
+    function withDocs(sig: string, docSpan: Span): string {
+        const docs = self.docs(docSpan)
+        if (docs.length == 0) { return sig }
+        return `${sig}\n\n---\n\n${docs}`
+    }
+
+    function sigText(prefix: string, name: string, sig: FnSig, decl: FnDecl || null): string {
+        let tps = ""
+        if (sig.tparams.length > 0) {
+            const parts: string[] = []
+            for (const (t, b) of sig.tparams) {
+                parts.push(if (b == null) { t } else { `${t} extends ${b!}` })
+            }
+            tps = `<${parts.join(", ")}>`
+        }
+        const params: string[] = []
+        for (let i = 0; i < sig.params.length; i++) {
+            const (n, t) = sig.params[i]
+            if (n.startsWith("__op_")) { continue }
+            let def = ""
+            if (i < sig.defaults.length) {
+                const d = sig.defaults[i]
+                if (d != null) { def = ` = ${self.text(d!.span)}` }
+            }
+            params.push(`${n}: ${t.show()}${def}`)
+        }
+        const all: string[] = []
+        if (decl != null && decl!.hasSelf) { all.push("self") }
+        for (const p of params) { all.push(p) }
+        const ret = if (sig.ret is Ty.Void) { "" } else { `: ${sig.ret.show()}` }
+        return `${prefix}${name}${tps}(${all.join(", ")})${ret}`
+    }
+
+    function fnHover(name: string): string || null {
+        const k = `f:${name}`
+        if (!self.made.has(k)) { self.made.set(k, self.fnHoverText(name)) }
+        return self.made.get(k)
+    }
+
+    function fnHoverText(name: string): string || null {
+        const sig = self.info.fns.get(name)
+        if (sig == null) { return null }
+        const decl = self.fns.get(name)
+        return self.withDocs(codeBlock(self.sigText("function ", name, sig!, decl)), sig!.span)
+    }
+
+    function methodHover(ty: string, m: string): string || null {
+        const k = `m:${pairKey(ty, m)}`
+        if (!self.made.has(k)) { self.made.set(k, self.methodHoverText(ty, m)) }
+        return self.made.get(k)
+    }
+
+    function methodHoverText(ty: string, m: string): string || null {
+        const si = self.info.structs.get(ty)
+        if (si == null) { return null }
+        // The getter or setter of a bitfield, a big-endian or an `inline` field: the member
+        const prop = accessorProperty(m)
+        if (prop != null) {
+            const ms = self.info.rawMembers.get(ty)
+            if (ms != null) {
+                for (const x of ms!) {
+                    if (x.name.name == prop!) {
+                        return codeBlock(`${ty}.${x.name.name}: ${memberText(x)}`)
+                    }
+                }
+            }
+        }
+        const found = si!.methods.get(m)
+        if (found == null) { return null }
+        const (sig, instance) = found!
+        const decl = self.methods.get(pairKey(ty, m))
+        const prefix = if (instance) { `${ty}.` } else { `static ${ty}.` }
+        return self.withDocs(codeBlock(self.sigText(prefix, m, sig, decl)), sig.span)
+    }
+
+    function typeHover(name: string): string || null {
+        const k = `t:${name}`
+        if (!self.made.has(k)) { self.made.set(k, self.typeHoverText(name)) }
+        return self.made.get(k)
+    }
+
+    function typeHoverText(name: string): string || null {
+        const ii = self.info.interfaces.get(name)
+        if (ii != null) {
+            const lines: string[] = [`interface ${name} {`]
+            for (const (m0, sig) of ii!.methods) {
+                if (isAdapter(m0)) { continue }
+                // `__op_neg` would show as `operator -()()`
+                const m = if (m0 == "__op_neg") { "operator -" } else { m0 }
+                lines.push(`    ${self.sigText("", m, sig, null)}`)
+            }
+            for (const (f, t) of ii!.fields) { lines.push(`    ${f}: ${t.show()}`) }
+            lines.push("}")
+            return self.withDocs(codeBlock(lines.join("\n")), ii!.span)
+        }
+        const sio = self.info.structs.get(name)
+        if (sio == null) { return null }
+        const si = sio!
+        const tps = if (si.tparams.length == 0) { "" } else { `<${si.tparams.join(", ")}>` }
+        const lines: string[] = []
+        if (si.variants != null) {
+            lines.push(`enum ${name}${tps} {`)
+            for (const (v, fs) of si.variants!) {
+                if (fs.length == 0) {
+                    lines.push(`    ${v}`)
+                } else {
+                    const ps: string[] = []
+                    for (const (f, t) of fs) { ps.push(`${f}: ${t.show()}`) }
+                    lines.push(`    ${v}(${ps.join(", ")})`)
+                }
+            }
+        } else {
+            const kw = "class"
+            let lay = ""
+            if (self.info.unionTypes.has(name)) {
+                lay = "union "
+            } else if (self.info.valueTypes.has(name)) {
+                lay = "value "
+            }
+            const al = self.info.aligns.get(name)
+            const aligned = if (al == null) { "" } else { ` align(${al!})` }
+            lines.push(`${lay}${kw} ${name}${tps}${aligned} {`)
+            const members = self.info.rawMembers.get(name)
+            // Where each field sits in the object (native layout), like a C struct.
+            const offsets = layout(self.info, name)
+            let width = 0
+            for (const (f, t) of si.fields) {
+                const w = toBytes(f).length + toBytes(demangle(t.show())).length + 2
+                if (w > width) { width = w }
+            }
+            for (let i = 0; i < si.fields.length; i++) {
+                const (f, t0) = si.fields[i]
+                // A hidden field: the bitfields, the big-endian or the `inline` field it holds
+                const held: RawMember[] = []
+                if (members != null) {
+                    for (const m of members!) { if (m.hidden == f) { held.push(m) } }
+                }
+                if (held.length > 0) {
+                    let at: (integer, integer) || null = null
+                    if (offsets != null && i < offsets!.fields.length) { at = (offsets!.fields[i].1, offsets!.fields[i].2) }
+                    for (const m of held) {
+                        const decl = `${memberAccess(m)}${m.name.name}: ${memberText(m)}`
+                        let place = ""
+                        if (at != null) {
+                            const off = at!.0
+                            const size = at!.1
+                            if (m.kind is RawMemberKind.Bits(shift, bw)) {
+                                if (bw == 1) {
+                                    place = `  // offset ${off}, bit ${shift}`
+                                } else {
+                                    place = `  // offset ${off}, bits ${shift} to ${shift + bw - 1}`
+                                }
+                            } else {
+                                place = `  // offset ${off}, ${size} byte${if (size == 1) { "" } else { "s" }}`
+                            }
+                        }
+                        lines.push(`    ${decl.padEnd(width)}${place}`)
+                    }
+                    continue
+                }
+                // A pointer field keeps the type it was written with
+                const pf = self.info.pointerFields.get(pairKey(name, f))
+                const t = if (pf != null) { pf! } else { t0 }
+                const fixed = self.info.fixedFields.get(pairKey(name, f))
+                let decl = `${f}: ${t.show()}`
+                if (fixed != null && t is Ty.Array(inner)) { decl = `${f}: ${inner.show()}[${fixed!}]` }
+                if (offsets != null && i < offsets!.fields.length) {
+                    const (_, off, size) = offsets!.fields[i]
+                    lines.push(`    ${demangle(decl).padEnd(width)}  // offset ${off}, ${size} byte${if (size == 1) { "" } else { "s" }}`)
+                } else {
+                    lines.push(`    ${decl}`)
+                }
+            }
+        }
+        lines.push("}")
+        let md = codeBlock(lines.join("\n"))
+        const l = layout(self.info, name)
+        if (l != null) {
+            const rt = self.info.rawTypes.get(name)
+            let how = ""
+            if (rt != null && self.info.unionTypes.has(name)) {
+                how = "`union`: the fields share the same bytes"
+            } else if (rt != null && self.info.valueTypes.has(name)) {
+                how = "a value type: only the fields, stored in place and copied when assigned"
+            } else if (rt != null && rt!) {
+                how = "`packed`: only the fields, with no gaps"
+            } else if (rt != null) {
+                how = "`raw`: only the fields, laid out as in C"
+            } else {
+                how = "an 8-byte header, then the fields"
+            }
+            md += `\n\nSize: ${l!.size} bytes per object in native code (${how})`
+        }
+        const ms: string[] = []
+        const rawHere = self.info.rawMembers.get(name)
+        for (const (m, (sig, inst)) of si.methods) {
+            // `__super_…`: a kept copy of the parent's method, not one a program can call
+            if (m == "constructor" || m.startsWith("__super_")) { continue }
+            if (rawHere != null) {
+                let skip = m.startsWith("__sw_")
+                const d = self.methods.get(pairKey(name, m))
+                if (!skip && d != null && writtenForMember(d!)) { skip = true }
+                if (!skip) {
+                    const p = accessorProperty(m)
+                    if (p != null && rawHere!.some((x) => x.name.name == p!)) { skip = true }
+                }
+                if (skip) { continue }
+            }
+            // `get x(): T`, `set x(v: T)` as they are written
+            const prop = accessorProperty(m)
+            const shown = if (prop != null) { `${m.slice(2, 5)} ${prop!}` } else { m }
+            ms.push(`\`${if (inst) { "" } else { "static " }}${self.sigText("", shown, sig, null)}\``)
+        }
+        ms.sort()
+        if (ms.length > 0) { md += `\n\n**Methods:** ${ms.join(", ")}` }
+        // One table for all types: asking each interface about each type was quadratic
+        if (self.fitTable == null) { self.fitTable = fitsByType() }
+        const fitsOf = self.fitTable!.get(name)
+        const fits: string[] = []
+        if (fitsOf != null) {
+            for (const i of fitsOf!) {
+                if (self.info.interfaces.has(i)) { fits.push(i) }
+            }
+        }
+        fits.sort()
+        const fitsQ: string[] = []
+        for (const i of fits) { fitsQ.push(`\`${i}\``) }
+        if (fitsQ.length > 0) { md += `\n\n**Fits:** ${fitsQ.join(", ")}` }
+        return self.withDocs(md, si.span)
+    }
+
+    function variantHover(en: string, idx: integer): string || null {
+        const si = self.info.structs.get(en)
+        if (si == null) { return null }
+        if (si!.variants == null) { return null }
+        const vs = si!.variants!
+        if (idx >= vs.length) { return null }
+        const (v, fs) = vs[idx]
+        let body = ""
+        if (fs.length == 0) {
+            body = `${en}.${v}`
+        } else {
+            const ps: string[] = []
+            for (const (f, t) of fs) { ps.push(`${f}: ${t.show()}`) }
+            body = `${en}.${v}(${ps.join(", ")})`
+        }
+        return `${codeBlock(body)}\n\nvariant of enum \`${en}\``
+    }
+
+    function tok(sp: Span, t: integer, m: integer) {
+        if (sp.file == self.file) {
+            self.tokens.push(Tok { span: sp, t: t, m: m })
+        }
+    }
+
+    // Token for a variable / parameter use or declaration, from its declaration span.
+    function varTok(sp: Span, decl: Span, declaration: boolean) {
+        if (!self.own(sp)) { return }
+        const d = if (declaration) { M_DECLARATION } else { 0 }
+        if (self.params.has(spanKey(decl))) {
+            self.tok(sp, T_PARAMETER, d)
+        } else {
+            const x = self.info.decls.get(spanKey(decl))
+            const mutable = x != null && x!.1
+            self.tok(sp, T_VARIABLE, d | if (mutable) { 0 } else { M_READONLY })
+        }
+    }
+
+    // Token for a type name.
+    function typeTok(sp: Span, name: string, declaration: boolean) {
+        if (!self.own(sp)) { return }
+        const d = if (declaration) { M_DECLARATION } else { 0 }
+        if (self.info.interfaces.has(name)) {
+            self.tok(sp, T_INTERFACE, d)
+        } else {
+            const si = self.info.structs.get(name)
+            if (si != null) {
+                self.tok(sp, if (si!.variants != null) { T_ENUM } else { T_CLASS }, d)
+            }
+        }
+    }
+
+    function hover(sp: Span, md: string || null) {
+        if (md != null) {
+            if (sp.file == self.file) {
+                // The hidden variable behind `const (a, b) = pair` has nothing to show, nor those the checker
+                // makes for a `T || Error` value.
+                const m = md!
+                if (m.includes("const __tuple") || m.includes("let __tuple") || m.includes(" __pat") || m.includes(" __ok") || m.includes(" __err")) { return }
+                self.hovers.push((sp, m))
+            }
+        }
+    }
+
+    function defAt(from: Span, to: Span || null) {
+        self.reference(from, to)
+        self.defOnly(from, to)
+    }
+
+    // A go-to-definition target that is not the declaration of the name itself (a field use jumps to its
+    // type).
+    function defOnly(from: Span, to: Span || null) {
+        if (to != null) {
+            if (from.file == self.file && !isDefault(to!)) {
+                self.defs.push((from, to!))
+            }
+        }
+    }
+
+    // Are the find-all-uses entries of this file asked for?
+    function wanted(file: integer): boolean => self.refsOf == null || self.refsOf!.has(file)
+
+    // Entry `i` of `refs`: (written at, declared at).
+    function refOf(i: integer): (Span, Span) {
+        const r = self.refs
+        const k = i * 6
+        return (
+            Span { file: integer(r[k]), lo: integer(r[k + 1]), hi: integer(r[k + 2]) },
+            Span { file: integer(r[k + 3]), lo: integer(r[k + 4]), hi: integer(r[k + 5]) },
+        )
+    }
+    function refCount(): integer => div(self.refs.length, 6)
+
+    // The name written at `at` is the one declared at `decl` (find references, rename).
+    function reference(at: Span, decl: Span || null) {
+        if (decl != null) {
+            const d = decl!
+            if (isDefault(d) || at.hi <= at.lo || !self.wanted(at.file)) { return }
+            const r = self.refs
+            r.push(i32(at.file))
+            r.push(i32(at.lo))
+            r.push(i32(at.hi))
+            r.push(i32(d.file))
+            r.push(i32(d.lo))
+            r.push(i32(d.hi))
+        }
+    }
+
+    // The declaration of the name written at the end of a hover's range: (written at, declared at).
+    function originOf(ends: Map<integer, (Span, Span)[]>, at: Span): (Span, Span) || null {
+        const cands = ends.get(at.hi)
+        if (cands == null) { return null }
+        let best: (Span, Span) || null = null
+        for (const c of cands!) {
+            if (c.0.lo >= at.lo) {
+                // The smallest one, the first of equal ones
+                if (best == null || (c.0.hi - c.0.lo) < (best!.0.hi - best!.0.lo)) { best = c }
+            }
+        }
+        return best
+    }
+
+    // A hover with what the declaration adds: its doc comment (when the hover has none yet), its kind and
+    // where it is declared.
+    function withOrigin(written: Span, decl: Span, md: string): string {
+        let out = md
+        const docs = self.docs(decl)
+        if (docs.length > 0 && !md.includes("\n\n---\n\n")) {
+            out += `\n\n---\n\n${docs}`
+        }
+        if (written == decl) { return out }
+        const mlines = rustLines(md)
+        const first = if (mlines.length > 1) { mlines[1] } else { "" }
+        // `split(not ident-ish).next()`: the leading word
+        let wordChars: string[] = []
+        for (const c of first.chars()) {
+            if (isAlnumChar(c) || c == "_" || c == "." || c == "(" || c == ")") { wordChars.push(c) } else { break }
+        }
+        const word = wordChars.join("")
+        const paren = first.indexOf("(")
+        const colon = first.indexOf(":")
+        let kind = ""
+        if (first.startsWith("(parameter)")) {
+            kind = "parameter"
+        } else if (first.startsWith("(type parameter)")) {
+            kind = "type parameter"
+        } else if (md.includes("variant of enum")) {
+            kind = "enum case"
+        } else if (first.startsWith("function ")) {
+            kind = "function"
+        } else if (first.startsWith("new ")) {
+            kind = "constructor"
+        } else if (first.startsWith("enum ")) {
+            kind = "enum"
+        } else if (first.startsWith("interface ")) {
+            kind = "interface"
+        } else if (first.includes("class ") && first.endsWith("{")) {
+            kind = "class"
+        } else if (first.startsWith("const ")) {
+            kind = "constant"
+        } else if (first.startsWith("let ")) {
+            kind = "variable"
+        } else if (first.startsWith("import ")) {
+            kind = "module"
+        } else if (word.includes(".") && paren >= 0 && (colon < 0 || paren < colon)) {
+            kind = "method"
+        } else if (word.includes(".") || first.includes(": ")) {
+            kind = "field"
+        }
+        const src = self.sources.get(decl.file)
+        const (line, _) = src.lineCol(decl.lo)
+        let place = ""
+        const lib = avModuleOf(src.path)
+        if (lib != null) {
+            place = `library module \`internal.${lib!}\``
+        } else {
+            const here = pathbuf.parent(self.sources.get(self.file).path) ?? ""
+            const rel = pathbuf.stripPrefix(src.path, here)
+            const shown = if (rel != null) { rel! } else { pathbuf.fileName(src.path) ?? "" }
+            place = `\`${shown.replaceAll("\\", "/")}\`, line ${line}`
+        }
+        out += `\n\n*${if (kind.length == 0) { "" } else { `${kind}, ` }}declared in ${place}*`
+        return out
+    }
+
+    // The library name written at `at` (find references lists the uses, rename refuses it).
+    function libRef(at: Span, key: string) {
+        if (at.hi <= at.lo || !self.wanted(at.file)) { return }
+        let n = self.libIndex.get(key)
+        if (n == null) {
+            n = self.libNames.length
+            self.libNames.push(key)
+            self.libIndex.set(key, n!)
+        }
+        const r = self.libRefs
+        r.push(i32(at.file))
+        r.push(i32(at.lo))
+        r.push(i32(at.hi))
+        r.push(i32(n!))
+    }
+
+    function declares(at: Span) {
+        self.reference(at, at)
+    }
+
+    // Where member `name` of type `owner` is declared (a field or a method, possibly of a type it extends).
+    function memberDecl(owner: string, name: string): Span || null {
+        let ty = owner
+        for (let n = 0; n < 64; n++) {
+            const key = pairKey(ty, name)
+            const sp = self.memberSpans.get(key)
+            if (sp != null) { return sp }
+            const m = self.methods.get(key)
+            if (m != null) { return m!.name.span }
+            const p = self.info.parents.get(ty)
+            if (p == null) { return null }
+            ty = p!
+        }
+        return null
+    }
+
+    function typeHint(after: Span, ty: Ty) {
+        if (after.file != self.file || ty is Ty.Err || ty is Ty.Infer || ty is Ty.Never) { return }
+        const (l, c) = self.sources.get(after.file).lineCol(after.hi)
+        self.hints.push(obj([("line", jnum(l - 1)), ("col", jnum(c - 1)), ("label", jstr(`: ${described(ty)}`)), ("kind", jstr("type"))]))
+    }
+
+    // `literal`: the argument is a literal value; `single`: the function takes one parameter.
+    function paramHint(before: Span, name: string, literal: boolean, single: boolean) {
+        if (before.file != self.file) { return }
+        const (l, c) = self.sources.get(before.file).lineCol(before.lo)
+        self.hints.push(obj([
+            ("line", jnum(l - 1)), ("col", jnum(c - 1)), ("label", jstr(`${name}:`)), ("kind", jstr("parameter")),
+            ("literal", Json.Bool(literal)), ("single", Json.Bool(single)),
+        ]))
+    }
+
+    // One-line source text of `sp` (shortened when long), for showing values in hovers.
+    function sourceText(sp: Span): string || null {
+        const f = self.sources.get(sp.file)
+        if (sp.lo > sp.hi || sp.hi > f.bytes.length) { return null }
+        if (!isCharBoundary(f.bytes, sp.lo) || !isCharBoundary(f.bytes, sp.hi)) { return null }
+        const text = f.textOf(sp.lo, sp.hi)
+        const ls = rustLines(text)
+        const first = if (ls.length > 0) { ls[0].trimEnd() } else { "" }
+        const cs = first.chars()
+        let s = if (cs.length > 60) { cs.slice(0, 60).join("") } else { first }
+        // Compared in bytes
+        if (s.chars().length < cs.length || toBytes(first).length < toBytes(text.trimEnd()).length) { s += " \u{2026}" }
+        return s
+    }
+
+    // The `name` and its span in a named argument `name: value`, found before the value.
+    function argLabel(value: Span): (Span, string) || null {
+        const f = self.sources.get(value.file)
+        const b = f.bytes
+        let i = value.lo
+        while (i > 0 && isAsciiWs(b[i - 1])) { i -= 1 }
+        if (i == 0 || b[i - 1] != u8(58)) { return null }
+        i -= 1
+        while (i > 0 && isAsciiWs(b[i - 1])) { i -= 1 }
+        const end = i
+        while (i > 0 && (isAsciiAlnum(b[i - 1]) || b[i - 1] == u8(95))) { i -= 1 }
+        if (i < end) { return (Span { file: value.file, lo: i, hi: end }, fromBytes(b.slice(i, end))) }
+        return null
+    }
+
+    // The type a declared name is shown with (the union written, or its checked type).
+    function declTy(sp: Span): Ty || null {
+        const k = spanKey(sp)
+        const u = self.info.unionDecls.get(k)
+        if (u != null) { return u }
+        const d = self.info.decls.get(k)
+        if (d != null) { return d!.0 }
+        return null
+    }
+
+    function varHover(name: string, decl: Span, fallback: Ty): string {
+        const d = self.info.decls.get(spanKey(decl))
+        const ty: Ty = if (d == null) { fallback } else { d!.0 }
+        const mutable = d != null && d!.1
+        const kw = if (mutable) { "let" } else { "const" }
+        // A general union is `any` to the backends; the editor shows the union written
+        const u = self.info.unionDecls.get(spanKey(decl))
+        let shown = ty
+        if (u != null && fallback is Ty.Dyn) {
+            shown = u!
+        } else if (!(fallback is Ty.Err)) {
+            shown = fallback
+        }
+        let md = codeBlock(`${kw} ${name}: ${shown.show()}`)
+        if (!sameTy(shown, ty)) {
+            md += `\n\nnarrowed from \`${ty.show()}\` (checked for \`null\` here)`
+        }
+        const note = sizeNote(self.info, shown)
+        if (note != null) { md += `\n\n${note!}` }
+        return md
+    }
+
+    // Every written name with its declaration, for each file of the program (`refsOf`). `local`: only this
+    // file can use the name (a variable or parameter inside a function).
+    function references(prog: Program): Refs[] {
+        const ifaceMembers: Set<string> = new Set()
+        for (const (_, i) of self.info.interfaces) {
+            for (const (m, _) of i.methods) { ifaceMembers.add(m) }
+            for (const (f, _) of i.fields) { ifaceMembers.add(f) }
+        }
+        // Methods an interface writes with a body are copied into the types that declare it
+        for (const it of prog.items) {
+            if (it is Item.Interface(i)) {
+                for (const d of i.defaults) { ifaceMembers.add(d.name.name) }
+            }
+        }
+        const fixed: Set<string> = new Set()
+        // A method name that a parent or child class has too: walk up from each type that has the name.
+        const owners: Map<string, Set<string>> = new Map()
+        for (const (k, _) of self.methods) {
+            const p = unpairKey(k)
+            const have = owners.get(p.1)
+            if (have == null) {
+                const s: Set<string> = new Set()
+                s.add(p.0)
+                owners.set(p.1, s)
+            } else {
+                have!.add(p.0)
+            }
+        }
+        const sharedName: Set<string> = new Set()
+        for (const (name, tys) of owners) {
+            for (const ty of tys.values()) {
+                let t = ty
+                for (let n = 0; n < 64; n++) {
+                    const p = self.info.parents.get(t)
+                    if (p == null) { break }
+                    if (tys.has(p!)) {
+                        if (p! != ty) {
+                            sharedName.add(pairKey(ty, name))
+                            sharedName.add(pairKey(p!, name))
+                        }
+                    }
+                    t = p!
+                }
+            }
+        }
+        for (const (k, m) of self.methods) {
+            const p = unpairKey(k)
+            if (ifaceMembers.has(p.1) || sharedName.has(k)) { fixed.add(spanKey(m.name.span)) }
+        }
+        for (const (k, sp) of self.memberSpans) {
+            const p = unpairKey(k)
+            if (ifaceMembers.has(p.1)) { fixed.add(spanKey(sp)) }
+        }
+        // `geo.area`: the name is the part after the namespace.
+        const ns: Map<string, integer> = new Map()
+        for (const s of prog.nsRefs) { ns.set(`${s.file}:${s.lo}`, s.hi) }
+        // `at` without the namespace before it.
+        const name = (at: Span): Span => {
+            const hi = ns.get(`${at.file}:${at.lo}`)
+            if (hi != null && at.hi > hi! + 1) { return Span { file: at.file, lo: hi! + 1, hi: at.hi } }
+            return at
+        }
+        const out: RefsOf[] = []
+        for (let i = 0; i < self.sources.files.length; i++) {
+            const f = self.sources.files[i]
+            out.push(RefsOf { refs: Refs { path: f.path, sum: if (self.wanted(i)) { textSum(f.bytes) } else { "" } } })
+        }
+        // The declarations that names lead to, each once.
+        const targets: Target[] = []
+        const byPlace: Map<integer, integer> = new Map()
+        const add = (at: Span, t: integer) => {
+            // The key of an entry is one number: 25 bits where it starts, 17 its length, 21 the target
+            if (at.hi - at.lo >= 131072 || at.hi >= MAX_PLACE || t >= 2097152) { return }
+            const f = out[at.file]
+            const key = (at.lo << 38) | ((at.hi - at.lo) << 21) | t
+            if (f.seen.has(key)) { return }
+            f.seen.add(key)
+            let local = f.index.get(t)
+            if (local == null) {
+                local = f.refs.targets.length
+                f.refs.targets.push(targets[t])
+                f.index.set(t, local!)
+            }
+            const src = self.sources.get(at.file)
+            const (l1, c1) = src.lineCol(at.lo)
+            const (l2, c2) = src.lineCol(at.hi)
+            const rows = f.refs.rows
+            rows.push(i32(l1 - 1))
+            rows.push(i32(c1 - 1))
+            rows.push(i32(l2 - 1))
+            rows.push(i32(c2 - 1))
+            rows.push(i32(local!))
+        }
+        for (let i = 0; i < self.refCount(); i++) {
+            const (at, decl) = self.refOf(i)
+            if (decl.hi >= MAX_PLACE || decl.file >= 8192) { continue }
+            const place = (decl.file << 50) | (decl.lo << 25) | decl.hi
+            let t = byPlace.get(place)
+            if (t == null) {
+                t = targets.length
+                const r = rangeNums(self.sources, decl)
+                targets.push(Target {
+                    file: self.sources.get(decl.file).path, line: r[0], col: r[1], endLine: r[2], endCol: r[3],
+                    local: !self.shared.has(spanKey(decl)), fixed: fixed.has(spanKey(decl)),
+                })
+                byPlace.set(place, t!)
+            }
+            add(name(at), t!)
+        }
+        // Library names have no declaration in the program: `lib` says which one it is.
+        const firstLib = targets.length
+        for (const key of self.libNames) { targets.push(Target { file: "", line: 0, col: 0, endLine: 0, endCol: 0, lib: key }) }
+        for (let k = 0; k < self.libRefs.length; k += 4) {
+            const at = Span { file: integer(self.libRefs[k]), lo: integer(self.libRefs[k + 1]), hi: integer(self.libRefs[k + 2]) }
+            add(name(at), firstLib + integer(self.libRefs[k + 3]))
+        }
+        const lists: Refs[] = []
+        for (const f of out) { lists.push(f.refs) }
+        return lists
+    }
+
+    function symJson(name: string, detail: string, kind: integer, whole: Span, sel: Span, children: Json[]): Json {
+        return obj([
+            ("name", jstr(name)), ("detail", jstr(detail)), ("kind", jnum(kind)),
+            ("range", rangeJson(self.sources, coverSpan(whole, sel))), ("sel", rangeJson(self.sources, sel)), ("children", Json.Array(children)),
+        ])
+    }
+
+    function methodSym(owner: string, m: FnDecl): Json {
+        const md = self.methodHover(owner, m.name.name)
+        const detail = if (md == null) { "" } else { splitHover(md!).0 }
+        const kind = if (m.name.name == "constructor") { 9 } else { 6 }
+        return self.symJson(m.name.name, detail, kind, coverSpan(m.span, m.body.span), m.name.span, [])
+    }
+
+    function fieldSym(f: Ident, t: TypeExpr): Json {
+        let end = f.span
+        if (t.kind is TypeKind.Named(id)) { end = id.span }
+        if (t.kind is TypeKind.Applied(id2, _, _)) { end = id2.span }
+        return self.symJson(f.name, "", 8, coverSpan(f.span, if (end.file == f.span.file && end.lo >= f.span.lo) { end } else { f.span }), f.span, [])
+    }
+
+    // The outline of this file: functions, types with their members, top-level variables.
+    function symbols(prog: Program): Json[] {
+        // LSP `SymbolKind`: class 5, method 6, field 8, constructor 9, enum 10, interface 11, function 12,
+        // variable 13, constant 14, enum member 22
+        const file = self.file
+        const named = (id: Ident): boolean => id.span.file == file && id.span.hi > id.span.lo
+        // Methods are declared in `create` / `class` blocks, kept apart from the type's fields.
+        const methodsOf: Map<string, ImplDecl[]> = new Map()
+        const declared: Set<string> = new Set()
+        for (const it of prog.items) {
+            switch (it) {
+                case Item.Impl(im):
+                    if (named(im.target)) {
+                        const have = methodsOf.get(im.target.name)
+                        if (have == null) { methodsOf.set(im.target.name, [im]) } else { have!.push(im) }
+                    }
+                    break
+                case Item.Struct(s):
+                    if (named(s.name)) { declared.add(s.name.name) }
+                    break
+                case Item.Enum(e):
+                    if (named(e.name)) { declared.add(e.name.name) }
+                    break
+                default: break
+            }
+        }
+        const out: Json[] = []
+        for (const it of prog.items) {
+            switch (it) {
+                case Item.Fn(f):
+                    if (named(f.name)) {
+                        const md = self.fnHover(f.name.name)
+                        const detail = if (md == null) { "" } else { splitHover(md!).0 }
+                        out.push(self.symJson(f.name.name, detail, 12, coverSpan(f.span, f.body.span), f.name.span, []))
+                    }
+                    break
+                case Item.Struct(s):
+                    if (named(s.name)) {
+                        let whole = s.span
+                        const children: Json[] = []
+                        for (const (f, t) of s.fields) {
+                            if (f.span.file == file) { children.push(self.fieldSym(f, t)) }
+                        }
+                        const ims = methodsOf.get(s.name.name)
+                        if (ims != null) {
+                            for (const im of ims!) {
+                                whole = coverSpan(whole, im.span)
+                                for (const m of im.methods) {
+                                    if (m.name.span.file == file && m.name.span.hi > m.name.span.lo) { children.push(self.methodSym(s.name.name, m)) }
+                                }
+                            }
+                        }
+                        out.push(self.symJson(s.name.name, "", 5, whole, s.name.span, children))
+                    }
+                    break
+                case Item.Enum(e):
+                    if (named(e.name)) {
+                        let whole = e.span
+                        const children: Json[] = []
+                        for (const v of e.variants) { children.push(self.symJson(v.name.name, "", 22, v.span, v.name.span, [])) }
+                        const ims = methodsOf.get(e.name.name)
+                        if (ims != null) {
+                            for (const im of ims!) {
+                                whole = coverSpan(whole, im.span)
+                                for (const m of im.methods) {
+                                    if (m.name.span.file == file && m.name.span.hi > m.name.span.lo) { children.push(self.methodSym(e.name.name, m)) }
+                                }
+                            }
+                        }
+                        out.push(self.symJson(e.name.name, "", 10, whole, e.name.span, children))
+                    }
+                    break
+                case Item.Interface(i):
+                    if (named(i.name)) {
+                        const children: Json[] = []
+                        for (const (f, t) of i.fields) { children.push(self.fieldSym(f, t)) }
+                        for (const (m, _, _) of i.methods) { children.push(self.symJson(m.name, "", 6, m.span, m.span, [])) }
+                        out.push(self.symJson(i.name.name, "", 11, i.span, i.name.span, children))
+                    }
+                    break
+                // `create Type { ... }` for a type declared in another file.
+                case Item.Impl(im):
+                    if (named(im.target) && !declared.has(im.target.name)) {
+                        const children: Json[] = []
+                        for (const m of im.methods) {
+                            if (m.name.span.file == file) { children.push(self.methodSym(im.target.name, m)) }
+                        }
+                        out.push(self.symJson(im.target.name, "", 5, im.span, im.target.span, children))
+                    }
+                    break
+                case Item.Stmt(s):
+                    if (s.kind is StmtKind.Let(_, mutable, name, _, _, span)) {
+                        if (named(name) && !name.name.startsWith("__")) {
+                            const t = self.declTy(name.span)
+                            const ty = if (t == null) { "" } else { t!.show() }
+                            out.push(self.symJson(name.name, ty, if (mutable) { 13 } else { 14 }, span, name.span, []))
+                        }
+                    }
+                    break
+                default: break
+            }
+        }
+        return out
+    }
+
+    function item(it: Item) {
+        switch (it) {
+            case Item.Fn(f):
+                self.declares(f.name.span)
+                if (self.own(f.name.span)) { self.hover(f.name.span, self.fnHover(f.name.name)) }
+                self.tok(f.name.span, T_FUNCTION, M_DECLARATION)
+                self.walkFunction(f, null)
+                break
+            case Item.Impl(im):
+                if (self.own(im.target.span)) { self.hover(im.target.span, self.typeHover(im.target.name)) }
+                self.typeTok(im.target.span, im.target.name, false)
+                self.defAt(im.target.span, self.typeSpans.get(im.target.name))
+                for (const i of im.ifaces) {
+                    if (self.own(i.span)) { self.hover(i.span, self.typeHover(i.name)) }
+                    self.tok(i.span, T_INTERFACE, 0)
+                    self.defAt(i.span, self.typeSpans.get(i.name))
+                }
+                // The class's own type parameters are in scope in its methods
+                const ientries = self.typeTparams.get(im.target.name) ?? []
+                self.tscopes.push(ientries)
+                // Not the methods the parser wrote for the members of a `raw` type
+                for (const m of im.methods) {
+                    if (writtenForMember(m)) { continue }
+                    if (self.own(m.name.span)) { self.hover(m.name.span, self.methodHover(im.target.name, m.name.name)) }
+                    if (m.name.name != "constructor") {
+                        self.declares(m.name.span)
+                        self.tok(m.name.span, T_METHOD, M_DECLARATION | if (m.isStatic) { 8 } else { 0 })
+                    }
+                    self.walkFunction(m, im.target.name)
+                }
+                self.tscopes.pop()
+                break
+            case Item.Struct(s):
+                self.declares(s.name.span)
+                const sentries = self.typeTparams.get(s.name.name) ?? []
+                for (let i = 0; i < s.tparams.length; i++) {
+                    self.declareTparam(s.tparams[i], if (i < s.bounds.length) { s.bounds[i] } else { null }, sentries)
+                }
+                self.tscopes.push(sentries)
+                if (s.parent != null) {
+                    self.reference(s.parent!.span, self.typeSpans.get(s.parent!.name))
+                }
+                // `extends Box<integer>`: the parent's type arguments
+                for (const t of s.parentArgs) { self.ty(t) }
+                if (self.own(s.name.span)) { self.hover(s.name.span, self.typeHover(s.name.name)) }
+                self.typeTok(s.name.span, s.name.name, true)
+                for (const m of s.members) {
+                    self.tok(m.name.span, T_PROPERTY, M_DECLARATION)
+                    if (self.own(m.name.span)) { self.hover(m.name.span, codeBlock(`${s.name.name}.${m.name.name}: ${memberText(m)}`)) }
+                }
+                for (const (f, t) of s.fields) {
+                    const hidden = s.members.some((m) => m.hidden == f.name)
+                    if (!hidden) {
+                        self.declares(f.span)
+                        self.tok(f.span, T_PROPERTY, M_DECLARATION)
+                    }
+                    let ft: Ty || null = null
+                    const sinfo = self.info.structs.get(s.name.name)
+                    if (sinfo != null && !hidden) {
+                        for (const (n, ty0) of sinfo!.fields) {
+                            if (n == f.name) { ft = ty0; break }
+                        }
+                    }
+                    if (ft != null) {
+                        if (self.own(f.span)) { self.hover(f.span, codeBlock(`${s.name.name}.${f.name}: ${ft!.show()}`)) }
+                    }
+                    self.ty(t)
+                }
+                self.tscopes.pop()
+                break
+            case Item.Enum(e):
+                self.declares(e.name.span)
+                const eentries = self.typeTparams.get(e.name.name) ?? []
+                for (const t of e.tparams) { self.declareTparam(t, null, eentries) }
+                self.tscopes.push(eentries)
+                if (self.own(e.name.span)) { self.hover(e.name.span, self.typeHover(e.name.name)) }
+                self.tok(e.name.span, T_ENUM, M_DECLARATION)
+                for (let i = 0; i < e.variants.length; i++) {
+                    const v = e.variants[i]
+                    self.declares(v.name.span)
+                    if (self.own(v.name.span)) { self.hover(v.name.span, self.variantHover(e.name.name, i)) }
+                    self.tok(v.name.span, T_ENUM_MEMBER, M_DECLARATION)
+                    for (const (f, _) of v.fields) { self.tok(f.span, T_PARAMETER, M_DECLARATION) }
+                    for (const (_, t) of v.fields) { self.ty(t) }
+                }
+                self.tscopes.pop()
+                break
+            case Item.Interface(i):
+                self.declares(i.name.span)
+                const nentries = self.typeTparams.get(i.name.name) ?? []
+                for (const t of i.tparams) { self.declareTparam(t, null, nentries) }
+                self.tscopes.push(nentries)
+                if (self.own(i.name.span)) { self.hover(i.name.span, self.typeHover(i.name.name)) }
+                self.tok(i.name.span, T_INTERFACE, M_DECLARATION)
+                for (const (m, _) of i.fields) {
+                    self.declares(m.span)
+                    self.tok(m.span, T_PROPERTY, M_DECLARATION)
+                }
+                for (const (m, ps, r) of i.methods) {
+                    self.declares(m.span)
+                    self.tok(m.span, T_METHOD, M_DECLARATION)
+                    for (const p of ps) {
+                        self.tok(p.name.span, T_PARAMETER, M_DECLARATION)
+                        if (p.ty != null) { self.ty(p.ty!) }
+                    }
+                    if (r != null) { self.ty(r!) }
+                }
+                self.tscopes.pop()
+                break
+            case Item.Use(u): self.useItem(u); break
+            case Item.Stmt(s): self.stmt(s); break
+        }
+    }
+
+    function useItem(u: UseDecl) {
+        let what = ""
+        switch (u.kind) {
+            case UseKind.Py: what = `Python module \`${u.module}\``; break
+            case UseKind.Js: what = `JavaScript module \`${u.module}\``; break
+            case UseKind.Local:
+                const im = strings.stripPrefix(u.module, "internal:")
+                if (im != null) { what = `the library module \`internal.${im!}\` (written in Aevium)` } else { what = `Aevium file \`${u.module}\`` }
+                break
+            case UseKind.Std: what = `the built-in library module \`internal.${u.module}\``; break
+        }
+        // (original name, span to color): both sides of `clamp as limit`.
+        const names: (string, Span)[] = []
+        for (const (orig, local) of u.names) {
+            names.push((orig.name, orig.span))
+            if (local.span != orig.span) { names.push((orig.name, local.span)) }
+        }
+        for (const (name, sp) of names) {
+            if (u.kind == UseKind.Std) {
+                const md = stdHover(u.module, name)
+                const isConst = findConst(u.module, name) != null
+                if (md != null) {
+                    self.libRef(sp, `${u.module}.${name}`)
+                    self.tok(sp, if (isConst) { T_VARIABLE } else { T_FUNCTION }, M_DEFAULT_LIBRARY | if (isConst) { M_READONLY } else { 0 })
+                }
+                self.hover(sp, md)
+                continue
+            }
+            if (u.kind == UseKind.Local) {
+                // `clamp` in `import { clamp as limit }`, and `limit` too: rename tells them apart by what is
+                // written there
+                let decl: Span || null = null
+                const fd = self.fns.get(name)
+                if (fd != null) {
+                    decl = fd!.name.span
+                } else {
+                    decl = self.typeSpans.get(name) ?? self.globalSpans.get(name)
+                }
+                self.reference(sp, decl)
+                if (self.info.fns.has(name)) {
+                    self.tok(sp, T_FUNCTION, 0)
+                } else if (self.info.structs.has(name) || self.info.interfaces.has(name)) {
+                    self.typeTok(sp, name, false)
+                } else {
+                    self.tok(sp, T_VARIABLE, M_READONLY)
+                }
+            } else {
+                self.tok(sp, T_NAMESPACE, 0)
+            }
+            if (!self.own(sp)) { continue }
+            let md = ""
+            if (u.kind == UseKind.Local) {
+                const h = self.fnHover(name) ?? self.typeHover(name)
+                md = if (h != null) { h! } else { `imported from ${what}` }
+            } else {
+                md = `${codeBlock(`const ${name}: any`)}\n\nimported from ${what}. Values from it have type \`any\` (checked when the program runs).`
+            }
+            self.hover(sp, md)
+        }
+        if (u.alias != null) {
+            const a = u.alias!
+            self.tok(a.span, T_NAMESPACE, M_DECLARATION)
+            let md = ""
+            const lm = if (u.kind == UseKind.Local) { strings.stripPrefix(u.module, "internal:") } else { null }
+            if (!self.own(a.span)) {
+                // No hover is asked for in that file
+            } else if (u.kind == UseKind.Std) {
+                let desc = ""
+                for (const (m, d) of MODULES) { if (m == u.module) { desc = d; break } }
+                const nm = moduleNames(u.module).join(", ")
+                md = `${codeBlock(`import * as ${a.name} from internal.${u.module}`)}\n\n${desc}\n\nUse it as \`${a.name}.name\`. Contains: ${nm}`
+            } else if (lm != null) {
+                const doc = avModuleDoc(lm!)
+                md = `${codeBlock(`import * as ${a.name} from internal.${lm!}`)}\n\n${doc}\n\nEverything exported from ${what}, used as \`${a.name}.name\`.`
+            } else if (u.kind == UseKind.Local) {
+                md = `${codeBlock(`import * as ${a.name}`)}\n\nEverything exported from ${what}, used as \`${a.name}.name\`.`
+            } else {
+                md = `${codeBlock(`const ${a.name}: any`)}\n\nimported from ${what}. Values from it have type \`any\` (checked when the program runs).`
+            }
+            self.declares(a.span)
+            self.nsAlias.set(pairKey(`${a.span.file}`, a.name), (a.span, md))
+            self.hover(a.span, md)
+        }
+    }
+
+    function walkFunction(f: FnDecl, owner: string || null) {
+        let sig: FnSig || null = null
+        if (owner != null) {
+            const si = self.info.structs.get(owner!)
+            if (si != null) {
+                const m = si!.methods.get(f.name.name)
+                if (m != null) { sig = m!.0 }
+            }
+        } else {
+            sig = self.info.fns.get(f.name.name)
+        }
+        const entries = tparamEntries(f.tparams)
+        for (const (t, b) of f.tparams) { self.declareTparam(t, b, entries) }
+        self.tscopes.push(entries)
+        for (let i = 0; i < f.params.length; i++) {
+            const p = f.params[i]
+            self.params.add(spanKey(p.name.span))
+            self.declares(p.name.span)
+            self.tok(p.name.span, T_PARAMETER, M_DECLARATION)
+            let pt: Ty = Ty.Err
+            if (sig != null && i < sig!.params.length) { pt = sig!.params[i].1 }
+            if (self.own(p.name.span)) {
+                const pn = sizeNote(self.info, pt)
+                const note = if (pn == null) { "" } else { `\n\n${pn!}` }
+                self.hover(p.name.span, codeBlock(`(parameter) ${p.name.name}: ${pt.show()}`) + note)
+            }
+            if (p.ty != null) { self.ty(p.ty!) }
+            if (p.default != null) { self.expr(p.default!) }
+        }
+        if (f.ret != null) {
+            self.ty(f.ret!)
+        } else if (sig != null) {
+            // The inferred return type, shown after the parameter list.
+            const rt = sig!.ret
+            if (!(rt is Ty.Void) && f.name.name != "constructor" && f.name.span.file == self.file && f.body.span.lo > f.name.span.hi) {
+                const src = self.sources.get(self.file)
+                if (f.body.span.lo <= src.bytes.length) {
+                    // The last `)`
+                    let at = -1
+                    let k = f.body.span.lo
+                    while (k > f.name.span.hi) {
+                        k -= 1
+                        if (src.bytes[k] == u8(41)) { at = k - f.name.span.hi; break }
+                    }
+                    if (at >= 0) {
+                        const (l, c) = src.lineCol(f.name.span.hi + at + 1)
+                        if (!(rt is Ty.Err || rt is Ty.Infer)) {
+                            self.hints.push(obj([
+                                ("line", jnum(l - 1)), ("col", jnum(c - 1)), ("label", jstr(`: ${described(rt)}`)), ("kind", jstr("type")), ("return", Json.Bool(true)),
+                            ]))
+                        }
+                    }
+                }
+            }
+        }
+        self.block(f.body)
+        self.tscopes.pop()
+    }
+
+    // A type parameter where it is declared (`<T, U: HasArea>`): its name and its bound.
+    function declareTparam(t: Ident, bound: Ident || null, entries: TEntry[]) {
+        self.declares(t.span)
+        self.tok(t.span, T_TYPE_PARAMETER, M_DECLARATION)
+        let md: string || null = null
+        for (const e of entries) {
+            if (e.decl == t.span) { md = e.md; break }
+        }
+        self.hover(t.span, md)
+        if (bound != null) {
+            self.defAt(bound!.span, self.typeSpans.get(bound!.name))
+            if (self.own(bound!.span)) { self.hover(bound!.span, self.typeHover(bound!.name)) }
+        }
+    }
+
+    function ty(t: TypeExpr) {
+        switch (t.kind) {
+            case TypeKind.Named(id): self.namedType(id, null); break
+            case TypeKind.Applied(id, args, _): self.namedType(id, args); break
+            case TypeKind.Array(x, _): self.ty(x); break
+            case TypeKind.Nullable(x, _): self.ty(x); break
+            case TypeKind.Fixed(x, _, _): self.ty(x); break
+            case TypeKind.Fn(ps, r, _):
+                for (const p of ps) { self.ty(p) }
+                if (r != null) { self.ty(r!) }
+                break
+        }
+    }
+
+    function namedType(id: Ident, args: TypeExpr[] || null) {
+        const n = id.name
+        let kind = 0
+        const si = self.info.structs.get(n)
+        if (self.info.interfaces.has(n)) {
+            kind = T_INTERFACE
+        } else if (si != null) {
+            kind = if (si!.variants != null) { T_ENUM } else { T_CLASS }
+        } else if (isBuiltinTypeName(n)) {
+            kind = T_TYPE
+        } else {
+            kind = T_TYPE_PARAMETER
+        }
+        self.tok(id.span, kind, M_ANNOTATION)
+        if (kind == T_TYPE_PARAMETER) {
+            let found: TEntry || null = null
+            let si2 = self.tscopes.length
+            while (si2 > 0 && found == null) {
+                si2 -= 1
+                for (const e of self.tscopes[si2]) {
+                    if (e.name == id.name) { found = e; break }
+                }
+            }
+            if (found != null) {
+                self.defAt(id.span, found!.decl)
+                self.hover(id.span, found!.md)
+            }
+        } else if (kind == T_TYPE) {
+            if (self.own(id.span)) { self.hover(id.span, builtinTypeHover(n)) }
+        }
+        if (self.info.structs.has(id.name) || self.info.interfaces.has(id.name)) {
+            if (self.own(id.span)) { self.hover(id.span, self.typeHover(id.name)) }
+            self.defAt(id.span, self.typeSpans.get(id.name))
+        }
+        if (args != null) {
+            for (const a of args!) { self.ty(a) }
+        }
+    }
+
+    function block(b: Block) {
+        for (const s of b.stmts) { self.stmt(s) }
+        if (b.tail != null) { self.expr(b.tail!) }
+    }
+
+    function stmt(s: Stmt) {
+        switch (s.kind) {
+            case StmtKind.Let(id, mutable, name, ty, value, _):
+                if (name.name.startsWith("__raw") || name.name.startsWith("__ptr")) {
+                    self.expr(value)
+                    break
+                }
+                self.inits.set(spanKey(name.span), value.span)
+                const t = self.info.locals.get(id) ?? Ty.Err
+                const kw = if (mutable) { "let" } else { "const" }
+                self.declares(name.span)
+                // A `comptime const` shows the value the compiler worked out
+                const cv = self.info.comptimeValues.get(spanKey(name.span))
+                if (cv != null) {
+                    // `u8[SIZE * 2]`: the size, worked out; its constant is made up by the parser
+                    if (name.name.startsWith("__size")) {
+                        if (self.own(name.span)) { self.hover(name.span, `The size of the array, worked out while compiling: \`${cv!.replaceAll("`", "'")}\``) }
+                    } else {
+                        if (self.own(name.span)) { self.hover(name.span, `${codeBlock(`comptime const ${name.name}: ${t.show()}`)}\n---\nWorked out while compiling: \`${cv!.replaceAll("`", "'")}\``) }
+                    }
+                } else {
+                    if (self.own(name.span)) { self.hover(name.span, codeBlock(`${kw} ${name.name}: ${t.show()}`)) }
+                }
+                // The made-up constant of a size has no name in the text: no token, no hint
+                if (name.name.startsWith("__size")) {
+                    self.expr(value)
+                    break
+                }
+                self.tok(name.span, T_VARIABLE, M_DECLARATION | if (mutable) { 0 } else { M_READONLY })
+                if (ty != null && !self.info.comptimeTyped.has(id)) {
+                    self.ty(ty!)
+                } else {
+                    self.typeHint(name.span, t)
+                }
+                self.expr(value)
+                break
+            case StmtKind.Assign(_, target, value, _):
+                const d = self.info.defs.get(target.id)
+                if (d != null) {
+                    self.reassigned.add(spanKey(d!))
+                    if (target.span.file != self.file) {
+                        self.reassignedOutside.set(`${target.span.file}\u{0}${spanKey(d!)}`, (target.span.file, d!))
+                    }
+                }
+                self.expr(target)
+                self.expr(value)
+                break
+            case StmtKind.Expr(e): self.expr(e); break
+            case StmtKind.Throw(e, _): self.expr(e); break
+            case StmtKind.Return(e, _):
+                if (e != null) { self.expr(e!) }
+                break
+            case StmtKind.Break(_): break
+            case StmtKind.Continue(_): break
+            case StmtKind.While(cond, body, _):
+                self.expr(cond)
+                self.block(body)
+                break
+            case StmtKind.For(id, mutable, variable, iter, body, _):
+                const t = self.info.locals.get(id) ?? Ty.Err
+                const kw = if (mutable) { "let" } else { "const" }
+                self.declares(variable.span)
+                if (self.own(variable.span)) { self.hover(variable.span, codeBlock(`${kw} ${variable.name}: ${t.show()}`)) }
+                self.tok(variable.span, T_VARIABLE, M_DECLARATION | if (mutable) { 0 } else { M_READONLY })
+                self.typeHint(variable.span, t)
+                if (iter.kind is ExprKind.Range(lo, hi, _)) {
+                    self.expr(lo)
+                    self.expr(hi)
+                } else {
+                    self.expr(iter)
+                }
+                self.block(body)
+                break
+            case StmtKind.CFor(init, cond, update, body, _):
+                if (init != null) { self.stmt(init!) }
+                if (cond != null) { self.expr(cond!) }
+                if (update != null) { self.stmt(update!) }
+                self.block(body)
+                break
+            case StmtKind.Try(body, handler, finallyBlock, _):
+                self.block(body)
+                if (handler != null) {
+                    const (v, b) = handler!
+                    if (v != null) {
+                        self.declares(v!.span)
+                        self.tok(v!.span, T_VARIABLE, M_DECLARATION | M_READONLY)
+                        if (self.own(v!.span)) { self.hover(
+                            v!.span,
+                            `${codeBlock(`const ${v!.name}: any`)}\n\nthe caught error: an \`Error\` (with \`.message\`) for runtime errors and \`new Error(...)\`, or whatever value was thrown`,
+                        ) }
+                    }
+                    self.block(b)
+                }
+                if (finallyBlock != null) { self.block(finallyBlock!) }
+                break
+        }
+    }
+
+    // `decls`: where the callee's parameters are declared (same order as `params`), if known.
+    function callArgs(call: Span, args: Arg[], params: string[] || null, decls: Span[] || null) {
+        const many = params != null && params!.length > 1
+        for (let i = 0; i < args.length; i++) {
+            const a = args[i]
+            const at = a.value.span
+            const written = at.file == call.file && at.lo >= call.lo && at.hi <= call.hi && at.hi > at.lo
+            const synthetic = a.value.id >= self.synthetic || !written
+            if (!synthetic) { self.expr(a.value) }
+            if (!synthetic && self.info.namedArgs.has(a.value.id)) {
+                const lab = self.argLabel(a.value.span)
+                if (lab != null) {
+                    const (sp, label) = lab!
+                    // `greeting: "Hi"` names the parameter `greeting`.
+                    let decl: Span || null = null
+                    if (params != null) {
+                        let at = -1
+                        for (let k = 0; k < params!.length; k++) {
+                            if (params![k] == label) { at = k; break }
+                        }
+                        if (at >= 0 && decls != null && at < decls!.length) { decl = decls![at] }
+                    }
+                    self.reference(sp, decl)
+                    self.tok(sp, T_PARAMETER, 0)
+                    const ty = self.info.ty(a.value.id)
+                    self.hover(sp, `${codeBlock(`(parameter) ${label}: ${ty.show()}`)}\n\nnamed argument`)
+                }
+            }
+            if (!synthetic && !self.info.namedArgs.has(a.value.id)) {
+                const isLiteral = a.value.kind is ExprKind.Int || a.value.kind is ExprKind.Float || a.value.kind is ExprKind.Str || a.value.kind is ExprKind.Bool || a.value.kind is ExprKind.Null || a.value.kind is ExprKind.Interp
+                // `area(width)` says it already; hidden names (tuple patterns) have nothing to say.
+                let pname: string || null = null
+                if (params != null && i < params!.length) { pname = params![i] }
+                let same = false
+                if (pname != null && a.value.kind is ExprKind.Ident(n)) { same = n == pname! }
+                if (!same && pname != null) {
+                    if (!pname!.startsWith("__") && pname! != "self") {
+                        self.paramHint(a.value.span, pname!, isLiteral, !many)
+                    }
+                }
+            }
+        }
+    }
+
+    function expr(e: Expr) {
+        if (e.id >= self.synthetic) { return }
+        const ty = self.info.ty(e.id)
+        // `Type.static_fn` used as a value was rewritten to a lambda by the checker: nothing to show.
+        if (e.kind is ExprKind.Lambda(lps, _, _)) {
+            if (lps.length > 0 && lps.every((p) => p.name.span == e.span)) { return }
+        }
+        switch (e.kind) {
+            case ExprKind.Int(_): break
+            case ExprKind.Float(_): break
+            case ExprKind.Bool(_): break
+            case ExprKind.Str(_): break
+            case ExprKind.Null: break
+            case ExprKind.Interp(parts):
+                for (const p of parts) {
+                    if (p is InterpPart.Expr(x)) { self.expr(x) }
+                }
+                break
+            case ExprKind.Ident(n): self.identExpr(e, n, ty); break
+            case ExprKind.Array(xs):
+                for (const x of xs) { self.expr(x) }
+                break
+            case ExprKind.Unary(_, x): self.expr(x); break
+            case ExprKind.Await(x): self.expr(x); break
+            case ExprKind.Is(value, t, _):
+                self.expr(value)
+                self.ty(t)
+                break
+            case ExprKind.Binary(_, a, b):
+                self.expr(a)
+                self.expr(b)
+                break
+            case ExprKind.Index(a, b):
+                self.expr(a)
+                self.expr(b)
+                break
+            case ExprKind.Range(lo, hi, _):
+                self.expr(lo)
+                self.expr(hi)
+                break
+            case ExprKind.Call(callee, args): self.callExpr(e, callee, args); break
+            case ExprKind.MethodCall(recv, method, args): self.methodCallExpr(e, recv, method, args); break
+            case ExprKind.OptMethodCall(recv, method, args): self.methodCallExpr(e, recv, method, args); break
+            case ExprKind.Field(base, f): self.fieldExpr(e, base, f, ty); break
+            case ExprKind.OptField(base, f): self.fieldExpr(e, base, f, ty); break
+            case ExprKind.If(cond, then, els):
+                self.expr(cond)
+                self.block(then)
+                if (els != null) { self.expr(els!) }
+                break
+            case ExprKind.Block(b): self.block(b); break
+            case ExprKind.Match(scrut, arms):
+                self.expr(scrut)
+                for (const a of arms) {
+                    for (const p of a.pats) { self.pattern(p) }
+                    if (a.guard != null) { self.expr(a.guard!) }
+                    self.expr(a.body)
+                }
+                break
+            case ExprKind.Lambda(params, ret, body):
+                for (const p of params) {
+                    self.params.add(spanKey(p.name.span))
+                    self.declares(p.name.span)
+                    self.tok(p.name.span, T_PARAMETER, M_DECLARATION)
+                    const t = self.declTy(p.name.span)
+                    if (t != null) {
+                        if (self.own(p.name.span)) { self.hover(p.name.span, codeBlock(`(parameter) ${p.name.name}: ${t!.show()}`)) }
+                        if (p.ty == null) { self.typeHint(p.name.span, t!) }
+                    }
+                    if (p.ty != null) { self.ty(p.ty!) }
+                }
+                if (ret != null) { self.ty(ret!) }
+                self.expr(body)
+                break
+            case ExprKind.StructLit(name, fields):
+                if (self.own(name.span)) { self.hover(name.span, self.typeHover(name.name)) }
+                self.typeTok(name.span, name.name, false)
+                self.defAt(name.span, self.typeSpans.get(name.name))
+                for (const (f, v) of fields) {
+                    // A hidden field the compiler added to the literal
+                    const rm = self.info.rawMembers.get(name.name)
+                    if (rm != null && rm!.some((m) => m.hidden == f.name)) {
+                        self.expr(v)
+                        continue
+                    }
+                    self.reference(f.span, self.memberDecl(name.name, f.name))
+                    self.tok(f.span, T_PROPERTY, 0)
+                    let ft: Ty || null = null
+                    let sn: string || null = null
+                    if (ty is Ty.Struct(s)) { sn = s }
+                    if (ty is Ty.App(s2, _)) { sn = s2 }
+                    if (sn != null) {
+                        const si = self.info.structs.get(sn!)
+                        if (si != null) {
+                            for (const (n, t0) of si!.fields) {
+                                if (n == f.name) { ft = t0; break }
+                            }
+                        }
+                    }
+                    if (ft != null) {
+                        const vt = self.info.ty(v.id)
+                        const shown = if (ft! is Ty.Param(_, _)) { vt } else { ft! }
+                        if (self.own(f.span)) { self.hover(f.span, codeBlock(`${name.name}.${f.name}: ${shown.show()}`)) }
+                    }
+                    self.expr(v)
+                }
+                break
+            case ExprKind.New(name, args):
+                const nsi = self.info.structs.get(name.name)
+                let md: string || null = null
+                if (nsi != null && self.own(name.span)) {
+                    const ctor = nsi!.methods.get("constructor")
+                    if (ctor != null) {
+                        const (sig, _) = ctor!
+                        const decl = self.methods.get(pairKey(name.name, "constructor"))
+                        md = self.withDocs(codeBlock(self.sigText(`new ${name.name}`, "", sig, decl)), sig.span)
+                    }
+                }
+                if (self.own(name.span)) { self.hover(name.span, md ?? self.typeHover(name.name)) }
+                self.typeTok(name.span, name.name, false)
+                self.defAt(name.span, self.typeSpans.get(name.name))
+                let params: string[] || null = null
+                let decls: Span[] || null = null
+                if (nsi != null) {
+                    const ctor = nsi!.methods.get("constructor")
+                    if (ctor != null) {
+                        const ps: string[] = []
+                        for (const p of ctor!.0.params) { ps.push(p.0) }
+                        params = ps
+                        decls = ctor!.0.paramSpans
+                    }
+                }
+                self.callArgs(e.span, args, params, decls)
+                break
+        }
+    }
+
+    function identExpr(e: Expr, n: string, ty: Ty) {
+        if (n.startsWith("__raw") || n.startsWith("__ptr")) { return }
+        if (n == "this") {
+            if (self.own(e.span)) { self.hover(e.span, codeBlock(`${n}: ${ty.show()}`)) }
+            return
+        }
+        const res = self.info.idents.get(e.id)
+        if (res != null && res! == IdentRes.Fn) {
+            const f = self.fns.get(n)
+            self.reference(e.span, if (f == null) { null } else { f!.name.span })
+            if (self.own(e.span)) { self.hover(e.span, self.fnHover(n)) }
+            self.tok(e.span, T_FUNCTION, 0)
+        } else if (res != null && res! == IdentRes.Import) {
+            if (self.own(e.span)) { self.hover(e.span, codeBlock(`const ${n}: any`)) }
+            self.tok(e.span, T_NAMESPACE, 0)
+        } else if (res != null && res! == IdentRes.Std) {
+            const sp = split(n)
+            if (sp != null) {
+                const (m, c) = sp!
+                self.libRef(e.span, `${m}.${c}`)
+                if (self.own(e.span)) { self.hover(e.span, stdHover(m, c)) }
+            }
+            self.tok(e.span, T_VARIABLE, M_READONLY | M_DEFAULT_LIBRARY)
+        } else {
+            const d = self.info.taskDecls.get(e.id) ?? self.info.defs.get(e.id)
+            if (d != null) {
+                if (self.own(e.span)) {
+                    const md = self.varHover(n, d!, ty)
+                    const before = self.hovers.length
+                    self.hover(e.span, md)
+                    if (self.hovers.length > before && d! != e.span) {
+                        self.varUses.push((before, d!))
+                    }
+                    self.varTok(e.span, d!, false)
+                }
+            }
+        }
+        const to = self.info.taskDecls.get(e.id) ?? self.info.defs.get(e.id)
+        self.defAt(e.span, to)
+    }
+
+    function callExpr(e: Expr, callee: Expr, args: Arg[]) {
+        let params: string[] || null = null
+        const ck = self.info.calls.get(e.id)
+        let stdOrBuiltin = false
+        if (ck != null) {
+            const c = ck!
+            if (c is CallKind.Fn(n)) {
+                const sg = self.info.fns.get(n)
+                self.defAt(callee.span, if (sg == null) { null } else { sg!.span })
+                if (sg != null) {
+                    const ps: string[] = []
+                    for (const p of sg!.params) { ps.push(p.0) }
+                    params = ps
+                }
+            } else if (c is CallKind.Builtin(b)) {
+                stdOrBuiltin = true
+                if (builtinHover(b) != null) { self.libRef(callee.span, b) }
+                if (self.own(callee.span)) { self.hover(callee.span, builtinHover(b)) }
+                self.tok(callee.span, T_FUNCTION, M_DEFAULT_LIBRARY)
+            } else if (c is CallKind.Std(f)) {
+                stdOrBuiltin = true
+                self.libRef(callee.span, `${f.module}.${f.name}`)
+                if (self.own(callee.span)) { self.hover(callee.span, stdHover(f.module, f.name)) }
+                self.tok(callee.span, T_FUNCTION, M_DEFAULT_LIBRARY)
+                const ps: string[] = []
+                for (const p of f.params) { ps.push(trimEndChar(p.0, "?")) }
+                params = ps
+            }
+        }
+        if (!stdOrBuiltin) { self.expr(callee) }
+        let decls: Span[] || null = null
+        if (ck != null) {
+            if (ck! is CallKind.Fn(n2)) {
+                const sg2 = self.info.fns.get(n2)
+                if (sg2 != null) { decls = sg2!.paramSpans }
+            }
+        }
+        self.callArgs(e.span, args, params, decls)
+    }
+
+    function methodCallExpr(e: Expr, recv: Expr, method: Ident, args: Arg[]) {
+        const vr = self.info.variants.get(e.id)
+        if (vr != null) {
+            const (en, idx) = vr!
+            if (self.own(method.span)) { self.hover(method.span, self.variantHover(en, idx)) }
+            self.tok(method.span, T_ENUM_MEMBER, 0)
+            if (recv.kind is ExprKind.Ident) {
+                if (self.own(recv.span)) { self.hover(recv.span, self.typeHover(en)) }
+                self.tok(recv.span, T_ENUM, 0)
+            }
+            self.defAt(recv.span, self.typeSpans.get(en))
+            self.reference(method.span, self.variantSpans.get(pairKey(en, `${idx}`)))
+            let names: string[] || null = null
+            const si = self.info.structs.get(en)
+            if (si != null && si!.variants != null && idx < si!.variants!.length) {
+                const ns: string[] = []
+                for (const f of si!.variants![idx].1) { ns.push(f.0) }
+                names = ns
+            }
+            self.callArgs(e.span, args, names, null)
+            return
+        }
+        const kind = self.info.methods.get(e.id)
+        const rty = self.info.ty(recv.id)
+        let params: string[] || null = null
+        let decls: Span[] || null = null
+        let isLib = false
+        let isStatic = false
+        if (kind != null) {
+            const k = kind!
+            isLib = k is MethodKind.Array || k is MethodKind.Str || k is MethodKind.Map || k is MethodKind.Set
+            isStatic = k is MethodKind.Static
+        }
+        self.tok(method.span, T_METHOD, if (isLib) { M_DEFAULT_LIBRARY } else { 0 })
+        let structTy: string || null = null
+        if (kind != null) {
+            if (kind! is MethodKind.Struct(t)) { structTy = t }
+            if (kind! is MethodKind.Static(t2)) { structTy = t2 }
+        }
+        if (structTy != null) {
+            const t = structTy!
+            if (self.own(method.span)) { self.hover(method.span, self.methodHover(t, method.name)) }
+            const si = self.info.structs.get(t)
+            let mm: (FnSig, boolean) || null = null
+            if (si != null) { mm = si!.methods.get(method.name) }
+            self.defAt(method.span, if (mm == null) { null } else { mm!.0.span })
+            if (mm != null) {
+                const ps: string[] = []
+                for (const p of mm!.0.params) { ps.push(p.0) }
+                params = ps
+                decls = mm!.0.paramSpans
+            }
+            if (isStatic) {
+                if (self.own(recv.span)) { self.hover(recv.span, self.typeHover(t)) }
+                self.typeTok(recv.span, t, false)
+                self.defAt(recv.span, self.typeSpans.get(t))
+            }
+        } else if (kind != null && kind! is MethodKind.Iface(i)) {
+            // A call that the checker sent to an adapter shows the method written
+            const written = writtenMethod(i, method.name)
+            const ii = self.info.interfaces.get(i)
+            let md: string || null = null
+            if (ii != null && self.own(method.span)) {
+                for (const (m, sig) of ii!.methods) {
+                    if (m == written) {
+                        md = `${codeBlock(self.sigText(`${i}.`, m, sig, null))}\n\nrequired by interface \`${i}\`; runs the method of the value's actual type`
+                        break
+                    }
+                }
+            }
+            self.hover(method.span, md)
+            self.reference(method.span, self.memberDecl(i, written))
+        } else if (isLib) {
+            const inner = nonNull(rty)
+            let owner = "Set"
+            if (kind! is MethodKind.Array) { owner = "array" }
+            if (kind! is MethodKind.Str) { owner = "string" }
+            if (kind! is MethodKind.Map) { owner = "Map" }
+            self.libRef(method.span, `${owner}.${method.name}`)
+            if (self.own(method.span)) { self.hover(method.span, builtinMethodHover(inner, method.name)) }
+        } else {
+            if (rty is Ty.Dyn) {
+                if (self.own(method.span)) { self.hover(method.span, `${codeBlock(`${method.name}(...): any`)}\n\ndynamic call on an \`any\` value (checked when the program runs)`) }
+            }
+        }
+        if (!isStatic) { self.expr(recv) }
+        self.callArgs(e.span, args, params, decls)
+    }
+
+    function fieldExpr(e: Expr, base: Expr, f: Ident, ty: Ty) {
+        const vr = self.info.variants.get(e.id)
+        if (vr != null) {
+            const (en, idx) = vr!
+            if (self.own(f.span)) { self.hover(f.span, self.variantHover(en, idx)) }
+            self.tok(f.span, T_ENUM_MEMBER, 0)
+            if (self.own(base.span)) { self.hover(base.span, self.typeHover(en)) }
+            self.tok(base.span, T_ENUM, 0)
+            self.defAt(base.span, self.typeSpans.get(en))
+            self.reference(f.span, self.variantSpans.get(pairKey(en, `${idx}`)))
+            return
+        }
+        const bty = nonNull(self.info.ty(base.id))
+        let owner: string || null = null
+        if (bty is Ty.Struct(s)) { owner = s }
+        if (bty is Ty.App(s2, _)) { owner = s2 }
+        if (bty is Ty.Interface(i)) { owner = i }
+        if (self.own(f.span)) {
+            const shown = if (owner != null) { `${owner!}.${f.name}: ${ty.show()}` } else { `${f.name}: ${ty.show()}` }
+            self.hover(f.span, codeBlock(shown))
+        }
+        self.tok(f.span, T_PROPERTY, 0)
+        if (owner != null) {
+            const o = owner!
+            self.defOnly(f.span, self.typeSpans.get(o))
+            self.reference(f.span, self.memberDecl(o, f.name))
+        }
+        self.expr(base)
+    }
+
+    function pattern(p: Pattern) {
+        switch (p) {
+            case Pattern.Bind(i):
+                const t = self.declTy(i.span)
+                if (t != null) {
+                    self.declares(i.span)
+                    if (self.own(i.span)) { self.hover(i.span, codeBlock(`const ${i.name}: ${t!.show()}`)) }
+                    self.tok(i.span, T_VARIABLE, M_DECLARATION | M_READONLY)
+                }
+                break
+            case Pattern.Variant(enumName, variant, binds, _):
+                const si = self.info.structs.get(enumName.name)
+                if (si != null) {
+                    if (si!.variants != null) {
+                        let idx = -1
+                        for (let k = 0; k < si!.variants!.length; k++) {
+                            if (si!.variants![k].0 == variant.name) { idx = k; break }
+                        }
+                        if (idx >= 0) {
+                            if (self.own(variant.span)) { self.hover(variant.span, self.variantHover(enumName.name, idx)) }
+                            self.reference(variant.span, self.variantSpans.get(pairKey(enumName.name, `${idx}`)))
+                        }
+                    }
+                    self.tok(variant.span, T_ENUM_MEMBER, 0)
+                    if (!enumName.name.includes(".")) { self.tok(enumName.span, T_ENUM, 0) }
+                    if (self.own(enumName.span)) { self.hover(enumName.span, self.typeHover(enumName.name)) }
+                    self.defAt(enumName.span, self.typeSpans.get(enumName.name))
+                }
+                for (const b of binds) {
+                    if (b is Pattern.Bind(bi)) {
+                        const bt = self.declTy(bi.span)
+                        if (bt != null) {
+                            self.declares(bi.span)
+                            if (self.own(bi.span)) { self.hover(bi.span, codeBlock(`const ${bi.name}: ${bt!.show()}`)) }
+                            self.tok(bi.span, T_VARIABLE, M_DECLARATION | M_READONLY)
+                            self.typeHint(bi.span, bt!)
+                        }
+                    }
+                }
+                break
+            default: break
+        }
+    }
+}
+
+// Semantic token legend (must match the extension).
+const T_NAMESPACE = 0
+const T_CLASS = 2
+const T_ENUM = 3
+const T_INTERFACE = 4
+const T_PARAMETER = 6
+const T_VARIABLE = 7
+const T_PROPERTY = 8
+const T_ENUM_MEMBER = 9
+const T_FUNCTION = 10
+const T_METHOD = 11
+const M_DECLARATION = 1
+const M_READONLY = 2
+const M_DEFAULT_LIBRARY = 4
+// A type written in a type annotation (`x: integer`, `): Shape`), colored separately by the extension.
+const M_ANNOTATION = 16
+const T_TYPE = 1
+const T_TYPE_PARAMETER = 5
+
+// A type as an inlay hint shows it: a number type also says whether it can be negative and how many bits it
+// takes.
+function described(ty: Ty): string {
+    switch (ty) {
+        case Ty.Int: return "integer (signed, 64-bit)"
+        case Ty.Float: return "number (64-bit float)"
+        case Ty.Num(k):
+            if (k.isFloat()) { return `${ty.show()} (${k.bits()}-bit float)` }
+            return `${ty.show()} (${if (k.signed()) { "signed" } else { "unsigned" }}, ${k.bits()}-bit)`
+        default: return ty.show()
+    }
+}
+
+// The scope entries of type parameters (`<T, U: HasArea>`): name, declaration, hover.
+function tparamEntries(tps: (Ident, Ident || null)[]): TEntry[] {
+    const out: TEntry[] = []
+    for (const (t, b) of tps) {
+        const bound = if (b == null) { "" } else { ` extends ${b!.name}` }
+        const note = if (bound.length == 0) { "stands for any type the caller picks" } else { "stands for any type the caller picks that fits the bound" }
+        out.push(TEntry { name: t.name, decl: t.span, md: `${codeBlock(`(type parameter) ${t.name}${bound}`)}\n\n*type parameter: ${note}*` })
+    }
+    return out
+}
+
+// Hover text for a built-in type name.
+function builtinTypeHover(n: string): string || null {
+    let doc = ""
+    switch (n) {
+        case "integer": case "int": doc = "A whole number: signed, 64 bits."; break
+        case "number": case "float": doc = "A floating-point number: 64 bits."; break
+        case "string": case "str": doc = "Text."; break
+        case "boolean": case "bool": doc = "`true` or `false`."; break
+        case "void": doc = "No value."; break
+        case "any": case "dyn": doc = "A value of any type; what is done with it is checked when the program runs."; break
+        case "Map": doc = "A key-value table: `Map<K, V>`."; break
+        case "Set": doc = "A collection of distinct values: `Set<T>`."; break
+        case "Channel": doc = "A channel that carries values of type `T` from task to task: `Channel<T>`."; break
+        case "Task": doc = "A task that was started and will produce a `T`: `Task<T>`."; break
+        case "i8": case "i16": case "i32": case "i64": doc = "A whole number: signed, with this many bits."; break
+        case "u8": case "u16": case "u32": case "u64": case "byte": doc = "A whole number: unsigned, with this many bits."; break
+        case "f32": case "f64": doc = "A floating-point number with this many bits."; break
+        default: return null
+    }
+    return `${codeBlock(`type ${n}`)}\n\n${doc}\n\n*built-in type*`
+}
+
+// Whether `name` is one the language gives meaning to without an import (a built-in function, type or
+// global): a program's own name must not take it.
+export function isLibraryName(name: string): boolean {
+    if (builtinHover(name) != null || builtinTypeHover(name) != null) { return true }
+    return name == "Math" || name == "Error" || name == "JSON" || name == "Date" || name == "Promise" || name == "console" || name == "target" || name == "self" || name == "super"
+}
+
+function newIde(prog: Program, info: Info, sources: Sources, file: integer): Ide {
+    const ide = Ide { info: info, sources: sources, file: file, synthetic: if (prog.nextId > 0) { prog.nextId } else { 9223372036854775807 } }
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Fn(f):
+                ide.fns.set(f.name.name, f)
+                ide.shared.add(spanKey(f.name.span))
+                // Parameters too: other files can name them, `scale(x, by: 2)`
+                for (const p of f.params) { ide.shared.add(spanKey(p.name.span)) }
+                break
+            case Item.Impl(im):
+                for (const m of im.methods) {
+                    ide.methods.set(pairKey(im.target.name, m.name.name), m)
+                    ide.shared.add(spanKey(m.name.span))
+                    for (const p of m.params) { ide.shared.add(spanKey(p.name.span)) }
+                }
+                break
+            case Item.Struct(s):
+                ide.typeSpans.set(s.name.name, s.name.span)
+                ide.shared.add(spanKey(s.name.span))
+                const tps: (Ident, Ident || null)[] = []
+                for (let i = 0; i < s.tparams.length; i++) {
+                    tps.push((s.tparams[i], if (i < s.bounds.length) { s.bounds[i] } else { null }))
+                }
+                ide.typeTparams.set(s.name.name, tparamEntries(tps))
+                for (const (f, _) of s.fields) {
+                    ide.memberSpans.set(pairKey(s.name.name, f.name), f.span)
+                    ide.shared.add(spanKey(f.span))
+                }
+                break
+            case Item.Enum(e):
+                ide.typeSpans.set(e.name.name, e.name.span)
+                ide.shared.add(spanKey(e.name.span))
+                const etps: (Ident, Ident || null)[] = []
+                for (const t of e.tparams) { etps.push((t, null)) }
+                ide.typeTparams.set(e.name.name, tparamEntries(etps))
+                for (let i = 0; i < e.variants.length; i++) {
+                    ide.variantSpans.set(pairKey(e.name.name, `${i}`), e.variants[i].name.span)
+                    ide.shared.add(spanKey(e.variants[i].name.span))
+                }
+                break
+            case Item.Interface(i):
+                ide.typeSpans.set(i.name.name, i.name.span)
+                ide.shared.add(spanKey(i.name.span))
+                const itps: (Ident, Ident || null)[] = []
+                for (const t of i.tparams) { itps.push((t, null)) }
+                ide.typeTparams.set(i.name.name, tparamEntries(itps))
+                const members: Ident[] = []
+                for (const f of i.fields) { members.push(f.0) }
+                for (const m of i.methods) { members.push(m.0) }
+                for (const d of i.defaults) { members.push(d.name) }
+                for (const m of members) {
+                    ide.memberSpans.set(pairKey(i.name.name, m.name), m.span)
+                    ide.shared.add(spanKey(m.span))
+                }
+                break
+            case Item.Stmt(s):
+                if (s.kind is StmtKind.Let(_, _, name, _, _, _)) {
+                    ide.globalSpans.set(name.name, name.span)
+                    ide.shared.add(spanKey(name.span))
+                }
+                break
+            default: break
+        }
+    }
+    return ide
+}
+
+// Does the line of `sp` start with `export`?
+function exportedAt(src: SourceFile, sp: Span): boolean {
+    const (l, _) = src.lineCol(sp.lo)
+    return src.lineText(l).trimStart().startsWith("export")
+}
+
+// Markdown documentation of one file: its exported functions and types (everything at the top level if
+// nothing is exported), with signatures and `///` comments.
+export function document(prog: Program, info: Info, sources: Sources, file: integer, title: string): string {
+    const ide = newIde(prog, info, sources, file)
+    const src = sources.get(file)
+    const fns0: (Span, string)[] = []
+    const types0: (Span, string)[] = []
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Fn(f):
+                if (f.name.span.file == file && f.name.name != "main") { fns0.push((f.name.span, f.name.name)) }
+                break
+            case Item.Struct(s):
+                if (s.name.span.file == file) { types0.push((s.name.span, s.name.name)) }
+                break
+            case Item.Enum(e):
+                if (e.name.span.file == file) { types0.push((e.name.span, e.name.name)) }
+                break
+            case Item.Interface(i):
+                if (i.name.span.file == file) { types0.push((i.name.span, i.name.name)) }
+                break
+            default: break
+        }
+    }
+    let anyExport = false
+    for (const (sp, _) of fns0) { if (exportedAt(src, sp)) { anyExport = true } }
+    for (const (sp, _) of types0) { if (exportedAt(src, sp)) { anyExport = true } }
+    const keep = (v: (Span, string)[]): string[] => {
+        const out: string[] = []
+        for (const (sp, n) of v) {
+            if (!anyExport || exportedAt(src, sp)) { out.push(n) }
+        }
+        return out
+    }
+    const fns = keep(fns0)
+    const types = keep(types0)
+    // Links to the documented types a signature mentions: `Uses: [Point](#point)`.
+    const links = (own: string, md: string): string => {
+        const pieces = md.split("```")
+        const code = if (pieces.length > 1) { pieces[1] } else { "" }
+        const words: Set<string> = new Set()
+        let cur: string[] = []
+        for (const c of code.chars()) {
+            if (c == "_" || c == "$" || isAlnumChar(c)) {
+                cur.push(c)
+            } else {
+                words.add(cur.join(""))
+                cur = []
+            }
+        }
+        words.add(cur.join(""))
+        const mentioned: string[] = []
+        for (const t of types) {
+            if (t != own && words.has(t)) { mentioned.push(`[${t}](#${demangle(t).toLowerCase()})`) }
+        }
+        if (mentioned.length == 0) { return "" }
+        return `\nUses: ${mentioned.join(", ")}\n`
+    }
+    let out = `# ${title}\n`
+    if (types.length > 0) {
+        out += "\n## Types\n"
+        for (const n of types) {
+            const md = ide.typeHover(n)
+            if (md != null) { out += `\n### ${n}\n\n${md!}\n${links(n, md!)}` }
+        }
+    }
+    if (fns.length > 0) {
+        out += "\n## Functions\n"
+        for (const n of fns) {
+            const md = ide.fnHover(n)
+            if (md != null) { out += `\n### ${n}\n\n${md!}\n${links(n, md!)}` }
+        }
+    }
+    if (fns.length == 0 && types.length == 0) {
+        out += "\nNothing to document: this file declares no functions or types.\n"
+    }
+    return demangle(out)
+}
+
+function isAlnumChar(c: string): boolean => chars.isAlphanumeric(c.codePointAt(0))
+
+// Signatures and `///` comments as hovers show them, for `av doc` (`doc.av`).
+export class Signatures {
+    declare {
+        ide: Ide
+    }
+    static function make(prog: Program, info: Info, sources: Sources, file: integer): Signatures => Signatures { ide: newIde(prog, info, sources, file) }
+
+    // The `/** ... */` comment directly above the line of `sp`.
+    function docs(sp: Span): string => self.ide.docs(sp)
+
+    // `function name<T>(a: integer = 1): string`.
+    function function(name: string): string || null {
+        const sig = self.ide.info.fns.get(name)
+        if (sig == null) { return null }
+        return self.ide.sigText("function ", name, sig!, self.ide.fns.get(name))
+    }
+
+    // A method of a type without the type's name (`area(): number`), and whether it is called on an object
+    // (false for `static`).
+    function method(ty: string, m: string): (string, boolean) || null {
+        const si = self.ide.info.structs.get(ty)
+        if (si == null) { return null }
+        const found = si!.methods.get(m)
+        if (found == null) { return null }
+        const (sig, instance) = found!
+        const decl = self.ide.methods.get(pairKey(ty, m))
+        return (self.ide.sigText("", m, sig, decl), instance)
+    }
+
+    // The members of an interface: (name, `area(): number` or `name: string`).
+    function interfaceMembers(name: string): (string, string)[] {
+        const out: (string, string)[] = []
+        const ii = self.ide.info.interfaces.get(name)
+        if (ii == null) { return out }
+        for (const (m, sig) of ii!.methods) {
+            if (!isAdapter(m)) { out.push((m, self.ide.sigText("", m, sig, null))) }
+        }
+        for (const (f, t) of ii!.fields) { out.push((f, `${f}: ${t.show()}`)) }
+        return out
+    }
+}
+
+// Splits hover markdown into (first line of its code block, the text after the block).
+function splitHover(md: string): (string, string) {
+    const lines = rustLines(md)
+    const detail = if (lines.length > 1) { lines[1] } else { "" }
+    const at = md.indexOf("\n```")
+    let doc = ""
+    if (at >= 0) {
+        doc = md.slice(at + 4).trim()
+        while (doc.startsWith("---")) { doc = doc.slice(3) }
+        doc = doc.trim()
+    }
+    return (detail, doc)
+}
+
+function compItem(label: string, kind: string, detail: string, doc: string): Json {
+    return obj([("label", jstr(label)), ("kind", jstr(kind)), ("detail", jstr(detail)), ("doc", jstr(doc))])
+}
+
+const KEYWORDS: string[] = [
+    "function", "const", "let", "if", "else", "for", "while", "return", "switch", "case", "default", "define", "create", "class", "enum", "interface", "import", "export",
+    "from", "try", "catch", "finally", "throw", "new", "true", "false", "null", "break", "continue", "of", "in", "static", "this", "await",
+    "private", "public", "readonly", "abstract", "override", "type", "do", "step", "defer", "operator",
+    "ref", "value", "comptime",
+]
+
+class FindEnd implements Visit {
+    declare {
+        file: integer
+        end: integer
+        bestLen: integer = -1
+        bestId: NodeId = 0
+    }
+    function expr(e: Expr) {
+        if (e.span.file == self.file && e.span.hi == self.end) {
+            const len = e.span.hi - e.span.lo
+            if (self.bestLen < 0 || len < self.bestLen) {
+                self.bestLen = len
+                self.bestId = e.id
+            }
+        }
+    }
+}
+
+function plainName(n: string): boolean => !n.includes("$") && !n.includes("::")
+
+// The members of a built-in kind: `builtinMethods` of `complete`.
+function builtinMethods(owner: string, subs: (string, string)[], out: Json[]) {
+    for (const (o, name, sig, doc) of METHODS) {
+        if (o == owner) {
+            let s = sig
+            for (const (k, v) of subs) { s = s.replaceAll(k, v) }
+            const kind = if (names08.isProperty(owner, name)) { "property" } else { "method" }
+            out.push(compItem(name, kind, s, doc))
+        }
+    }
+}
+
+// Completion items as JSON. With `recvEnd`, the members of the expression ending at that offset (`recvIdent`
+// is its text when it is a bare name); otherwise the names usable at `cursor`.
+export function complete(prog: Program, info: Info, sources: Sources, file: integer, recvEnd: integer || null, recvIdent: string || null, cursor: integer): string {
+    const ide = newIde(prog, info, sources, file)
+    const src = sources.get(file)
+    const out: Json[] = []
+    if (recvEnd == null) {
+        let encl: Span || null = null
+        for (const it of prog.items) {
+            const consider = (f: FnDecl) => {
+                if (f.span.file == file && f.span.lo <= cursor && cursor <= f.span.hi) { encl = f.span }
+            }
+            switch (it) {
+                case Item.Fn(f): consider(f); break
+                case Item.Impl(im):
+                    for (const m of im.methods) { consider(m) }
+                    break
+                default: break
+            }
+        }
+        const seen: Set<string> = new Set()
+        const insert = (n: string): boolean => {
+            if (seen.has(n)) { return false }
+            seen.add(n)
+            return true
+        }
+        if (encl != null) {
+            const f = encl!
+            const locals: (Span, (Ty, boolean))[] = []
+            for (const (k, v) of info.decls) {
+                const sp = keySpan(k)
+                if (sp.file == file && sp.lo >= f.lo && sp.hi <= f.hi && sp.lo < cursor) { locals.push((sp, v)) }
+            }
+            // The last in the text first
+            locals.sort((a, b) => if (a.0.lo == b.0.lo) { 0 } else if (a.0.lo > b.0.lo) { -1 } else { 1 })
+            for (const (sp, (ty, mutable)) of locals) {
+                const name = if (sp.hi <= src.bytes.length) { src.textOf(sp.lo, sp.hi) } else { "" }
+                if (name.length > 0 && insert(name)) {
+                    const kind = if (ide.params.has(spanKey(sp))) { "parameter" } else if (mutable) { "variable" } else { "constant" }
+                    out.push(compItem(name, kind, ty.show(), ""))
+                }
+            }
+        }
+        for (const (name, ty) of info.globals) {
+            if (plainName(name) && insert(name)) { out.push(compItem(name, "variable", ty.show(), "")) }
+        }
+        for (const (name, _) of info.fns) {
+            // `__default_...`: the hidden functions behind default values of fields
+            if (plainName(name) && name != "main" && !name.startsWith("__") && insert(name)) {
+                const md = ide.fnHover(name)
+                let detail = ""
+                let doc = ""
+                if (md != null) { const (d, dc) = splitHover(md!); detail = d; doc = dc }
+                out.push(compItem(name, "function", detail, doc))
+            }
+        }
+        for (const (name, si) of info.structs) {
+            if (plainName(name) && !modules.isTuple(name) && name != "Error" && insert(name)) {
+                out.push(compItem(name, if (si.variants != null) { "enum" } else { "class" }, "", ""))
+            }
+        }
+        for (const (name, _) of info.interfaces) {
+            if (plainName(name) && insert(name)) { out.push(compItem(name, "interface", "", "")) }
+        }
+        for (const it of prog.items) {
+            if (it is Item.Use(u)) {
+                if (u.span.file != file) { continue }
+                if (u.alias != null) {
+                    const a = u.alias!
+                    if (insert(a.name)) { out.push(compItem(a.name, "module", `import from ${u.module}`, "")) }
+                }
+                for (const (imp, local) of u.names) {
+                    const shown = if (local.span.hi <= src.bytes.length && local.span.lo <= local.span.hi) { src.textOf(local.span.lo, local.span.hi) } else { local.name }
+                    if (insert(shown)) {
+                        let kind = ""
+                        let detail = ""
+                        let doc = ""
+                        if (u.kind == UseKind.Std) {
+                            const sf = findFn(u.module, imp.name)
+                            if (sf != null) {
+                                kind = "function"
+                                detail = fnSignature(sf!)
+                                doc = sf!.doc
+                            } else {
+                                kind = "constant"
+                                detail = `internal.${u.module}`
+                            }
+                        } else {
+                            const md = ide.fnHover(imp.name)
+                            if (md != null) {
+                                const (d, dc) = splitHover(md!)
+                                kind = "function"
+                                detail = d
+                                doc = dc
+                            } else if (info.structs.has(imp.name)) {
+                                kind = "class"
+                            } else {
+                                kind = "variable"
+                            }
+                        }
+                        out.push(compItem(shown, kind, detail, doc))
+                    }
+                }
+            }
+        }
+        const builtins: string[] = []
+        for (const b of BUILTINS) { builtins.push(b) }
+        for (const b of ["integer", "number", "string", "staticAssert", "embed", "embedBytes", "fnptr"]) { builtins.push(b) }
+        for (const b of TASK_BUILTINS) { builtins.push(b) }
+        builtins.push("spawn")
+        for (const b of builtins) {
+            if (insert(b)) {
+                const md = builtinHover(b)
+                let detail = ""
+                let doc = ""
+                if (md != null) { const (d, dc) = splitHover(md!); detail = d; doc = dc }
+                out.push(compItem(b, "function", detail, doc))
+            }
+        }
+        for (const k of KEYWORDS) {
+            if (insert(k)) { out.push(compItem(k, "keyword", "", "")) }
+        }
+        return demangle(jsonText(Json.Array(out)))
+    }
+    const end = recvEnd!
+
+    if (recvIdent != null) {
+        const name = recvIdent!
+        // A namespace import: `math.` / `fs.`
+        for (const it of prog.items) {
+            if (it is Item.Use(u)) {
+                if (u.span.file == file && u.alias != null && u.alias!.name == name && u.kind == UseKind.Std && name != "Math") {
+                    for (const c of CONSTANTS) {
+                        if (c.module == u.module) { out.push(compItem(c.name, "constant", c.ty, c.doc)) }
+                    }
+                    for (const f of FUNCTIONS) {
+                        if (f.module == u.module) { out.push(compItem(f.name, "function", fnSignature(f), f.doc)) }
+                    }
+                    return jsonText(Json.Array(out))
+                }
+                // `import * as csv from internal.csv` (or from "./file.av"): what that file exports.
+                if (u.span.file == file && u.alias != null && u.alias!.name == name && u.kind == UseKind.Local) {
+                    let target = -1
+                    const m = strings.stripPrefix(u.module, "internal:")
+                    if (m != null) {
+                        for (let i = 0; i < sources.files.length; i++) {
+                            if (avModuleOf(sources.files[i].path) == m!) { target = i; break }
+                        }
+                    } else {
+                        const dir = pathbuf.parent(src.path) ?? ""
+                        const p = modules.canonical(pathbuf.join(dir, u.module))
+                        for (let i = 0; i < sources.files.length; i++) {
+                            if (sources.files[i].path == p) { target = i; break }
+                        }
+                    }
+                    if (target < 0) { continue }
+                    const t = target
+                    const tsrc = sources.get(t)
+                    for (const it2 of prog.items) {
+                        switch (it2) {
+                            case Item.Fn(f):
+                                if (f.name.span.file == t && exportedAt(tsrc, f.name.span)) {
+                                    const md = ide.fnHover(f.name.name)
+                                    let detail = ""
+                                    let doc = ""
+                                    if (md != null) { const (d, dc) = splitHover(md!); detail = d; doc = dc }
+                                    out.push(compItem(f.name.name, "function", detail, doc))
+                                }
+                                break
+                            case Item.Struct(s):
+                                if (s.name.span.file == t && exportedAt(tsrc, s.name.span)) {
+                                    const md = ide.typeHover(s.name.name)
+                                    let detail = ""
+                                    let doc = ""
+                                    if (md != null) { const (d, dc) = splitHover(md!); detail = d; doc = dc }
+                                    out.push(compItem(s.name.name, "class", detail, doc))
+                                }
+                                break
+                            case Item.Enum(e):
+                                if (e.name.span.file == t && exportedAt(tsrc, e.name.span)) { out.push(compItem(e.name.name, "enum", "", "")) }
+                                break
+                            case Item.Interface(i):
+                                if (i.name.span.file == t && exportedAt(tsrc, i.name.span)) { out.push(compItem(i.name.name, "interface", "", "")) }
+                                break
+                            case Item.Stmt(s):
+                                if (s.kind is StmtKind.Let(_, _, n, _, _, _)) {
+                                    if (n.span.file == t && exportedAt(tsrc, n.span)) {
+                                        const g = info.globals.get(n.name)
+                                        out.push(compItem(n.name, "constant", if (g == null) { "" } else { g!.show() }, ""))
+                                    }
+                                }
+                                break
+                            default: break
+                        }
+                    }
+                    return demangle(jsonText(Json.Array(out)))
+                }
+            }
+        }
+        if (name == "Math" && !info.structs.has("Math") && !info.globals.has("Math")) {
+            for (const c of CONSTANTS) {
+                if (c.module == "math") { out.push(compItem(c.name, "constant", c.ty, c.doc)) }
+            }
+            for (const f of FUNCTIONS) {
+                if (f.module == "math") {
+                    const sg = fnSignature(f)
+                    out.push(compItem(f.name, "function", if (sg.startsWith("math.")) { "Math." + sg.slice(5) } else { sg }, f.doc))
+                }
+            }
+            return jsonText(Json.Array(out))
+        }
+        // A type name: enum variants and static functions.
+        let key: string || null = null
+        for (const (k, _) of info.structs) { if (k == name) { key = k; break } }
+        if (key == null) {
+            for (const (k, _) of info.structs) { if (demangle(k) == name) { key = k; break } }
+        }
+        if (key != null) {
+            const k = key!
+            const si = info.structs.get(k)!
+            if (si.variants != null) {
+                for (const (v, fields) of si.variants!) {
+                    const fs: string[] = []
+                    for (const (f, t) of fields) { fs.push(`${f}: ${t.show()}`) }
+                    const detail = if (fs.length == 0) { `${name}.${v}` } else { `${name}.${v}(${fs.join(", ")})` }
+                    out.push(compItem(v, "enumMember", detail, ""))
+                }
+            }
+            for (const (m, (_, instance)) of si.methods) {
+                if (!instance && m != "constructor") {
+                    const md = ide.methodHover(k, m)
+                    let detail = ""
+                    let doc = ""
+                    if (md != null) { const (d, dc) = splitHover(md!); detail = d; doc = dc }
+                    out.push(compItem(m, "function", detail, doc))
+                }
+            }
+            if (out.length > 0) {
+                // By label
+                const keyed: (string, Json)[] = []
+                for (const x of out) { keyed.push((labelOf(x), x)) }
+                keyed.sort((a, b) => compareStrings(a.0, b.0))
+                const sorted: Json[] = []
+                for (const (_, x) of keyed) { sorted.push(x) }
+                return demangle(jsonText(Json.Array(sorted)))
+            }
+        }
+    }
+    // The innermost expression that ends right before the dot.
+    const find = FindEnd { file: file, end: end }
+    for (const it of prog.items) {
+        const body = (f: FnDecl) => {
+            for (const p of f.params) {
+                if (p.default != null) { cgen.visitExprs(p.default!, find) }
+            }
+            for (const s of f.body.stmts) { cgen.visitStmt(s, find) }
+            if (f.body.tail != null) { cgen.visitExprs(f.body.tail!, find) }
+        }
+        switch (it) {
+            case Item.Fn(f): body(f); break
+            case Item.Impl(im):
+                for (const m of im.methods) { body(m) }
+                break
+            case Item.Stmt(s): cgen.visitStmt(s, find); break
+            default: break
+        }
+    }
+    let ty: Ty = if (find.bestLen >= 0) { nonNull(info.ty(find.bestId)) } else { Ty.Err }
+    if (ty is Ty.Err || ty is Ty.Dyn || ty is Ty.Void) {
+        // Broken code nearby can hide the expression: fall back to the variable's declared type.
+        if (recvIdent != null) {
+            const name = recvIdent!
+            let bestLo = -1
+            let bestTy: Ty || null = null
+            for (const (k, v) of info.decls) {
+                const sp = keySpan(k)
+                if (sp.file == file && sp.lo < end && sp.hi <= src.bytes.length && src.textOf(sp.lo, sp.hi) == name) {
+                    // The last one in the text
+                    if (sp.lo >= bestLo) { bestLo = sp.lo; bestTy = v.0 }
+                }
+            }
+            if (bestTy != null) {
+                ty = nonNull(bestTy!)
+            } else {
+                const g = info.globals.get(name)
+                if (g != null) { ty = nonNull(g!) }
+            }
+        }
+    }
+    if (ty is Ty.Array(el)) {
+        builtinMethods("array", [("{T}", el.show())], out)
+    } else if (ty is Ty.Str) {
+        builtinMethods("string", [], out)
+    } else if (ty is Ty.App(n, xs) && n == "Map" && xs.length == 2) {
+        builtinMethods("map", [("{K}", xs[0].show()), ("{V}", xs[1].show())], out)
+    } else if (ty is Ty.App(n, xs) && n == "Set" && xs.length == 1) {
+        builtinMethods("set", [("{T}", xs[0].show())], out)
+    } else if (ty is Ty.App(n, xs) && n == CHANNEL_TYPE && xs.length == 1) {
+        builtinMethods("channel", [("{T}", xs[0].show())], out)
+    } else if (ty is Ty.App(n, xs) && n == TASK_TYPE && xs.length == 1) {
+        builtinMethods("task", [("{T}", xs[0].show())], out)
+    } else {
+        let sname: string || null = null
+        let sargs: Ty[] = []
+        if (ty is Ty.Struct(n)) { sname = n }
+        if (ty is Ty.Enum(n)) { sname = n }
+        if (ty is Ty.App(n, xs)) { sname = n; sargs = xs }
+        if (sname != null) {
+            const n = sname!
+            const si = info.structs.get(n)
+            if (si != null) {
+                const map: Map<string, Ty> = new Map()
+                if (ty is Ty.App(_, _)) {
+                    for (let i = 0; i < si!.tparams.length && i < sargs.length; i++) { map.set(si!.tparams[i], sargs[i]) }
+                }
+                if (si!.variants == null) {
+                    const raws = info.rawMembers.get(n)
+                    for (const (f, ft) of si!.fields) {
+                        if (isHiddenField(f)) { continue }
+                        // The hidden field of a bitfield, a big-endian or an `inline` field: its members are
+                        // offered as properties below
+                        if (raws != null && raws!.some((m) => m.hidden == f)) { continue }
+                        const shown = if (map.size == 0) { ft } else { subst(ft, map) }
+                        out.push(compItem(f, "field", shown.show(), ""))
+                    }
+                }
+                const methods: string[] = []
+                for (const (m, (_, inst)) of si!.methods) {
+                    if (inst && m != "constructor") { methods.push(m) }
+                }
+                methods.sort()
+                // A getter (`__get_area`) is offered as the property `area`
+                for (const m of methods) {
+                    if (m.startsWith("__get_")) {
+                        const mm = si!.methods.get(m)
+                        const ret = if (mm == null) { "" } else { mm!.0.ret.show() }
+                        out.push(compItem(m.slice(6), "property", ret, ""))
+                    }
+                }
+                for (const m of methods) {
+                    if (!m.startsWith("__")) {
+                        const md = ide.methodHover(n, m)
+                        let detail = ""
+                        let doc = ""
+                        if (md != null) { const (d, dc) = splitHover(md!); detail = d; doc = dc }
+                        out.push(compItem(m, "method", detail, doc))
+                    }
+                }
+            }
+        } else {
+            let iname: string || null = null
+            if (ty is Ty.Interface(i)) { iname = i }
+            if (ty is Ty.Param(_, b)) { if (b != null) { iname = b } }
+            if (iname != null) {
+                const i = iname!
+                const ii = info.interfaces.get(i)
+                if (ii != null) {
+                    for (const (f, ft) of ii!.fields) { out.push(compItem(f, "field", ft.show(), "")) }
+                    for (const (m, sig) of ii!.methods) {
+                        if (!isAdapter(m)) { out.push(compItem(m, "method", ide.sigText(`${i}.`, m, sig, null), "")) }
+                    }
+                }
+            }
+        }
+    }
+    return demangle(jsonText(Json.Array(out)))
+}
+
+function labelOf(j: Json): string {
+    if (j is Json.Object(o)) {
+        const l = o.get("label")
+        if (l != null && l! is Json.Str(s)) { return s }
+    }
+    return ""
+}
+
+export function analyze(prog: Program, info: Info, sources: Sources, file: integer, diags: Diagnostic[]): string {
+    const (r, _) = analyzeModule(prog, info, sources, file, diags, false, [], null)
+    return r.text()
+}
+
+// Grey `_` hints (kind `digits`): the places where `av fmt` would write a `_` in a decimal number of 5 or
+// more digits that has none, from the file's tokens alone.
+function digitHints(file: SourceFile): Json[] {
+    const sink: Diagnostic[] = []
+    const toks = lexer.lex(file.text, 0, sink)
+    const hints: Json[] = []
+    const bytes = file.bytes
+    for (let i = 0; i < toks.length; i++) {
+        const t = toks[i]
+        if (!(t.kind is lexer.Tk.Int || t.kind is lexer.Tk.Float || t.kind is lexer.Tk.Big)) { continue }
+        const lo = t.span.lo
+        if (t.span.hi > file.bytes.length || file.textOf(lo, t.span.hi).includes("_")) { continue }
+        const g = lexer.groupedNumber(bytes, toks, i)
+        if (g == null) { continue }
+        for (const k of g!.1) {
+            const (l, c) = file.lineCol(lo + k)
+            hints.push(obj([("line", jnum(l - 1)), ("col", jnum(c - 1)), ("label", jstr("_")), ("kind", jstr("digits"))]))
+        }
+    }
+    return hints
+}
+
+// [line, column, end line, end column], from 0.
+function rangeNums(sources: Sources, sp: Span): integer[] {
+    const f = sources.get(sp.file)
+    const (l1, c1) = f.lineCol(sp.lo)
+    const (l2, c2) = f.lineCol(if (sp.hi > sp.lo) { sp.hi } else { sp.lo })
+    return [l1 - 1, c1 - 1, l2 - 1, c2 - 1]
+}
+
+function rangeJson(sources: Sources, sp: Span): Json {
+    const r = rangeNums(sources, sp)
+    return Json.Array([jnum(r[0]), jnum(r[1]), jnum(r[2]), jnum(r[3])])
+}
+
+// Internal names (`helper$2`) in the texts of `j` as they were written (`demangle`).
+function shownJson(j: Json): Json {
+    switch (j) {
+        case Json.Str(s): return Json.Str(demangle(s))
+        case Json.Array(xs):
+            for (let i = 0; i < xs.length; i++) { xs[i] = shownJson(xs[i]) }
+            return j
+        case Json.Object(o):
+            for (const k of o.keys()) {
+                // A path is no name of the program
+                if (k != "file") { o.set(k, shownJson(o.get(k)!)) }
+            }
+            return j
+        default: return j
+    }
+}
+
+// The analysis of `analyze`, with `extras` also what the language server needs for find references / rename
+// (`refs`) and for the outline (`symbols`).
+export function analyzeModule(
+    prog: Program,
+    info: Info,
+    sources: Sources,
+    file: integer,
+    diags: Diagnostic[],
+    extras: boolean,
+    elsewhere: Span[],
+    refsOf: Set<integer> || null,
+): (Result, (integer, Span)[]) {
+    const ide = newIde(prog, info, sources, file)
+    for (const s of elsewhere) { ide.reassigned.add(spanKey(s)) }
+    // The declarations of a file whose entries are not wanted give nothing to this file's answers: the tables
+    // they fill are made by `newIde`
+    const wanted = refsOf
+    ide.refsOf = refsOf
+    for (const it of prog.items) {
+        let at: integer || null = null
+        switch (it) {
+            case Item.Fn(f): at = f.name.span.file; break
+            case Item.Impl(im): at = im.target.span.file; break
+            case Item.Struct(s): at = s.name.span.file; break
+            case Item.Enum(e): at = e.name.span.file; break
+            case Item.Interface(i): at = i.name.span.file; break
+            default: break
+        }
+        if (wanted != null && at != null) {
+            if (at! != file && !wanted!.has(at!)) { continue }
+        }
+        ide.item(it)
+    }
+    // `lib` in `lib.f(...)`: the import that declares it.
+    for (const sp of prog.nsRefs) {
+        const a = ide.nsAlias.get(pairKey(`${sp.file}`, ide.text(sp)))
+        if (a != null) {
+            ide.defAt(sp, a!.0)
+            ide.hover(sp, a!.1)
+        }
+    }
+    // Types written at calls (`pick<Point>(...)`) and in `implements Comparable<Point>`.
+    for (const (_, ts) of prog.typeArgs) {
+        for (const t of ts) { ide.ty(t) }
+    }
+    for (const (_, t) of prog.ifaceRefs) { ide.ty(t) }
+    // `div(a, b)` is an ordinary division in the checked program.
+    for (const sp of info.divUses) {
+        ide.hover(sp, builtinHover("div"))
+        ide.tok(sp, T_FUNCTION, M_DEFAULT_LIBRARY)
+    }
+    // Names in code the compiler worked out and replaced by its value (`comptime`).
+    for (const (sp, decl, what) of info.comptimeRefs) {
+        ide.defAt(sp, decl)
+        ide.hover(sp, codeBlock(what))
+    }
+    // Hovers on variable uses also show the value the variable was given.
+    const uses = ide.varUses
+    ide.varUses = []
+    const initText: Map<string, string || null> = new Map()
+    for (const (idx, decl) of uses) {
+        const dk = spanKey(decl)
+        const value = ide.inits.get(dk)
+        if (value == null) { continue }
+        if (!initText.has(dk)) { initText.set(dk, ide.sourceText(value!)) }
+        const init = initText.get(dk)
+        if (init == null) { continue }
+        const h = ide.hovers[idx]
+        let md = h.1
+        const pos = md.indexOf("\n```")
+        if (pos >= 0) {
+            md = md.slice(0, pos) + ` = ${init!}` + md.slice(pos)
+        }
+        if (ide.reassigned.has(dk)) {
+            md += "\n\n*initial value: the variable is changed later in the code*"
+        }
+        ide.hovers[idx] = (h.0, md)
+    }
+    const ends: Map<integer, (Span, Span)[]> = new Map()
+    for (let i = 0; i < ide.refCount(); i++) {
+        const (r, d) = ide.refOf(i)
+        if (r.file != file) { continue }
+        const have = ends.get(r.hi)
+        if (have == null) { ends.set(r.hi, [(r, d)]) } else { have.push((r, d)) }
+    }
+    const result = Result {}
+    // Each text once: many uses of one name say the same
+    const textIndex: Map<string, integer> = new Map()
+    const rawIndex: Map<string, integer> = new Map()
+    const shownOf: Map<string, integer> = new Map()
+    // A chained comparison `a <= x < b` is checked as `a <= x && x < b`: its middle stands in the tree twice
+    // at one place.
+    const had: Set<string> = new Set()
+    for (const (sp, md) of ide.hovers) {
+        if (!(sp.file == file && sp.hi > sp.lo)) { continue }
+        let raw = rawIndex.get(md)
+        if (raw == null) {
+            raw = rawIndex.size
+            rawIndex.set(md, raw!)
+        }
+        const origin = ide.originOf(ends, sp)
+        const k = if (origin == null) { `${raw!}` } else { `${raw!}|${spanKey(origin!.1)}|${origin!.0 == origin!.1}` }
+        let t = shownOf.get(k)
+        if (t == null) {
+            const whole = demangle(if (origin == null) { md } else { ide.withOrigin(origin!.0, origin!.1, md) })
+            t = textIndex.get(whole)
+            if (t == null) {
+                t = result.texts.length
+                result.texts.push(whole)
+                textIndex.set(whole, t!)
+            }
+            shownOf.set(k, t!)
+        }
+        const once = `${sp.lo}:${sp.hi}:${t!}`
+        if (had.has(once)) { continue }
+        had.add(once)
+        for (const n of rangeNums(sources, sp)) { result.hovers.push(i32(n)) }
+        result.hovers.push(i32(t!))
+    }
+    const targetIndex: Map<string, integer> = new Map()
+    const hadDef: Set<string> = new Set()
+    for (const (from, to) of ide.defs) {
+        // A library module written in Aevium has no file an editor could open
+        if (from.file == file && !isDefault(to) && avModuleOf(sources.get(to.file).path) == null) {
+            const k = spanKey(to)
+            let t = targetIndex.get(k)
+            if (t == null) {
+                t = result.targets.length
+                const r = rangeNums(sources, to)
+                result.targets.push(Target { file: sources.get(to.file).path, line: r[0], col: r[1], endLine: r[2], endCol: r[3] })
+                targetIndex.set(k, t!)
+            }
+            const once = `${from.lo}:${from.hi}:${t!}`
+            if (hadDef.has(once)) { continue }
+            hadDef.add(once)
+            for (const n of rangeNums(sources, from)) { result.defs.push(i32(n)) }
+            result.defs.push(i32(t!))
+        }
+    }
+    for (const d of diags) {
+        const sp = d.primarySpan()
+        if (sp == null) { continue }
+        let msg = d.msg
+        let primaryMsg = ""
+        for (const l of d.labels) {
+            if (l.primary) { primaryMsg = l.msg; break }
+        }
+        if (primaryMsg.length > 0) { msg += `\n${primaryMsg}` }
+        for (const n of d.notes) { msg += `\nnote: ${places(n, sources)}` }
+        for (const h of d.helps) { msg += `\nhelp: ${h}` }
+        const related: Json[] = []
+        for (const l of d.labels) {
+            if (!l.primary && l.msg.length > 0) {
+                related.push(obj([("file", jstr(sources.get(l.span.file).path)), ("range", rangeJson(sources, l.span)), ("message", jstr(l.msg))]))
+            }
+        }
+        const ex = explainFind(d.code)
+        result.diagnostics.push(shownJson(obj([
+            ("severity", jstr(if (d.level == Level.Error) { "error" } else { "warning" })),
+            ("code", jstr(d.code)),
+            ("title", jstr(if (ex == null) { "" } else { ex!.title })),
+            ("headline", jstr(d.msg)),
+            ("message", jstr(msg)),
+            ("explanation", jstr(explainMd(d.code) ?? "")),
+            ("file", jstr(sources.get(sp!.file).path)),
+            ("range", rangeJson(sources, sp!)),
+            ("related", Json.Array(related)),
+        ])))
+    }
+    // `geo` in `geo.area(...)`: namespace tokens win, and `geo.Shape` tokens shrink to `Shape`.
+    const ns: Span[] = []
+    // Where a namespace starts -> where it ends; asking every token for each one was quadratic
+    const nsEnd: Map<integer, integer> = new Map()
+    for (const s of prog.nsRefs) {
+        if (s.file == file) {
+            ns.push(s)
+            if (!nsEnd.has(s.lo)) { nsEnd.set(s.lo, s.hi) }
+        }
+    }
+    for (const tok of ide.tokens) {
+        const end = nsEnd.get(tok.span.lo)
+        if (end != null && tok.span.hi > end! + 1) { tok.span = Span { file: file, lo: end! + 1, hi: tok.span.hi } }
+    }
+    const allToks: Tok[] = []
+    for (const s of ns) { allToks.push(Tok { span: s, t: T_NAMESPACE, m: 0 }) }
+    for (const t of ide.tokens) { allToks.push(t) }
+    // Semantic tokens: [line, column, length, type, modifiers], sorted, one per position.
+    const seenAt: Set<string> = new Set()
+    const toks: (integer, integer, integer, integer, integer)[] = []
+    for (const t of allToks) {
+        const sp = t.span
+        if (!(sp.file == file && sp.hi > sp.lo)) { continue }
+        const f = sources.get(sp.file)
+        if (sp.hi > f.bytes.length) { continue }
+        const (l, c) = f.lineCol(sp.lo)
+        const len = utf16Len(f.textOf(sp.lo, sp.hi))
+        const k = `${l - 1}:${c - 1}`
+        if (seenAt.has(k)) { continue }
+        seenAt.add(k)
+        toks.push((l - 1, c - 1, len, t.t, t.m))
+    }
+    toks.sort((a, b) => {
+        if (a.0 != b.0) { return if (a.0 < b.0) { -1 } else { 1 } }
+        if (a.1 != b.1) { return if (a.1 < b.1) { -1 } else { 1 } }
+        if (a.2 != b.2) { return if (a.2 < b.2) { -1 } else { 1 } }
+        if (a.3 != b.3) { return if (a.3 < b.3) { -1 } else { 1 } }
+        if (a.4 != b.4) { return if (a.4 < b.4) { -1 } else { 1 } }
+        return 0
+    })
+    for (const t of toks) {
+        for (const n of [t.0, t.1, t.2, t.3, t.4]) { result.tokens.push(i32(n)) }
+    }
+    if (extras) {
+        result.refs = ide.references(prog)
+        for (const j of ide.symbols(prog)) { result.symbols.push(shownJson(j)) }
+    }
+    for (const list of [ide.hints, digitHints(sources.get(file)), treeHints(sources.get(file))]) {
+        for (const h of list) { result.hints.push(shownJson(h)) }
+    }
+    ide.hints = []
+    const outside: (integer, Span)[] = []
+    for (const (_, v) of ide.reassignedOutside) { outside.push(v) }
+    return (result, outside)
+}
+
+// The outline (`Result.symbols`) of a file that was only parsed, not checked: without the details
+// (signatures, types). For the search in the files of a workspace that are not open.
+export function outline(prog: Program, sources: Sources, file: integer): Json[] {
+    const out: Json[] = []
+    for (const j of newIde(prog, Info {}, sources, file).symbols(prog)) { out.push(shownJson(j)) }
+    return out
+}
+
+// Every name written in the program (all files) -> where it is declared (declarations refer to themselves),
+// as find references sees it; `ns.name` is cut to `name`.
+export function nameRefs(prog: Program, info: Info, sources: Sources): (Span, Span)[] {
+    const ide = newIde(prog, info, sources, 0)
+    for (const it of prog.items) { ide.item(it) }
+    for (const (sp, decl, _) of info.comptimeRefs) { ide.reference(sp, decl) }
+    const ns: Map<string, integer> = new Map()
+    for (const s of prog.nsRefs) { ns.set(`${s.file}:${s.lo}`, s.hi) }
+    const seen: Set<string> = new Set()
+    const out: (Span, Span)[] = []
+    for (let i = 0; i < ide.refCount(); i++) {
+        const (at0, decl) = ide.refOf(i)
+        let at = at0
+        const hi = ns.get(`${at.file}:${at.lo}`)
+        if (hi != null) {
+            if (at.hi > hi! + 1) { at = Span { file: at.file, lo: hi! + 1, hi: at.hi } }
+        }
+        const k = `${spanKey(at)}|${spanKey(decl)}`
+        if (!seen.has(k)) {
+            seen.add(k)
+            out.push((at, decl))
+        }
+    }
+    return out
+}
+
+// Hover text for a built-in library function or constant.
+function stdHover(module: string, name: string): string || null {
+    const f = findFn(module, name)
+    if (f != null) {
+        return `${codeBlock(`function ${fnSignature(f!)}`)}\n\n${f!.doc}\n\n*built-in library: \`internal.${module}\`*`
+    }
+    const c = findConst(module, name)
+    if (c == null) { return null }
+    return `${codeBlock(`const ${module}.${name}: ${c!.ty}`)}\n\n${c!.doc}\n\n*built-in library: \`internal.${module}\`*`
+}
+
+function codeBlock(s: string): string => `\`\`\`aevium\n${s}\n\`\`\``
+
+function isBuiltinTypeName(n: string): boolean {
+    switch (n) {
+        case "integer": case "int": case "number": case "float": case "boolean": case "bool": case "string": case "str": case "void": case "any": case "dyn":
+        case "Map": case "Set": case "Channel": case "Task": case "i8": case "i16": case "i32": case "i64": case "u8": case "u16": case "u32": case "u64":
+        case "f32": case "f64": case "byte":
+            return true
+        default: return false
+    }
+}
+
+function isAsciiWs(c: u8): boolean => c == u8(32) || c == u8(9) || c == u8(10) || c == u8(12) || c == u8(13)
+
+function isAsciiAlnum(c: u8): boolean => (c >= u8(48) && c <= u8(57)) || (c >= u8(65) && c <= u8(90)) || (c >= u8(97) && c <= u8(122))
+
+// A key made by `pairKey`, taken apart.
+function unpairKey(k: string): (string, string) {
+    const p = strings.splitOnce(k, "\u{0}")
+    if (p == null) { return (k, "") }
+    return p
+}
+
+function coverSpan(a: Span, b: Span): Span => Span { file: a.file, lo: if (a.lo < b.lo) { a.lo } else { b.lo }, hi: if (a.hi > b.hi) { a.hi } else { b.hi } }
+
+// The signature and doc of a built-in method, by its internal name or the name a program writes (`length`):
+// `METHODS` holds the written names.
+export function methodDoc(owner: string, name0: string): (string, string) || null {
+    const name = names08.surface(owner, name0)
+    for (const (o, n, s, d) of METHODS) {
+        if (o == owner && n == name) { return (s, d) }
+    }
+    return null
+}
+
+// Hover text for a built-in function.
+function builtinHover(name: string): string || null {
+    let sig = ""
+    let doc = ""
+    switch (name) {
+        case "print": sig = "print(...values: any)"; doc = "Writes the values to the output, separated by spaces, followed by a newline."; break
+        case "str": case "string": sig = "string(value: any): string"; doc = "Converts any value to its text form."; break
+        case "int": case "integer": sig = "integer(value: number | string | boolean): integer"; doc = "Converts to a whole number. Numbers are truncated toward zero; text must contain a valid integer or the program stops with an error."; break
+        case "float": case "number": sig = "number(value: integer | string): number"; doc = "Converts to a floating-point number. Text must contain a valid number."; break
+        case "sqrt": sig = "sqrt(x: number): number"; doc = "Square root."; break
+        case "floor": sig = "floor(x: number): number"; doc = "Rounds down to the nearest whole number."; break
+        case "ceil": sig = "ceil(x: number): number"; doc = "Rounds up to the nearest whole number."; break
+        case "round": sig = "round(x: number): number"; doc = "Rounds to the nearest whole number (halves round away from zero)."; break
+        case "div": sig = "div(a, b)"; doc = "Whole-number division of two whole numbers of the same type: the fraction is dropped, so `div(7, 2)` is 3 and `div(-7, 2)` is -3. It does this whatever the file's `division` setting is (with `division = \"exact\"`, `7 / 2` is 3.5). Dividing by zero stops the program with an error."; break
+        case "abs": sig = "abs(x: integer | number)"; doc = "Absolute value."; break
+        case "min": sig = "min(a, b)"; doc = "The smaller of two numbers of the same type."; break
+        case "max": sig = "max(a, b)"; doc = "The larger of two numbers of the same type."; break
+        case "pow": sig = "pow(base: number, exponent: number): number"; doc = "Raises `base` to `exponent` (same as `base ** exponent`)."; break
+        case "assert": sig = "assert(condition: boolean, message?: string)"; doc = "Stops the program with an error if the condition is false."; break
+        case "panic": sig = "panic(message: string): never"; doc = "Stops the program immediately with an error and a stack trace. Can be caught with `try`/`catch`."; break
+        case "input": sig = "input(prompt?: string): string"; doc = "Shows the prompt and reads one line of text from the user."; break
+        case "Channel": sig = "Channel<T>(capacity?: integer): Channel<T>"; doc = "A new channel that carries values of type `T` from task to task: `send` puts a copy in, `receive` waits for the next one. With a capacity, `send` waits while that many values are waiting; without, a channel takes any number."; break
+        case "parallel": sig = "parallel<T, R>(items: T[], f: (T) => R): R[]"; doc = "Calls `f` for every item, each call in a task of its own (at the same time, on several processor cores in native code), and gives the results in the order of the items. `f` is a lambda or the name of a function; each call works on copies. If calls fail, the error of the first item that failed is raised after all of them have run."; break
+        case "sleep": sig = "sleep(milliseconds: integer)"; doc = "Pauses the task that calls it; other tasks go on meanwhile."; break
+        case "cancelled": sig = "cancelled(): boolean"; doc = "Whether `task.cancel()` has asked the task that runs this to stop (for long computations that do not wait)."; break
+        case "__spawn": case "spawn": sig = "spawn { ... }: Task<T>"; doc = "Starts a task: the block runs while the rest of the program goes on. The task gets copies of the `const` values it uses. The block's value is the task's result: `task.wait()` waits for it."; break
+        case "staticAssert": sig = "staticAssert(condition: boolean, message?: string)"; doc = "Checks the condition while the program is compiled: when it is false, compiling stops with error E0473 and the message. The condition may use literals, compile-time constants and functions, not variables of the running program."; break
+        case "embed": sig = "embed(path: string): string"; doc = "The text of a file, read while the program is compiled (the path is relative to the source file) and stored in the program."; break
+        case "embedBytes": sig = "embedBytes(path: string): u8[]"; doc = "The bytes of a file (up to 128 MiB), read while the program is compiled (the path is relative to the source file) and stored in the program."; break
+        case "fnptr": case "__fnptr": sig = "fnptr(f): fnptr<(A) => R>"; doc = "The address of the top-level function `f`, called as C calls it: for `raw` fields, tables of handlers and C functions that take a function pointer. Where the type is expected, the function's name alone does the same."; break
+        default: return null
+    }
+    return `${codeBlock(`function ${sig}`)}\n\n${doc}\n\n*built-in function*`
+}
+
+function builtinMethodHover(recv: Ty, m: string): string || null {
+    let owner = ""
+    const subs: (string, string)[] = []
+    let label = ""
+    if (recv is Ty.Array(t)) {
+        owner = "array"
+        subs.push(("{T}", t.show()))
+        label = recv.show()
+    } else if (recv is Ty.Str) {
+        owner = "string"
+        label = "string"
+    } else if (recv is Ty.App(n, xs) && n == "Map" && xs.length == 2) {
+        owner = "map"
+        subs.push(("{K}", xs[0].show()))
+        subs.push(("{V}", xs[1].show()))
+        label = recv.show()
+    } else if (recv is Ty.App(n, xs) && n == "Set" && xs.length == 1) {
+        owner = "set"
+        subs.push(("{T}", xs[0].show()))
+        label = recv.show()
+    } else if (recv is Ty.App(n, xs) && n == CHANNEL_TYPE && xs.length == 1) {
+        owner = "channel"
+        subs.push(("{T}", xs[0].show()))
+        label = recv.show()
+    } else if (recv is Ty.App(n, xs) && n == TASK_TYPE && xs.length == 1) {
+        owner = "task"
+        subs.push(("{T}", xs[0].show()))
+        label = recv.show()
+    } else {
+        return null
+    }
+    const md = methodDoc(owner, m)
+    if (md == null) { return null }
+    let (sig, doc) = md!
+    for (const (k, v) of subs) { sig = sig.replaceAll(k, v) }
+    const what = if (names08.isProperty(owner, names08.surface(owner, m))) { "property" } else { "method" }
+    return `${codeBlock(`${label}.${sig}`)}\n\n${doc}\n\n*built-in ${what} of \`${label}\`*`
+}
+
+// A bitfield, a big-endian or an `inline` field as it is written: `u32: 3`, `u16be`, `inline Header`,
+// `inline Entry[4]`.
+export function memberText(m: RawMember): string {
+    let ty = ""
+    if (m.ty.kind is TypeKind.Named(n)) {
+        ty = demangle(n.name)
+    } else if (m.ty.kind is TypeKind.Fixed(inner, n2, _)) {
+        if (inner.kind is TypeKind.Named(e)) { ty = `${demangle(e.name)}[${n2}]` } else { ty = `[${n2}]` }
+    }
+    switch (m.kind) {
+        case RawMemberKind.Bits(_, width): return `${ty} : ${width}`
+        case RawMemberKind.BigEndian: return ty
+        case RawMemberKind.Plain: return ty
+        // `count: atomic<u32>` is stored in place without being written `inline`
+        case RawMemberKind.Inline:
+            if (m.ty.kind is TypeKind.Named(n3)) {
+                if (isAtomicCell(n3.name)) { return ty }
+            }
+            return `inline ${ty}`
+        case RawMemberKind.InlineArray(_): return `inline ${ty}`
+    }
+}
+
+// `readonly ` / `writeonly ` before a member's name, as written.
+export function memberAccess(m: RawMember): string {
+    if (m.access == 1) { return "readonly " }
+    if (m.access == 2) { return "writeonly " }
+    return ""
+}

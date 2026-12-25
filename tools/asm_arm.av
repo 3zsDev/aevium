@@ -1,0 +1,2563 @@
+// The Aevium assembler for ARM Thumb code (Cortex-M): GNU "unified" syntax -> an ELF32 object file for EM_ARM
+// that `av link` (or any other ARM linker) can use.
+import * as fs from internal.fs
+import * as process from internal.process
+import * as text from internal.text
+import {
+    Writer, StrTab, SectionHeader, newSection, writeSectionHeader, hex,
+    ELF_REL, SHT_PROGBITS, SHT_NOBITS, SHT_SYMTAB, SHT_STRTAB, SHT_REL, SHF_WRITE, SHF_ALLOC, SHF_EXEC,
+    SHN_ABS, SHN_COMMON, STB_LOCAL, STB_GLOBAL, STB_WEAK, STT_NOTYPE, STT_FUNC, STT_SECTION, writeHeaderFor,
+    MACHINE_ARM, ARM_EABI_FLAGS,
+} from "./elf.av"
+
+const STT_OBJECT = 1
+
+// ARM relocation kinds.
+const R_ARM_ABS32 = 2
+const R_ARM_REL32 = 3
+const R_ARM_THM_CALL = 10
+const R_ARM_THM_JUMP24 = 30
+const R_ARM_THM_MOVW_ABS_NC = 47
+const R_ARM_THM_MOVT_ABS = 48
+const R_ARM_THM_JUMP19 = 51
+
+class Stmt {
+    declare {
+        line: integer
+        labels: string[]
+        op: string
+        args: string[]
+        wide: boolean // a branch / literal load / adr that had to take its long form
+        size: integer // its size on the pass before
+        far: boolean // ARMv6-M: a branch that needs the long jump (`push`, `ldr`, `str`, `pop {pc}`)
+    }
+}
+
+const IDENT_CHARS = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.$"
+
+function isIdentChar(c: string): boolean => IDENT_CHARS.includes(c)
+function isDigit(c: string): boolean => c >= "0" && c <= "9"
+
+// The same two questions about a whole text, without making an array of its characters.
+function allIdent(s: string): boolean {
+    for (const i of 0..s.length) {
+        const c = s.codePointAt(i)
+        if (!((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 46 || c == 36)) { return false }
+    }
+    return true
+}
+
+function allDigits(s: string): boolean {
+    for (const i of 0..s.length) {
+        const c = s.codePointAt(i)
+        if (c < 48 || c > 57) { return false }
+    }
+    return true
+}
+
+// Removes comments: `/* ... */`, `@ ...`, `// ...`, and lines that start with `#` (what the C preprocessor
+// would have taken); quoted text is kept.
+function stripComments(src: string): string {
+    const out: string[] = []
+    let block = false
+    for (const line of src.split("\n")) {
+        if (!block && !line.includes("\"") && !line.includes("@") && !line.includes("/") && !line.trim().startsWith("#")) {
+            out.push(line)
+            continue
+        }
+        if (!block && line.trim().startsWith("#")) {
+            out.push("")
+            continue
+        }
+        const cs = line.chars()
+        let s = ""
+        let i = 0
+        let quote = false
+        while (i < cs.length) {
+            const c = cs[i]
+            const next = if (i + 1 < cs.length) { cs[i + 1] } else { "" }
+            if (block) {
+                if (c == "*" && next == "/") {
+                    block = false
+                    i += 2
+                } else {
+                    i += 1
+                }
+                continue
+            }
+            if (quote) {
+                s += c
+                if (c == "\\" && next != "") {
+                    s += next
+                    i += 2
+                    continue
+                }
+                if (c == "\"") { quote = false }
+                i += 1
+                continue
+            }
+            if (c == "\"") {
+                quote = true
+                s += c
+                i += 1
+            } else if (c == "/" && next == "*") {
+                block = true
+                i += 2
+            } else if (c == "@" || (c == "/" && next == "/")) {
+                break
+            } else {
+                s += c
+                i += 1
+            }
+        }
+        out.push(s)
+    }
+    return out.join("\n")
+}
+
+// Splits at `sep` where it is not inside quotes, brackets or braces.
+function splitTop(s: string, sep: string): string[] {
+    if (!s.includes(sep)) { return [s] }
+    // By character number, cutting each part out at the end
+    const parts: string[] = []
+    const cut = sep.codePointAt(0)
+    const n = s.length
+    let start = 0
+    let depth = 0
+    let quote = false
+    let escaped = false
+    for (const i of 0..n) {
+        const c = s.codePointAt(i)
+        if (quote) {
+            if (escaped) { escaped = false } else if (c == 92) { escaped = true } else if (c == 34) { quote = false }
+            continue
+        }
+        if (c == 34) { quote = true }
+        if (c == 40 || c == 91 || c == 123) { depth += 1 }
+        if (c == 41 || c == 93 || c == 125) { depth -= 1 }
+        if (c == cut && depth == 0) {
+            parts.push(s.slice(start, i))
+            start = i + 1
+        }
+    }
+    parts.push(s.slice(start, n))
+    return parts
+}
+
+// Numeric labels: `1:` may be defined many times; `1b` is the latest before, `1f` the next.
+class NumLabels {
+    declare {
+        counts: Map<string, integer>
+    }
+
+    function defineLabel(n: string): string {
+        const k = this.counts.get(n) ?? 0
+        this.counts.set(n, k + 1)
+        return `.L${n}__${k}`
+    }
+
+    function rewrite(s: string): string {
+        if (s.startsWith("\"")) { return s }
+        // Nothing to do unless a digit is followed by `b` or `f`
+        let maybe = false
+        for (const i of 1..s.length) {
+            const c = s.codePointAt(i)
+            if ((c == 98 || c == 102) && s.codePointAt(i - 1) >= 48 && s.codePointAt(i - 1) <= 57) {
+                maybe = true
+                break
+            }
+        }
+        if (!maybe) { return s }
+        let out = ""
+        let word = ""
+        const flush = () => {
+            const last = if (word.length > 1) { word[word.length - 1] } else { "" }
+            const digits = word.slice(0, word.length - 1)
+            if ((last == "b" || last == "f") && digits.length > 0 && allDigits(digits)) {
+                const k = this.counts.get(digits) ?? 0
+                out += if (last == "b") { `.L${digits}__${k - 1}` } else { `.L${digits}__${k}` }
+            } else {
+                out += word
+            }
+            word = ""
+        }
+        for (const c of s) {
+            if (isIdentChar(c)) {
+                word += c
+            } else {
+                flush()
+                out += c
+            }
+        }
+        flush()
+        return out
+    }
+}
+
+function parseSource(src: string): Stmt[] {
+    const out: Stmt[] = []
+    const nums = NumLabels { counts: new Map() }
+    const none: string[] = []
+    const lines = stripComments(src).split("\n")
+    for (const li of 0..lines.length) {
+        const line = lines[li]
+        if (!line.includes(";")) {
+            parseStatement(line, li + 1, nums, none, out)
+        } else {
+            for (const piece of splitTop(line, ";")) { parseStatement(piece, li + 1, nums, none, out) }
+        }
+    }
+    return out
+}
+
+// One statement of line `line` (`none`: the list of no labels that statements without labels share).
+function parseStatement(piece: string, line: integer, nums: NumLabels, none: string[], out: Stmt[]) {
+    let rest = piece.trim()
+    let labels = none
+    while (true) {
+        const n = rest.indexOf(":")
+        if (n <= 0) { break }
+        const name = rest.slice(0, n)
+        if (!allIdent(name)) { break }
+        if (labels.length == 0) { labels = [] }
+        labels.push(if (allDigits(name)) { nums.defineLabel(name) } else { name })
+        rest = rest.slice(n + 1).trim()
+    }
+    let op = ""
+    let args: string[] = []
+    if (rest != "") {
+        let n = rest.indexOf(" ")
+        const tab = rest.indexOf("\t")
+        if (n < 0 || (tab >= 0 && tab < n)) { n = tab }
+        if (n < 0) { n = rest.length }
+        op = rest.slice(0, n).toLowerCase()
+        const operands = rest.slice(n).trim()
+        if (operands != "") {
+            args = splitTop(operands, ",")
+            for (const k of 0..args.length) { args[k] = nums.rewrite(args[k].trim()) }
+        }
+    }
+    if (op != "" || !labels.isEmpty()) {
+        out.push(Stmt { line: line, labels: labels, op: op, args: args, wide: false, size: -1, far: false })
+    }
+}
+
+// The value of an expression: a number, or a symbol plus a number; `pc`: minus the place itself (`name - .`).
+class Rv {
+    declare {
+        sym: string
+        off: integer
+        pc: boolean
+    }
+}
+
+function num(v: integer): Rv => Rv { sym: "", off: v, pc: false }
+
+class Label {
+    declare {
+        section: integer
+        offset: integer
+    }
+}
+
+class Reloc {
+    declare {
+        offset: integer
+        kind: integer
+        sym: string // a symbol name, or `#<section index>`
+    }
+}
+
+class Section {
+    declare {
+        name: string
+        flags: integer
+        nobits: boolean
+        data: u8[]
+        align: integer
+        relocs: Reloc[]
+        pools: integer // the literal pools placed so far in this pass
+    }
+}
+
+// An entry of a literal pool: the value of `ldr rX, =expr`.
+class PoolEntry {
+    declare {
+        expr: string
+        section: integer
+        pool: integer
+        index: integer
+    }
+}
+
+const CONDS = ["eq", "ne", "cs", "cc", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al"]
+
+function condCode(c: string): integer {
+    if (c == "hs") { return 2 }
+    if (c == "lo") { return 3 }
+    return CONDS.indexOf(c)
+}
+
+// The mnemonics without `s`, condition or width, and whether they take an `s`.
+const BASES_S = ["mov", "mvn", "add", "sub", "adc", "sbc", "rsb", "and", "orr", "eor", "bic", "orn", "mul", "lsl", "lsr", "asr", "ror", "neg", "rrx"]
+const BASES = [
+    "cmp", "cmn", "tst", "teq", "movw", "movt", "addw", "subw", "mla", "mls", "umull", "smull", "umlal", "smlal", "udiv", "sdiv",
+    "uxtb", "uxth", "sxtb", "sxth", "rev", "rev16", "revsh", "clz", "rbit", "ubfx", "sbfx", "bfi", "bfc",
+    "ldr", "ldrb", "ldrh", "ldrsb", "ldrsh", "ldrd", "str", "strb", "strh", "strd",
+    "ldm", "ldmia", "ldmfd", "ldmdb", "stm", "stmia", "stmea", "stmdb", "stmfd", "push", "pop",
+    "b", "bl", "bx", "blx", "cbz", "cbnz", "adr",
+    "mrs", "msr", "cpsid", "cpsie", "nop", "wfi", "wfe", "sev", "yield", "bkpt", "svc", "dmb", "dsb", "isb", "udf",
+]
+
+// Splits a mnemonic into (base, s, condition (-1: none), width ("", "w", "n")); null if unknown.
+function splitMnemonic(op: string): (string, boolean, integer, string) || null {
+    let m = op
+    let width = ""
+    if (m.endsWith(".w")) {
+        width = "w"
+        m = m.slice(0, m.length - 2)
+    } else if (m.endsWith(".n")) {
+        width = "n"
+        m = m.slice(0, m.length - 2)
+    }
+    if (m.startsWith("it") && m.length <= 5 && m.slice(2).chars().every(c => c == "t" || c == "e")) {
+        return (m, false, -1, width)
+    }
+    if (BASES.includes(m) || BASES_S.includes(m)) { return (m, false, -1, width) }
+    // Base + [s] + [cond]
+    for (const n of [5, 4, 3, 2, 1]) {
+        if (n > m.length) { continue }
+        const base = m.slice(0, n)
+        const rest = m.slice(n)
+        const takesS = BASES_S.includes(base)
+        if (!takesS && !BASES.includes(base)) { continue }
+        if (rest == "s" && takesS) { return (base, true, -1, width) }
+        if (rest.length == 2 && condCode(rest) >= 0) { return (base, false, condCode(rest), width) }
+        if (rest.length == 3 && rest.startsWith("s") && takesS && condCode(rest.slice(1)) >= 0) {
+            return (base, true, condCode(rest.slice(1)), width)
+        }
+    }
+    return null
+}
+
+const SYSREGS: Map<string, integer> = sysregs()
+
+function sysregs(): Map<string, integer> {
+    const m: Map<string, integer> = new Map()
+    for (const (n, v) of [("apsr", 0), ("apsr_nzcvq", 0), ("iapsr", 1), ("eapsr", 2), ("xpsr", 3), ("ipsr", 5), ("epsr", 6), ("iepsr", 7),
+        ("msp", 8), ("psp", 9), ("primask", 16), ("basepri", 17), ("basepri_max", 18), ("faultmask", 19), ("control", 20)]) {
+        m.set(n, v)
+    }
+    return m
+}
+
+// A register number, or -1.
+function regOf(s: string): integer {
+    const t = s.trim().toLowerCase()
+    if (t == "sp") { return 13 }
+    if (t == "lr") { return 14 }
+    if (t == "pc") { return 15 }
+    if (t == "ip") { return 12 }
+    if (t == "fp") { return 11 }
+    if (t == "sl") { return 10 }
+    if (t == "sb") { return 9 }
+    if (t.length >= 2 && t.length <= 3 && t.startsWith("r") && t.slice(1).chars().every(isDigit)) {
+        const n = integer(t.slice(1))
+        if (n <= 15) { return n }
+    }
+    return -1
+}
+
+function low(r: integer): boolean => r >= 0 && r < 8
+
+// The 12-bit form of a Thumb-2 "modified immediate", or -1 if the value has none.
+function modImm(value: integer): integer {
+    const v = value & 0xFFFF_FFFF
+    if (v <= 0xFF) { return v }
+    const b = v & 0xFF
+    if (v == (b | b << 16)) { return 0x100 | b }
+    if (v == (b << 8 | b << 24)) { return 0x200 | (v >> 8 & 0xFF) }
+    if (v == (b | b << 8 | b << 16 | b << 24)) { return 0x300 | b }
+    // An 8-bit value with its top bit set, rotated right by 8 ... 31
+    for (const rot of 8..32) {
+        // Rotate left by `rot` to undo it
+        const back = ((v << rot) | (v >>> (32 - rot))) & 0xFFFF_FFFF
+        if (back >= 0x80 && back <= 0xFF) { return rot << 7 | (back & 0x7F) }
+    }
+    return -1
+}
+
+class Assembler {
+    declare {
+        file: string
+        sections: Section[]
+        cur: integer
+        labels: Map<string, Label> // this pass
+        prev: Map<string, Label> // the pass before
+        sets: Map<string, integer>
+        globals: string[]
+        weaks: string[]
+        funcs: string[]
+        objects: Map<string, integer> // `.lcomm`: name -> size
+        commons: Map<string, (integer, integer)> // `.comm`: name -> (size, alignment)
+        used: string[] // names referred to (those defined nowhere become undefined symbols)
+        thumbFunc: boolean // `.thumb_func`: the next label is a function
+        itConds: integer[] // the conditions of the rest of the current `it` block
+        pool: PoolEntry[] // this pass's literal pool entries
+        final: boolean // the last pass: relocations are kept
+        v6m: boolean // `.arch armv6-m` / `.cpu cortex-m0`: 16-bit Thumb only (and `bl`, `msr`, `mrs`, barriers)
+        line: integer
+        stmt: Stmt
+    }
+
+    function sec(): Section {
+        if (this.cur < 0) { this.switchTo(".text", "", "") }
+        return this.sections[this.cur]
+    }
+
+    function switchTo(name: string, flags: string, kind: string) {
+        for (const i of 0..this.sections.length) {
+            if (this.sections[i].name == name) {
+                this.cur = i
+                return
+            }
+        }
+        let f = SHF_ALLOC
+        let nobits = name == ".bss" || name.startsWith(".bss.")
+        if (flags == "") {
+            if (name == ".text" || name.startsWith(".text.")) { f = f | SHF_EXEC }
+            if (name == ".data" || name.startsWith(".data.") || nobits) { f = f | SHF_WRITE }
+        } else {
+            f = 0
+            for (const c of flags) {
+                if (c == "a") { f = f | SHF_ALLOC }
+                if (c == "w") { f = f | SHF_WRITE }
+                if (c == "x") { f = f | SHF_EXEC }
+            }
+        }
+        if (kind == "%nobits" || kind == "@nobits") { nobits = true }
+        if (kind == "%progbits" || kind == "@progbits") { nobits = false }
+        this.sections.push(Section { name: name, flags: f, nobits: nobits, data: [], align: if (name == ".text") { 4 } else { 1 }, relocs: [], pools: 0 })
+        this.cur = this.sections.length - 1
+    }
+
+    function here(): integer => this.sec().data.length
+
+    // Stops with the message; typed as a number so it can stand where one is expected.
+    function fail(msg: string): integer {
+        throw new Error(`${this.file}:${this.line}: ${msg}`)
+    }
+
+    function emit8(v: integer) {
+        const s = this.sec()
+        if (s.nobits && v != 0) { this.fail("a section without contents (.bss) can only hold zeros") }
+        s.data.push(u8(v))
+    }
+
+    function emit16(v: integer) {
+        this.emit8(v & 0xFF)
+        this.emit8(v >> 8 & 0xFF)
+    }
+
+    function emit32(v: integer) {
+        this.emit16(v & 0xFFFF)
+        this.emit16(v >> 16 & 0xFFFF)
+    }
+
+    // A 32-bit Thumb instruction: the first halfword, then the second.
+    function wide2(hw1: integer, hw2: integer) {
+        // ARMv6-M has only `bl`, `msr`, `mrs` and the barriers of the 32-bit instructions
+        if (this.v6m) {
+            const ok = (hw1 & 0xF800) == 0xF000 && (hw2 & 0xD000) == 0xD000 || (hw1 & 0xFFF0) == 0xF380 || hw1 == 0xF3EF || hw1 == 0xF3BF
+            if (!ok) { this.fail(`\`${this.stmt.op}\` with these operands needs a 32-bit Thumb-2 instruction, which a Cortex-M0 (ARMv6-M) does not have`) }
+        }
+        this.emit16(hw1)
+        this.emit16(hw2)
+    }
+
+    function define(name: string) {
+        if (this.labels.has(name)) { this.fail(`the label \`${name}\` is defined twice`) }
+        if (this.sets.has(name)) { this.fail(`\`${name}\` is already a constant (.set)`) }
+        this.labels.set(name, Label { section: this.cur, offset: this.here() })
+        if (this.thumbFunc) {
+            if (!this.funcs.includes(name)) { this.funcs.push(name) }
+            this.thumbFunc = false
+        }
+    }
+
+    // Where a label is: this pass if it is defined already, else where it was on the pass before.
+    function where(name: string): Label || null {
+        const l = this.labels.get(name)
+        if (l != null) { return l }
+        return this.prev.get(name)
+    }
+
+    function known(name: string): boolean => this.labels.has(name) || this.prev.has(name)
+
+    // A name defined here that is not global: references to it are worked out here.
+    function localLabel(name: string): boolean => this.known(name) && !this.globals.includes(name) && !this.weaks.includes(name)
+
+    function eval(src: string): Rv {
+        const p = ExprParser { a: this, cs: src.chars(), i: 0, src: src }
+        const v = p.expr()
+        p.skipSpace()
+        if (p.i < p.cs.length) { this.fail(`cannot read \`${src}\``) }
+        return v
+    }
+
+    // An expression that must be a number now.
+    function evalNum(src: string): integer {
+        const v = this.eval(src)
+        if (v.sym != "" || v.pc) { this.fail(`\`${src}\` must be a number known here`) }
+        return v.off
+    }
+
+    // `#value`, `#:lower16:x` or a bare value: the value and its "lower16"/"upper16" mark.
+    function imm(src: string): (Rv, string) {
+        let s = src.trim()
+        if (s.startsWith("#")) { s = s.slice(1).trim() }
+        if (s.startsWith(":lower16:")) { return (this.eval(s.slice(9)), "lower16") }
+        if (s.startsWith(":upper16:")) { return (this.eval(s.slice(9)), "upper16") }
+        return (this.eval(s), "")
+    }
+
+    function immNum(src: string): integer {
+        const (v, mark) = this.imm(src)
+        if (mark != "" || v.sym != "" || v.pc) { this.fail(`\`${src}\` must be a number known here`) }
+        return v.off
+    }
+
+    function isImm(src: string): boolean => src.trim().startsWith("#")
+
+    function reg(src: string): integer {
+        const r = regOf(src)
+        if (r < 0) { this.fail(`expected a register, found \`${src}\``) }
+        return r
+    }
+
+    // A 32-bit value at the current place: a number, or a relocation (R_ARM_ABS32 / R_ARM_REL32).
+    function data32(v: Rv) {
+        const s = this.sec()
+        if (v.sym == "") {
+            if (v.pc) {
+                // `number - .`: not useful, but well defined
+                this.emit32(v.off - this.here())
+            } else {
+                this.emit32(v.off)
+            }
+            return
+        }
+        const (target, addend) = this.relocTarget(v.sym, v.off, false)
+        if (v.pc) {
+            this.addReloc(R_ARM_REL32, target)
+        } else {
+            this.addReloc(R_ARM_ABS32, target)
+        }
+        this.emit32(addend)
+    }
+
+    // The symbol a relocation names for `name + off`, and what the place holds: the name itself for globals,
+    // undefined names and functions (`named`: always), else the section with the label's offset added.
+    function relocTarget(name: string, off: integer, named: boolean): (string, integer) {
+        const l = this.where(name)
+        if (l == null || !this.localLabel(name) || this.funcs.includes(name) || named) {
+            if (!this.used.includes(name)) { this.used.push(name) }
+            return (name, off)
+        }
+        return (`#${l.section}`, l.offset + off)
+    }
+
+    function addReloc(kind: integer, target: string) {
+        if (this.final) {
+            this.sec().relocs.push(Reloc { offset: this.here(), kind: kind, sym: target })
+        }
+    }
+
+    function runPass(stmts: Stmt[]): boolean {
+        this.sections = []
+        this.cur = -1
+        this.labels = new Map()
+        this.thumbFunc = false
+        this.itConds = []
+        this.pool = []
+        let changed = false
+        for (const st of stmts) {
+            this.line = st.line
+            this.stmt = st
+            for (const l of st.labels) { this.define(l) }
+            if (st.op == "") { continue }
+            const before = this.cur
+            const start = this.here()
+            this.statement(st)
+            const size = if (this.cur == before) { this.here() - start } else { 0 }
+            if (size != st.size) {
+                changed = true
+                st.size = size
+            }
+        }
+        // The literal pools still open, at the end of their sections
+        for (const i of 0..this.sections.length) {
+            this.cur = i
+            this.flushPool()
+        }
+        for (const name of this.labels.keys()) {
+            const now = this.labels.get(name) ?? Label { section: 0, offset: 0 }
+            const old = this.prev.get(name)
+            if (old == null || old.offset != now.offset || old.section != now.section) { changed = true }
+        }
+        this.prev = this.labels
+        return changed
+    }
+
+    function statement(st: Stmt) {
+        if (st.op.startsWith(".")) {
+            this.directive(st.op, st.args)
+            return
+        }
+        if (st.op.startsWith("v") && this.itConds.isEmpty()) {
+            if (this.sec().nobits) { this.fail("instructions in a section without contents") }
+            this.vfp(st.op.toLowerCase(), st.args)
+            return
+        }
+        const parts = splitMnemonic(st.op)
+        if (parts == null) { this.fail(`unknown instruction \`${st.op}\``) }
+        const (base, s, cond, width) = parts ?? ("", false, -1, "")
+        // An instruction inside an `it` block takes the condition the block gives it
+        let inIt = false
+        if (!this.itConds.isEmpty()) {
+            const want = this.itConds[0]
+            this.itConds = this.itConds.slice(1)
+            if (cond != want && !(base == "b" && cond < 0)) {
+                this.fail(`inside this \`it\` block the instruction must be \`${st.op}${CONDS[want]}\` (condition ${CONDS[want]})`)
+            }
+            inIt = true
+        } else if (cond >= 0 && base != "b") {
+            this.fail(`\`${st.op}\`: a condition on this instruction needs an \`it\` block before it`)
+        }
+        if (this.sec().nobits) { this.fail("instructions in a section without contents") }
+        this.encode(st, base, s, if (inIt) { -1 } else { cond }, width, inIt)
+    }
+
+    function directive(op: string, args: string[]) {
+        switch (op) {
+            case ".cpu": case ".arch":
+                const what = if (args.isEmpty()) { "" } else { args[0].trim().toLowerCase() }
+                this.v6m = what == "armv6-m" || what == "armv6s-m" || what.startsWith("cortex-m0") || what == "cortex-m1"
+                break
+            case ".syntax": case ".fpu": case ".eabi_attribute": case ".file": case ".ident": case ".size": case ".func": case ".endfunc": case ".fnstart": case ".fnend": case ".cantunwind": case ".end": case ".arm_attribute":
+                break
+            case ".thumb":
+                break
+            case ".code":
+                if (args.length != 1 || args[0].trim() != "16") { this.fail("only Thumb code (`.code 16`) is assembled here") }
+                break
+            case ".arm":
+                this.fail("only Thumb code is assembled here (`.arm` is not supported: Cortex-M runs Thumb only)")
+                break
+            case ".text":
+                this.switchTo(".text", "", "")
+                break
+            case ".data":
+                this.switchTo(".data", "", "")
+                break
+            case ".bss":
+                this.switchTo(".bss", "", "")
+                break
+            case ".section":
+                if (args.isEmpty()) { this.fail("`.section` needs a name") }
+                const flags = if (args.length > 1) { args[1].trim().replaceAll("\"", "") } else { "" }
+                const kind = if (args.length > 2) { args[2].trim() } else { "" }
+                this.switchTo(args[0].trim(), flags, kind)
+                break
+            case ".global": case ".globl":
+                for (const a of args) {
+                    if (!this.globals.includes(a.trim())) { this.globals.push(a.trim()) }
+                }
+                break
+            case ".weak":
+                for (const a of args) {
+                    if (!this.weaks.includes(a.trim())) { this.weaks.push(a.trim()) }
+                }
+                break
+            case ".type":
+                if (args.length == 2 && (args[1].trim() == "%function" || args[1].trim() == "@function" || args[1].trim() == "function")) {
+                    if (!this.funcs.includes(args[0].trim())) { this.funcs.push(args[0].trim()) }
+                }
+                break
+            case ".thumb_func":
+                this.thumbFunc = true
+                break
+            case ".set": case ".equ":
+                if (args.length != 2) { this.fail("`.set name, value`") }
+                this.sets.set(args[0].trim(), this.evalNum(args[1]))
+                break
+            case ".word": case ".long": case ".4byte": case ".int":
+                for (const a of args) { this.data32(this.eval(a)) }
+                break
+            case ".short": case ".hword": case ".2byte":
+                for (const a of args) { this.emit16(this.evalNum(a)) }
+                break
+            case ".byte":
+                for (const a of args) { this.emit8(this.evalNum(a)) }
+                break
+            case ".quad": case ".8byte":
+                for (const a of args) {
+                    const v = this.evalNum(a)
+                    this.emit32(v)
+                    this.emit32(v >> 32)
+                }
+                break
+            case ".ascii": case ".asciz": case ".string":
+                for (const a of args) {
+                    for (const b of unquote(a.trim())) { this.emit8(integer(b)) }
+                    if (op != ".ascii") { this.emit8(0) }
+                }
+                break
+            case ".space": case ".skip": case ".zero":
+                const n = this.evalNum(args[0])
+                const fill = if (args.length > 1) { this.evalNum(args[1]) } else { 0 }
+                for (const i of 0..n) { this.emit8(fill) }
+                break
+            case ".fill":
+                const n = this.evalNum(args[0])
+                const size = if (args.length > 1) { this.evalNum(args[1]) } else { 1 }
+                const v = if (args.length > 2) { this.evalNum(args[2]) } else { 0 }
+                for (const i of 0..n) {
+                    for (const k of 0..size) { this.emit8(if (k < 4) { v >> (k * 8) } else { 0 }) }
+                }
+                break
+            case ".align": case ".p2align":
+                this.align(1 << this.evalNum(args[0]))
+                break
+            case ".balign":
+                this.align(this.evalNum(args[0]))
+                break
+            case ".ltorg": case ".pool":
+                this.flushPool()
+                break
+            case ".lcomm":
+                const name = args[0].trim()
+                const size = this.evalNum(args[1])
+                const saved = this.cur
+                this.switchTo(".bss", "", "")
+                const al = if (args.length > 2) { this.evalNum(args[2]) } else if (size >= 4) { 4 } else { 1 }
+                this.align(al)
+                this.define(name)
+                this.objects.set(name, size)
+                for (const i of 0..size) { this.emit8(0) }
+                this.cur = saved
+                break
+            case ".comm":
+                const name = args[0].trim()
+                this.commons.set(name, (this.evalNum(args[1]), if (args.length > 2) { this.evalNum(args[2]) } else { 4 }))
+                break
+            default:
+                this.fail(`unknown directive \`${op}\``)
+        }
+    }
+
+    function align(n: integer) {
+        if (n <= 1) { return }
+        const s = this.sec()
+        if (n > s.align) { s.align = n }
+        // Code is padded with `nop`, as clang does
+        if ((s.flags & SHF_EXEC) != 0 && !s.nobits) {
+            if (this.here() % 2 == 1) { this.emit8(0) }
+            while (this.here() % n != 0) { this.emit16(0xBF00) }
+        } else {
+            while (this.here() % n != 0) { this.emit8(0) }
+        }
+    }
+
+    // The pool entry for `expr` (made if new) in the section's next pool.
+    function poolEntry(expr: string): PoolEntry {
+        const s = this.sec()
+        for (const e of this.pool) {
+            if (e.section == this.cur && e.pool == s.pools && e.expr == expr) { return e }
+        }
+        let n = 0
+        for (const e of this.pool) {
+            if (e.section == this.cur && e.pool == s.pools) { n += 1 }
+        }
+        const e = PoolEntry { expr: expr, section: this.cur, pool: s.pools, index: n }
+        this.pool.push(e)
+        return e
+    }
+
+    function flushPool() {
+        const s = this.sec()
+        const entries = this.pool.filter(e => e.section == this.cur && e.pool == s.pools)
+        s.pools += 1
+        if (entries.isEmpty()) { return }
+        // Aligned with zero bytes
+        if (s.align < 4) { s.align = 4 }
+        while (this.here() % 4 != 0) { this.emit8(0) }
+        this.labels.set(`#pool:${this.cur}:${s.pools - 1}`, Label { section: this.cur, offset: this.here() })
+        for (const e of entries) { this.data32(this.eval(e.expr)) }
+    }
+
+    // The distance to a local label from the instruction's pc (its address + 4), or null when the name is not
+    // a label of this section that is worked out here.
+    function localDistance(name: string, off: integer): integer || null {
+        // On the first pass a label further on is not known yet: taken as near for now
+        if (!this.known(name) && !this.final && this.prev.isEmpty()) { return 0 }
+        if (!this.localLabel(name)) { return null }
+        const l = this.where(name)
+        if (l == null || l.section != this.cur) { return null }
+        return l.offset + off - (this.here() + 4)
+    }
+
+    function branchTarget(src: string): (string, integer) {
+        const v = this.eval(src)
+        if (v.pc) { this.fail(`a branch goes to a label: \`${src}\``) }
+        if (v.sym == "") { this.fail(`a branch to a number (\`${src}\`) is not supported: branch to a label`) }
+        return (v.sym, v.off)
+    }
+
+    // B (T4) / BL: the 25-bit offset `d` (from pc), as two halfwords; `link` for BL.
+    function longBranch(d: integer, link: boolean) {
+        if (d < -16777216 || d > 16777214) { this.fail("the branch target is too far (more than 16 MiB)") }
+        const v = d >> 1
+        const s = if (d < 0) { 1 } else { 0 }
+        const i1 = (v >> 22) & 1
+        const i2 = (v >> 21) & 1
+        const j1 = (1 - (i1 ^ s)) & 1
+        const j2 = (1 - (i2 ^ s)) & 1
+        const imm10 = (v >> 11) & 0x3FF
+        const imm11 = v & 0x7FF
+        this.wide2(0xF000 | s << 10 | imm10, (if (link) { 0xD000 } else { 0x9000 }) | j1 << 13 | j2 << 11 | imm11)
+    }
+
+    // B<cond> (T3): a 21-bit offset.
+    function condBranchWide(cond: integer, d: integer) {
+        if (d < -1048576 || d > 1048574) { this.fail("the conditional branch target is too far (more than 1 MiB)") }
+        const v = d >> 1
+        const s = if (d < 0) { 1 } else { 0 }
+        const j2 = (v >> 18) & 1
+        const j1 = (v >> 17) & 1
+        const imm6 = (v >> 11) & 0x3F
+        const imm11 = v & 0x7FF
+        this.wide2(0xF000 | s << 10 | cond << 6 | imm6, 0x8000 | j1 << 13 | j2 << 11 | imm11)
+    }
+
+    function encode(st: Stmt, base: string, s: boolean, cond: integer, width: string, inIt: boolean) {
+        const a = st.args
+        const n = a.length
+        // May the 16-bit form of an instruction whose 16-bit form sets the flags outside an `it` block be
+        // used?
+        const narrowS = width != "w" && (s != inIt)
+        const narrow = width != "w"
+        if (base.startsWith("it") && base != "it" || base == "it") {
+            if (this.v6m) { this.fail("`it` blocks are Thumb-2, which a Cortex-M0 (ARMv6-M) does not have") }
+            if (n != 1) { this.fail("`it` needs a condition: `it eq`") }
+            const first = condCode(a[0].trim().toLowerCase())
+            if (first < 0 || first == 14 && base.length > 2) { this.fail(`not a condition for \`it\`: ${a[0]}`) }
+            const pattern = base.slice(2)
+            const conds = [first]
+            let mask = 0
+            let bit = 3
+            for (const c of pattern) {
+                const same = c == "t"
+                const b0 = if (same) { first & 1 } else { 1 - (first & 1) }
+                mask = mask | b0 << bit
+                conds.push(if (same) { first } else { first ^ 1 })
+                bit -= 1
+            }
+            mask = mask | 1 << bit
+            this.itConds = conds
+            this.emit16(0xBF00 | first << 4 | mask)
+            return
+        }
+        switch (base) {
+            case "nop":
+                if (width == "w") { this.wide2(0xF3AF, 0x8000) } else { this.emit16(0xBF00) }
+                break
+            case "yield":
+                this.emit16(0xBF10)
+                break
+            case "wfe":
+                this.emit16(0xBF20)
+                break
+            case "wfi":
+                this.emit16(0xBF30)
+                break
+            case "sev":
+                this.emit16(0xBF40)
+                break
+            case "bkpt":
+                this.emit16(0xBE00 | (if (n > 0) { this.immNum(a[0]) & 0xFF } else { 0 }))
+                break
+            case "svc":
+                this.emit16(0xDF00 | (this.immNum(a[0]) & 0xFF))
+                break
+            case "udf":
+                this.emit16(0xDE00 | (if (n > 0) { this.immNum(a[0]) & 0xFF } else { 0 }))
+                break
+            case "cpsid": case "cpsie":
+                const what = a[0].trim().toLowerCase()
+                let bits = 0
+                if (what.includes("i")) { bits = bits | 2 }
+                if (what.includes("f")) { bits = bits | 1 }
+                this.emit16((if (base == "cpsid") { 0xB670 } else { 0xB660 }) | bits)
+                break
+            case "dmb": case "dsb": case "isb":
+                const opt = if (n == 0 || a[0].trim().toLowerCase() == "sy") { 15 } else { this.immNum(a[0]) }
+                let k: integer
+                switch (base) {
+                    case "dmb":
+                        k = 0x8F50
+                        break
+                    case "dsb":
+                        k = 0x8F40
+                        break
+                    default:
+                        k = 0x8F60
+                }
+                this.wide2(0xF3BF, k | opt)
+                break
+            case "mrs":
+                const sr = SYSREGS.get(a[1].trim().toLowerCase())
+                if (sr == null) { this.fail(`unknown special register \`${a[1]}\``) }
+                this.wide2(0xF3EF, 0x8000 | this.reg(a[0]) << 8 | (sr ?? 0))
+                break
+            case "msr":
+                const name = a[0].trim().toLowerCase()
+                const sr = SYSREGS.get(name)
+                if (sr == null) { this.fail(`unknown special register \`${a[0]}\``) }
+                this.wide2(0xF380 | this.reg(a[1]), 0x8800 | (sr ?? 0))
+                break
+            case "bx":
+                this.emit16(0x4700 | this.reg(a[0]) << 3)
+                break
+            case "blx":
+                const r = regOf(a[0])
+                if (r < 0) { this.fail("`blx label` switches to ARM code, which Cortex-M cannot run: use `bl`") }
+                this.emit16(0x4780 | r << 3)
+                break
+            case "b":
+                this.branch(st, cond, width, a[0])
+                break
+            case "bl":
+                const (name, off) = this.branchTarget(a[0])
+                const d = this.localDistance(name, off)
+                if (d != null) {
+                    this.longBranch(d, true)
+                } else {
+                    const (t, addend) = this.relocTarget(name, off, true)
+                    this.addReloc(R_ARM_THM_CALL, t)
+                    this.longBranch(addend - 4, true)
+                }
+                break
+            case "cbz": case "cbnz":
+                if (this.v6m) { this.fail("`cbz` / `cbnz` are Thumb-2 instructions, which a Cortex-M0 (ARMv6-M) does not have") }
+                const rn = this.reg(a[0])
+                const (name, off) = this.branchTarget(a[1])
+                const d0 = this.localDistance(name, off)
+                if (d0 == null) { this.fail("`cbz` / `cbnz` reach only a label of this section that is not global") }
+                const d = d0 ?? 0
+                // A label further on whose place is not known yet counts as near
+                if (!low(rn)) { this.fail("`cbz` / `cbnz` take r0 ... r7") }
+                if ((d < 0 || d > 126) && this.final) { this.fail(`\`${base}\` reaches only 126 bytes forward (the label is ${d} bytes from it)`) }
+                const v = if (d < 0 || d > 126) { 0 } else { d >> 1 }
+                this.emit16((if (base == "cbz") { 0xB100 } else { 0xB900 }) | (v >> 5 & 1) << 9 | (v & 31) << 3 | rn)
+                break
+            case "adr":
+                this.adr(st, this.reg(a[0]), a[1], width)
+                break
+            case "mov": case "movs":
+                this.mov(base, s, a, narrow, narrowS, inIt)
+                break
+            case "mvn":
+                const rd = this.reg(a[0])
+                if (this.isImm(a[1])) {
+                    const v = this.immNum(a[1])
+                    const m = modImm(v)
+                    if (m < 0) { this.fail(`\`${a[1]}\` cannot be encoded in \`mvn\``) }
+                    this.modImmOp(3, if (s) { 1 } else { 0 }, 15, rd, m, 0)
+                } else {
+                    const rm = this.reg(a[1])
+                    if (n == 2 && narrowS && low(rd) && low(rm)) {
+                        this.emit16(0x43C0 | rm << 3 | rd)
+                    } else {
+                        this.shifted(3, s, 15, rd, rm, a.slice(2))
+                    }
+                }
+                break
+            case "movw": case "movt":
+                const rd = this.reg(a[0])
+                const (v, mark) = this.imm(a[1])
+                let value = v.off
+                if (v.sym != "" || v.pc) {
+                    if (v.pc) { this.fail("`movw` / `movt` take an address or a number") }
+                    const (t, addend) = this.relocTarget(v.sym, v.off, true)
+                    this.addReloc(if (base == "movw") { R_ARM_THM_MOVW_ABS_NC } else { R_ARM_THM_MOVT_ABS }, t)
+                    value = addend
+                } else if (mark == "upper16") {
+                    value = value >> 16
+                }
+                value = value & 0xFFFF
+                this.wide2((if (base == "movw") { 0xF240 } else { 0xF2C0 }) | (value >> 11 & 1) << 10 | value >> 12, (value >> 8 & 7) << 12 | rd << 8 | (value & 0xFF))
+                break
+            case "add": case "sub":
+                this.addSub(base, s, a, narrowS, narrow, inIt)
+                break
+            case "addw": case "subw":
+                const rd = this.reg(a[0])
+                const rn = if (n == 3) { this.reg(a[1]) } else { rd }
+                const v = this.immNum(a[n - 1])
+                this.plainImm(if (base == "addw") { 0xF200 } else { 0xF2A0 }, rn, rd, v)
+                break
+            case "adc": case "sbc":
+                const rd = this.reg(a[0])
+                const op = if (base == "adc") { 10 } else { 11 }
+                if (this.isImm(a[n - 1])) {
+                    const rn = if (n == 3) { this.reg(a[1]) } else { rd }
+                    const m = modImm(this.immNum(a[n - 1]))
+                    if (m < 0) { this.fail(`\`${a[n - 1]}\` cannot be encoded in \`${base}\``) }
+                    this.modImmOp(op, if (s) { 1 } else { 0 }, rn, rd, m, 0)
+                    return
+                }
+                const rn = if (n >= 3) { this.reg(a[1]) } else { rd }
+                const rm = this.reg(a[if (n >= 3) { 2 } else { 1 }])
+                if (narrowS && rd == rn && low(rd) && low(rm) && n <= 3) {
+                    this.emit16((if (base == "adc") { 0x4140 } else { 0x4180 }) | rm << 3 | rd)
+                } else {
+                    this.shifted(op, s, rn, rd, rm, a.slice(3))
+                }
+                break
+            case "and": case "orr": case "eor": case "bic": case "orn":
+                this.logic(base, s, a, narrowS)
+                break
+            case "rsb": case "neg":
+                const rd = this.reg(a[0])
+                const rn = if (base == "neg") { this.reg(a[1]) } else if (n == 3) { this.reg(a[1]) } else { rd }
+                if (base == "neg" || this.isImm(a[n - 1])) {
+                    const v = if (base == "neg") { 0 } else { this.immNum(a[n - 1]) }
+                    if (v == 0 && narrowS && low(rd) && low(rn)) {
+                        this.emit16(0x4240 | rn << 3 | rd)
+                        return
+                    }
+                    const m = modImm(v)
+                    if (m < 0) { this.fail(`\`${a[n - 1]}\` cannot be encoded in \`rsb\``) }
+                    this.modImmOp(14, if (s) { 1 } else { 0 }, rn, rd, m, 0)
+                } else {
+                    const rm = this.reg(a[if (n >= 3) { 2 } else { 1 }])
+                    this.shifted(14, s, rn, rd, rm, a.slice(3))
+                }
+                break
+            case "cmp": case "cmn": case "tst": case "teq":
+                this.compare(base, a, width)
+                break
+            case "mul":
+                const rd = this.reg(a[0])
+                const rn = this.reg(a[1])
+                const rm = if (n == 3) { this.reg(a[2]) } else { rd }
+                if (narrowS && low(rd) && low(rn) && low(rm) && (rd == rm || rd == rn)) {
+                    this.emit16(0x4340 | (if (rd == rm) { rn } else { rm }) << 3 | rd)
+                } else {
+                    if (s) { this.fail("`muls` with these registers has no encoding (the 32-bit `mul` does not set the flags)") }
+                    this.wide2(0xFB00 | rn, 0xF000 | rd << 8 | rm)
+                }
+                break
+            case "mla": case "mls":
+                const (rd, rn, rm, ra) = (this.reg(a[0]), this.reg(a[1]), this.reg(a[2]), this.reg(a[3]))
+                this.wide2(0xFB00 | rn, ra << 12 | rd << 8 | (if (base == "mls") { 0x10 } else { 0 }) | rm)
+                break
+            case "umull": case "smull": case "umlal": case "smlal":
+                const (lo, hi, rn, rm) = (this.reg(a[0]), this.reg(a[1]), this.reg(a[2]), this.reg(a[3]))
+                let k: integer
+                switch (base) {
+                    case "smull":
+                        k = 0xFB80
+                        break
+                    case "umull":
+                        k = 0xFBA0
+                        break
+                    case "smlal":
+                        k = 0xFBC0
+                        break
+                    default:
+                        k = 0xFBE0
+                }
+                this.wide2(k | rn, lo << 12 | hi << 8 | rm)
+                break
+            case "udiv": case "sdiv":
+                const rd = this.reg(a[0])
+                const rn = if (n == 3) { this.reg(a[1]) } else { rd }
+                const rm = this.reg(a[n - 1])
+                this.wide2((if (base == "udiv") { 0xFBB0 } else { 0xFB90 }) | rn, 0xF0F0 | rd << 8 | rm)
+                break
+            case "lsl": case "lsr": case "asr": case "ror":
+                this.shift(base, s, a, narrowS)
+                break
+            case "rrx":
+                this.wide2(0xEA4F | (if (s) { 0x10 } else { 0 }), this.reg(a[0]) << 8 | 0x30 | this.reg(a[n - 1]))
+                break
+            case "uxtb": case "uxth": case "sxtb": case "sxth":
+                const rd = this.reg(a[0])
+                const rm = this.reg(a[1])
+                let rot = 0
+                if (n > 2) {
+                    const t = a[2].trim().toLowerCase()
+                    if (!t.startsWith("ror")) { this.fail("an extension takes `ror #8`, `#16` or `#24`") }
+                    rot = this.immNum(t.slice(3)) / 8
+                }
+                if (narrow && rot == 0 && low(rd) && low(rm)) {
+                    let k: integer
+                    switch (base) {
+                        case "sxth":
+                            k = 0xB200
+                            break
+                        case "sxtb":
+                            k = 0xB240
+                            break
+                        case "uxth":
+                            k = 0xB280
+                            break
+                        default:
+                            k = 0xB2C0
+                    }
+                    this.emit16(k | rm << 3 | rd)
+                } else {
+                    let k: integer
+                    switch (base) {
+                        case "sxth":
+                            k = 0xFA0F
+                            break
+                        case "uxth":
+                            k = 0xFA1F
+                            break
+                        case "sxtb":
+                            k = 0xFA4F
+                            break
+                        default:
+                            k = 0xFA5F
+                    }
+                    this.wide2(k, 0xF080 | rd << 8 | rot << 4 | rm)
+                }
+                break
+            case "rev": case "rev16": case "revsh":
+                const rd = this.reg(a[0])
+                const rm = this.reg(a[1])
+                // 0: rev, 1: rev16, 2: revsh
+                let which = 2
+                switch (base) {
+                    case "rev": which = 0; break
+                    case "rev16": which = 1; break
+                }
+                if (narrow && low(rd) && low(rm)) {
+                    this.emit16([0xBA00, 0xBA40, 0xBAC0][which] | rm << 3 | rd)
+                } else {
+                    this.wide2(0xFA90 | rm, [0xF080, 0xF090, 0xF0B0][which] | rd << 8 | rm)
+                }
+                break
+            case "clz":
+                const rd = this.reg(a[0])
+                const rm = this.reg(a[1])
+                this.wide2(0xFAB0 | rm, 0xF080 | rd << 8 | rm)
+                break
+            case "rbit":
+                const rd = this.reg(a[0])
+                const rm = this.reg(a[1])
+                this.wide2(0xFA90 | rm, 0xF0A0 | rd << 8 | rm)
+                break
+            case "ubfx": case "sbfx":
+                const (rd, rn) = (this.reg(a[0]), this.reg(a[1]))
+                const (lsb, w) = (this.immNum(a[2]), this.immNum(a[3]))
+                this.wide2((if (base == "ubfx") { 0xF3C0 } else { 0xF340 }) | rn, (lsb >> 2) << 12 | rd << 8 | (lsb & 3) << 6 | (w - 1))
+                break
+            case "bfi": case "bfc":
+                const rd = this.reg(a[0])
+                const rn = if (base == "bfi") { this.reg(a[1]) } else { 15 }
+                const k = if (base == "bfi") { 2 } else { 1 }
+                const (lsb, w) = (this.immNum(a[k]), this.immNum(a[k + 1]))
+                this.wide2(0xF360 | rn, (lsb >> 2) << 12 | rd << 8 | (lsb & 3) << 6 | (lsb + w - 1))
+                break
+            case "ldr": case "ldrb": case "ldrh": case "ldrsb": case "ldrsh": case "str": case "strb": case "strh":
+                this.loadStore(st, base, a, width)
+                break
+            case "ldrd": case "strd":
+                this.loadStoreDouble(base, a)
+                break
+            case "push": case "pop":
+                const list = this.regList(a[0])
+                this.pushPop(base == "push", list, width)
+                break
+            case "ldm": case "ldmia": case "ldmfd": case "stm": case "stmia": case "stmea": case "ldmdb": case "stmdb": case "stmfd":
+                let rnText = a[0].trim()
+                const wb = rnText.endsWith("!")
+                if (wb) { rnText = rnText.slice(0, rnText.length - 1) }
+                const rn = this.reg(rnText)
+                const list = this.regList(a[1])
+                const load = base.startsWith("ldm")
+                const before = base == "ldmdb" || base == "stmdb" || base == "stmfd"
+                if (!before && narrow && rn < 8 && (list & 0xFF00) == 0) {
+                    // 16-bit: `stm` always writes back; `ldm` writes back unless rn is loaded
+                    const inlist = (list >> rn & 1) == 1
+                    if (load && wb != !inlist) {
+                    } else if (!load && !wb) {
+                    } else {
+                        this.emit16((if (load) { 0xC800 } else { 0xC000 }) | rn << 8 | list)
+                        return
+                    }
+                }
+                if (before && rn == 13 && wb && !load) {
+                    this.pushPop(true, list, "w")
+                    return
+                }
+                if (!before && rn == 13 && wb && load) {
+                    this.pushPop(false, list, "w")
+                    return
+                }
+                const k = if (load) { if (before) { 0xE910 } else { 0xE890 } } else { if (before) { 0xE900 } else { 0xE880 } }
+                this.wide2(k | (if (wb) { 0x20 } else { 0 }) | rn, list)
+                break
+            default:
+                this.fail(`\`${st.op}\` is not supported`)
+        }
+    }
+
+    // `b label` / `b<cond> label`.
+    function branch(st: Stmt, cond: integer, width: string, target: string) {
+        const (name, off) = this.branchTarget(target)
+        const d = this.localDistance(name, off)
+        if (this.v6m) {
+            this.branchV6m(st, cond, name, off, d)
+            return
+        }
+        if (d == null) {
+            const (t, addend) = this.relocTarget(name, off, true)
+            if (cond < 0) {
+                this.addReloc(R_ARM_THM_JUMP24, t)
+                this.longBranch(addend - 4, false)
+            } else {
+                this.addReloc(R_ARM_THM_JUMP19, t)
+                this.condBranchWide(cond, addend - 4)
+            }
+            return
+        }
+        const dist = d
+        if (!st.wide && width != "w") {
+            const fits = if (cond < 0) { dist >= -2048 && dist <= 2046 } else { dist >= -256 && dist <= 254 }
+            if (fits || !this.final && !this.knownNow(name)) {
+                // A label further on is taken from the pass before: if it is out of reach now, the next pass
+                // makes the branch long
+                if (fits) {
+                    if (cond < 0) {
+                        this.emit16(0xE000 | (dist >> 1 & 0x7FF))
+                    } else {
+                        this.emit16(0xD000 | cond << 8 | (dist >> 1 & 0xFF))
+                    }
+                    return
+                }
+            }
+            st.wide = true
+        }
+        if (cond < 0) {
+            this.longBranch(dist, false)
+        } else {
+            this.condBranchWide(cond, dist)
+        }
+    }
+
+    function knownNow(name: string): boolean => this.labels.has(name)
+
+    // ARMv6-M has no `b.w`: a conditional branch out of reach becomes `b<!cond>` over a 16-bit `b`, and one
+    // further than that jumps through a word holding the address.
+    function branchV6m(st: Stmt, cond: integer, name: string, off: integer, d: integer || null) {
+        if (d != null && !st.wide) {
+            const dist = d
+            const fits = if (cond < 0) { dist >= -2048 && dist <= 2046 } else { dist >= -256 && dist <= 254 }
+            if (fits) {
+                if (cond < 0) {
+                    this.emit16(0xE000 | (dist >> 1 & 0x7FF))
+                } else {
+                    this.emit16(0xD000 | cond << 8 | (dist >> 1 & 0xFF))
+                }
+                return
+            }
+            st.wide = true
+        }
+        if (cond >= 0 && d != null && !st.far) {
+            const dist = d - 2
+            if (dist >= -2048 && dist <= 2046) {
+                this.emit16(0xD000 | (cond ^ 1) << 8)
+                this.emit16(0xE000 | (dist >> 1 & 0x7FF))
+                return
+            }
+        }
+        st.wide = true
+        st.far = true
+        if (cond >= 0) {
+            this.emit16(0xD000 | (cond ^ 1) << 8 | 6)
+        }
+        const start = this.here()
+        const w = if ((start + 8) % 4 == 0) { start + 8 } else { start + 10 }
+        this.emit16(0xB403)
+        this.emit16(0x4800 | (w - ((start + 6) & ~3)) >> 2)
+        this.emit16(0x9001)
+        this.emit16(0xBD01)
+        if (w == start + 10) { this.emit16(0x46C0) }
+        this.data32(Rv { sym: name, off: off + (if (this.funcs.includes(name)) { 0 } else { 1 }), pc: false })
+        if (w == start + 8) { this.emit16(0x46C0) }
+    }
+
+    // `adr rd, label`.
+    function adr(st: Stmt, rd: integer, target: string, width: string) {
+        const v = this.eval(target)
+        const d0 = if (v.sym == "") { null } else { this.localDistance(v.sym, v.off) }
+        if (d0 == null) { this.fail("`adr` reaches only a label of this section that is not global") }
+        // From the address of the instruction + 4, rounded down to a multiple of 4
+        const d = (d0 ?? 0) + ((this.here() + 4) % 4)
+        if (!st.wide && width != "w" && low(rd) && d >= 0 && d <= 1020 && d % 4 == 0) {
+            this.emit16(0xA000 | rd << 8 | d >> 2)
+            return
+        }
+        if (!st.wide && width != "w" && low(rd) && !this.final) {
+            st.wide = true
+        }
+        st.wide = true
+        if (d >= 0) {
+            this.plainImm(0xF20F, 0, rd, d)
+        } else {
+            this.plainImm(0xF2AF, 0, rd, -d)
+        }
+    }
+
+    // A "plain binary immediate" instruction (addw, subw, adr.w): a 12-bit value.
+    function plainImm(k: integer, rn: integer, rd: integer, v: integer) {
+        if (v < 0 || v > 4095) { this.fail(`the number ${v} does not fit in 12 bits`) }
+        this.wide2(k | (v >> 11 & 1) << 10 | rn, (v >> 8 & 7) << 12 | rd << 8 | (v & 0xFF))
+    }
+
+    // A data-processing instruction with a modified immediate (`m`: its 12-bit form).
+    function modImmOp(op: integer, s: integer, rn: integer, rd: integer, m: integer, _unused: integer) {
+        this.wide2(0xF000 | (m >> 11 & 1) << 10 | op << 5 | s << 4 | rn, (m >> 8 & 7) << 12 | rd << 8 | (m & 0xFF))
+    }
+
+    // A data-processing instruction with a register, maybe shifted (`shift`: the rest of the operands, such
+    // as ["lsl #2"]).
+    function shifted(op: integer, s: boolean, rn: integer, rd: integer, rm: integer, shift: string[]) {
+        let typ = 0
+        let amount = 0
+        if (!shift.isEmpty()) {
+            const t = shift[0].trim().toLowerCase()
+            if (t == "rrx") {
+                typ = 3
+            } else {
+                const kind = t.slice(0, 3)
+                switch (kind) {
+                    case "lsl":
+                        typ = 0
+                        break
+                    case "lsr":
+                        typ = 1
+                        break
+                    case "asr":
+                        typ = 2
+                        break
+                    case "ror":
+                        typ = 3
+                        break
+                    default:
+                        typ = this.fail(`unknown shift \`${shift[0]}\``)
+                }
+                amount = this.immNum(t.slice(3))
+                if (amount == 32 && (typ == 1 || typ == 2)) { amount = 0 }
+            }
+        }
+        this.wide2(0xEA00 | op << 5 | (if (s) { 0x10 } else { 0 }) | rn, (amount >> 2 & 7) << 12 | rd << 8 | (amount & 3) << 6 | typ << 4 | rm)
+    }
+
+    function mov(base: string, s: boolean, a: string[], narrow: boolean, narrowS: boolean, inIt: boolean) {
+        const rd = this.reg(a[0])
+        if (this.isImm(a[1]) || regOf(a[1]) < 0) {
+            const (v0, mark) = this.imm(a[1])
+            if (mark != "" || v0.sym != "") { this.fail("`mov` takes a number: use `movw` / `movt` for an address") }
+            const v = v0.off
+            if (narrowS && low(rd) && v >= 0 && v <= 255) {
+                this.emit16(0x2000 | rd << 8 | v)
+                return
+            }
+            // Clang takes `movw` for 256 ... 0xFFFF unless `.w` asks for the other form
+            const m = modImm(v)
+            if (m >= 0 && (s || !narrow || v < 256 || v > 0xFFFF)) {
+                this.modImmOp(2, if (s) { 1 } else { 0 }, 15, rd, m, 0)
+                return
+            }
+            if (!s && v >= 0 && v <= 0xFFFF) {
+                this.wide2(0xF240 | (v >> 11 & 1) << 10 | v >> 12, (v >> 8 & 7) << 12 | rd << 8 | (v & 0xFF))
+                return
+            }
+            const mn = modImm(~v)
+            if (mn >= 0) {
+                this.modImmOp(3, if (s) { 1 } else { 0 }, 15, rd, mn, 0)
+                return
+            }
+            this.fail(`the number ${v} cannot be moved in one instruction: use \`ldr ${a[0]}, =${v}\` or \`movw\` + \`movt\``)
+        }
+        const rm = this.reg(a[1])
+        if (a.length > 2) {
+            // `mov rd, rm, lsl #n` is the shift instruction
+            const t = a[2].trim().toLowerCase()
+            const kind = t.slice(0, 3)
+            if (this.isImm(t.slice(3).trim())) {
+                this.shift(kind, s, [a[0], a[1], t.slice(3).trim()], narrowS)
+            } else {
+                this.shift(kind, s, [a[0], a[1], t.slice(3).trim()], narrowS)
+            }
+            return
+        }
+        if (s) {
+            if (narrowS && low(rd) && low(rm)) {
+                this.emit16(rm << 3 | rd)      // (lsls rd, rm, #0)
+            } else {
+                this.wide2(0xEA5F, rd << 8 | rm)
+            }
+            return
+        }
+        if (narrow) {
+            this.emit16(0x4600 | (rd >> 3) << 7 | rm << 3 | (rd & 7))
+        } else {
+            this.wide2(0xEA4F, rd << 8 | rm)
+        }
+    }
+
+    function addSub(base: string, s: boolean, a: string[], narrowS: boolean, narrow: boolean, inIt: boolean) {
+        const n = a.length
+        const rd = this.reg(a[0])
+        const rn = if (n >= 3) { this.reg(a[1]) } else { rd }
+        const last = a[if (n >= 3) { 2 } else { 1 }]
+        let add = base == "add"
+        if (this.isImm(last) || regOf(last) < 0) {
+            let v = this.immNum(last)
+            if (v < 0 && v != -0x8000_0000) {
+                v = -v
+                add = !add
+            }
+            if (rn == 15 && !s) {
+                this.fail("`add rd, pc, #n` is written `adr rd, label`")
+            }
+            if (rd == 13 && rn == 13 && !s && narrow && v % 4 == 0 && v <= 508) {
+                this.emit16((if (add) { 0xB000 } else { 0xB080 }) | v >> 2)
+                return
+            }
+            if (rn == 13 && low(rd) && add && !s && narrow && v % 4 == 0 && v <= 1020) {
+                this.emit16(0xA800 | rd << 8 | v >> 2)
+                return
+            }
+            if (narrowS && low(rd) && low(rn)) {
+                // Three operands and a small number: the 3-bit form, as clang picks it
+                if (n >= 3 && v <= 7) {
+                    this.emit16((if (add) { 0x1C00 } else { 0x1E00 }) | v << 6 | rn << 3 | rd)
+                    return
+                }
+                if (rd == rn && v <= 255) {
+                    this.emit16((if (add) { 0x3000 } else { 0x3800 }) | rd << 8 | v)
+                    return
+                }
+                if (v <= 7) {
+                    this.emit16((if (add) { 0x1C00 } else { 0x1E00 }) | v << 6 | rn << 3 | rd)
+                    return
+                }
+            }
+            const m = modImm(v)
+            if (m >= 0) {
+                this.modImmOp(if (add) { 8 } else { 13 }, if (s) { 1 } else { 0 }, rn, rd, m, 0)
+                return
+            }
+            if (!s && v >= 0 && v <= 4095) {
+                this.plainImm(if (add) { 0xF200 } else { 0xF2A0 }, rn, rd, v)
+                return
+            }
+            this.fail(`the number ${v} cannot be added in one instruction`)
+        }
+        const rm = this.reg(last)
+        const shift = if (n >= 4) { a.slice(3) } else { [] }
+        if (shift.isEmpty()) {
+            // `add rd, rm` without `s` is the 16-bit form that never sets the flags
+            if (narrowS && low(rd) && low(rn) && low(rm) && !(n == 2 && !s)) {
+                this.emit16((if (add) { 0x1800 } else { 0x1A00 }) | rm << 6 | rn << 3 | rd)
+                return
+            }
+            if (add && !s && narrow && (rd == rn || rd == rm) && !(rd == 15 && rn == 15)) {
+                const other = if (rd == rn) { rm } else { rn }
+                this.emit16(0x4400 | (rd >> 3) << 7 | other << 3 | (rd & 7))
+                return
+            }
+        }
+        this.shifted(if (add) { 8 } else { 13 }, s, rn, rd, rm, shift)
+    }
+
+    function logic(base: string, s: boolean, a: string[], narrowS: boolean) {
+        const n = a.length
+        const rd = this.reg(a[0])
+        const rn = if (n >= 3) { this.reg(a[1]) } else { rd }
+        const last = a[if (n >= 3) { 2 } else { 1 }]
+        let op: integer
+        switch (base) {
+            case "and":
+                op = 0
+                break
+            case "bic":
+                op = 1
+                break
+            case "orr":
+                op = 2
+                break
+            case "orn":
+                op = 3
+                break
+            default:
+                op = 4
+        }
+        if (this.isImm(last)) {
+            const v = this.immNum(last)
+            let m = modImm(v)
+            let o = op
+            if (m < 0) {
+                // `and` with ~v is `bic` with v, `orr` with ~v is `orn` with v
+                let other: integer
+                switch (op) {
+                    case 0:
+                        other = 1
+                        break
+                    case 1:
+                        other = 0
+                        break
+                    case 2:
+                        other = 3
+                        break
+                    case 3:
+                        other = 2
+                        break
+                    default:
+                        other = -1
+                }
+                if (other >= 0) {
+                    m = modImm(~v)
+                    o = other
+                }
+            }
+            if (m < 0) { this.fail(`\`${last}\` cannot be encoded in \`${base}\``) }
+            this.modImmOp(o, if (s) { 1 } else { 0 }, rn, rd, m, 0)
+            return
+        }
+        const rm = this.reg(last)
+        const shift = if (n >= 4) { a.slice(3) } else { [] }
+        if (shift.isEmpty() && op != 3 && narrowS && low(rd) && low(rn) && low(rm) && (rd == rn || (rd == rm && op != 1))) {
+            const other = if (rd == rn) { rm } else { rn }
+            let k: integer
+            switch (op) {
+                case 0:
+                    k = 0x4000
+                    break
+                case 1:
+                    k = 0x4380
+                    break
+                case 2:
+                    k = 0x4300
+                    break
+                default:
+                    k = 0x4040
+            }
+            this.emit16(k | other << 3 | rd)
+            return
+        }
+        this.shifted(op, s, rn, rd, rm, shift)
+    }
+
+    function compare(base: string, a: string[], width: string) {
+        const rn = this.reg(a[0])
+        const narrow = width != "w"
+        if (this.isImm(a[1])) {
+            let v = this.immNum(a[1])
+            let b = base
+            if (b == "cmp" && v < 0) {
+                b = "cmn"
+                v = -v
+            } else if (b == "cmn" && v < 0) {
+                b = "cmp"
+                v = -v
+            }
+            if (b == "cmp" && narrow && low(rn) && v >= 0 && v <= 255) {
+                this.emit16(0x2800 | rn << 8 | v)
+                return
+            }
+            const m = modImm(v)
+            if (m < 0) { this.fail(`\`${a[1]}\` cannot be encoded in \`${base}\``) }
+            let op: integer
+            switch (b) {
+                case "cmp":
+                    op = 13
+                    break
+                case "cmn":
+                    op = 8
+                    break
+                case "tst":
+                    op = 0
+                    break
+                default:
+                    op = 4
+            }
+            this.modImmOp(op, 1, rn, 15, m, 0)
+            return
+        }
+        const rm = this.reg(a[1])
+        const shift = a.slice(2)
+        if (shift.isEmpty() && narrow) {
+            if (low(rn) && low(rm)) {
+                let k: integer
+                switch (base) {
+                    case "cmp":
+                        k = 0x4280
+                        break
+                    case "cmn":
+                        k = 0x42C0
+                        break
+                    case "tst":
+                        k = 0x4200
+                        break
+                    default:
+                        k = -1
+                }
+                if (k >= 0) {
+                    this.emit16(k | rm << 3 | rn)
+                    return
+                }
+            } else if (base == "cmp") {
+                this.emit16(0x4500 | (rn >> 3) << 7 | rm << 3 | (rn & 7))
+                return
+            }
+        }
+        let op: integer
+        switch (base) {
+            case "cmp":
+                op = 13
+                break
+            case "cmn":
+                op = 8
+                break
+            case "tst":
+                op = 0
+                break
+            default:
+                op = 4
+        }
+        this.shifted(op, true, rn, 15, rm, shift)
+    }
+
+    function shift(base: string, s: boolean, a: string[], narrowS: boolean) {
+        const n = a.length
+        const rd = this.reg(a[0])
+        const rm = if (n >= 3) { this.reg(a[1]) } else { rd }
+        const last = a[n - 1]
+        let typ: integer
+        switch (base) {
+            case "lsl":
+                typ = 0
+                break
+            case "lsr":
+                typ = 1
+                break
+            case "asr":
+                typ = 2
+                break
+            default:
+                typ = 3
+        }
+        if (this.isImm(last)) {
+            let v = this.immNum(last)
+            if (narrowS && typ != 3 && low(rd) && low(rm) && !(typ == 0 && v == 0)) {
+                let k: integer
+                switch (typ) {
+                    case 0:
+                        k = 0x0000
+                        break
+                    case 1:
+                        k = 0x0800
+                        break
+                    default:
+                        k = 0x1000
+                }
+                this.emit16(k | (v & 31) << 6 | rm << 3 | rd)
+                return
+            }
+            if (v == 32 && (typ == 1 || typ == 2)) { v = 0 }
+            this.wide2(0xEA4F | (if (s) { 0x10 } else { 0 }), (v >> 2 & 7) << 12 | rd << 8 | (v & 3) << 6 | typ << 4 | rm)
+            return
+        }
+        // By a register: `lsls rd, rd, rs` (16-bit) or the 32-bit form
+        const rs = this.reg(last)
+        if (narrowS && low(rd) && low(rs) && rd == rm) {
+            let k: integer
+            switch (typ) {
+                case 0:
+                    k = 0x4080
+                    break
+                case 1:
+                    k = 0x40C0
+                    break
+                case 2:
+                    k = 0x4100
+                    break
+                default:
+                    k = 0x41C0
+            }
+            this.emit16(k | rs << 3 | rd)
+            return
+        }
+        this.wide2(0xFA00 | typ << 5 | (if (s) { 0x10 } else { 0 }) | rm, 0xF000 | rd << 8 | rs)
+    }
+
+    function regList(src: string): integer {
+        const t = src.trim()
+        if (!t.startsWith("{") || !t.endsWith("}")) { this.fail(`expected a register list such as {r4, r7, lr}, found \`${src}\``) }
+        let list = 0
+        for (const part of t.slice(1, t.length - 1).split(",")) {
+            const p = part.trim()
+            if (p == "") { continue }
+            const dash = p.indexOf("-")
+            if (dash > 0) {
+                const lo = this.reg(p.slice(0, dash))
+                const hi = this.reg(p.slice(dash + 1))
+                for (const r of lo..hi + 1) { list = list | 1 << r }
+            } else {
+                list = list | 1 << this.reg(p)
+            }
+        }
+        return list
+    }
+
+    function pushPop(push: boolean, list: integer, width: string) {
+        const extra = if (push) { 1 << 14 } else { 1 << 15 }
+        if (width != "w" && (list & ~(0xFF | extra)) == 0) {
+            this.emit16((if (push) { 0xB400 } else { 0xBC00 }) | (if ((list & extra) != 0) { 0x100 } else { 0 }) | (list & 0xFF))
+            return
+        }
+        // One register: `str rt, [sp, #-4]!` / `ldr rt, [sp], #4`
+        let count = 0
+        let only = 0
+        for (const r of 0..16) {
+            if ((list >> r & 1) == 1) {
+                count += 1
+                only = r
+            }
+        }
+        if (count == 1) {
+            if (push) { this.wide2(0xF84D, only << 12 | 0xD04) } else { this.wide2(0xF85D, only << 12 | 0xB04) }
+            return
+        }
+        this.wide2(if (push) { 0xE92D } else { 0xE8BD }, list)
+    }
+
+    // The VFP instructions of a Cortex-M4F / M7 / M33 with single-precision registers s0-s31.
+
+    function sreg(src: string): integer {
+        const t = src.trim().toLowerCase()
+        if (t.length >= 2 && t.length <= 3 && t.startsWith("s") && t.slice(1).chars().every(isDigit)) {
+            const n = integer(t.slice(1))
+            if (n <= 31) { return n }
+        }
+        this.fail(`expected a single-precision register (s0 ... s31), found \`${src}\``)
+        return 0
+    }
+
+    // Puts register numbers into the D:Vd, N:Vn, M:Vm fields.
+    function vd(n: integer): integer => (n & 1) << 22 | (n >> 1) << 12
+    function vn(n: integer): integer => (n & 1) << 7 | (n >> 1) << 16
+    function vm(n: integer): integer => (n & 1) << 5 | (n >> 1)
+
+    function vemit(word: integer) {
+        this.wide2(word >> 16 & 0xFFFF, word & 0xFFFF)
+    }
+
+    function vfp(op: string, a: string[]) {
+        const n = a.length
+        switch (op) {
+            case "vadd.f32": case "vsub.f32": case "vmul.f32": case "vdiv.f32":
+                if (n != 3) { this.fail(`\`${op}\` takes three registers: \`${op} s0, s0, s1\``) }
+                let base: integer
+                switch (op) {
+                    case "vadd.f32":
+                        base = 0xEE300A00
+                        break
+                    case "vsub.f32":
+                        base = 0xEE300A40
+                        break
+                    case "vmul.f32":
+                        base = 0xEE200A00
+                        break
+                    default:
+                        base = 0xEE800A00
+                }
+                this.vemit(base | this.vd(this.sreg(a[0])) | this.vn(this.sreg(a[1])) | this.vm(this.sreg(a[2])))
+                break
+            case "vneg.f32": case "vabs.f32": case "vsqrt.f32": case "vmov.f32": case "vcvt.f32.s32": case "vcvt.f32.u32": case "vcvt.s32.f32": case "vcvt.u32.f32": case "vcvtr.s32.f32":
+                if (n != 2) { this.fail(`\`${op}\` takes two registers`) }
+                let base: integer
+                switch (op) {
+                    case "vneg.f32":
+                        base = 0xEEB10A40
+                        break
+                    case "vabs.f32":
+                        base = 0xEEB00AC0
+                        break
+                    case "vsqrt.f32":
+                        base = 0xEEB10AC0
+                        break
+                    case "vmov.f32":
+                        base = 0xEEB00A40
+                        break
+                    case "vcvt.f32.s32":
+                        base = 0xEEB80AC0
+                        break
+                    case "vcvt.f32.u32":
+                        base = 0xEEB80A40
+                        break
+                    case "vcvt.s32.f32":
+                        base = 0xEEBD0AC0
+                        break
+                    case "vcvtr.s32.f32":
+                        base = 0xEEBD0A40
+                        break
+                    default:
+                        base = 0xEEBC0AC0
+                }
+                this.vemit(base | this.vd(this.sreg(a[0])) | this.vm(this.sreg(a[1])))
+                break
+            case "vcmp.f32": case "vcmpe.f32":
+                if (n != 2) { this.fail(`\`${op}\` takes two operands: \`${op} s0, s1\``) }
+                const e = if (op == "vcmpe.f32") { 0x80 } else { 0 }
+                const second = a[1].trim()
+                if (second.startsWith("#")) {
+                    this.vemit(0xEEB50A40 | e | this.vd(this.sreg(a[0])))
+                } else {
+                    this.vemit(0xEEB40A40 | e | this.vd(this.sreg(a[0])) | this.vm(this.sreg(second)))
+                }
+                break
+            case "vmrs":
+                if (n != 2 || a[1].trim().toLowerCase() != "fpscr") { this.fail("`vmrs` here: `vmrs APSR_nzcv, fpscr` or `vmrs rN, fpscr`") }
+                const to = a[0].trim().toLowerCase()
+                const rt = if (to == "apsr_nzcv") { 15 } else { this.reg(a[0]) }
+                this.vemit(0xEEF10A10 | rt << 12)
+                break
+            case "vmsr":
+                if (n != 2 || a[0].trim().toLowerCase() != "fpscr") { this.fail("`vmsr` here: `vmsr fpscr, rN`") }
+                this.vemit(0xEEE10A10 | this.reg(a[1]) << 12)
+                break
+            case "vmov":
+                if (n != 2) { this.fail("`vmov` takes two registers: `vmov s0, r0` or `vmov r0, s0`") }
+                const x = a[0].trim().toLowerCase()
+                if (x.startsWith("s")) {
+                    const y = a[1].trim().toLowerCase()
+                    if (y.startsWith("s")) {
+                        this.vemit(0xEEB00A40 | this.vd(this.sreg(x)) | this.vm(this.sreg(y)))
+                    } else {
+                        this.vemit(0xEE000A10 | this.vn(this.sreg(x)) | this.reg(a[1]) << 12)
+                    }
+                } else {
+                    this.vemit(0xEE100A10 | this.vn(this.sreg(a[1])) | this.reg(a[0]) << 12)
+                }
+                break
+            case "vldr": case "vstr": case "vldr.32": case "vstr.32":
+                if (n != 2) { this.fail(`\`${op}\` takes a register and a place: \`${op} s0, [r0, #4]\``) }
+                const inner = a[1].trim()
+                if (!inner.startsWith("[") || !inner.endsWith("]")) { this.fail(`\`${op}\`: expected [rN] or [rN, #offset]`) }
+                const parts = splitTop(inner.slice(1, inner.length - 1), ",")
+                const rn = this.reg(parts[0])
+                const off = if (parts.length > 1) { this.immNum(parts[1]) } else { 0 }
+                if (off % 4 != 0 || off < -1020 || off > 1020) { this.fail(`\`${op}\`: the offset must be a multiple of 4 from -1020 to 1020`) }
+                const u = if (off >= 0) { 1 << 23 } else { 0 }
+                const base = if (op.startsWith("vldr")) { 0xED100A00 } else { 0xED000A00 }
+                this.vemit(base | u | this.vd(this.sreg(a[0])) | rn << 16 | (if (off < 0) { -off } else { off }) / 4)
+                break
+            case "vpush": case "vpop":
+                if (n != 1) { this.fail(`\`${op}\` takes a list: \`${op} {s16-s31}\``) }
+                const t = a[0].trim()
+                if (!t.startsWith("{") || !t.endsWith("}")) { this.fail(`\`${op}\`: expected a list such as {s0-s3}`) }
+                const inside = t.slice(1, t.length - 1)
+                let first = -1
+                let count = 0
+                for (const part of inside.split(",")) {
+                    const p = part.trim()
+                    if (p == "") { continue }
+                    const dash = p.indexOf("-")
+                    const lo = this.sreg(if (dash > 0) { p.slice(0, dash) } else { p })
+                    const hi = if (dash > 0) { this.sreg(p.slice(dash + 1)) } else { lo }
+                    if (first < 0) { first = lo }
+                    if (lo != first + count) { this.fail(`\`${op}\`: the registers must follow each other`) }
+                    count += hi - lo + 1
+                }
+                const base = if (op == "vpush") { 0xED2D0A00 } else { 0xECBD0A00 }
+                this.vemit(base | this.vd(first) | count)
+                break
+            default:
+                this.fail(`unknown instruction \`${op}\` (the FPU instructions here are single precision: \`.f32\`)`)
+        }
+    }
+
+    function loadStore(st: Stmt, base: string, a: string[], width: string) {
+        const rt = this.reg(a[0])
+        const load = base.startsWith("ldr")
+        const narrow = width != "w"
+        const target = a[1].trim()
+        // `ldr rt, =value`
+        if (target.startsWith("=")) {
+            if (base != "ldr") { this.fail("`=value` goes with `ldr`") }
+            const expr = target.slice(1).trim()
+            const v = this.eval(expr)
+            if (v.sym == "" && !v.pc && !this.v6m) {
+                // A number that `mov` can make is made with it, as clang does
+                const x = v.off & 0xFFFF_FFFF
+                const m = modImm(x)
+                if (m >= 0) {
+                    this.modImmOp(2, 0, 15, rt, m, 0)
+                    return
+                }
+                if (x <= 0xFFFF) {
+                    this.wide2(0xF240 | (x >> 11 & 1) << 10 | x >> 12, (x >> 8 & 7) << 12 | rt << 8 | (x & 0xFF))
+                    return
+                }
+            }
+            const e = this.poolEntry(expr)
+            const s = this.sec()
+            const l = this.where(`#pool:${this.cur}:${e.pool}`)
+            // A pool not placed yet: as if right here, for the first pass
+            const at = if (l == null) { (this.here() + 4) & ~3 } else { l.offset + e.index * 4 }
+            this.literal(st, rt, at - ((this.here() + 4) & ~3), width)
+            return
+        }
+        // `ldr rt, label`
+        if (!target.startsWith("[")) {
+            if (base != "ldr") { this.fail(`\`${base}\` with a label is not supported`) }
+            const v = this.eval(target)
+            const d = if (v.sym == "") { null } else { this.localDistance(v.sym, v.off) }
+            if (d == null) { this.fail("`ldr rt, label` reaches only a label of this section that is not global") }
+            this.literal(st, rt, (d ?? 0) + ((this.here() + 4) % 4), width)
+            return
+        }
+        // [rn ...] forms
+        let inner = target
+        let wb = false
+        if (inner.endsWith("!")) {
+            wb = true
+            inner = inner.slice(0, inner.length - 1).trim()
+        }
+        if (!inner.endsWith("]")) { this.fail(`cannot read the address \`${target}\``) }
+        const parts = splitTop(inner.slice(1, inner.length - 1), ",").map(p => p.trim())
+        const rn = this.reg(parts[0])
+        const post = a.length == 3
+        // 16-bit sizes: 0 word, 1 byte, 2 halfword; -1 none
+        let size: integer
+        switch (base) {
+            case "ldr": case "str":
+                size = 4
+                break
+            case "ldrb": case "strb": case "ldrsb":
+                size = 1
+                break
+            default:
+                size = 2
+        }
+        const signed = base == "ldrsb" || base == "ldrsh"
+        // The 32-bit first halfword without Rn (T3/T4/T2 share it except for imm12's bit 7)
+        let t4: integer
+        switch (base) {
+            case "str":
+                t4 = 0xF840
+                break
+            case "ldr":
+                t4 = 0xF850
+                break
+            case "strb":
+                t4 = 0xF800
+                break
+            case "ldrb":
+                t4 = 0xF810
+                break
+            case "strh":
+                t4 = 0xF820
+                break
+            case "ldrh":
+                t4 = 0xF830
+                break
+            case "ldrsb":
+                t4 = 0xF910
+                break
+            default:
+                t4 = 0xF930
+        }
+        if (parts.length >= 2 && !this.isImm(parts[1]) && regOf(parts[1]) >= 0) {
+            // Register offset
+            const rm = this.reg(parts[1])
+            let sh = 0
+            if (parts.length > 2) {
+                const t = parts[2].toLowerCase()
+                if (!t.startsWith("lsl")) { this.fail("an index register takes `lsl #0` ... `lsl #3`") }
+                sh = this.immNum(t.slice(3))
+            }
+            if (narrow && sh == 0 && low(rt) && low(rn) && low(rm) && !wb && !post) {
+                let k: integer
+                switch (base) {
+                    case "str":
+                        k = 0x5000
+                        break
+                    case "strh":
+                        k = 0x5200
+                        break
+                    case "strb":
+                        k = 0x5400
+                        break
+                    case "ldrsb":
+                        k = 0x5600
+                        break
+                    case "ldr":
+                        k = 0x5800
+                        break
+                    case "ldrh":
+                        k = 0x5A00
+                        break
+                    case "ldrb":
+                        k = 0x5C00
+                        break
+                    default:
+                        k = 0x5E00
+                }
+                this.emit16(k | rm << 6 | rn << 3 | rt)
+                return
+            }
+            this.wide2(t4 | rn, rt << 12 | sh << 4 | rm)
+            return
+        }
+        const off = if (post) { this.immNum(a[2]) } else if (parts.length >= 2) { this.immNum(parts[1]) } else { 0 }
+        if (!wb && !post) {
+            if (narrow && !signed && low(rt) && low(rn) && off >= 0 && off % size == 0 && off < 32 * size) {
+                let k: integer
+                switch (base) {
+                    case "str":
+                        k = 0x6000
+                        break
+                    case "ldr":
+                        k = 0x6800
+                        break
+                    case "strb":
+                        k = 0x7000
+                        break
+                    case "ldrb":
+                        k = 0x7800
+                        break
+                    case "strh":
+                        k = 0x8000
+                        break
+                    default:
+                        k = 0x8800
+                }
+                this.emit16(k | (off / size) << 6 | rn << 3 | rt)
+                return
+            }
+            if (narrow && size == 4 && rn == 13 && low(rt) && off >= 0 && off <= 1020 && off % 4 == 0) {
+                this.emit16((if (load) { 0x9800 } else { 0x9000 }) | rt << 8 | off >> 2)
+                return
+            }
+            if (off >= 0 && off <= 4095) {
+                this.wide2(t4 | 0x80 | rn, rt << 12 | off)
+                return
+            }
+            if (off < 0 && off >= -255) {
+                this.wide2(t4 | rn, rt << 12 | 0xC00 | -off)
+                return
+            }
+            this.fail(`the offset ${off} is out of reach (-255 ... 4095)`)
+        }
+        if (off < -255 || off > 255) { this.fail(`the offset ${off} is out of reach (-255 ... 255 with writeback)`) }
+        const u = if (off >= 0) { 1 } else { 0 }
+        const p = if (post) { 0 } else { 1 }
+        this.wide2(t4 | rn, rt << 12 | 0x800 | p << 10 | u << 9 | 0x100 | (if (off >= 0) { off } else { -off }))
+    }
+
+    // A load from `d` bytes after the aligned pc: 16-bit when it can, else `ldr.w rt, [pc, #d]`.
+    function literal(st: Stmt, rt: integer, d: integer, width: string) {
+        // ARMv6-M: the 16-bit form only, 0 ... 1020 bytes on
+        if (this.v6m) {
+            if (!low(rt)) { this.fail("`ldr` from a literal takes r0 ... r7 on a Cortex-M0") }
+            if (d >= 0 && d <= 1020 && d % 4 == 0) {
+                this.emit16(0x4800 | rt << 8 | d >> 2)
+                return
+            }
+            if (this.final) { this.fail("the literal is out of reach (a Cortex-M0 reaches 1020 bytes on): put a `.ltorg` nearer") }
+            this.emit16(0x4800 | rt << 8)
+            return
+        }
+        if (!st.wide && width != "w" && low(rt) && d >= 0 && d <= 1020 && d % 4 == 0) {
+            this.emit16(0x4800 | rt << 8 | d >> 2)
+            return
+        }
+        if (!st.wide && !this.final) {
+            st.wide = true
+        }
+        st.wide = true
+        if (d < -4095 || d > 4095) { this.fail("the literal is out of reach (more than 4 KiB away): put a `.ltorg` nearer") }
+        if (d >= 0) { this.wide2(0xF8DF, rt << 12 | d) } else { this.wide2(0xF85F, rt << 12 | -d) }
+    }
+
+    function loadStoreDouble(base: string, a: string[]) {
+        const rt = this.reg(a[0])
+        const rt2 = this.reg(a[1])
+        let target = a[2].trim()
+        let wb = false
+        if (target.endsWith("!")) {
+            wb = true
+            target = target.slice(0, target.length - 1).trim()
+        }
+        const parts = splitTop(target.slice(1, target.length - 1), ",").map(p => p.trim())
+        const rn = this.reg(parts[0])
+        const post = a.length == 4
+        const off = if (post) { this.immNum(a[3]) } else if (parts.length > 1) { this.immNum(parts[1]) } else { 0 }
+        if (off % 4 != 0 || off < -1020 || off > 1020) { this.fail("`ldrd` / `strd` offsets are multiples of 4 within 1020") }
+        const p = if (post) { 0 } else { 1 }
+        const u = if (off >= 0) { 1 } else { 0 }
+        const w = if (wb || post) { 1 } else { 0 }
+        const l = if (base == "ldrd") { 1 } else { 0 }
+        this.wide2(0xE840 | p << 8 | u << 7 | w << 5 | l << 4 | rn, rt << 12 | rt2 << 8 | (if (off >= 0) { off } else { -off }) >> 2)
+    }
+}
+
+// Numbers (`42`, `0x2A`, `0b101`, `'A'`), names, `.` (here), and `| ^ & << >> + - * / %`, unary `- ~`,
+// brackets. The table of operators is made once, not on every call of `binary`.
+const BINARY_OPS = [["|"], ["^"], ["&"], ["<<", ">>"], ["+", "-"], ["*", "/", "%"]]
+
+class ExprParser {
+    declare {
+        a: Assembler
+        cs: string[]
+        i: integer
+        src: string
+    }
+
+    function skipSpace() {
+        while (this.i < this.cs.length && (this.cs[this.i] == " " || this.cs[this.i] == "\t")) { this.i += 1 }
+    }
+
+    function peek(): string {
+        this.skipSpace()
+        return if (this.i < this.cs.length) { this.cs[this.i] } else { "" }
+    }
+
+    function peek2(): string => if (this.i + 1 < this.cs.length) { this.cs[this.i] + this.cs[this.i + 1] } else { "" }
+
+    function expr(): Rv => this.binary(0)
+
+    function binary(level: integer): Rv {
+        const ops = BINARY_OPS
+        if (level >= ops.length) { return this.unary() }
+        let x = this.binary(level + 1)
+        while (true) {
+            this.skipSpace()
+            let found = ""
+            for (const o of ops[level]) {
+                if (o.length == 2 && this.peek2() == o) { found = o }
+                if (o.length == 1 && this.peek() == o && !(o == "|" && this.peek2() == "||")) { found = o }
+            }
+            if (found == "") { return x }
+            this.i += found.length
+            const y = this.binary(level + 1)
+            x = this.combine(x, y, found)
+        }
+    }
+
+    function combine(x: Rv, y: Rv, op: string): Rv {
+        if (op == "+") {
+            if (x.sym != "" && y.sym != "") { this.a.fail(`cannot add two addresses: ${this.src}`) }
+            return Rv { sym: x.sym + y.sym, off: x.off + y.off, pc: x.pc || y.pc }
+        }
+        if (op == "-") {
+            if (y.sym == "" && !y.pc) { return Rv { sym: x.sym, off: x.off - y.off, pc: x.pc } }
+            if (y.pc) {
+                // `name - .`: a number when the name is a label of this section, else the linker works it out
+                // (R_ARM_REL32)
+                if (y.sym != "" || x.pc) { this.a.fail(`cannot subtract this: ${this.src}`) }
+                const here = this.a.here()
+                if (x.sym == "") { return num(x.off - here - y.off) }
+                const l = this.a.where(x.sym)
+                if (l != null && l.section == this.a.cur && this.a.localLabel(x.sym)) { return num(l.offset + x.off - here - y.off) }
+                return Rv { sym: x.sym, off: x.off - y.off, pc: true }
+            }
+            // Name - name in the same section: a number
+            const l1 = if (x.sym == "") { null } else { this.a.where(x.sym) }
+            const l2 = this.a.where(y.sym)
+            if (l1 != null && l2 != null && l1.section == l2.section) {
+                return num(l1.offset + x.off - l2.offset - y.off)
+            }
+            if (x.sym == "" || l2 == null) {
+                // On the first pass a later label is unknown: take 0 for now
+                if (!this.a.final) { return num(0) }
+            }
+            this.a.fail(`cannot subtract \`${y.sym}\` here: ${this.src}`)
+        }
+        if (x.sym != "" || y.sym != "" || x.pc || y.pc) { this.a.fail(`\`${op}\` works on numbers only: ${this.src}`) }
+        const a = x.off
+        const b = y.off
+        let value2: integer
+        switch (op) {
+            case "|":
+                value2 = a | b
+                break
+            case "^":
+                value2 = a ^ b
+                break
+            case "&":
+                value2 = a & b
+                break
+            case "<<":
+                value2 = a << b
+                break
+            case ">>":
+                value2 = a >> b
+                break
+            case "*":
+                value2 = a * b
+                break
+            case "/":
+                value2 = if (b == 0) { this.a.fail("division by zero") } else { a / b }
+                break
+            default:
+                value2 = if (b == 0) { this.a.fail("division by zero") } else { a % b }
+        }
+        return num(value2)
+    }
+
+    function unary(): Rv {
+        const c = this.peek()
+        if (c == "-") {
+            this.i += 1
+            const x = this.unary()
+            if (x.sym != "") { this.a.fail(`cannot negate an address: ${this.src}`) }
+            return num(-x.off)
+        }
+        if (c == "~") {
+            this.i += 1
+            const x = this.unary()
+            if (x.sym != "") { this.a.fail(`cannot invert an address: ${this.src}`) }
+            return num(~x.off)
+        }
+        if (c == "+") {
+            this.i += 1
+            return this.unary()
+        }
+        if (c == "(") {
+            this.i += 1
+            const x = this.expr()
+            if (this.peek() != ")") { this.a.fail(`a \`)\` is missing: ${this.src}`) }
+            this.i += 1
+            return x
+        }
+        if (c == "'") {
+            const ch = if (this.i + 1 < this.cs.length) { this.cs[this.i + 1] } else { "" }
+            this.i += 2
+            if (this.i < this.cs.length && this.cs[this.i] == "'") { this.i += 1 }
+            return num(integer(text.toBytes(ch)[0]))
+        }
+        let word = ""
+        while (this.i < this.cs.length && isIdentChar(this.cs[this.i])) {
+            word += this.cs[this.i]
+            this.i += 1
+        }
+        if (word == "") { this.a.fail(`cannot read \`${this.src}\``) }
+        if (isDigit(word[0])) { return num(parseNumber(word)) }
+        if (word == ".") {
+            return Rv { sym: "", off: 0, pc: true }
+        }
+        const v = this.a.sets.get(word)
+        if (v != null) { return num(v) }
+        if (!this.a.known(word) && !this.a.used.includes(word)) { this.a.used.push(word) }
+        return Rv { sym: word, off: 0, pc: false }
+    }
+}
+
+function parseNumber(w: string): integer {
+    const s = w.toLowerCase()
+    const digits = "0123456789abcdef"
+    let base = 10
+    let body = s
+    if (s.startsWith("0x")) {
+        base = 16
+        body = s.slice(2)
+    } else if (s.startsWith("0b")) {
+        base = 2
+        body = s.slice(2)
+    }
+    if (body == "") { throw new Error(`not a number: ${w}`) }
+    let v = 0
+    for (const c of body) {
+        if (c == "_") { continue }
+        const d = digits.indexOf(c)
+        if (d < 0 || d >= base) { throw new Error(`not a number: ${w}`) }
+        v = v * base + d
+    }
+    return v
+}
+
+function unquote(s: string): u8[] {
+    if (!s.startsWith("\"") || !s.endsWith("\"") || s.length < 2) { throw new Error(`expected a quoted string, found ${s}`) }
+    const raw = text.toBytes(s.slice(1, s.length - 1))
+    const out: u8[] = []
+    let i = 0
+    while (i < raw.length) {
+        const c = raw[i]
+        if (c != 92 || i + 1 >= raw.length) {
+            out.push(c)
+            i += 1
+            continue
+        }
+        const e = raw[i + 1]
+        i += 2
+        if (e >= 48 && e <= 55) {
+            let v = integer(e) - 48
+            let k = 0
+            while (k < 2 && i < raw.length && raw[i] >= 48 && raw[i] <= 55) {
+                v = v * 8 + integer(raw[i]) - 48
+                i += 1
+                k += 1
+            }
+            out.push(u8(v))
+        } else {
+            let value2: u8
+            switch (e) {
+                case 110:
+                    value2 = 10
+                    break
+                case 116:
+                    value2 = 9
+                    break
+                case 114:
+                    value2 = 13
+                    break
+                case 98:
+                    value2 = 8
+                    break
+                case 102:
+                    value2 = 12
+                    break
+                case 48:
+                    value2 = 0
+                    break
+                default:
+                    value2 = e
+            }
+            out.push(value2)
+        }
+    }
+    return out
+}
+
+function assemble(path: string, src: string): u8[] {
+    const stmts = parseSource(src)
+    const a = Assembler {
+        file: path, sections: [], cur: -1, labels: new Map(), prev: new Map(), sets: new Map(), globals: [], weaks: [], funcs: [],
+        objects: new Map(), commons: new Map(), used: [], thumbFunc: false, itConds: [], pool: [], final: false, v6m: false, line: 0,
+        stmt: Stmt { line: 0, labels: [], op: "", args: [], wide: false, size: -1, far: false },
+    }
+    let passes = 0
+    while (true) {
+        passes += 1
+        if (passes > 40) { throw new Error(`${path}: the layout does not settle (a bug in the assembler)`) }
+        a.sets = new Map()
+        const changed = a.runPass(stmts)
+        if (!changed && passes > 1) { break }
+    }
+    // The last pass, with the relocations
+    a.final = true
+    a.sets = new Map()
+    a.runPass(stmts)
+    return writeObject(a)
+}
+
+function writeObject(a: Assembler): u8[] {
+    const names = new StrTab()
+    const syms = new Writer()
+    const symIndex: Map<string, integer> = new Map()
+    let count = 0
+    const addSym = (name: string, value: integer, size: integer, info: integer, shndx: integer) => {
+        syms.put32(if (name == "") { 0 } else { names.add(name) })
+        syms.put32(value)
+        syms.put32(size)
+        syms.put8(info)
+        syms.put8(0)
+        syms.put16(shndx)
+        if (name != "") { symIndex.set(name, count) }
+        count += 1
+    }
+    addSym("", 0, 0, 0, 0)
+    const exported = (n: string): boolean => a.globals.includes(n) || a.weaks.includes(n)
+    // A function's symbol has its Thumb bit set, as ARM's ELF rules say
+    const valueOf = (n: string, l: Label): integer => l.offset | (if (a.funcs.includes(n)) { 1 } else { 0 })
+    // Mapping symbols: `$t` at the start of code, `$d` at the start of data
+    for (const i of 0..a.sections.length) {
+        const s = a.sections[i]
+        if (s.data.length > 0 && !s.nobits) {
+            syms.put32(names.add(if ((s.flags & SHF_EXEC) != 0) { "$t" } else { "$d" }))
+            syms.put32(0)
+            syms.put32(0)
+            syms.put8(0)
+            syms.put8(0)
+            syms.put16(i + 1)
+            count += 1
+        }
+    }
+    for (const name of a.labels.keys()) {
+        if (name.startsWith(".L") || name.startsWith("#") || exported(name)) { continue }
+        const l = a.labels.get(name) ?? Label { section: 0, offset: 0 }
+        const kind = if (a.funcs.includes(name)) { STT_FUNC } else if (a.objects.has(name)) { STT_OBJECT } else { STT_NOTYPE }
+        addSym(name, valueOf(name, l), a.objects.get(name) ?? 0, STB_LOCAL << 4 | kind, l.section + 1)
+    }
+    for (const name of a.sets.keys()) {
+        if (exported(name)) { continue }
+        addSym(name, (a.sets.get(name) ?? 0) & 0xFFFF_FFFF, 0, STB_LOCAL << 4 | STT_NOTYPE, SHN_ABS)
+    }
+    for (const i of 0..a.sections.length) {
+        syms.put32(0)
+        syms.put32(0)
+        syms.put32(0)
+        syms.put8(STB_LOCAL << 4 | STT_SECTION)
+        syms.put8(0)
+        syms.put16(i + 1)
+        symIndex.set(`#${i}`, count)
+        count += 1
+    }
+    const firstGlobal = count
+    const globals: string[] = []
+    for (const n of a.globals.concat(a.weaks).concat(a.used)) {
+        if (!globals.includes(n) && !n.startsWith("#") && !n.startsWith(".L")) { globals.push(n) }
+    }
+    for (const n of a.commons.keys()) {
+        if (!globals.includes(n)) { globals.push(n) }
+    }
+    for (const name of globals) {
+        if (symIndex.has(name)) { continue }
+        const bind = if (a.weaks.includes(name)) { STB_WEAK } else { STB_GLOBAL }
+        const l = a.labels.get(name)
+        const sv = a.sets.get(name)
+        const common = a.commons.get(name)
+        if (l != null) {
+            const kind = if (a.funcs.includes(name)) { STT_FUNC } else if (a.objects.has(name)) { STT_OBJECT } else { STT_NOTYPE }
+            addSym(name, valueOf(name, l), a.objects.get(name) ?? 0, bind << 4 | kind, l.section + 1)
+        } else if (sv != null) {
+            addSym(name, sv & 0xFFFF_FFFF, 0, bind << 4 | STT_NOTYPE, SHN_ABS)
+        } else if (common != null) {
+            const (size, al) = common
+            addSym(name, al, size, bind << 4 | STT_OBJECT, SHN_COMMON)
+        } else if (a.used.includes(name) || a.globals.includes(name) || a.weaks.includes(name)) {
+            if (a.labels.has(name)) { continue }
+            addSym(name, 0, 0, bind << 4 | (if (a.funcs.includes(name)) { STT_FUNC } else { STT_NOTYPE }), 0)
+        }
+    }
+
+    const headers: SectionHeader[] = [newSection("", 0, 0)]
+    for (const s of a.sections) {
+        const h = newSection(s.name, if (s.nobits) { SHT_NOBITS } else { SHT_PROGBITS }, s.flags)
+        h.align = s.align
+        h.size = s.data.length
+        headers.push(h)
+    }
+    const symtabIndex = headers.length + a.sections.filter(s => !s.relocs.isEmpty()).length
+    const relData: Writer[] = []
+    for (const i of 0..a.sections.length) {
+        const s = a.sections[i]
+        if (s.relocs.isEmpty()) { continue }
+        const h = newSection(`.rel${s.name}`, SHT_REL, 0x40)
+        h.link = symtabIndex
+        h.info = i + 1
+        h.align = 4
+        h.entsize = 8
+        const w = new Writer()
+        for (const r of s.relocs) {
+            const idx = symIndex.get(r.sym)
+            if (idx == null) { throw new Error(`${a.file}: no symbol for \`${r.sym}\` (a bug in the assembler)`) }
+            w.put32(r.offset)
+            w.put32(idx << 8 | r.kind)
+        }
+        h.size = w.len()
+        headers.push(h)
+        relData.push(w)
+    }
+    const symtab = newSection(".symtab", SHT_SYMTAB, 0)
+    symtab.link = symtabIndex + 1
+    symtab.info = firstGlobal
+    symtab.align = 4
+    symtab.entsize = 16
+    symtab.size = syms.len()
+    headers.push(symtab)
+    const strtab = newSection(".strtab", SHT_STRTAB, 0)
+    strtab.size = names.bytes.len()
+    headers.push(strtab)
+    const shstrtab = newSection(".shstrtab", SHT_STRTAB, 0)
+    headers.push(shstrtab)
+    const hnames = new StrTab()
+    for (const h of headers) { hnames.add(h.name) }
+    shstrtab.size = hnames.bytes.len()
+
+    const out = new Writer()
+    out.zeros(52)
+    const contents: u8[][] = []
+    for (const s of a.sections) { contents.push(s.data) }
+    for (const w of relData) { contents.push(w.data) }
+    contents.push(syms.data)
+    contents.push(names.bytes.data)
+    contents.push(hnames.bytes.data)
+    for (const i of 1..headers.length) {
+        const h = headers[i]
+        out.align(if (h.align > 1) { h.align } else { 1 }, 0)
+        h.offset = out.len()
+        if (h.kind != SHT_NOBITS) { out.putBytes(contents[i - 1]) }
+    }
+    out.align(4, 0)
+    const shoff = out.len()
+    for (const h of headers) { writeSectionHeader(out, h, hnames.add(h.name)) }
+    const head = new Writer()
+    writeHeaderFor(head, MACHINE_ARM, ARM_EABI_FLAGS, ELF_REL, 0, 0, 0, shoff, headers.length, headers.length - 1)
+    for (const i of 0..52) { out.data[i] = head.data[i] }
+    return out.data
+}
+
+export function toolMain(args: string[]) {
+    let input = ""
+    let help = false
+    let output = ""
+    let quiet = false
+    let i = 0
+    while (i < args.length) {
+        if (args[i] == "-q") {
+            quiet = true
+            i += 1
+        } else if (args[i] == "--thumb") {
+            i += 1
+        } else if (args[i] == "-h" || args[i] == "--help") {
+            help = true
+            input = ""
+            break
+        } else if (args[i] == "-o" && i + 1 < args.length) {
+            output = args[i + 1]
+            i += 2
+        } else {
+            input = args[i]
+            i += 1
+        }
+    }
+    if (input == "") {
+        print("usage: av asm --thumb file.S -o file.o")
+        process.exit(if (help) { 0 } else { 2 })
+    }
+    if (output == "") {
+        output = (if (input.includes(".")) { input.slice(0, input.lastIndexOf(".")) } else { input }) + ".o"
+    }
+    try {
+        const src = fs.readFile(input)
+        const obj = assemble(input, src)
+        fs.writeBytes(output, obj)
+        if (!quiet) { print(`${output}: ${obj.length} bytes`) }
+    } catch (e) {
+        print("asm error:", e.message)
+        process.exit(1)
+    }
+}

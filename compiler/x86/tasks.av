@@ -1,0 +1,1581 @@
+// Tasks in x86 code: threads of the operating system, a heap per task.
+
+import { toBytes, fromBytes } from internal.text
+import * as process from internal.process
+import * as fs from internal.fs
+import { Gen, Place, Os, RUNTIME_FLOAT_BSS, RUNTIME_BSS, sym, wl, word, heldInBlock, elemSize, elemCode, avNames } from "../x86.av"
+import { parseWhole } from "./pins.av"
+import * as shared from "./shared.av"
+import * as bigstack from "./bigstack.av"
+import { hasCancelledClass, CANCELLED, CANCELLED_MESSAGE, SELECT, SELECTED } from "../check_tasks.av"
+import { Ty, NumKind, isNumKind, NO_SPAN } from "../check.av"
+import { Expr, Arg, SPAWN, CHANNEL_TYPE, TASK_TYPE } from "../ast.av"
+import { Span, demangle } from "../source.av"
+import * as os from "./os.av"
+import * as m64 from "./m64.av"
+
+// The variables of the runtime that stay one for the whole program.
+export const SHARED: string[] = ["av_on_panic", "av_write_hook", "av_hseed", "av_heap", "av_heap_block_end", "av_collect_more", "av_stk_cur", "av_stk_table", "av_stk_table_end", "av_sx_gen"]
+
+// The state of one heap (name, bytes), in this order.
+export const HEAP: (string, integer)[] = [
+    ("av_heap_lo", 4),
+    ("av_heap_top", 4),
+    ("av_heap_end", 4),
+    ("av_heap_limit", 4),
+    ("av_free_lists", 256),
+    ("av_free_bits", 4),
+    // The segments, newest first; the handles of channels and tasks (see `av_handle_new`)
+    ("av_heap_segs", 4),
+    ("av_heap_handles", 4),
+    ("av_heap_kind", 4),
+    ("av_heap_total", 4),
+    // The bytes a sweep gave back
+    ("av_heap_freed", 4),
+    // The state of the collector in steps
+    ("av_gc_phase", 4),
+    ("av_gc_debt", 4),
+    ("av_gc_every", 4),
+    ("av_gc_since", 4),
+    ("av_gc_trigger", 4),
+    ("av_gc_budget", 4),
+    ("av_gc_sweep_n", 4),
+    ("av_gc_in", 4),
+    ("av_gc_stk_lo", 4),
+    ("av_gc_stk_hi", 4),
+    ("av_gc_grey", 4),
+    ("av_gc_fresh", 4),
+    ("av_gc_ovf", 4),
+    ("av_gc_words", 4),
+    ("av_gc_last", 4),
+    ("av_gc_finals", 4),
+    ("av_gc_sweep_at", 4),
+    ("av_gc_sweep_top", 4),
+    ("av_gc_sweep_seg", 4),
+    ("av_gc_sweep_first", 4),
+    ("av_gc_root_sp", 4),
+    ("av_gc_checking", 4),
+    ("av_gc_chk_from", 4),
+    ("av_gc_checked", 4),
+    ("av_gc_hc", 4),
+    ("av_gc_owed", 4),
+    ("av_gc_gone", 4),
+    ("av_gc_gone_n", 4),
+    ("av_gc_lean", 4),
+    ("av_gc_trim", 4),
+    ("av_gc_given", 4),
+    ("av_gc_taken", 4),
+    ("av_gc_need", 4),
+    ("av_gc_cur", 4),
+    ("av_gc_cur_min", 4),
+    ("av_gc_least", 4),
+]
+
+// What a context block starts with (name, bytes). The collector does not look here.
+export const CTX_HEAD: (string, integer)[] = [
+    // Linux reads the block's own address from `%gs:0`, the active heap from `%gs:4`
+    ("av_ctx_self", 4),
+    ("av_ctx_heap", 4),
+    ("av_gc_off", 4),
+    ("av_is_main", 4),
+    // The task this thread runs (its shared record), records to free (see `av_shared_drop`)
+    ("av_tk_me", 4),
+    ("av_dead", 4),
+    // A message on its way in or out: (memory, low word, high word)
+    ("av_tk_msg", 12),
+    // The copies made so far of one message: table, room, entries
+    ("av_memo", 4),
+    ("av_memo_cap", 4),
+    ("av_memo_n", 4),
+    // Where a copy that cannot go on returns to (see `av_msg_pack`)
+    ("av_copy_frame", 4),
+    // Linux: the memory of the thread's stack, given back when it ends
+    ("av_stack_lo", 4),
+    // The program's (or library's) own main block `av_ctx_main`: tells a block of this runtime from one of
+    // another runtime in the same process
+    ("av_ctx_tag", 4),
+    // A block made for a callback on a thread C made: what the thread's slot held before, put back while the
+    // callback calls C and at its end
+    ("av_ctx_prev", 4),
+    // `process.exec`'s latest output and error text, per task
+    ("av_tk_lib", 8),
+    // What is printed is gathered up to the end of the line
+    ("av_line_len", 4),
+    ("av_line", 512),
+    // How many of the runtime's locks this thread holds now: `av debug` runs a call from `print` only while
+    // it is 0
+    ("av_tk_busy", 4),
+]
+
+export enum Class {
+    Ctx,
+    Heap,
+}
+
+// Where each per-thread variable is: (class, offset).
+export class Layout {
+    declare {
+        syms: Map<string, (Class, integer)>
+        ctxSize: integer
+        heapSize: integer
+    }
+    constructor(syms: Map<string, (Class, integer)>, ctxSize: integer, heapSize: integer) {
+        this.syms = syms
+        this.ctxSize = ctxSize
+        this.heapSize = heapSize
+    }
+}
+
+let LAYOUT: Layout || null = null
+
+export function roundUp(n: integer, m: integer): integer {
+    return (n + m - 1) - (n + m - 1) % m
+}
+
+export function parseU32(s: string): integer || null {
+    let d = if (s.startsWith("+")) { s.slice(1) } else { s }
+    if (d.length == 0) { return null }
+    while (d.length > 1 && d.startsWith("0")) { d = d.slice(1) }
+    if (d.length > 10) { return null }
+    let v = 0
+    for (const c of d) {
+        if (c < "0" || c > "9") { return null }
+        v = v * 10 + (c.codePointAt(0)! - 48)
+    }
+    return if (v > 4294967295) { null } else { v }
+}
+
+export function parseU32Or0(s: string): integer {
+    return parseU32(s) ?? 0
+}
+
+function layout(): Layout {
+    if (LAYOUT != null) { return LAYOUT! }
+    const syms: Map<string, (Class, integer)> = new Map()
+    let at = 0
+    for (const (n, size) of CTX_HEAD) {
+        syms.set(n, (Class.Ctx, at))
+        at += roundUp(size, 4)
+    }
+    // The runtime's own variables.
+    syms.set("av_ctx_roots", (Class.Ctx, at))
+    const heapNames: string[] = []
+    for (const (n, _) of HEAP) { heapNames.push(n) }
+    for (const pool of [RUNTIME_FLOAT_BSS, RUNTIME_BSS]) {
+        let skipped = false
+        for (const line of pool.lines()) {
+            const l = line.trim()
+            if (l.endsWith(":") && !l.includes(" ")) {
+                const name = l.slice(0, l.length - 1)
+                skipped = SHARED.includes(name) || heapNames.includes(name)
+                if (!skipped) {
+                    syms.set(name, (Class.Ctx, at))
+                }
+            } else if (l.startsWith(".skip ")) {
+                if (!skipped) {
+                    at += roundUp(parseU32Or0(l.slice(6).trim()), 4)
+                }
+            }
+        }
+    }
+    syms.set("av_thrown", (Class.Ctx, at))
+    at += 4
+    syms.set("av_ctx_roots_end", (Class.Ctx, at))
+    // The thread's own heap state.
+    at = roundUp(at, 16)
+    syms.set("av_ctx_own_heap", (Class.Ctx, at))
+    let h = 0
+    for (const (n, size) of HEAP) {
+        syms.set(n, (Class.Heap, h))
+        h += size
+    }
+    const heapSize = roundUp(h, 16)
+    LAYOUT = new Layout(syms, roundUp(at + heapSize, 16), heapSize)
+    return LAYOUT!
+}
+
+// Where a per-thread variable of the context block is in it.
+export function ctxOffset(name: string): integer || null {
+    const s = layout().syms.get(name)
+    if (s == null) { return null }
+    const (c, off) = s!
+    return if (c == Class.Ctx) { off } else { null }
+}
+
+// A task's stack: 2 MiB (the main thread has 16 MiB on Windows, 8 MiB as a rule on Linux).
+export const TASK_STACK: integer = 0x20_0000
+// The part of a task's stack kept for the runtime below the point where "stack overflow" is reported.
+const TASK_STACK_SPARE: integer = 0x1_0000
+
+// A piece of the runtime's assembly: the text built in, or the file `tasks_<name>.S` in the folder
+// AEVIUM_X86_RT_DIR names.
+function piece(name: string, builtIn: string): string {
+    let text = builtIn
+    const dir = process.env("AEVIUM_X86_RT_DIR")
+    if (dir != null) {
+        try {
+            text = fs.readFile(`${dir!}/../../src/x86/tasks_${name}.S`)
+        } catch (e) {
+            text = builtIn
+        }
+    }
+    return fill(text.replaceAll("\r\n", "\n"))
+}
+
+// `@name@` in a piece of assembly: the offset of that per-thread variable (in the context, or in a heap
+// state), or one of the sizes.
+function fill(text: string): string {
+    const lay = layout()
+    let out = ""
+    let rest = text
+    while (true) {
+        const a = rest.indexOf("@")
+        if (a < 0) { break }
+        out += rest.slice(0, a)
+        const b = rest.slice(a + 1).indexOf("@")
+        if (b < 0) {
+            rest = rest.slice(a)
+            break
+        }
+        const name = rest.slice(a + 1, a + 1 + b)
+        let value: integer || null = null
+        if (name == "ctx_size") {
+            value = lay.ctxSize
+        } else if (name == "heap_size") {
+            value = lay.heapSize
+        } else if (name == "stack") {
+            value = TASK_STACK
+        } else if (name == "stack_spare") {
+            value = TASK_STACK_SPARE
+        } else {
+            const s = lay.syms.get(name)
+            if (s != null) {
+                const (_, off) = s!
+                value = off
+            }
+        }
+        if (value != null) {
+            out += `${value!}`
+            rest = rest.slice(a + b + 2)
+        } else {
+            out += "@"
+            rest = rest.slice(a + 1)
+        }
+    }
+    out += rest
+    return out
+}
+
+// A piece of the runtime without its comments (as `runtimeFor` reads it).
+export function withoutComments(source: string): string {
+    let clean = ""
+    let rest = source
+    while (true) {
+        const a = rest.indexOf("/*")
+        if (a < 0) { break }
+        clean += rest.slice(0, a)
+        const b = rest.slice(a).indexOf("*/")
+        rest = if (b < 0) { "" } else { rest.slice(a + b + 2) }
+    }
+    clean += rest
+    return clean
+}
+
+// A piece of the runtime without the paragraphs that define one of `labels`.
+export function without(source: string, labels: string[]): string {
+    const clean = withoutComments(source)
+    let out = ""
+    for (const para of clean.split("\n\n")) {
+        let dropped = false
+        for (const l of para.lines()) {
+            const name = l.split(":")[0]
+            if (l.length > name.length && labels.includes(name)) {
+                dropped = true
+                break
+            }
+        }
+        if (!dropped) {
+            out += para
+            out += "\n\n"
+        }
+    }
+    return out
+}
+
+// The runtime of a program with tasks: the common part and the system's part without the routines that are
+// replaced, the routines for tasks, and their variables.
+export function runtimeParts(common0: string, osText0: string, sys: Os): string[] {
+    const common = without(common0, ["av_is_block", "av_collect"])
+    const osText = without(osText0, ["av_os_more", "av_exit", "av_write"])
+    let text = piece("common", tasksCommon())
+    text += "\n\n"
+    if (sys == Os.Windows) {
+        text += piece("windows", tasksWindows())
+    } else if (gsIsC() && shared.on()) {
+        text += piece("linux_dyn", tasksLinuxDyn().replaceAll("    movl %eax, %gs:-4\n    ret", "    pushl %ecx\n    movl av_tls_off, %ecx\n    movl %eax, %gs:(%ecx)\n    popl %ecx\n    ret"))
+    } else if (gsIsC()) {
+        text += piece("linux_dyn", tasksLinuxDyn())
+    } else {
+        text += piece("linux", tasksLinux())
+    }
+    // With AEVIUM_X86_GC_STRESS, as in `generate`: every request for memory collects first
+    return [common, osText, text, piece("bss", tasksBss())]
+}
+
+// Where the heap state of a thread's own heap is in its context block (a shared library with tasks makes the
+// main block itself).
+export function contextHeapOffset(): integer {
+    const (_, off) = layout().syms.get("av_ctx_own_heap")!
+    return off
+}
+
+// Where a block holds `av_ctx_main`'s address (the tag of this runtime's blocks).
+export function contextTagOffset(): integer {
+    const (_, off) = layout().syms.get("av_ctx_tag")!
+    return off
+}
+
+// The size of a context block (a multiple of 16).
+export function contextSize(): integer {
+    return layout().ctxSize
+}
+
+// A 32-bit Linux program that calls C libraries (a dynamic one) while it is compiled: the C library owns
+// `%gs`.
+export function gsIsC(): boolean {
+    return os.dynamic()
+}
+
+// The start of a program with tasks: the main thread's context block, then as `_start` in `generate`, and at
+// the end the wait for the tasks that still run.
+export function start(sys: Os, hooks: string, room: integer): string {
+    const sub = bigstack.subRoom(room)
+    const lay = layout()
+    const (_, own) = lay.syms.get("av_ctx_own_heap")!
+    let context = ""
+    if (sys == Os.Windows) {
+        context = "    movl $av_ctx_main, %eax\n    movl %eax, %fs:0x14\n"
+    } else if (gsIsC()) {
+        context = "    movl $av_ctx_main, %eax\n    movl %eax, %gs:-4\n"
+    } else {
+        // `set_thread_area` with entry -1: the kernel picks a free entry of the thread's own part of the
+        // segment table
+        context = "    subl $16, %esp\n    movl $-1, (%esp)\n    movl $av_ctx_main, 4(%esp)\n    movl $0xFFFFF, 8(%esp)\n    movl $0x51, 12(%esp)\n    movl %esp, %ebx\n    movl $243, %eax\n    int $0x80\n    movl (%esp), %eax\n    movl %eax, av_tls_entry\n    leal 3(,%eax,8), %eax\n    movw %ax, %gs\n    addl $16, %esp\n    movl $av_ctx_main, %eax\n"
+    }
+    return `.global _start\n_start:\n${context}    movl %eax, (%eax)\n    leal ${own}(%eax), %ecx\n    movl %ecx, 4(%eax)\n    movl %esp, av_stack_base\n    movl %esp, av_main_sp\n    movl %esp, %eax\n${sub}    movl %eax, av_stack_limit\n    movl $1, av_is_main\n${hooks}    call av_tk_start\n    call av_top\n    call av_tk_end\n    pushl $0\n    call av_exit\n`
+}
+
+// What every program with tasks has: errors, and the parts of `runtime/x86/tasks.av` the runtime itself calls
+// (`taskGlue`).
+export function taskSetup(g: Gen) {
+    g.usesErrors = true
+    g.classRecord("Error")
+    g.textOfClass("Error")
+    if (hasCancelledClass(g.info)) {
+        g.classRecord(CANCELLED)
+    }
+    for (const (_, plain) of TASK_GLUE) {
+        taskLib(g, plain)
+    }
+}
+
+// `av_tk_cancel_raise`: throws the `Cancelled` error of `task.cancel()` in the task that runs, and keeps the
+// thrown value in the task's record (word 128), so that a task that ends with it is not reported
+// (`tasks_thread`).
+function cancelRaiseRoutine(g: Gen): string {
+    const msg = CANCELLED_MESSAGE
+    const text = g.string(msg)
+    const record = if (hasCancelledClass(g.info)) { `    movl $${g.classRecord(CANCELLED)}, (%eax)\n` } else { "    movl av_error_record, %ecx\n    movl %ecx, (%eax)\n" }
+    // The real 64-bit model: an `Error` of 4 words, an `any` of 3, the task's record word 32
+    const w = wl()
+    const k = word()
+    return `av_tk_cancel_raise:\n    ${w}pushl $${4 * k}\n    call av_alloc\n    addl $4, %esp\n${record}    ${w}movl $${text}, ${k}(%eax)\n    ${w}movl $${toBytes(msg).length}, ${2 * k}(%eax)\n    pushl %eax\n    ${w}pushl $${3 * k}\n    call av_alloc\n    addl $4, %esp\n    movl $av_ty_object, (%eax)\n    popl %ecx\n    ${w}movl %ecx, ${k}(%eax)\n    movl %eax, av_thrown\n    movl av_tk_me, %ecx\n    ${w}movl %eax, ${32 * k}(%ecx)\n    jmp av_throw\n\n`
+}
+
+// The label of the function `plain` of `runtime/x86/tasks.av` (which the program now has).
+export function taskLib(g: Gen, plain: string): string {
+    const name = g.libNames.get(plain) ?? plain
+    g.libUse(name)
+    return `f_${sym(name)}`
+}
+
+// The names the runtime's assembly calls, each a jump to its function in `tasks.av`.
+export function taskGlue(g: Gen): string {
+    let s = ""
+    for (const (label, plain) of TASK_GLUE) {
+        const f = taskLib(g, plain)
+        s += `${label}:\n    jmp ${f}\n\n`
+    }
+    s += cancelRaiseRoutine(g)
+    return s
+}
+
+function taskDataKnown(g: Gen, label: string): boolean {
+    return g.taskLines.has(label)
+}
+
+// Puts `label: .long words...` into the program's constant data (replacing what stood in for it while its
+// parts were worked out).
+function taskData(g: Gen, label: string, words: string[]) {
+    const line = `.align 4\n${label}: .long ${words.join(", ")}`
+    const at = g.taskLines.get(label)
+    if (at != null) {
+        g.rodata[at!] = line
+        return
+    }
+    g.taskLines.set(label, g.rodata.length)
+    g.rodata.push(line)
+}
+
+function taskFixed(g: Gen, label: string, kind: integer): string || null {
+    if (!taskDataKnown(g, label)) {
+        taskData(g, label, [`${kind}`])
+    }
+    return label
+}
+
+// The descriptor of type `t` for copies between tasks (see the top of `runtime/x86/tasks.av`); null for a
+// type that cannot be sent.
+export function taskDesc(g: Gen, t0: Ty): string || null {
+    const t = g.sub(t0)
+    if (t is Ty.Void || t is Ty.Never || t is Ty.Null || t is Ty.Bool) { return taskFixed(g, "av_tkd_w1", 0) }
+    // The real 64-bit model: one word instead of two
+    if ((t is Ty.Int || t is Ty.Float || isNumKind(t, NumKind.U64)) && m64.on()) { return taskFixed(g, "av_tkd_w1", 0) }
+    if (t is Ty.Int || t is Ty.Float || isNumKind(t, NumKind.U64)) { return taskFixed(g, "av_tkd_w2", 1) }
+    if (t is Ty.Num) { return taskFixed(g, "av_tkd_w1", 0) }
+    if (t is Ty.Str) { return taskFixed(g, "av_tkd_str", 2) }
+    if (t is Ty.Nullable(inner) && inner is Ty.Str) { return taskFixed(g, "av_tkd_str", 2) }
+    if (t is Ty.Nullable(inner) && heldInBlock(inner)) { return taskFixed(g, "av_tkd_box", 6) }
+    if (t is Ty.Nullable(inner)) { return taskDesc(g, inner) }
+    if (t is Ty.App(n, _) && (n == CHANNEL_TYPE || n == TASK_TYPE)) { return taskFixed(g, "av_tkd_handle", 8) }
+    // A function value: its block; what else it needs is found by its code, `av_tk_fns`
+    if (t is Ty.Fn) { return taskFixed(g, "av_tkd_fn", 10) }
+    if (t is Ty.Dyn || t is Ty.Interface) { return "av_tk_any" }
+    if (t is Ty.Array(et)) {
+        const w = g.wordsOf(et)
+        if (w == null || (w! != 1 && w! != 2)) { return null }
+        const label = `av_tkd_${sym(t.show())}`
+        if (taskDataKnown(g, label)) {
+            return label
+        }
+        taskData(g, label, ["3"])
+        const ed = taskDesc(g, et)
+        if (ed == null) { return null }
+        taskData(g, label, ["3", ed!, `${elemSize(et, w!)}`])
+        return label
+    }
+    if (t is Ty.App(n, xs) && (n == "Map" || n == "Set")) {
+        const label = `av_tkd_${sym(t.show())}`
+        if (taskDataKnown(g, label)) {
+            return label
+        }
+        taskData(g, label, ["7"])
+        if (xs.length == 0) { return null }
+        const kd = taskDesc(g, xs[0])
+        if (kd == null) { return null }
+        let vd: string || null = null
+        if (xs.length > 1) {
+            vd = taskDesc(g, xs[1])
+        } else {
+            vd = taskFixed(g, "av_tkd_w1", 0)
+        }
+        if (vd == null) { return null }
+        taskData(g, label, ["7", kd!, vd!])
+        return label
+    }
+    if (t is Ty.Struct(s) && g.isClass(s)) {
+        const label = `av_tkd_${sym(s)}`
+        if (taskDataKnown(g, label)) {
+            return label
+        }
+        taskData(g, label, ["4"])
+        const words = taskClassWords(g, s)
+        if (words == null) { return null }
+        taskData(g, label, words!)
+        g.taskClassDescs.push((label, s))
+        return label
+    }
+    if (t is Ty.Enum(oen) && g.isEnum(oen) && g.orFlat(oen)) {
+        // A `T || Error` held without a box, `Gen.orFlat`: kind 11, see runtime/x86/tasks.av `copy`
+        const label = `av_tkd_${sym(oen)}`
+        if (taskDataKnown(g, label)) {
+            return label
+        }
+        taskData(g, label, ["11"])
+        const (_, okF, _) = g.variantFields(oen, 0, NO_SPAN)
+        const (_, okT, _, _) = okF[0]
+        const td = taskDesc(g, okT)
+        if (td == null) { return null }
+        const (_, errF, errSize) = g.variantFields(oen, 1, NO_SPAN)
+        const efields: (integer, Ty)[] = []
+        for (const (_, ft, at, _) of errF) { efields.push((at, ft)) }
+        const info = taskBlockInfo(g, `av_tkv_${sym(oen)}_1`, efields, errSize)
+        if (info == null) { return null }
+        taskData(g, label, ["11", g.orMarker(), td!, info!])
+        return label
+    }
+    if (t is Ty.Enum(en) && g.isEnum(en)) {
+        const label = `av_tkd_${sym(en)}`
+        if (taskDataKnown(g, label)) {
+            return label
+        }
+        taskData(g, label, ["5"])
+        const count = g.variantsOf(en).length
+        const words: string[] = ["5", `${count}`]
+        for (let tag = 0; tag < count; tag++) {
+            const (_, vfields, size) = g.variantFields(en, tag, NO_SPAN)
+            const fields: (integer, Ty)[] = []
+            for (const (_, ft, at, _) of vfields) { fields.push((at, ft)) }
+            const info = taskBlockInfo(g, `av_tkv_${sym(en)}_${tag}`, fields, size)
+            if (info == null) { return null }
+            words.push(info!)
+        }
+        taskData(g, label, words)
+        return label
+    }
+    return null
+}
+
+// The words of the descriptor of class (or instance) `s`: kind 4, then the class info of `s` and of each
+// class below it, the object may be of any of them: the plain classes that extend it.
+function taskClassWords(g: Gen, s: string): string[] || null {
+    const all: string[] = []
+    for (const c of g.info.parents.keys()) {
+        if (!taskGeneric(g, c)) { all.push(c) }
+    }
+    for (const (_, c) of g.classRecords) {
+        if (g.instance(c) != null) { all.push(c) }
+    }
+    all.sort()
+    const names: string[] = []
+    for (const c of all) {
+        if (names.length == 0 || names[names.length - 1] != c) { names.push(c) }
+    }
+    const classes: string[] = [s]
+    for (const c of names) {
+        if (c == s) {
+            continue
+        }
+        let up = g.recordParent(c)
+        for (let i = 0; i < 64; i++) {
+            if (up == null) { break }
+            if (up! == s) {
+                classes.push(c)
+                break
+            }
+            up = g.recordParent(up!)
+        }
+    }
+    const words: string[] = ["4", `${classes.length}`]
+    for (const c of classes) {
+        const info = taskClassInfo(g, c)
+        if (info == null) { return null }
+        words.push(info!)
+    }
+    return words
+}
+
+function taskGeneric(g: Gen, c: string): boolean {
+    const si = g.info.structs.get(c)
+    return si != null && si!.tparams.length > 0
+}
+
+// The fields that need copying, as words for a block info: (count, (offset, descriptor)...).
+function taskDeepFields(g: Gen, fields: (integer, Ty)[]): string[] || null {
+    const deep: (integer, string)[] = []
+    for (const (at, ft) of fields) {
+        const d = taskDesc(g, ft)
+        if (d == null) { return null }
+        if (d! != "av_tkd_w1" && d! != "av_tkd_w2") {
+            deep.push((at, d!))
+        }
+    }
+    const words: string[] = [`${deep.length}`]
+    for (const (at, d) of deep) {
+        words.push(`${at}`)
+        words.push(d)
+    }
+    return words
+}
+
+// A block info (see `tasks.av`): the block's size and its fields that need copying.
+function taskBlockInfo(g: Gen, label: string, fields: (integer, Ty)[], size: integer): string || null {
+    if (taskDataKnown(g, label)) {
+        return label
+    }
+    taskData(g, label, ["0"])
+    const words: string[] = [`${size}`]
+    const deep = taskDeepFields(g, fields)
+    if (deep == null) { return null }
+    for (const w of deep!) { words.push(w) }
+    taskData(g, label, words)
+    return label
+}
+
+// The info of a class: the address of its record, then the block info of its objects.
+function taskClassInfo(g: Gen, cls: string): string || null {
+    const label = `av_tkc_${sym(cls)}`
+    if (taskDataKnown(g, label)) {
+        return label
+    }
+    taskData(g, label, ["0"])
+    const record = g.classRecord(cls)
+    const (cfields, size) = g.classFields(cls, NO_SPAN)
+    const fields: (integer, Ty)[] = []
+    for (const (_, ft, at, _) of cfields) { fields.push((at, ft)) }
+    const words: string[] = [record, `${size}`]
+    const deep = taskDeepFields(g, fields)
+    if (deep == null) { return null }
+    for (const w of deep!) { words.push(w) }
+    taskData(g, label, words)
+    return label
+}
+
+// At the end: the descriptor of an `any` (a thrown error): every class of the program whose objects can be
+// copied.
+export function taskFinish(g: Gen) {
+    // The class descriptors again, now that every class and instance with objects is known
+    let seenRecords = -1
+    let seenDescs = -1
+    while (seenRecords != g.classRecords.length || seenDescs != g.taskClassDescs.length) {
+        seenRecords = g.classRecords.length
+        seenDescs = g.taskClassDescs.length
+        const descs: (string, string)[] = []
+        for (const d of g.taskClassDescs) { descs.push(d) }
+        for (const (label, s) of descs) {
+            const before = g.diags.length
+            const words = taskClassWords(g, s)
+            if (words != null) {
+                taskData(g, label, words!)
+            }
+            while (g.diags.length > before) { g.diags.pop() }
+        }
+    }
+    const classes: string[] = []
+    for (const (_, c) of g.classRecords) { classes.push(c) }
+    const words: string[] = []
+    for (const c of classes) {
+        if (!g.isClass(c)) {
+            continue
+        }
+        const before = g.diags.length
+        const info = taskClassInfo(g, c)
+        if (info != null) {
+            words.push(info!)
+        }
+        while (g.diags.length > before) { g.diags.pop() }
+    }
+    const all: string[] = ["9", `${words.length}`]
+    for (const w of words) { all.push(w) }
+    taskData(g, "av_tk_any", all)
+    const sends = g.fnSends
+    g.fnSends = []
+    const fns: string[] = [`${sends.length}`]
+    for (const (code, info) of sends) {
+        fns.push(code)
+        fns.push(info)
+    }
+    taskData(g, "av_tk_fns", fns)
+    // A program whose callbacks C may call on threads of its own: `stuck` waits on, such a thread may still
+    // send or end a wait
+    taskData(g, "av_tk_fok", [if (g.ffi.foreign) { "1" } else { "0" }])
+    // Callbacks that run as the main task on a thread C made, `av_ml_in`
+    taskData(g, "av_tk_ml", [if (g.ffi.mainLock) { "1" } else { "0" }])
+}
+
+// Notes what sending the function value whose code is at `code` needs, or why it cannot be sent (`why0`).
+export function fnSendInfo(g: Gen, code: string, why0: string || null, caps: (string, Ty)[]) {
+    const label = `av_tkf_${g.fnSends.length}`
+    let words: string[] = ["0", "0", `${caps.length}`]
+    let why = why0
+    if (why == null) {
+        for (const (n, t) of caps) {
+            const d = taskDesc(g, t)
+            if (d != null) {
+                words.push(d!)
+            } else {
+                why = `it uses \`${n}\` of the code around it, which cannot be copied here`
+                break
+            }
+        }
+    }
+    if (why != null) {
+        const msg = `this function cannot be sent to another task: ${why!}`
+        const l = g.string(msg)
+        words = [l, `${toBytes(msg).length}`, "0"]
+    }
+    taskData(g, label, words)
+    g.fnSends.push((code, label))
+}
+
+// A top-level function `code` whose constant record is `rec`: sent as that record, so the other task gets the
+// same value.
+export function fnSendSame(g: Gen, code: string, rec: string) {
+    const label = `av_tkf_${g.fnSends.length}`
+    taskData(g, label, ["0", "1", rec])
+    g.fnSends.push((code, label))
+}
+
+function taskRefuse(g: Gen, span: Span, t: Ty) {
+    g.unsupported(span, `sending a value of type \`${demangle(t.show())}\` to another task`)
+}
+
+// `__spawn`, `Channel`, `parallel`, `sleep`. False: not one of them.
+export function taskBuiltin(g: Gen, e: Expr, b: string, args: Arg[]): boolean {
+    switch (b) {
+        case "sleep":
+            if (args.length == 0) { return true }
+            const a = args[0]
+            g.expr(a.value)
+            g.convert(g.ty(a.value), Ty.Int)
+            // The real 64-bit model: an `integer` is one word
+            const real = m64.on()
+            if (!real) {
+                g.emit("pushl %edx")
+            }
+            g.emit("pushl %eax")
+            const f = taskLib(g, "tasks_sleep")
+            g.at(e.span)
+            g.emit(`call ${f}`)
+            g.emit(if (real) { "addl $4, %esp" } else { "addl $8, %esp" })
+            break
+        case "Channel":
+            const realC = m64.on()
+            if (args.length > 0) {
+                const a0 = args[0]
+                g.expr(a0.value)
+                g.convert(g.ty(a0.value), Ty.Int)
+                g.emit("pushl $1")
+                if (!realC) {
+                    g.emit("pushl %edx")
+                }
+                g.emit("pushl %eax")
+            } else {
+                g.emit("pushl $0")
+                if (!realC) {
+                    g.emit("pushl $0")
+                }
+                g.emit("pushl $0")
+            }
+            const fc = taskLib(g, "tasks_channel")
+            g.at(e.span)
+            g.emit(`call ${fc}`)
+            g.emit(if (realC) { "addl $8, %esp" } else { "addl $12, %esp" })
+            break
+        case SPAWN:
+            taskSpawn(g, e, args)
+            break
+        case "parallel":
+            taskParallel(g, e, args)
+            break
+        case "cancelled":
+            const fx = taskLib(g, "tasks_cancelled")
+            g.emit(`call ${fx}`)
+            break
+        // `__select(ms, which, channels...)`: the handles in the frame, one word each, then
+        // `tasks_select(handles, count, ms, which)`
+        case SELECT:
+            if (args.length < 2) {
+                return true
+            }
+            const saved = g.frame
+            const n = args.length - 2
+            const hs = g.alloc(if (n > 1) { n } else { 1 })
+            const ms = g.alloc(2)
+            const which = g.alloc(1)
+            g.expr(args[0].value)
+            g.convert(g.ty(args[0].value), Ty.Int)
+            g.store(ms, 2)
+            g.expr(args[1].value)
+            g.convert(g.ty(args[1].value), Ty.Int)
+            g.store(which, 1)
+            for (let i = 2; i < args.length; i++) {
+                g.expr(args[i].value)
+                g.emit(`movl %eax, ${hs.at(4 * (i - 2))}`)
+            }
+            const realS = m64.on()
+            g.emit(`pushl ${which.at(0)}`)
+            if (!realS) {
+                g.emit(`pushl ${ms.at(4)}`)
+            }
+            g.emit(`pushl ${ms.at(0)}`)
+            g.emit(`pushl $${n}`)
+            g.emit(`leal ${hs.at(0)}, %eax`)
+            g.emit("pushl %eax")
+            const fs = taskLib(g, "tasks_select")
+            g.at(e.span)
+            g.emit(`call ${fs}`)
+            g.emit(if (realS) { "addl $16, %esp" } else { "addl $20, %esp" })
+            g.frame = saved
+            break
+        default:
+            return false
+    }
+    return true
+}
+
+// What `taskCallBlock` gives: the block's info, how many words it has, the lambda's parameter and result
+// types.
+class CallBlock {
+    declare {
+        info: string
+        words: integer
+        ps: Ty[]
+        ret: Ty
+    }
+}
+
+// The lambda `f`: its code's address into `code`; a new block for its arguments into `block`, with `given`
+// put there.
+function taskCallBlock(g: Gen, e: Expr, f: Expr, given: Arg[], skip: integer, code: Place, block: Place): CallBlock || null {
+    const ft = g.ty(f)
+    let ps: Ty[] = []
+    let ret: Ty = Ty.Void
+    let isFn = false
+    if (ft is Ty.Fn(p0, r0)) {
+        ps = p0
+        ret = r0
+        isFn = true
+    }
+    if (!isFn) {
+        g.unsupported(e.span, "this task")
+        return null
+    }
+    g.expr(f)
+    g.emit("movl (%eax), %eax")
+    g.store(code, 1)
+    const fields: (integer, Ty, integer)[] = []
+    let at = 0
+    for (const p of ps) {
+        const w0 = g.words(p, e.span)
+        const w = if (w0 > 1) { w0 } else { 1 }
+        fields.push((at, p, w))
+        // The real 64-bit model: words of 8 bytes
+        at += w * word()
+    }
+    g.emit(`${wl()}pushl $${if (at > word()) { at } else { word() }}`)
+    g.emit("call av_alloc")
+    g.emit("addl $4, %esp")
+    g.store(block, 1)
+    for (let i = 0; i < given.length && skip + i < fields.length; i++) {
+        const a = given[i]
+        const (off, pt, w) = fields[skip + i]
+        g.expr(a.value)
+        g.convert(g.ty(a.value), pt)
+        g.emit(`movl ${block.at(0)}, %ecx`)
+        g.emit(`${wl()}movl %eax, ${off}(%ecx)`)
+        if (w == 2) {
+            g.emit(`${wl()}movl %edx, ${off + word()}(%ecx)`)
+        }
+        g.wb(pt)
+    }
+    const label = `av_tkb_${g.rodata.length}`
+    const simple: (integer, Ty)[] = []
+    for (const (o, t, _) of fields) { simple.push((o, t)) }
+    const info = taskBlockInfo(g, label, simple, at)
+    if (info == null) {
+        let bad: Ty = Ty.Err
+        for (const p of ps) {
+            if (taskDesc(g, p) == null) {
+                bad = p
+                break
+            }
+        }
+        taskRefuse(g, e.span, bad)
+        return null
+    }
+    return CallBlock { info: info!, words: div(at, word()), ps: ps, ret: ret }
+}
+
+// `spawn { ... }`, which the checker wrote as `__spawn((a, b) => { ... }, a, b)`.
+function taskSpawn(g: Gen, e: Expr, args: Arg[]) {
+    if (args.length == 0) { return }
+    const f = args[0]
+    const saved = g.frame
+    const code = g.alloc(1)
+    const block = g.alloc(1)
+    const cb = taskCallBlock(g, e, f.value, args.slice(1), 0, code, block)
+    if (cb != null) {
+        const rd = taskDesc(g, cb!.ret)
+        if (rd != null) {
+            g.emit(`pushl $${rd!}`)
+            g.emit(`pushl $${cb!.info}`)
+            g.emit(`pushl $${cb!.words}`)
+            g.emit(`pushl ${block.at(0)}`)
+            g.emit(`pushl ${code.at(0)}`)
+            const lib = taskLib(g, "tasks_spawn")
+            g.at(e.span)
+            g.emit(`call ${lib}`)
+            g.emit("addl $20, %esp")
+        } else {
+            taskRefuse(g, e.span, cb!.ret)
+        }
+    }
+    g.frame = saved
+}
+
+// `parallel(xs, f)`, which the checker wrote as `parallel(xs, (x, a, b) => ..., a, b)`.
+function taskParallel(g: Gen, e: Expr, args: Arg[]) {
+    if (args.length < 2) {
+        return
+    }
+    const saved = g.frame
+    const items = g.alloc(1)
+    const code = g.alloc(1)
+    const block = g.alloc(1)
+    const xsTy = g.ty(args[0].value)
+    g.expr(args[0].value)
+    g.store(items, 1)
+    const item = g.element(xsTy, e.span)
+    const cb = taskCallBlock(g, e, args[1].value, args.slice(2), 1, code, block)
+    if (item != null && cb != null) {
+        const (it, iw, _, _) = item!
+        const ret = cb!.ret
+        const rw = g.words(ret, e.span)
+        let id: string || null = null
+        if (cb!.ps.length > 0) {
+            id = taskDesc(g, cb!.ps[0])
+        }
+        const rd = taskDesc(g, ret)
+        if (id != null && rd != null) {
+            // Bytes of an element of the result array, of the items + 512 when signed: see `read_elem` in
+            // runtime/x86/tasks.av
+            g.emit(`pushl $${elemSize(ret, rw)}`)
+            g.emit(`pushl $${rd!}`)
+            g.emit(`pushl $${elemCode(it, iw)}`)
+            g.emit(`pushl $${id!}`)
+            g.emit(`pushl $${cb!.words}`)
+            g.emit(`pushl $${cb!.info}`)
+            g.emit(`pushl ${block.at(0)}`)
+            g.emit(`pushl ${code.at(0)}`)
+            g.emit(`pushl ${items.at(0)}`)
+            const lib = taskLib(g, "tasks_parallel")
+            g.at(e.span)
+            g.emit(`call ${lib}`)
+            g.emit("addl $36, %esp")
+        } else {
+            taskRefuse(g, e.span, ret)
+        }
+    }
+    g.frame = saved
+}
+
+// A method of a `Channel` or a `Task`.
+export function taskMethod(g: Gen, e: Expr, m: string, recv: Expr, args: Arg[]) {
+    const rt = g.ty(recv)
+    let inner: Ty = Ty.Void
+    if (rt is Ty.App(_, xs) && xs.length > 0) {
+        inner = xs[0]
+    }
+    const desc0 = taskDesc(g, inner)
+    if (desc0 == null) {
+        taskRefuse(g, e.span, inner)
+        return
+    }
+    const desc = desc0!
+    const w = g.words(inner, e.span)
+    const saved = g.frame
+    // The real 64-bit model: an `integer` is one word, a value of two words is passed by its place
+    const real = m64.on()
+    const sign = if (real) { "testl %eax, %eax" } else { "testl %edx, %edx" }
+    if (m == "wait" || m == "waitWithin") {
+        // `wait()`, `wait_within(ms)`: `tasks_wait_ms(handle, desc, ms, out)`, 0 when the time ran out
+        const h = g.alloc(1)
+        const out = g.alloc(2)
+        const wait = g.alloc(2)
+        g.expr(recv)
+        g.store(h, 1)
+        if (args.length > 0 && m == "waitWithin") {
+            const ms = args[0]
+            g.expr(ms.value)
+            g.convert(g.ty(ms.value), Ty.Int)
+            // A wait that is negative is no wait at all, not an endless one
+            const ok = g.label()
+            g.emit(sign)
+            g.emit(`jns ${ok}`)
+            g.emit("xorl %eax, %eax")
+            g.emit("xorl %edx, %edx")
+            g.placeLabel(ok)
+        } else {
+            g.emit("movl $-1, %eax")
+            g.emit("movl $-1, %edx")
+        }
+        g.store(wait, 2)
+        g.emit(`leal ${out.at(0)}, %eax`)
+        g.emit("pushl %eax")
+        if (!real) {
+            g.emit(`pushl ${wait.at(4)}`)
+        }
+        g.emit(`pushl ${wait.at(0)}`)
+        g.emit(`pushl $${desc}`)
+        g.emit(`pushl ${h.at(0)}`)
+        const lib = taskLib(g, "tasks_wait_ms")
+        g.at(e.span)
+        g.emit(`call ${lib}`)
+        g.emit(if (real) { "addl $16, %esp" } else { "addl $20, %esp" })
+        if (m == "wait") {
+            if (w > 0) {
+                g.load(out, w)
+            }
+        } else if (inner is Ty.Void || inner is Ty.Never) {
+            // Eax is 1 or 0 already
+        } else {
+            const none = g.label()
+            const done = g.label()
+            const to = Ty.Nullable(inner)
+            g.emit("cmpl $1, %eax")
+            g.emit(`jne ${none}`)
+            g.load(out, w)
+            g.convert(inner, to)
+            g.emit(`jmp ${done}`)
+            g.placeLabel(none)
+            g.emit("xorl %eax, %eax")
+            g.emit("xorl %edx, %edx")
+            g.placeLabel(done)
+        }
+    } else if (m == "cancel") {
+        g.expr(recv)
+        g.emit("pushl %eax")
+        const lib = taskLib(g, "tasks_cancel")
+        g.at(e.span)
+        g.emit(`call ${lib}`)
+        g.emit("addl $4, %esp")
+    } else if (m == SELECTED) {
+        // A case of `select`: the value `tasks_select` took
+        const out = g.alloc(2)
+        g.emit(`leal ${out.at(0)}, %eax`)
+        g.emit("pushl %eax")
+        g.emit(`pushl $${desc}`)
+        const lib = taskLib(g, "tasks_selected")
+        g.emit(`call ${lib}`)
+        g.emit("addl $8, %esp")
+        if (w > 0) {
+            g.load(out, w)
+        }
+    } else if (m == "close") {
+        g.expr(recv)
+        g.emit("pushl %eax")
+        const lib = taskLib(g, "tasks_close")
+        g.at(e.span)
+        g.emit(`call ${lib}`)
+        g.emit("addl $4, %esp")
+    } else if (m == "send") {
+        if (args.length == 0) { return }
+        const v = args[0]
+        const h = g.alloc(1)
+        g.expr(recv)
+        g.store(h, 1)
+        g.expr(v.value)
+        g.convert(g.ty(v.value), inner)
+        if (real && w == 2) {
+            const cell = g.alloc(2)
+            g.store(cell, 2)
+            g.emit(`leal ${cell.at(0)}, %eax`)
+        } else if (!real) {
+            g.emit(if (w == 2) { "pushl %edx" } else { "pushl $0" })
+        }
+        g.emit("pushl %eax")
+        g.emit(`pushl $${desc}`)
+        g.emit(`pushl ${h.at(0)}`)
+        const lib = taskLib(g, "tasks_send")
+        g.at(e.span)
+        g.emit(`call ${lib}`)
+        g.emit(if (real) { "addl $12, %esp" } else { "addl $16, %esp" })
+    } else {
+        // receive(), try_receive(), receiveWithin(ms)
+        const h = g.alloc(1)
+        const out = g.alloc(2)
+        const wait = g.alloc(2)
+        g.expr(recv)
+        g.store(h, 1)
+        if (args.length > 0 && m == "receiveWithin") {
+            const ms = args[0]
+            g.expr(ms.value)
+            g.convert(g.ty(ms.value), Ty.Int)
+            // A wait that is negative is no wait at all, not an endless one
+            const ok = g.label()
+            g.emit(sign)
+            g.emit(`jns ${ok}`)
+            g.emit("xorl %eax, %eax")
+            g.emit("xorl %edx, %edx")
+            g.placeLabel(ok)
+        } else {
+            g.emit("movl $-1, %eax")
+            g.emit("movl $-1, %edx")
+        }
+        g.store(wait, 2)
+        g.emit(`leal ${out.at(0)}, %eax`)
+        g.emit("pushl %eax")
+        g.emit(`pushl $${if (m == "receive") { 1 } else { 0 }}`)
+        if (!real) {
+            g.emit(`pushl ${wait.at(4)}`)
+        }
+        g.emit(`pushl ${wait.at(0)}`)
+        g.emit(`pushl $${desc}`)
+        g.emit(`pushl ${h.at(0)}`)
+        const lib = taskLib(g, "tasks_take")
+        g.at(e.span)
+        g.emit(`call ${lib}`)
+        g.emit(if (real) { "addl $20, %esp" } else { "addl $24, %esp" })
+        if (m == "receive") {
+            g.load(out, w)
+        } else {
+            const none = g.label()
+            const done = g.label()
+            const to = Ty.Nullable(inner)
+            g.emit("cmpl $1, %eax")
+            g.emit(`jne ${none}`)
+            g.load(out, w)
+            g.convert(inner, to)
+            g.emit(`jmp ${done}`)
+            g.placeLabel(none)
+            g.emit("xorl %eax, %eax")
+            g.emit("xorl %edx, %edx")
+            g.placeLabel(done)
+        }
+    }
+    g.frame = saved
+}
+
+// What the runtime's assembly calls of `runtime/x86/tasks.av`: (its name there, the function).
+const TASK_GLUE: (string, string)[] = [
+    ("av_tk_start", "tasks_start"),
+    ("av_tk_end", "tasks_finish"),
+    ("av_tk_body", "tasks_thread"),
+    ("av_tk_reap", "tasks_reap"),
+    ("av_shared_get", "tasks_shared_get"),
+    ("av_shared_free", "tasks_shared_free"),
+    ("av_tk_fdone", "tasks_foreign_done"),
+]
+
+// The operands of an instruction (split at the commas outside brackets and braces).
+export function operands(text: string): string[] {
+    const out: string[] = []
+    let depth = 0
+    let cur: string[] = []
+    for (const c of text.chars()) {
+        if (c == "(") {
+            depth += 1
+        } else if (c == ")") {
+            depth -= 1
+        } else if (c == "," && depth == 0) {
+            out.push(cur.join("").trim())
+            cur = []
+            continue
+        }
+        cur.push(c)
+    }
+    const last = cur.join("").trim()
+    if (last.length > 0) {
+        out.push(last)
+    }
+    return out
+}
+
+// The `Err` text of `threadPass`, here and in m64_tasks.av.
+export class ThreadFail extends Error {
+    declare {
+        why: string
+    }
+    constructor(why: string) {
+        super(why)
+        this.why = why
+    }
+}
+
+function isAsciiAlnum(c: string): boolean {
+    const n = c.codePointAt(0)!
+    return (n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122)
+}
+
+// The 32-bit register a register name is (part of): `%al` -> `%eax`. null: not one of the eight (a segment,
+// an x87 or SSE register).
+function wholeRegister(name: string): string || null {
+    switch (name) {
+        case "eax": case "ax": case "al": case "ah": return "%eax"
+        case "ebx": case "bx": case "bl": case "bh": return "%ebx"
+        case "ecx": case "cx": case "cl": case "ch": return "%ecx"
+        case "edx": case "dx": case "dl": case "dh": return "%edx"
+        case "esi": case "si": return "%esi"
+        case "edi": case "di": return "%edi"
+        case "ebp": case "bp": return "%ebp"
+        case "esp": case "sp": return "%esp"
+        default: return null
+    }
+}
+
+// The registers an operand (or a list of them) names.
+function registers(text: string): string[] {
+    const out: string[] = []
+    let rest = text
+    while (true) {
+        const a = rest.indexOf("%")
+        if (a < 0) { break }
+        rest = rest.slice(a + 1)
+        let end = 0
+        for (const c of rest.chars()) {
+            if (!isAsciiAlnum(c)) { break }
+            end += 1
+        }
+        const r = wholeRegister(rest.slice(0, end))
+        if (r != null) { out.push(r!) }
+    }
+    return out
+}
+
+function namesKnown(text: string, lay: Layout): boolean {
+    // Every per-thread variable is an `av_` name
+    for (const n of avNames(text)) {
+        if (lay.syms.has(n)) { return true }
+    }
+    return false
+}
+
+// An operand that names a per-thread variable: `$av_buf`, `av_rem+4`, `av_free_lists(,%esi,4)`.
+class SymOp {
+    declare {
+        cls: Class
+        // `$name`: the variable's address, not what it holds.
+        address: boolean
+        offset: integer
+        // What follows in brackets: the base register, the index register with its scale.
+        base: string || null
+        index: (string, string) || null
+    }
+    constructor(cls: Class, address: boolean, offset: integer, base: string || null, index: (string, string) || null) {
+        this.cls = cls
+        this.address = address
+        this.offset = offset
+        this.base = base
+        this.index = index
+    }
+}
+
+function symOperand(op: string, lay: Layout): SymOp || null || ThreadFail {
+    if (!namesKnown(op, lay)) {
+        return null
+    }
+    const bad = `the operand \`${op}\``
+    const address = op.startsWith("$")
+    let rest = if (address) { op.slice(1) } else { op }
+    let end = 0
+    for (const c of rest.chars()) {
+        if (!(isAsciiAlnum(c) || c == "_")) { break }
+        end += 1
+    }
+    const found = lay.syms.get(rest.slice(0, end))
+    if (found == null) { return new ThreadFail(bad) }
+    const (cls, off) = found!
+    rest = rest.slice(end)
+    let offset = off
+    if (rest.startsWith("+") || rest.startsWith("-")) {
+        let stop = rest.indexOf("(")
+        if (stop < 0) { stop = rest.length }
+        const n = parseWhole(rest.slice(0, stop), "9223372036854775807")
+        if (n == null) { return new ThreadFail(bad) }
+        offset += n!
+        rest = rest.slice(stop)
+    }
+    let base: string || null = null
+    let index: (string, string) || null = null
+    if (rest.length > 0) {
+        if (!(rest.startsWith("(") && rest.endsWith(")") && rest.length >= 2)) { return new ThreadFail(bad) }
+        const inner = rest.slice(1, rest.length - 1)
+        if (address) { return new ThreadFail(bad) }
+        const parts: string[] = []
+        for (const p of inner.split(",")) { parts.push(p.trim()) }
+        if (parts[0].length > 0) {
+            base = parts[0]
+        }
+        if (parts.length > 1 && parts[1].length > 0) {
+            index = (parts[1], if (parts.length > 2) { parts[2] } else { "1" })
+        }
+        if (namesKnown(inner, lay)) { return new ThreadFail(bad) }
+    }
+    return new SymOp(cls, address, offset, base, index)
+}
+
+// The lines that put the address the variables of `cls` are counted from into `reg`.
+function baseLines(cls: Class, sys: Os, reg: string, out: string[]) {
+    if (sys == Os.Windows && cls == Class.Ctx) {
+        out.push(`movl %fs:0x14, ${reg}`)
+    } else if (sys == Os.Windows) {
+        out.push(`movl %fs:0x14, ${reg}`)
+        out.push(`movl 4(${reg}), ${reg}`)
+    } else if (cls == Class.Ctx && shared.on()) {
+        out.push(`movl av_tls_off, ${reg}`)
+        out.push(`movl %gs:(${reg}), ${reg}`)
+    } else if (shared.on()) {
+        out.push(`movl av_tls_off, ${reg}`)
+        out.push(`movl %gs:(${reg}), ${reg}`)
+        out.push(`movl 4(${reg}), ${reg}`)
+    } else if (cls == Class.Ctx && gsIsC()) {
+        out.push(`movl %gs:-4, ${reg}`)
+    } else if (gsIsC()) {
+        out.push(`movl %gs:-4, ${reg}`)
+        out.push(`movl 4(${reg}), ${reg}`)
+    } else if (cls == Class.Ctx) {
+        out.push(`movl %gs:0, ${reg}`)
+    } else {
+        out.push(`movl %gs:4, ${reg}`)
+    }
+}
+
+// The operand as memory reached from `reg` (which holds the base, see `baseLines`); lines that must come
+// first go to `out`.
+function through(so: SymOp, reg: string, out: string[]): string {
+    if (so.base != null) {
+        out.push(`leal (${reg},${so.base!}), ${reg}`)
+    }
+    if (so.address) {
+        out.push(`leal ${so.offset}(${reg}), ${reg}`)
+        return reg
+    }
+    if (so.index != null) {
+        const (i, scale) = so.index!
+        return `${so.offset}(${reg},${i},${scale})`
+    }
+    return `${so.offset}(${reg})`
+}
+
+// Linux: a variable of the context block is reached through `%gs` as it stands.
+function direct(so: SymOp, sys: Os): string || null {
+    if (sys == Os.Windows || gsIsC() || so.cls != Class.Ctx || so.address) {
+        return null
+    }
+    let s = `%gs:${so.offset}`
+    if (so.base != null || so.index != null) {
+        s += "("
+        if (so.base != null) { s += so.base! }
+        if (so.index != null) {
+            const (i, scale) = so.index!
+            s += `,${i},${scale}`
+        }
+        s += ")"
+    }
+    return s
+}
+
+const PLAIN: string[] = ["mov", "lea", "add", "sub", "adc", "sbb", "and", "or", "xor", "cmp", "test", "inc", "dec", "neg", "not", "shl", "shr", "sar", "sal", "rol", "ror", "set", "cmov", "xchg", "bt", "f", "cvt", "ucomi", "comi", "sqrt", "pxor", "max", "min"]
+
+// The registers an instruction uses without naming them; an error for an instruction the pass does not know
+// how to change.
+function unnamedRegisters(mnemonic: string, count: integer): string[] || ThreadFail {
+    switch (mnemonic) {
+        case "mull": case "divl": case "idivl": case "mulb": case "divb": case "idivb":
+            return ["%eax", "%edx"]
+        case "imull":
+            if (count == 1) { return ["%eax", "%edx"] }
+            return []
+        case "mulsd": case "mulss": case "divsd": case "divss":
+            return []
+        case "movsb": case "movsw": case "movsl": case "stosb": case "stosl": case "lodsb": case "lodsl": case "cmpsb": case "scasb":
+            return new ThreadFail(`\`${mnemonic}\``)
+        default:
+            break
+    }
+    for (const p of PLAIN) {
+        if (mnemonic.startsWith(p)) { return [] }
+    }
+    return new ThreadFail(`\`${mnemonic}\``)
+}
+
+// A register for the pass to use: not one `used` names, not one of `more`.
+function pick(used: string[], more: string[]): string || ThreadFail {
+    for (const r of ["%ecx", "%edx", "%eax", "%ebx", "%esi", "%edi"]) {
+        if (!used.includes(r) && !more.includes(r)) { return r }
+    }
+    return new ThreadFail("no register is free")
+}
+
+function splitAtSpace(instr: string): (string, string) {
+    let k = 0
+    for (const c of instr.chars()) {
+        if (c == " " || c == "\t" || c == "\n" || c == "\r") {
+            return (instr.slice(0, k), instr.slice(k + 1))
+        }
+        k += 1
+    }
+    return (instr, "")
+}
+
+// Rewrites one instruction that names per-thread variables (see the top of this file).
+function rewrite(instr0: string, lay: Layout, sys: Os): string[] || ThreadFail {
+    const instr = instr0.trim()
+    const (mnemonic, rest) = splitAtSpace(instr)
+    const ops: string[] = operands(rest)
+    const syms: (integer, SymOp)[] = []
+    for (let i = 0; i < ops.length; i++) {
+        const so = symOperand(ops[i], lay)?
+        if (so != null) {
+            syms.push((i, so!))
+        }
+    }
+    if (syms.length == 0 || mnemonic.startsWith(".")) {
+        return new ThreadFail("a per-thread variable used as data")
+    }
+    // Linux: every one of them directly through `%gs`.
+    let all = true
+    for (const (_, so) of syms) {
+        if (direct(so, sys) == null) { all = false }
+    }
+    if (all) {
+        const o2: string[] = []
+        for (const o of ops) { o2.push(o) }
+        for (const (i, so) of syms) {
+            o2[i] = direct(so, sys) ?? ""
+        }
+        return [`${mnemonic} ${o2.join(", ")}`]
+    }
+    if (syms.length != 1) {
+        return new ThreadFail("two per-thread variables in one instruction")
+    }
+    const (at, so) = syms[0]
+    const used = registers(rest)
+    const out: string[] = []
+    // A load must not change the flags: `leal`, never `addl`
+    if (mnemonic == "pushl") {
+        const s = pick(used, [])?
+        out.push("leal -4(%esp), %esp")
+        out.push(`pushl ${s}`)
+        baseLines(so.cls, sys, s, out)
+        const m = through(so, s, out)
+        if (!so.address) {
+            out.push(`movl ${m}, ${s}`)
+        }
+        out.push(`movl ${s}, 4(%esp)`)
+        out.push(`popl ${s}`)
+        return out
+    }
+    if (mnemonic == "popl") {
+        const s = pick(used, [])?
+        const t = pick(used, [s])?
+        if (so.address) {
+            return new ThreadFail("`popl` into an address")
+        }
+        out.push(`pushl ${s}`)
+        out.push(`pushl ${t}`)
+        baseLines(so.cls, sys, s, out)
+        const m = through(so, s, out)
+        out.push(`movl 8(%esp), ${t}`)
+        out.push(`movl ${t}, ${m}`)
+        out.push(`popl ${t}`)
+        out.push(`popl ${s}`)
+        out.push("leal 4(%esp), %esp")
+        return out
+    }
+    if (used.includes("%esp")) {
+        const s = pick(used, [])?
+        // The stack check at the start of a function: 4 bytes early, which is nothing
+        if (mnemonic == "cmpl" && at == 0 && ops.length == 2 && ops[1] == "%esp" && !so.address) {
+            out.push(`pushl ${s}`)
+            baseLines(so.cls, sys, s, out)
+            const m = through(so, s, out)
+            out.push(`cmpl ${m}, %esp`)
+            out.push(`popl ${s}`)
+        } else if (mnemonic == "movl" && at == 1 && ops.length == 2 && ops[0] == "%esp" && !so.address) {
+            const t = pick(used, [s])?
+            out.push(`pushl ${s}`)
+            out.push(`pushl ${t}`)
+            baseLines(so.cls, sys, s, out)
+            const m = through(so, s, out)
+            out.push(`leal 8(%esp), ${t}`)
+            out.push(`movl ${t}, ${m}`)
+            out.push(`popl ${t}`)
+            out.push(`popl ${s}`)
+        } else {
+            return new ThreadFail("the stack pointer with a per-thread variable")
+        }
+        return out
+    }
+    const unnamed = unnamedRegisters(mnemonic, ops.length)?
+    // A load into a register: the register itself holds the base first.
+    const loads = mnemonic == "movl" || mnemonic == "leal" || mnemonic == "movzbl" || mnemonic == "movzwl" || mnemonic == "movsbl" || mnemonic == "movswl"
+    if (loads && at == 0 && ops.length == 2) {
+        const d = ops[1]
+        let whole = false
+        if (d.startsWith("%")) {
+            const w = wholeRegister(d.slice(1))
+            whole = w != null && w! == d
+        }
+        if (whole && !registers(ops[0]).includes(wholeRegister(d.slice(1)) ?? "") && (!so.address || mnemonic == "movl")) {
+            baseLines(so.cls, sys, d, out)
+            const m = through(so, d, out)
+            if (!so.address) {
+                out.push(`${mnemonic} ${m}, ${d}`)
+            }
+            return out
+        }
+    }
+    const s = pick(used, unnamed)?
+    out.push(`pushl ${s}`)
+    baseLines(so.cls, sys, s, out)
+    const m = through(so, s, out)
+    const o3: string[] = []
+    for (const o of ops) { o3.push(o) }
+    o3[at] = m
+    out.push(`${mnemonic} ${o3.join(", ")}`)
+    out.push(`popl ${s}`)
+    return out
+}
+
+// The finished assembly of a program with tasks, every use of a per-thread variable changed to go through the
+// thread's context block (see the top of this file).
+export function threadPass(text: string, sys: Os): string || ThreadFail {
+    const lay = layout()
+    const out: string[] = []
+    for (const line of text.lines()) {
+        if (!line.includes("av_") || !namesKnown(line, lay)) {
+            out.push(line)
+            out.push("\n")
+            continue
+        }
+        // A label in front: `1: movl av_pos, %ebx`
+        const trimmed = line.trimStart()
+        let label = ""
+        let instr = trimmed
+        const c = trimmed.indexOf(":")
+        if (c >= 0) {
+            let ok = true
+            for (const ch of trimmed.slice(0, c).chars()) {
+                if (!(isAsciiAlnum(ch) || ch == "_" || ch == ".")) { ok = false }
+            }
+            if (ok) {
+                label = trimmed.slice(0, c + 1)
+                instr = trimmed.slice(c + 1).trim()
+            }
+        }
+        // The variable itself (in the zeroed memory): its label goes, its room stays.
+        if (label.length > 0 && lay.syms.has(label.slice(0, label.length - 1))) {
+            if (instr.length > 0) {
+                out.push(`    ${instr}\n`)
+            }
+            continue
+        }
+        const r = rewrite(instr, lay, sys)
+        // `case ls: string[]:` does not parse; the error is handled first, then `?`
+        switch (r) {
+            case f: ThreadFail:
+                return new ThreadFail(`${f.why} in \`${line.trim()}\``)
+            default:
+                break
+        }
+        if (label.length > 0) {
+            out.push(`${label}\n`)
+        }
+        for (const l of r?) {
+            out.push(`    ${l}\n`)
+        }
+    }
+    // The main thread's context block.
+    out.push(`.bss\n.align 16\nav_ctx_main:\n    .skip ${lay.ctxSize}\n`)
+    return out.join("")
+}
+
+// Paragraphs for every system (see `runtimeFor`; `@name@` is the offset of a per-thread variable, filled in
+// by `fill`).
+function tasksCommon(): string { return fromBytes(embedBytes("tasks_common.S")) }
+function tasksWindows(): string { return fromBytes(embedBytes("tasks_windows.S")) }
+function tasksLinux(): string { return fromBytes(embedBytes("tasks_linux.S")) }
+function tasksLinuxDyn(): string { return fromBytes(embedBytes("tasks_linux_dyn.S")) }
+function tasksBss(): string { return fromBytes(embedBytes("tasks_bss.S")) }

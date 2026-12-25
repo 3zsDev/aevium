@@ -1,0 +1,579 @@
+//! The session bus for the X11 window: notifications and the tray icon, which on Linux is a StatusNotifierItem
+//! with its menu as a `com.canonical.dbusmenu` object (`app.trayMenu`), which the panel draws. One connection
+//! serves both.
+
+import * as process from internal.process
+import * as dbus from internal.dbus
+import { Value, BusInterface, BusMethod, BusProperty, BusSignal } from internal.dbus
+import { MenuNode, parseMenu, parseAccel } from internal.uiDeskMenu
+
+export const TRAY_ACTIVATE = 1
+export const TRAY_CONTEXT = 2
+export const TRAY_SECONDARY = 3
+
+const ITEM_PATH = "/StatusNotifierItem"
+const ITEM_IFACE = "org.kde.StatusNotifierItem"
+const WATCHER = "org.kde.StatusNotifierWatcher"
+const MENU_PATH = "/MenuBar"
+const MENU_IFACE = "com.canonical.dbusmenu"
+
+let bus: dbus.Connection || null = null
+let server: dbus.Server || null = null
+let busSocket = -1
+let busFailedAt = -1000000.0
+const events: integer[] = []
+const picks: integer[] = []
+
+/** Connects to the session bus (once; after a failure it tries again only every 5 s). */
+export function busOpen(now: number): boolean {
+    if (bus != null) { return true }
+    if (now - busFailedAt < 5000.0) { return false }
+    busFailedAt = now
+    try {
+        for (const a of dbus.sessionAddresses()) {
+            if (a.transport != "unix") { continue }
+            try {
+                const t = dbus.connectUnix(a)
+                const c = dbus.connectOver(t, dbus.currentUid())
+                bus = c
+                busSocket = -1
+                if (t is dbus.UnixTransport) { busSocket = t.fd }
+                const s = new dbus.Server(c)
+                s.add(ITEM_PATH, [itemInterface()])
+                s.add(MENU_PATH, [menuInterface()])
+                server = s
+                // A panel that starts or starts again: the item is registered with it
+                c.addMatch(`type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='${WATCHER}'`)
+                return true
+            } catch (e) {
+                lost()
+            }
+        }
+    } catch (e) {
+    }
+    return false
+}
+
+/** The bus socket for `poll` (-1: not connected). */
+export function busFd(): integer => if (bus != null) { busSocket } else { -1 }
+
+function lost() {
+    const c = bus
+    if (c != null) {
+        try {
+            c.close()
+        } catch (e) {
+        }
+    }
+    bus = null
+    server = null
+    busSocket = -1
+    itemName = ""
+    registered = false
+}
+
+function isLost(e: Error): boolean => e.message.includes("closed") || e.message.includes("write")
+
+/** A notification of the desktop; gives whether the notification server took it. */
+export function busNotify(now: number, title: string, text: string): boolean {
+    if (!busOpen(now)) { return false }
+    try {
+        dbus.notify(bus!, title, text)
+        return true
+    } catch (e) {
+        if (isLost(e)) { lost() }
+        return false
+    }
+}
+
+/** What the desktop gave for keeping the screen on; -1: it is not kept. */
+let awakeCookie = -1
+
+/** Asks the desktop to keep the screen on, or no longer. */
+export function busAwake(now: number, on: boolean) {
+    if (on == (awakeCookie >= 0) || !busOpen(now)) { return }
+    const saver = "org.freedesktop.ScreenSaver"
+    try {
+        if (on) {
+            const got = bus!.call(saver, "/org/freedesktop/ScreenSaver", saver, "Inhibit", "ss", [dbus.Value.Str("Aevium"), dbus.Value.Str("The page asks for it")])
+            if (got.length > 0 && got[0] is dbus.Value.Uint32(cookie)) { awakeCookie = cookie }
+        } else {
+            const cookie = awakeCookie
+            awakeCookie = -1
+            bus!.call(saver, "/org/freedesktop/ScreenSaver", saver, "UnInhibit", "u", [dbus.Value.Uint32(cookie)])
+        }
+    } catch (e) {
+        if (isLost(e)) { lost() }
+    }
+}
+
+// What the window wants: an icon with this title and picture; the bus name and whether a watcher took it.
+let wanted = false
+let itemName = ""
+let registered = false
+let itemTitle = ""
+let itemPixels: u8[] = []
+let itemW = 0
+let itemH = 0
+
+/**
+ * The 22 x 22 disk used when the page has no icon: ARGB32 bytes (alpha first), an accent colour with a soft
+ * edge.
+ */
+function fallbackIcon(): u8[] {
+    const out: u8[] = []
+    for (const y of 0..22) {
+        for (const x of 0..22) {
+            const dx = number(x) - 10.5
+            const dy = number(y) - 10.5
+            const r = Math.sqrt(dx * dx + dy * dy)
+            const a = if (r <= 8.5) { 255 } else if (r <= 9.5) { integer((9.5 - r) * 255.0) } else { 0 }
+            out.push(u8(a))
+            out.push(u8(0x38))
+            out.push(u8(0x75))
+            out.push(u8(0xD7))
+        }
+    }
+    return out
+}
+
+function sv(s: string): Value => Value.Str(s)
+
+function pixmapValue(): Value {
+    const bytes: Value[] = []
+    for (const b of itemPixels) { bytes.push(Value.Byte(integer(b))) }
+    const one = Value.Struct([Value.Int32(itemW), Value.Int32(itemH), Value.List("y", bytes)])
+    return Value.List("(iiay)", [one])
+}
+
+function noPixmap(): Value => Value.List("(iiay)", [])
+
+function prop(name: string, sig: string, get: () => Value): BusProperty => BusProperty { name: name, sig: sig, get: get }
+
+function clickMethod(name: string, kind: integer): BusMethod => BusMethod { name: name, inSig: "ii", run: m => {
+    events.push(kind)
+    return []
+} }
+
+/** The StatusNotifierItem: its properties (read by the panel when it draws the icon), the clicks. */
+function itemInterface(): BusInterface => BusInterface {
+    name: ITEM_IFACE,
+    methods: [
+        clickMethod("Activate", TRAY_ACTIVATE),
+        clickMethod("ContextMenu", TRAY_CONTEXT),
+        clickMethod("SecondaryActivate", TRAY_SECONDARY),
+        BusMethod { name: "Scroll", inSig: "is", run: m => [] },
+    ],
+    properties: [
+        prop("Category", "s", () => sv("ApplicationStatus")),
+        prop("Id", "s", () => sv(process.env("AEVIUM_APP_ID") ?? "aevium-app")),
+        prop("Title", "s", () => sv(itemTitle)),
+        prop("Status", "s", () => sv("Active")),
+        prop("WindowId", "u", () => Value.Uint32(0)),
+        prop("IconName", "s", () => sv("")),
+        prop("IconPixmap", "a(iiay)", () => pixmapValue()),
+        prop("OverlayIconName", "s", () => sv("")),
+        prop("OverlayIconPixmap", "a(iiay)", () => noPixmap()),
+        prop("AttentionIconName", "s", () => sv("")),
+        prop("AttentionIconPixmap", "a(iiay)", () => noPixmap()),
+        prop("AttentionMovieName", "s", () => sv("")),
+        prop("IconThemePath", "s", () => sv("")),
+        // No menu: a path that is not there, as KDE's own items do, so that a right click is `ContextMenu`
+        prop("Menu", "o", () => Value.ObjectPath(if (menuLines.length > 0) { MENU_PATH } else { "/NO_DBUSMENU" })),
+        prop("ItemIsMenu", "b", () => Value.Bool(false)),
+        prop("ToolTip", "(sa(iiay)ss)", () => Value.Struct([sv(""), noPixmap(), sv(itemTitle), sv("")])),
+    ],
+    signals: [
+        BusSignal { name: "NewTitle" },
+        BusSignal { name: "NewIcon" },
+        BusSignal { name: "NewAttentionIcon" },
+        BusSignal { name: "NewOverlayIcon" },
+        BusSignal { name: "NewToolTip" },
+        BusSignal { name: "NewMenu" },
+        BusSignal { name: "NewStatus", sig: "s" },
+    ],
+}
+
+function itemSignal(member: string) {
+    const s = server
+    if (s != null) { s.emit(ITEM_PATH, ITEM_IFACE, member, []) }
+}
+
+/** Asks for the item's bus name (once per connection) and registers it with the StatusNotifierWatcher. */
+function register(): boolean {
+    const c = bus
+    const s = server
+    if (c == null || s == null) { return false }
+    try {
+        if (itemName == "") {
+            const name = `org.kde.StatusNotifierItem-${process.pid()}-1`
+            if (!s.requestName(name)) { return false }
+            itemName = name
+        }
+        c.call(WATCHER, "/StatusNotifierWatcher", WATCHER, "RegisterStatusNotifierItem", "s", [sv(itemName)])
+        registered = true
+    } catch (e) {
+        registered = false
+        if (isLost(e)) { lost() }
+    }
+    return registered
+}
+
+function samePixels(a: u8[], b: u8[]): boolean {
+    if (a.length != b.length) { return false }
+    for (const i of 0..a.length) {
+        if (a[i] != b[i]) { return false }
+    }
+    return true
+}
+
+/**
+ * Puts the tray icon up (or changes its tooltip and picture): `argb` are `w` x `h` pixels as bytes alpha,
+ * red, green, blue (empty: a built-in disk).
+ */
+export function trayShow(now: number, tooltip: string, argb: u8[], w: integer, h: integer): boolean {
+    wanted = true
+    const own = argb.length == w * h * 4 && w > 0
+    const pixels = if (own) { argb } else { fallbackIcon() }
+    const newIcon = !samePixels(itemPixels, pixels)
+    itemPixels = pixels
+    itemW = if (own) { w } else { 22 }
+    itemH = if (own) { h } else { 22 }
+    const newTitle = itemTitle != tooltip
+    itemTitle = tooltip
+    if (!busOpen(now)) { return false }
+    if (registered) {
+        try {
+            if (newTitle) {
+                itemSignal("NewTitle")
+                itemSignal("NewToolTip")
+            }
+            if (newIcon) { itemSignal("NewIcon") }
+        } catch (e) {
+            if (isLost(e)) { lost() }
+            return false
+        }
+        return true
+    }
+    return register()
+}
+
+/**
+ * Each turn of the window's loop: while the icon is wanted and the bus is gone, connects again (every 5 s)
+ * and registers the item again.
+ */
+export function trayTick(now: number) {
+    if (!wanted || bus != null) { return }
+    if (busOpen(now)) { register() }
+}
+
+/**
+ * How long the window may wait before `trayTick` has work (ms; -1: no limit): while the icon is wanted and
+ * the bus is gone, the time to the next try.
+ */
+export function trayWaitMs(now: number): integer {
+    if (!wanted || bus != null) { return -1 }
+    return Math.max(0, integer(Math.ceil(5000.0 - (now - busFailedAt))))
+}
+
+/** Takes the tray icon away (the bus name is given back: the panel sees the item vanish). */
+export function trayHide() {
+    wanted = false
+    registered = false
+    const s = server
+    if (s == null || itemName == "") { return }
+    try {
+        s.releaseName(itemName)
+    } catch (e) {
+    }
+    itemName = ""
+}
+
+/** Whether the icon is up (a watcher took it). */
+export function trayUp(): boolean => registered
+
+// The tray menu (com.canonical.dbusmenu).
+
+// The menu as `deskMenu` reads `appTrayMenu()`; an item's id on the bus is its line number + 1, 0 is the
+// root.
+let menuLines: string[] = []
+let menuRoots: MenuNode[] = []
+let menuRevision = 1
+
+/**
+ * The tray icon's menu: the lines of `appTrayMenu()` (`depth \t label`, labels with `&` and a tab accelerator
+ * as in the menu bar; empty: none).
+ */
+export function trayMenuSet(lines: string[]) {
+    const had = menuLines.length > 0
+    menuLines = lines
+    menuRoots = parseMenu(lines)
+    menuRevision += 1
+    const s = server
+    if (s != null) {
+        try {
+            s.emit(MENU_PATH, MENU_IFACE, "LayoutUpdated", [Value.Uint32(menuRevision), Value.Int32(0)])
+            // The item's `Menu` changed: KDE reads it again on `NewMenu`
+            if (had != (lines.length > 0) && registered) { itemSignal("NewMenu") }
+        } catch (e) {
+            if (isLost(e)) { lost() }
+        }
+    }
+}
+
+/** The menu items picked on the panel since the last call: their numbers in `appTrayMenu()`. */
+export function busMenuPicks(): integer[] {
+    const out: integer[] = []
+    for (const p of picks) { out.push(p) }
+    picks.clear()
+    return out
+}
+
+function findNode(nodes: MenuNode[], id: integer): MenuNode || null {
+    for (const n of nodes) {
+        if (n.index + 1 == id) { return n }
+        const inner = findNode(n.children, id)
+        if (inner != null) { return inner }
+    }
+    return null
+}
+
+/**
+ * A label as dbusmenu writes it: the mnemonic marked with `_`, a plain `_` doubled; the accelerator after a
+ * tab is left out.
+ */
+export function menuLabel(raw: string): string {
+    const tab = raw.indexOf("\t")
+    const text = if (tab >= 0) { raw.slice(0, tab) } else { raw }
+    let out = ""
+    const cs = text.chars()
+    let i = 0
+    while (i < cs.length) {
+        const c = cs[i]
+        if (c == "&" && i + 1 < cs.length && cs[i + 1] == "&") {
+            out = out + "&"
+            i += 2
+            continue
+        }
+        if (c == "&") {
+            out = out + "_"
+        } else if (c == "_") {
+            out = out + "__"
+        } else {
+            out = out + c
+        }
+        i += 1
+    }
+    return out
+}
+
+function rawLabel(n: MenuNode): string {
+    if (n.index >= menuLines.length) { return n.label }
+    const line = menuLines[n.index]
+    const tab = line.indexOf("\t")
+    return if (tab >= 0) { line.slice(tab + 1) } else { n.label }
+}
+
+function wants(names: string[], key: string): boolean => names.length == 0 || names.includes(key)
+
+// A line between items: `"-"`, on any level; `parseMenu` marks it only below the menu bar's level.
+function isSeparator(n: MenuNode): boolean => n.separator || rawLabel(n) == "-"
+
+/** The properties of an item (null: the root; `names` empty: all of them). */
+function itemProps(n: MenuNode || null, names: string[]): Value {
+    const all: Value[] = []
+    if (n == null) {
+        if (wants(names, "children-display")) { all.push(dbus.hint("children-display", sv("submenu"))) }
+        return Value.List("{sv}", all)
+    }
+    const node = n!
+    if (isSeparator(node)) {
+        if (wants(names, "type")) { all.push(dbus.hint("type", sv("separator"))) }
+        return Value.List("{sv}", all)
+    }
+    if (wants(names, "label")) { all.push(dbus.hint("label", sv(menuLabel(rawLabel(node))))) }
+    if (wants(names, "enabled")) { all.push(dbus.hint("enabled", Value.Bool(true))) }
+    if (wants(names, "visible")) { all.push(dbus.hint("visible", Value.Bool(true))) }
+    if (node.children.length > 0 && wants(names, "children-display")) { all.push(dbus.hint("children-display", sv("submenu"))) }
+    const a = parseAccel(node.accel)
+    if (a != null && wants(names, "shortcut")) {
+        const keys: Value[] = []
+        if (a.ctrl) { keys.push(sv("Control")) }
+        if (a.alt) { keys.push(sv("Alt")) }
+        if (a.shift) { keys.push(sv("Shift")) }
+        keys.push(sv(a.key))
+        all.push(dbus.hint("shortcut", Value.List("as", [Value.List("s", keys)])))
+    }
+    return Value.List("{sv}", all)
+}
+
+/** `(ia{sv}av)`: an item with its children down to `depth` levels (-1: all). */
+function layoutOf(id: integer, n: MenuNode || null, depth: integer, names: string[]): Value {
+    const children = if (n == null) { menuRoots } else { n!.children }
+    const kids: Value[] = []
+    if (depth != 0) {
+        for (const c of children) { kids.push(Value.Variant(layoutOf(c.index + 1, c, depth - 1, names))) }
+    }
+    return Value.Struct([Value.Int32(id), itemProps(n, names), Value.List("v", kids)])
+}
+
+function intArg(v: Value): integer {
+    switch (v) {
+        case Value.Int32(n): return n
+        case Value.Uint32(n): return n
+        default: return -1
+    }
+}
+
+function strArg(v: Value): string {
+    switch (v) {
+        case Value.Str(s): return s
+        default: return ""
+    }
+}
+
+function listArg(v: Value): Value[] {
+    switch (v) {
+        case Value.List(elem, items): return items
+        default: return []
+    }
+}
+
+function stringsArg(v: Value): string[] {
+    const out: string[] = []
+    for (const i of listArg(v)) { out.push(strArg(i)) }
+    return out
+}
+
+function unknownItem(id: integer): dbus.DbusError => new dbus.DbusError(`no menu item ${id}`, "org.freedesktop.DBus.Error.InvalidArgs")
+
+/** The item with this id (null: the root, id 0); throws for an unknown id. */
+function nodeOf(id: integer): MenuNode || null {
+    if (id == 0) { return null }
+    const n = findNode(menuRoots, id)
+    if (n == null) { throw unknownItem(id) }
+    return n
+}
+
+/** An event on item `id`: "clicked" picks it (other events, "hovered", "opened", "closed", change nothing). */
+function menuEvent(id: integer, eventId: string): boolean {
+    if (id == 0) { return true }
+    const n = findNode(menuRoots, id)
+    if (n == null) { return false }
+    if (eventId == "clicked" && !isSeparator(n) && n.children.length == 0) { picks.push(n.index) }
+    return true
+}
+
+function getLayout(m: dbus.Message): Value[] {
+    const id = intArg(m.body[0])
+    return [Value.Uint32(menuRevision), layoutOf(id, nodeOf(id), intArg(m.body[1]), stringsArg(m.body[2]))]
+}
+
+function getGroupProperties(m: dbus.Message): Value[] {
+    const names = stringsArg(m.body[1])
+    const ids: integer[] = []
+    for (const v of listArg(m.body[0])) { ids.push(intArg(v)) }
+    if (ids.length == 0) {
+        for (const i of 0..menuLines.length) { ids.push(i + 1) }
+    }
+    const out: Value[] = []
+    for (const id of ids) {
+        const n = if (id == 0) { null } else { findNode(menuRoots, id) }
+        if (id == 0 || n != null) { out.push(Value.Struct([Value.Int32(id), itemProps(n, names)])) }
+    }
+    return [Value.List("(ia{sv})", out)]
+}
+
+function getProperty(m: dbus.Message): Value[] {
+    const id = intArg(m.body[0])
+    const name = strArg(m.body[1])
+    for (const e of listArg(itemProps(nodeOf(id), [name]))) {
+        switch (e) {
+            case Value.Entry(k, v): return [v]
+            default: break
+        }
+    }
+    throw new dbus.DbusError(`menu item ${id} has no property ${name}`, "org.freedesktop.DBus.Error.InvalidArgs")
+}
+
+function event(m: dbus.Message): Value[] {
+    const id = intArg(m.body[0])
+    if (!menuEvent(id, strArg(m.body[1]))) { throw unknownItem(id) }
+    return []
+}
+
+function eventGroup(m: dbus.Message): Value[] {
+    const errors: Value[] = []
+    for (const e of listArg(m.body[0])) {
+        switch (e) {
+            case Value.Struct(parts):
+                if (!menuEvent(intArg(parts[0]), strArg(parts[1]))) { errors.push(parts[0]) }
+                break
+            default:
+                break
+        }
+    }
+    return [Value.List("i", errors)]
+}
+
+function aboutToShowGroup(m: dbus.Message): Value[] {
+    const errors: Value[] = []
+    for (const v of listArg(m.body[0])) {
+        const id = intArg(v)
+        if (id != 0 && findNode(menuRoots, id) == null) { errors.push(Value.Int32(id)) }
+    }
+    return [Value.List("i", []), Value.List("i", errors)]
+}
+
+/**
+ * `com.canonical.dbusmenu` (version 3), at `MENU_PATH`: the layout, properties of items, events from the
+ * panel.
+ */
+function menuInterface(): BusInterface => BusInterface {
+    name: MENU_IFACE,
+    methods: [
+        BusMethod { name: "GetLayout", inSig: "iias", outSig: "u(ia{sv}av)", run: m => getLayout(m) },
+        BusMethod { name: "GetGroupProperties", inSig: "aias", outSig: "a(ia{sv})", run: m => getGroupProperties(m) },
+        BusMethod { name: "GetProperty", inSig: "is", outSig: "v", run: m => getProperty(m) },
+        BusMethod { name: "Event", inSig: "isvu", run: m => event(m) },
+        BusMethod { name: "EventGroup", inSig: "a(isvu)", outSig: "ai", run: m => eventGroup(m) },
+        BusMethod { name: "AboutToShow", inSig: "i", outSig: "b", run: m => [Value.Bool(false)] },
+        BusMethod { name: "AboutToShowGroup", inSig: "ai", outSig: "aiai", run: m => aboutToShowGroup(m) },
+    ],
+    properties: [
+        prop("Version", "u", () => Value.Uint32(3)),
+        prop("TextDirection", "s", () => sv("ltr")),
+        prop("Status", "s", () => sv("normal")),
+        prop("IconThemePath", "as", () => Value.List("s", [])),
+    ],
+    signals: [
+        BusSignal { name: "ItemsPropertiesUpdated", sig: "a(ia{sv})a(ias)" },
+        BusSignal { name: "LayoutUpdated", sig: "ui" },
+        BusSignal { name: "ItemActivationRequested", sig: "iu" },
+    ],
+}
+
+/** Reads what came from the bus (without waiting) and answers the calls for the item and its menu. */
+export function busPump(): integer[] {
+    const out: integer[] = []
+    const c = bus
+    const s = server
+    if (c != null && s != null) {
+        try {
+            s.pump(0)
+            while (true) {
+                const sig = c.nextSignal(0)
+                if (sig == null) { break }
+                // NameOwnerChanged of the watcher: a new owner gets the item
+                if (sig.member == "NameOwnerChanged" && sig.body.length == 3 && strArg(sig.body[0]) == WATCHER && strArg(sig.body[2]) != "" && wanted) {
+                    register()
+                }
+            }
+        } catch (e) {
+            lost()
+        }
+    }
+    for (const ev of events) { out.push(ev) }
+    events.clear()
+    return out
+}

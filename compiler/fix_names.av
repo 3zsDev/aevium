@@ -1,0 +1,814 @@
+// `av fix --names`: renames a program's own snake_case names to camelCase.
+
+import * as pathbuf from "./pathbuf.av"
+import * as fs from internal.fs
+import * as process from internal.process
+import { Token, Tk, StrPiece, lex, KEYWORDS } from "./lexer.av"
+import { Diagnostic, Level } from "./diag.av"
+import { Span, Sources, demangle } from "./source.av"
+import { Item, Program, FnDecl } from "./ast.av"
+import * as modules from "./modules.av"
+import * as modes from "./modes.av"
+import * as names07 from "./names07.av"
+import * as check from "./check.av"
+import { Info } from "./check.av"
+import { findManifest, CONFIG_FILE } from "./tools.av"
+import { nameRefs } from "./ide.av"
+import { lat, unlat, lineColOf, sameBut, Totals, describe, pathKey } from "./fix.av"
+
+// A place in a file: (canonical path, start, end) of a name.
+class Place {
+    declare {
+        path: string
+        lo: integer
+        hi: integer
+        k: string
+    }
+}
+function mkPlace(path: string, lo: integer, hi: integer): Place {
+    return Place { path: path, lo: lo, hi: hi, k: `${pathKey(path)}\u{0}${pad10(lo)}${pad10(hi)}` }
+}
+function pad10(n: integer): string => `${n}`.padStart(10, "0")
+
+// One declaration to rename.
+class Cand {
+    declare {
+        old: string
+        now: string
+        // `function`, `method`, `field`, `parameter`, `variable`.
+        what: string
+    }
+}
+
+// A word of a file: where it is, the text, and whether it follows `.` / `?.` (a member).
+class Word {
+    declare {
+        lo: integer
+        hi: integer
+        text: string
+        member: boolean
+    }
+}
+
+class WordsInfo {
+    declare {
+        words: Word[]
+        strs: string[]
+    }
+}
+
+class FileWords {
+    declare {
+        text: string
+        info: WordsInfo || null
+    }
+}
+
+class ScopeInfo {
+    declare {
+        range: (integer, integer) || null
+    }
+}
+
+// Everything learnt from checking the files of the run, before anything changes.
+class Plan {
+    declare {
+        cands: Map<string, Cand> = new Map()
+        places: Map<string, Place> = new Map()
+        // Declaration -> every place it is written (itself included), by key.
+        uses: Map<string, Map<string, Place>> = new Map()
+        // Place -> every declaration written there (two for a shorthand `{ x }`).
+        at: Map<string, Map<string, Place>> = new Map()
+        // Declarations that must be renamed together: union-find parent links.
+        parent: Map<string, string> = new Map()
+        blocked: Map<string, string> = new Map()
+        imported: Set<string> = new Set()
+        exports: Map<string, Set<string>> = new Map()
+        owner: Map<string, string> = new Map()
+        compiled: Map<string, boolean> = new Map()
+        loads: Map<string, string[]> = new Map()
+        failed: (string, string)[] = []
+        outsideUses: Set<string> = new Set()
+        scope: Map<string, ScopeInfo> = new Map()
+    }
+    function find(p: Place): string {
+        let cur = p.k
+        const path: string[] = []
+        while (self.parent.has(cur)) {
+            const next = self.parent.get(cur)!
+            if (next == cur) { break }
+            path.push(cur)
+            cur = next
+        }
+        for (const q of path) { self.parent.set(q, cur) }
+        return cur
+    }
+    function union(a: Place, b: Place) {
+        self.places.set(a.k, a)
+        self.places.set(b.k, b)
+        const ra = self.find(a)
+        const rb = self.find(b)
+        if (ra != rb) { self.parent.set(ra, rb) }
+    }
+    function block(p: Place, why: string) {
+        if (!self.blocked.has(p.k)) { self.blocked.set(p.k, why) }
+    }
+}
+
+function isWordC(c: string): boolean {
+    if (c == "") { return false }
+    const n = c.codePointAt(0)
+    return (n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122) || n == 95 || n >= 128
+}
+
+function wordsGo(src: string, toks: Token[], words: Word[], strs: string[]) {
+    let prevDot = false
+    for (const t of toks) {
+        if (t.kind is Tk.Ident(_)) {
+            words.push(Word { lo: t.span.lo, hi: t.span.hi, text: src.slice(t.span.lo, t.span.hi), member: prevDot })
+        } else if (t.kind is Tk.Str(pieces)) {
+            for (const p of pieces) {
+                if (p is StrPiece.Lit(s)) {
+                    strs.push(s)
+                } else if (p is StrPiece.Code(inner, _)) {
+                    wordsGo(src, inner, words, strs)
+                }
+            }
+        }
+        prevDot = false
+        if (t.kind is Tk.P(x)) { prevDot = x == "." || x == "?." }
+    }
+}
+
+// The words of a file (also those in the `${...}` code of strings) and the text of its string literals; null
+// when it does not read.
+function wordsOf(src: string): WordsInfo || null {
+    const diags: Diagnostic[] = []
+    const toks = lex(unlat(src), 0, diags)
+    for (const d of diags) { if (d.level == Level.Error) { return null } }
+    const words: Word[] = []
+    const strs: string[] = []
+    wordsGo(src, toks, words, strs)
+    return WordsInfo { words: words, strs: strs }
+}
+
+// Does `s` hold `word` as a whole word?
+function hasWord(s: string, word: string): boolean {
+    let from = 0
+    while (true) {
+        const i = indexFromText(s, word, from)
+        if (i < 0) { return false }
+        const before = if (i > 0) { s.slice(i - 1, i) } else { "" }
+        const after = s.slice(i + word.length, i + word.length + 1)
+        if (!isWordC(before) && !isWordC(after)) { return true }
+        from = i + word.length
+    }
+    return false
+}
+function indexFromText(s: string, x: string, from: integer): integer {
+    if (from > s.length) { return -1 }
+    const i = s.slice(from).indexOf(x)
+    return if (i < 0) { -1 } else { from + i }
+}
+
+// Every type of the program: its members (plain name -> declaration spans) and the types it is linked to.
+class TypeInfo {
+    declare {
+        members: Map<string, Span[]> = new Map()
+        links: string[] = []
+    }
+    function addMember(name: string, sp: Span) {
+        if (!self.members.has(name)) { self.members.set(name, []) }
+        self.members.get(name)!.push(sp)
+    }
+}
+
+function typesOf(prog: Program): Map<string, TypeInfo> {
+    const out: Map<string, TypeInfo> = new Map()
+    const entry = (n: string): TypeInfo => {
+        if (!out.has(n)) { out.set(n, TypeInfo {}) }
+        return out.get(n)!
+    }
+    for (const it of prog.items) {
+        if (it is Item.Struct(s)) {
+            const t = entry(s.name.name)
+            for (const (f, _) of s.fields) { t.addMember(f.name, f.span) }
+            for (const (f, _) of s.statics) { t.addMember(f.name, f.span) }
+            if (s.parent != null) { t.links.push(s.parent!.name) }
+        } else if (it is Item.Impl(im)) {
+            const t = entry(im.target.name)
+            for (const m of im.methods) { t.addMember(names07.accessorPlain(m.name.name), m.name.span) }
+            for (const i of im.ifaces) { t.links.push(i.name) }
+        } else if (it is Item.Interface(i)) {
+            const t = entry(i.name.name)
+            for (const (m, _, _) of i.methods) { t.addMember(m.name, m.span) }
+            for (const (f, _) of i.fields) { t.addMember(f.name, f.span) }
+            for (const d of i.defaults) { t.addMember(d.name.name, d.name.span) }
+            for (const p of i.parents) { t.links.push(p.name) }
+        } else if (it is Item.Enum(e)) {
+            const t = entry(e.name.name)
+            for (const v of e.variants) {
+                for (const (f, _) of v.fields) { t.addMember(f.name, f.span) }
+            }
+        }
+    }
+    return out
+}
+
+// The types linked to `t` (both ways), `t` included, sorted.
+function component(types: Map<string, TypeInfo>, t: string): string[] {
+    const back: Map<string, string[]> = new Map()
+    for (const (name, ti) of types) {
+        for (const l of ti.links) {
+            if (!back.has(l)) { back.set(l, []) }
+            back.get(l)!.push(name)
+        }
+    }
+    const seen: Set<string> = new Set()
+    const todo: string[] = [t]
+    while (todo.length > 0) {
+        const x = todo.pop()!
+        if (seen.has(x)) { continue }
+        seen.add(x)
+        if (types.has(x)) { for (const l of types.get(x)!.links) { todo.push(l) } }
+        if (back.has(x)) { for (const b of back.get(x)!) { todo.push(b) } }
+    }
+    const out: string[] = []
+    for (const s of seen.values()) { out.push(s) }
+    out.sort()
+    return out
+}
+
+// The ranges of the program's functions and methods: a local name is seen only inside the function that
+// declares it.
+function fnRanges(prog: Program): Span[] {
+    const out: Span[] = []
+    const add = (f: FnDecl) => {
+        const lo = if (f.span.lo < f.name.span.lo) { f.span.lo } else { f.name.span.lo }
+        const hi = if (f.span.hi > f.body.span.hi) { f.span.hi } else { f.body.span.hi }
+        if (f.span.file == f.body.span.file && hi > lo) { out.push(Span { file: f.span.file, lo: lo, hi: hi }) }
+    }
+    for (const it of prog.items) {
+        if (it is Item.Fn(f)) {
+            add(f)
+        } else if (it is Item.Impl(im)) {
+            for (const m of im.methods) { add(m) }
+        } else if (it is Item.Interface(i)) {
+            for (const d of i.defaults) { add(d) }
+        }
+    }
+    return out
+}
+
+function wordsAt(texts: Map<string, FileWords>, canon: string[], sources: Sources, i: integer): WordsInfo || null {
+    if (i < 0 || i >= canon.length) { return null }
+    const p = canon[i]
+    if (!texts.has(p)) {
+        const t = lat(sources.files[i].text)
+        texts.set(p, FileWords { text: t, info: wordsOf(t) })
+    }
+    return texts.get(p)!.info
+}
+
+function spanKey(sp: Span): string => `${sp.file}:${sp.lo}:${sp.hi}`
+
+// What checking one file as the entry of a program found out (null) or why it could not be checked.
+function study(plan: Plan, file: string, text0: string, run: Set<string>, texts: Map<string, FileWords>): string || null {
+    const loaded = modules.loadWith(file, text0)
+    const sources = loaded.sources
+    const prog = loaded.prog
+    const ctx = loaded.ctx
+    const diags = loaded.diags
+    for (const d of diags) {
+        if (d.level == Level.Error && d.code != "E0323") { return describe(d, sources) }
+    }
+    const written = prog.copy()
+    const paths = ctx.paths.copy()
+    const md = modes.take(sources, prog, ctx)
+    const (info, checked) = check.check(prog, md.strict, ctx)
+    const all: Diagnostic[] = []
+    for (const d of checked) { all.push(d) }
+    for (const d of diags) { if (d.code == "E0323") { all.push(d) } }
+    for (const d of modes.checkStatic(prog, info, md)) { all.push(d) }
+    for (const d of modes.checkMemory(prog, info, md)) { all.push(d) }
+    for (const d of all) {
+        if (d.level == Level.Error) { return describe(d, sources) }
+    }
+    const canon: string[] = []
+    const user: boolean[] = []
+    for (const f of sources.files) {
+        canon.push(modules.canonical(f.path))
+        user.push(names07.userPath(f.path) && f.path != "<built-in>")
+    }
+    const placeOf = (sp: Span): Place || null => if (sp.file < canon.length) { mkPlace(canon[sp.file], sp.lo, sp.hi) } else { null }
+    const isUser = (sp: Span): boolean => sp.file < user.length && user[sp.file]
+    const inRun = (sp: Span): boolean => sp.file < canon.length && run.has(canon[sp.file])
+    const entry = modules.canonical(file)
+    const ls: string[] = []
+    for (let i = 0; i < canon.length; i++) { if (user[i]) { ls.push(canon[i]) } }
+    plan.loads.set(entry, ls)
+    for (let i = 0; i < canon.length; i++) {
+        if (i > 0 && user[i]) { plan.imported.add(canon[i]) }
+    }
+    // The names this file exports: `Program.exports` are the entry file's
+    if (!plan.exports.has(entry)) { plan.exports.set(entry, new Set()) }
+    for (const e of written.exports) { plan.exports.get(entry)!.add(demangle(e.name)) }
+    const decls = names07.snakeDecls(written, paths, check.jsonTypes(info))
+    const types = typesOf(written)
+    const ranges = fnRanges(written)
+    const refs = nameRefs(prog, info, sources)
+    // Uses of each declaration, per file
+    const useFiles: Map<string, Set<integer>> = new Map()
+    for (const (at, decl) of refs) {
+        const dk = spanKey(decl)
+        if (!useFiles.has(dk)) { useFiles.set(dk, new Set()) }
+        useFiles.get(dk)!.add(at.file)
+        if (!(isUser(at) && isUser(decl))) { continue }
+        const a = placeOf(at)
+        const d = placeOf(decl)
+        if (a == null || d == null) { continue }
+        if (!inRun(at)) { plan.outsideUses.add(d!.k) }
+        if (!plan.uses.has(d!.k)) { plan.uses.set(d!.k, new Map()) }
+        plan.uses.get(d!.k)!.set(a!.k, a!)
+        plan.places.set(a!.k, a!)
+        plan.places.set(d!.k, d!)
+        if (!plan.at.has(a!.k)) { plan.at.set(a!.k, new Map()) }
+        plan.at.get(a!.k)!.set(d!.k, d!)
+    }
+    // Strings of the program's own files: a function named in one may be called by name (assembly).
+    const strings: string[] = []
+    for (let i = 0; i < canon.length; i++) {
+        if (user[i]) {
+            const w = wordsAt(texts, canon, sources, i)
+            if (w != null) { for (const s of w!.strs) { strings.push(s) } }
+        }
+    }
+    // And the project's settings: `ram_functions = "fast_sum"` names functions
+    const par = pathbuf.parent(file)
+    if (par != null) {
+        const m = findManifest(par!)
+        if (m != null) {
+            const t = pathbuf.readToString(pathbuf.join(pathbuf.join(m!.root, "control"), CONFIG_FILE))
+            if (t != null) { strings.push(t!) }
+        }
+    }
+    for (const d of decls) {
+        const key = placeOf(d.span)
+        if (key == null) { continue }
+        if (!isUser(d.span)) { continue }
+        const k = key!
+        if (!plan.cands.has(k.k)) { plan.cands.set(k.k, Cand { old: d.name, now: d.now, what: d.what }) }
+        plan.places.set(k.k, k)
+        if (!inRun(d.span)) {
+            plan.block(k, "it is declared outside the files of this run")
+            continue
+        }
+        const n = d.now
+        if (KEYWORDS.includes(n)) {
+            plan.block(k, `\`${n}\` is a keyword`)
+            continue
+        }
+        // Members: the same name in linked types goes with it; the new name must be free in all of them.
+        if (d.owner != null && (d.what == "method" || d.what == "field")) {
+            const owner = d.owner!
+            plan.owner.set(k.k, demangle(owner))
+            for (const t of component(types, owner)) {
+                if (!types.has(t)) { continue }
+                const ti = types.get(t)!
+                if (ti.members.has(n)) {
+                    plan.block(k, `\`${n}\` is already a member of \`${demangle(t)}\``)
+                }
+                if (ti.members.has(d.name)) {
+                    for (const sp of ti.members.get(d.name)!) {
+                        const p = placeOf(sp)
+                        if (p != null && isUser(sp)) {
+                            if (!inRun(sp)) {
+                                plan.block(k, "a type it belongs with is declared outside the files of this run")
+                            }
+                            plan.union(k, p!)
+                        } else {
+                            plan.block(k, `a library type \`${demangle(t)}\` has it too`)
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        // A function named in a string.
+        if (d.what == "function" && strings.some((s) => hasWord(s, d.name))) {
+            plan.block(k, "it is named in a string (assembly or a lookup by name may use it)")
+        }
+        // Where the name is seen: inside its function, or (top level) in every file that uses it.
+        let inner: Span || null = null
+        if (d.what != "function") {
+            for (const r of ranges) {
+                if (r.file == d.span.file && r.lo <= d.span.lo && d.span.hi <= r.hi) {
+                    if (inner == null || (r.hi - r.lo) < (inner!.hi - inner!.lo)) { inner = r }
+                }
+            }
+        }
+        plan.scope.set(k.k, ScopeInfo { range: if (inner != null) { (inner!.lo, inner!.hi) } else { null } })
+        const spots: (integer, (integer, integer) || null)[] = []
+        if (inner != null) {
+            spots.push((inner!.file, (inner!.lo, inner!.hi)))
+        } else {
+            if (modules.shadowsBuiltin(n)) {
+                plan.block(k, `\`${n}\` is a built-in name`)
+            }
+            const fset: Set<integer> = new Set()
+            const dk = spanKey(d.span)
+            if (useFiles.has(dk)) { for (const f of useFiles.get(dk)!.values()) { fset.add(f) } }
+            fset.add(d.span.file)
+            const fl: integer[] = []
+            for (const f of fset.values()) { fl.push(f) }
+            fl.sort((a, b) => a - b)
+            for (const f of fl) { spots.push((f, null)) }
+        }
+        for (const (f, range) of spots) {
+            const wi = wordsAt(texts, canon, sources, f)
+            if (wi == null) { continue }
+            let taken = false
+            for (const w of wi!.words) {
+                if (!w.member && w.text == n && (range == null || (range!.0 <= w.lo && w.hi <= range!.1))) { taken = true }
+            }
+            if (taken) { plan.block(k, `\`${n}\` is already a name there`) }
+        }
+    }
+    return null
+}
+
+class EditRec {
+    declare {
+        lo: integer
+        hi: integer
+        now: string
+        k: string
+    }
+}
+class FileEdits {
+    declare {
+        // Keyed by the padded (lo, hi).
+        map: Map<string, EditRec> = new Map()
+    }
+    function put(lo: integer, hi: integer, now: string, k: string) {
+        self.map.set(`${pad10(lo)}${pad10(hi)}`, EditRec { lo: lo, hi: hi, now: now, k: k })
+    }
+    function has(lo: integer, hi: integer): boolean => self.map.has(`${pad10(lo)}${pad10(hi)}`)
+    // In the order of the BTreeMap (by start, then end).
+    function sorted(): EditRec[] {
+        const ks: string[] = []
+        for (const k of self.map.keys()) { ks.push(k) }
+        ks.sort()
+        const out: EditRec[] = []
+        for (const k of ks) { out.push(self.map.get(k)!) }
+        return out
+    }
+}
+
+function realTexts(m: Map<string, string>): Map<string, string> {
+    const r: Map<string, string> = new Map()
+    for (const (p, s) of m) { r.set(p, unlat(s)) }
+    return r
+}
+
+function sortedPaths<V>(m: Map<string, V>): string[] {
+    const ks: string[] = []
+    for (const k of m.keys()) { ks.push(k) }
+    ks.sort((a, b) => if (pathKey(a) < pathKey(b)) { -1 } else if (pathKey(a) > pathKey(b)) { 1 } else { 0 })
+    return ks
+}
+
+function sortedKeysOf<V>(m: Map<string, V>): string[] {
+    const ks: string[] = []
+    for (const k of m.keys()) { ks.push(k) }
+    ks.sort()
+    return ks
+}
+
+// `av fix --names`: renames the program's own snake_case declarations in `files` (and every use), as one
+// change over all of them.
+export function ownNamesPass(files0: string[], texts: Map<string, string>, write: boolean, t: Totals) {
+    const files: string[] = []
+    for (const f of files0) { if (f.endsWith(".av") || f.endsWith(".avw")) { files.push(f) } }
+    if (files.length == 0) { return }
+    process.write("\nlanguage 0.7 (`--names`): the program's own names -> camelCase\n")
+    const canonOf: Map<string, string> = new Map()
+    for (const f of files) { canonOf.set(modules.canonical(f), f) }
+    const run: Set<string> = new Set()
+    for (const c of canonOf.keys()) { run.add(c) }
+    // (the files as this run sees them: changed ones from `texts`) -- byte strings
+    const current: Map<string, string> = new Map()
+    for (const (c, f) of canonOf) {
+        let body: string || null = if (texts.has(f)) { texts.get(f) } else { pathbuf.readToString(f) }
+        if (body != null) { current.set(c, lat(body!)) }
+    }
+    const instead = modules.readInstead(realTexts(current))
+    const plan = Plan {}
+    const fileWords: Map<string, FileWords> = new Map()
+    const order = sortedPaths(canonOf)
+    for (const c of order) {
+        if (!current.has(c)) { continue }
+        const r = study(plan, c, unlat(current.get(c)!), run, fileWords)
+        plan.compiled.set(c, r == null)
+        if (r != null) { plan.failed.push((c, r!)) }
+    }
+    // Words of the files that do not compile: a declaration spelled like one of them stays.
+    const failedWords: Map<string, string> = new Map()
+    for (const (f, _) of plan.failed) {
+        const body = if (current.has(f)) { current.get(f)! } else { "" }
+        const wi = wordsOf(body)
+        if (wi != null) {
+            for (const w of wi!.words) { if (!failedWords.has(w.text)) { failedWords.set(w.text, f) } }
+        } else {
+            // It does not even read: every word of it
+            let cur = ""
+            for (const c of `${body} `.chars()) {
+                if (isWordC(c)) {
+                    cur += c
+                } else {
+                    if (cur != "" && !failedWords.has(cur)) { failedWords.set(cur, f) }
+                    cur = ""
+                }
+            }
+        }
+    }
+    const keys = sortedKeysOf(plan.cands)
+    for (const kk of keys) {
+        const c = plan.cands.get(kk)!
+        const k = plan.places.get(kk)!
+        if (failedWords.has(c.old)) {
+            const f = failedWords.get(c.old)!
+            plan.block(k, `\`${pathbuf.displayName(if (canonOf.has(f)) { canonOf.get(f)! } else { f })}\` does not compile, and it has the word \`${c.old}\``)
+        }
+        if (plan.outsideUses.has(kk)) {
+            plan.block(k, "a file outside this run uses it")
+        }
+        // Exported by a file that no file of the run imports: code outside the run may use it
+        const file = k.path
+        if (!plan.imported.has(file)) {
+            if (plan.exports.has(file)) {
+                const ex = plan.exports.get(file)!
+                const ownerExported = plan.owner.has(kk) && ex.has(plan.owner.get(kk)!)
+                if ((ex.has(c.old) && !plan.owner.has(kk)) || ownerExported) {
+                    plan.block(k, "the file exports it and no file of this run imports that file (code outside the run, or a `--shared` build, may use it)")
+                }
+            }
+        }
+        // A member's group: every declaration in it must be a candidate
+        plan.find(k)
+    }
+    const allPlaces: string[] = []
+    for (const k of plan.parent.keys()) { allPlaces.push(k) }
+    allPlaces.sort()
+    for (const p of allPlaces) {
+        if (!plan.cands.has(p)) {
+            plan.block(plan.places.get(p)!, "it goes with a declaration that keeps its name")
+        }
+    }
+    const wsCache: Map<string, WordsInfo || null> = new Map()
+    const wordsIn = (f: string): Word[] || null => {
+        if (!wsCache.has(f)) { wsCache.set(f, if (current.has(f)) { wordsOf(current.get(f)!) } else { null }) }
+        const w = wsCache.get(f)
+        return if (w == null) { null } else { w!.words }
+    }
+    // Settle what is renamed: a group goes all together or not at all; repeat until nothing changes.
+    const extraBlocks: Map<string, string> = new Map()
+    while (true) {
+        const groups: Map<string, string[]> = new Map()
+        const gkeys: string[] = []
+        for (const k of keys) { gkeys.push(k) }
+        for (const k of allPlaces) { gkeys.push(k) }
+        for (const k of gkeys) {
+            const r = plan.find(plan.places.get(k)!)
+            if (!groups.has(r)) { groups.set(r, []) }
+            groups.get(r)!.push(k)
+        }
+        for (const r of sortedKeysOf(groups)) {
+            const ms = groups.get(r)!
+            let why: string || null = null
+            for (const m of ms) {
+                if (why == null) {
+                    if (plan.blocked.has(m)) { why = plan.blocked.get(m) } else if (extraBlocks.has(m)) { why = extraBlocks.get(m) }
+                }
+            }
+            if (why != null) {
+                for (const m of ms) {
+                    if (!plan.blocked.has(m) && !extraBlocks.has(m)) {
+                        extraBlocks.set(m, `it goes with another declaration that keeps its name (${why!})`)
+                    }
+                }
+            }
+        }
+        const renamed: Set<string> = new Set()
+        const renamedList: string[] = []
+        for (const k of keys) {
+            if (!plan.blocked.has(k) && !extraBlocks.has(k)) {
+                renamed.add(k)
+                renamedList.push(k)
+            }
+        }
+        // Edits, file by file; a use that stands for another name too (a shorthand) must change with it.
+        const edits: Map<string, FileEdits> = new Map()
+        const newly: (string, string)[] = []
+        for (const k of renamedList) {
+            const c = plan.cands.get(k)!
+            if (!plan.uses.has(k)) { continue }
+            const um = plan.uses.get(k)!
+            for (const uk of sortedKeysOf(um)) {
+                const u = um.get(uk)!
+                const text = if (current.has(u.path)) { current.get(u.path)! } else { "" }
+                const written = if (u.hi <= text.length && u.lo <= u.hi) { text.slice(u.lo, u.hi) } else { "" }
+                if (written != c.old) {
+                    // Another spelling of the same thing: `limit` in `import { clamp as limit }`
+                    continue
+                }
+                if (plan.at.has(uk)) {
+                    const atm = plan.at.get(uk)!
+                    let other = false
+                    for (const ok of sortedKeysOf(atm)) {
+                        if (ok == k) { continue }
+                        if (!renamed.has(ok) || !(plan.cands.has(ok) && plan.cands.get(ok)!.now == c.now)) { other = true; break }
+                    }
+                    if (other) {
+                        const (l, _) = lineColOf(text, u.lo)
+                        newly.push((k, `line ${l} of \`${pathbuf.displayName(u.path)}\` writes it as a shorthand that also stands for a name that keeps its spelling`))
+                    }
+                }
+                if (!edits.has(u.path)) { edits.set(u.path, FileEdits {}) }
+                edits.get(u.path)!.put(u.lo, u.hi, c.now, k)
+            }
+        }
+        // Leftovers: the old word, where the checker knows no name, in a file that changes.
+        const more: (string, integer, integer, string, string)[] = []
+        for (const f of sortedPaths(edits)) {
+            const es = edits.get(f)!
+            const ws = wordsIn(f)
+            if (ws == null) { continue }
+            const olds: Map<string, string[]> = new Map()
+            for (const e of es.sorted()) {
+                const old = plan.cands.get(e.k)!.old
+                if (!olds.has(old)) { olds.set(old, []) }
+                olds.get(old)!.push(e.k)
+            }
+            for (const w of ws!) {
+                if (!olds.has(w.text)) { continue }
+                const ks = olds.get(w.text)!
+                if (es.has(w.lo, w.hi)) { continue }
+                const pk = mkPlace(f, w.lo, w.hi).k
+                if (plan.at.has(pk) && plan.at.get(pk)!.size > 0) { continue } // (another declaration with the same name)
+                if (!w.member) {
+                    const seen: string[] = []
+                    for (const ck of keys) {
+                        const cd = plan.cands.get(ck)!
+                        if (cd.old != w.text) { continue }
+                        const cp = plan.places.get(ck)!
+                        if (!plan.scope.has(ck)) { continue }
+                        const sc = plan.scope.get(ck)!
+                        let inScope = false
+                        if (sc.range != null) {
+                            inScope = cp.path == f && sc.range!.0 <= w.lo && w.hi <= sc.range!.1
+                        } else {
+                            inScope = cp.path == f
+                            if (!inScope && plan.uses.has(ck)) {
+                                for (const u of plan.uses.get(ck)!.values()) { if (u.path == f) { inScope = true } }
+                            }
+                        }
+                        if (inScope) { seen.push(ck) }
+                    }
+                    if (seen.length == 1 && renamed.has(seen[0])) {
+                        more.push((f, w.lo, w.hi, plan.cands.get(seen[0])!.now, seen[0]))
+                        continue
+                    }
+                }
+                const (l, _) = lineColOf(if (current.has(f)) { current.get(f)! } else { "" }, w.lo)
+                for (const k of ks) {
+                    newly.push((k, `\`${w.text}\` on line ${l} of \`${pathbuf.displayName(if (canonOf.has(f)) { canonOf.get(f)! } else { f })}\` is not a use the compiler could tell (change it by hand)`))
+                }
+            }
+        }
+        for (const (f, lo, hi, nw, k) of more) {
+            if (!edits.has(f)) { edits.set(f, FileEdits {}) }
+            edits.get(f)!.put(lo, hi, nw, k)
+        }
+        if (newly.length > 0) {
+            for (const (k, why) of newly) {
+                if (!extraBlocks.has(k)) { extraBlocks.set(k, why) }
+            }
+            continue
+        }
+        // Apply in memory, check the token stream, and check the programs that compiled.
+        const newTexts: Map<string, string> = new Map()
+        const broken: (string[], string)[] = []
+        for (const f of sortedPaths(edits)) {
+            const es = edits.get(f)!.sorted()
+            const body = if (current.has(f)) { current.get(f)! } else { "" }
+            const parts: string[] = []
+            let last = 0
+            for (const e of es) {
+                parts.push(body.slice(last, e.lo))
+                parts.push(e.now)
+                last = e.hi
+            }
+            parts.push(body.slice(last))
+            const out = parts.join("")
+            const renamedAt: (integer, string)[] = []
+            for (const e of es) { renamedAt.push((e.lo, e.now)) }
+            const sb = sameBut(body, out, renamedAt, [])
+            if (sb != null) {
+                const ks: string[] = []
+                for (const e of es) { ks.push(e.k) }
+                broken.push((ks, `the change would alter more than names in \`${pathbuf.displayName(f)}\` (${sb!}; a bug in \`av fix\`)`))
+                continue
+            }
+            newTexts.set(f, out)
+        }
+        if (broken.length == 0 && newTexts.size > 0) {
+            const allT: Map<string, string> = new Map()
+            for (const (p, s) of current) { allT.set(p, s) }
+            for (const (p, s) of newTexts) { allT.set(p, s) }
+            const after = modules.readInstead(realTexts(allT))
+            for (const f of sortedPaths(plan.compiled)) {
+                if (!plan.compiled.get(f)!) { continue }
+                let touched = false
+                if (plan.loads.has(f)) { for (const l of plan.loads.get(f)!) { if (newTexts.has(l)) { touched = true } } }
+                if (!touched) { continue }
+                const body = if (allT.has(f)) { allT.get(f)! } else { "" }
+                const scratch = Plan {}
+                const fw: Map<string, FileWords> = new Map()
+                const r = study(scratch, f, unlat(body), run, fw)
+                if (r != null) {
+                    const ls = if (plan.loads.has(f)) { plan.loads.get(f)! } else { [] }
+                    const ks: string[] = []
+                    for (const l of ls) {
+                        if (edits.has(l)) { for (const e of edits.get(l)!.sorted()) { ks.push(e.k) } }
+                    }
+                    broken.push((ks, `\`${pathbuf.displayName(if (canonOf.has(f)) { canonOf.get(f)! } else { f })}\` would no longer compile (${r!})`))
+                }
+            }
+            after.drop()
+        }
+        if (broken.length > 0) {
+            for (const (ks, why) of broken) {
+                for (const k of ks) { if (!extraBlocks.has(k)) { extraBlocks.set(k, why) } }
+            }
+            continue
+        }
+        // Done: write, and list what stays.
+        for (const c of sortedPaths(newTexts)) {
+            const f = if (canonOf.has(c)) { canonOf.get(c)! } else { c }
+            const name = pathbuf.displayName(f)
+            const nw = newTexts.get(c)!
+            if (write) {
+                try {
+                    fs.writeFile(f, unlat(nw))
+                } catch (e) {
+                    t.skipped.push(`${name}: cannot be written (${e.message})`)
+                    continue
+                }
+            }
+            const what: Set<string> = new Set()
+            for (const e of edits.get(c)!.sorted()) {
+                const cd = plan.cands.get(e.k)!
+                what.add(`\`${cd.old}\` -> \`${cd.now}\``)
+            }
+            const list: string[] = []
+            for (const w of what.values()) { list.push(w) }
+            list.sort()
+            process.write(`    ${name}: own names -> camelCase (${list.join(", ")})\n`)
+            t.changed.add(name)
+            texts.set(f, unlat(nw))
+        }
+        // Fields show in printed output and are the keys of JSON: `summary` says so
+        for (const k of renamedList) {
+            const cd = plan.cands.get(k)!
+            if (cd.what == "field") {
+                let used = false
+                for (const fe of edits.values()) {
+                    for (const e of fe.map.values()) { if (e.k == k) { used = true } }
+                }
+                if (used) { t.fields.add(`\`${cd.old}\` -> \`${cd.now}\``) }
+            }
+        }
+        const stays: (string, string)[] = []
+        for (const k of sortedKeysOf(plan.blocked)) { stays.push((k, plan.blocked.get(k)!)) }
+        for (const k of sortedKeysOf(extraBlocks)) { stays.push((k, extraBlocks.get(k)!)) }
+        stays.sort((a, b) => if (a.0 < b.0) { -1 } else if (a.0 > b.0) { 1 } else if (a.1 < b.1) { -1 } else if (a.1 > b.1) { 1 } else { 0 })
+        const dd: (string, string)[] = []
+        for (const s of stays) { if (dd.length == 0 || dd[dd.length - 1].0 != s.0) { dd.push(s) } }
+        for (const (k, why) of dd) {
+            if (!plan.cands.has(k)) { continue }
+            const c = plan.cands.get(k)!
+            const pl = plan.places.get(k)!
+            const f = if (canonOf.has(pl.path)) { canonOf.get(pl.path)! } else { pl.path }
+            if (!run.has(pl.path)) { continue }
+            const (l, col) = lineColOf(if (current.has(pl.path)) { current.get(pl.path)! } else { "" }, pl.lo)
+            t.manual.push(`${pathbuf.displayName(f)}:${l}:${col}: \`${c.old}\` was not renamed to \`${c.now}\`: ${why}`)
+        }
+        for (const (f, why) of plan.failed) {
+            const ff = if (canonOf.has(f)) { canonOf.get(f)! } else { f }
+            t.manual.push(`${pathbuf.displayName(ff)}: could not be checked, so its own names were not renamed (${why})`)
+        }
+        instead.drop()
+        return
+    }
+}

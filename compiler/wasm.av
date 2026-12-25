@@ -1,0 +1,1625 @@
+// WebAssembly backend: emits a `.wasm` binary directly (no external tools).
+
+import * as bits from internal.bits
+import { toBytes } from internal.text
+import { Program, Item, Expr, ExprKind, Stmt, StmtKind, Block, InterpPart, Pattern, Ident, Arm, Arg, FnDecl, BinOp, UnOp, NodeId, blockAny, exprPure, refPlace } from "./ast.av"
+import { CallKind, IdentRes, Info, MethodKind, NumKind, Ty, spanKey, isNumKind } from "./check.av"
+import { jsonStr } from "./diag.av"
+import { Glue, Thunker, newThunker, heldMark, fileUrl } from "./js.av"
+import { demangle, Span, Sources } from "./source.av"
+import { prune, Roots } from "./check_reach.av"
+
+const I32 = 0x7F
+const I64 = 0x7E
+const F64 = 0x7C
+const EXTERN = 0x6F
+const EMPTY = 0x40
+
+export function uleb(out: u8[], v: integer) {
+    let x = v
+    while (true) {
+        let b = x & 0x7f
+        x = x >> 7
+        if (x != 0) {
+            b = b | 0x80
+        }
+        out.push(u8(b))
+        if (x == 0) {
+            break
+        }
+    }
+}
+export function sleb(out: u8[], v: integer) {
+    let x = v
+    while (true) {
+        const b = x & 0x7f
+        x = x >> 7
+        const done = (x == 0 && (b & 0x40) == 0) || (x == -1 && (b & 0x40) != 0)
+        out.push(u8(if (done) { b } else { b | 0x80 }))
+        if (done) {
+            break
+        }
+    }
+}
+export function wname(out: u8[], s: string) {
+    const b = toBytes(s)
+    uleb(out, b.length)
+    for (const x of b) { out.push(x) }
+}
+export function section(out: u8[], id: integer, payload: u8[]) {
+    out.push(u8(id))
+    uleb(out, payload.length)
+    for (const x of payload) { out.push(x) }
+}
+
+// How a value is held in WebAssembly.
+enum Cls {
+    I
+    F
+    B
+    // A value owned by the JS host.
+    R
+    // No value.
+    V
+
+    function vt(): integer {
+        switch (this) {
+            case Cls.I: return I64
+            case Cls.F: return F64
+            case Cls.B: return I32
+            case Cls.R: return EXTERN
+            case Cls.V: return EMPTY
+        }
+    }
+    // The type used when crossing to the JS host (integers travel as numbers).
+    function host(): integer {
+        if (this == Cls.I) {
+            return F64
+        }
+        return this.vt()
+    }
+    function ch(): string {
+        switch (this) {
+            case Cls.I: return "i"
+            case Cls.F: return "f"
+            case Cls.B: return "b"
+            case Cls.R: return "r"
+            case Cls.V: return "v"
+        }
+    }
+}
+
+function cls(t: Ty): Cls {
+    switch (t) {
+        case Ty.Int: return Cls.I
+        case Ty.Float: return Cls.F
+        // Sized numbers live in the wide types and are brought back into range after each step.
+        case Ty.Num(k):
+            if (k == NumKind.U64 || k == NumKind.USize) {
+                return Cls.R
+            }
+            if (k.isFloat()) {
+                return Cls.F
+            }
+            return Cls.I
+        case Ty.Bool: return Cls.B
+        case Ty.Void: return Cls.V
+        case Ty.Never: return Cls.V
+        default: return Cls.R
+    }
+}
+
+enum Ctrl {
+    Other
+    Brk
+    Cont
+}
+
+class FnState {
+    declare {
+        code: u8[] = []
+        nparams: integer = 0
+        locals: integer[] = []
+        ctrl: Ctrl[] = []
+        locs: (integer, Span)[] = []
+        ret: Cls = Cls.V
+    }
+}
+
+class Thunk {
+    declare {
+        params: Cls[]
+        ret: Cls
+        js: string
+    }
+}
+
+// A function that may be compiled to WebAssembly.
+class Cand {
+    declare {
+        key: string
+        display: string
+        decl: FnDecl
+        // Parameters, including `this` for methods.
+        params: (string, Cls)[]
+        ret: Cls
+    }
+}
+
+export class WasmOut {
+    declare {
+        bytes: u8[]
+        glue: Glue
+    }
+}
+
+function sameInts(a: integer[], b: integer[]): boolean {
+    if (a.length != b.length) { return false }
+    for (let i = 0; i < a.length; i++) {
+        if (a[i] != b[i]) { return false }
+    }
+    return true
+}
+
+function typeIdx(types: (integer[], integer[])[], p: integer[], r: integer[]): integer {
+    for (let i = 0; i < types.length; i++) {
+        if (sameInts(types[i].0, p) && sameInts(types[i].1, r)) {
+            return i
+        }
+    }
+    types.push((p, r))
+    return types.length - 1
+}
+
+function resTypes(c: Cls, host: boolean): integer[] {
+    const out: integer[] = []
+    if (c != Cls.V) {
+        out.push(if (host) { c.host() } else { c.vt() })
+    }
+    return out
+}
+
+function clsKinds(cs: Cls[]): string {
+    const s: string[] = []
+    for (const c of cs) { s.push(c.ch()) }
+    return s.join("")
+}
+
+export function generate(prog0: Program, info0: Info, sources: Sources, stem: string): WasmOut {
+    // Only what the program reaches, as `js.generate` writes it: `check_reach`
+    let prog = prog0
+    let info = info0
+    const pruned = prune(prog0, info0, sources, Roots {})
+    if (pruned != null) {
+        const (p, i) = pruned!
+        prog = p
+        info = i
+    }
+    // Candidates: every function and method that is not async.
+    const cands: Cand[] = []
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Fn(f):
+                const c = candidate(info, f, null)
+                if (c != null) {
+                    cands.push(c!)
+                }
+                break
+            case Item.Impl(im):
+                for (const m of im.methods) {
+                    const c = candidate(info, m, im.target.name)
+                    if (c != null) {
+                        cands.push(c!)
+                    }
+                }
+                break
+            default:
+                break
+        }
+    }
+    const g = Gen {
+        info: info,
+        thunker: newThunker(prog, info, sources),
+        thunks: [],
+        thunkIx: new Map(),
+        fnIx: new Map(),
+        nimports: 0,
+        scopes: [],
+        f: newFn(Cls.V, 0),
+        bail: false,
+    }
+    // Compile until nothing changes: a function that turns out to need JS is dropped, and function numbers
+    // depend on the number of helpers.
+    const excluded: Set<string> = new Set()
+    let bodies: FnState[] = []
+    let rounds = 0
+    while (true) {
+        rounds += 1
+        if (rounds > 40) {
+            // Should not happen; rather than loop forever, leave every function to JS.
+            for (const c of cands) { excluded.add(c.key) }
+            g.thunks = []
+            g.thunkIx = new Map()
+        }
+        const active: Cand[] = []
+        for (const c of cands) {
+            if (!excluded.has(c.key)) { active.push(c) }
+        }
+        g.nimports = g.thunks.length
+        const ix: Map<string, (integer, Cls[], Cls)> = new Map()
+        for (let i = 0; i < active.length; i++) {
+            const c = active[i]
+            const ps: Cls[] = []
+            for (const p of c.params) { ps.push(p.1) }
+            ix.set(c.key, (i, ps, c.ret))
+        }
+        g.fnIx = ix
+        bodies = []
+        let changed = false
+        for (const c of active) {
+            g.function(c)
+            if (g.bail) {
+                excluded.add(c.key)
+                changed = true
+            }
+            bodies.push(g.f)
+            g.f = newFn(Cls.V, 0)
+        }
+        if (!changed && g.thunks.length == g.nimports) {
+            break
+        }
+    }
+    const active: Cand[] = []
+    for (const c of cands) {
+        if (!excluded.has(c.key)) { active.push(c) }
+    }
+
+    const types: (integer[], integer[])[] = []
+    const importTypes: integer[] = []
+    for (const t of g.thunks) {
+        const ps: integer[] = []
+        for (const c of t.params) { ps.push(c.host()) }
+        importTypes.push(typeIdx(types, ps, resTypes(t.ret, true)))
+    }
+    const fnTypes: integer[] = []
+    for (const c of active) {
+        const ps: integer[] = []
+        for (const p of c.params) { ps.push(p.1.vt()) }
+        fnTypes.push(typeIdx(types, ps, resTypes(c.ret, false)))
+    }
+
+    const m: u8[] = [0, 97, 115, 109]
+    for (const b of [1, 0, 0, 0]) { m.push(u8(b)) }
+    let s: u8[] = []
+    uleb(s, types.length)
+    for (const (p, r) of types) {
+        s.push(0x60)
+        uleb(s, p.length)
+        for (const x of p) { s.push(u8(x)) }
+        uleb(s, r.length)
+        for (const x of r) { s.push(u8(x)) }
+    }
+    section(m, 1, s)
+    s = []
+    uleb(s, g.thunks.length)
+    for (let i = 0; i < importTypes.length; i++) {
+        wname(s, "env")
+        wname(s, `h${i}`)
+        s.push(0x00)
+        uleb(s, importTypes[i])
+    }
+    section(m, 2, s)
+    s = []
+    uleb(s, active.length)
+    for (const ty of fnTypes) {
+        uleb(s, ty)
+    }
+    section(m, 3, s)
+    s = []
+    uleb(s, active.length)
+    for (let i = 0; i < active.length; i++) {
+        wname(s, active[i].key)
+        s.push(0x00)
+        uleb(s, g.nimports + i)
+    }
+    section(m, 7, s)
+    // Code (tracking absolute offsets for source locations)
+    const payload: u8[] = []
+    uleb(payload, bodies.length)
+    const relLocs: (integer, Span)[] = []
+    for (let fi = 0; fi < bodies.length; fi++) {
+        const f = bodies[fi]
+        // An error at the very start of a function (stack overflow) points at its name.
+        relLocs.push((payload.length, active[fi].decl.name.span))
+        const body: u8[] = []
+        const groups: (integer, integer)[] = []
+        for (const l of f.locals) {
+            if (groups.length > 0 && groups[groups.length - 1].1 == l) {
+                const (n, t) = groups[groups.length - 1]
+                groups[groups.length - 1] = (n + 1, t)
+            } else {
+                groups.push((1, l))
+            }
+        }
+        uleb(body, groups.length)
+        for (const (n, t) of groups) {
+            uleb(body, n)
+            body.push(u8(t))
+        }
+        const codeStart = body.length
+        for (const x of f.code) { body.push(x) }
+        const size: u8[] = []
+        uleb(size, body.length)
+        const bodyStart = payload.length + size.length
+        for (const (off, sp) of f.locs) {
+            relLocs.push((bodyStart + codeStart + off, sp))
+        }
+        for (const x of size) { payload.push(x) }
+        for (const x of body) { payload.push(x) }
+    }
+    const size: u8[] = []
+    uleb(size, payload.length)
+    const payloadStart = m.length + 1 + size.length
+    section(m, 10, payload)
+    // Names (custom section) so engines show Aevium function names in traces
+    const names: string[] = []
+    for (let i = 0; i < g.thunks.length; i++) { names.push(`host:h${i}`) }
+    for (const c of active) { names.push(c.display) }
+    const sub: u8[] = []
+    uleb(sub, names.length)
+    for (let i = 0; i < names.length; i++) {
+        uleb(sub, i)
+        wname(sub, names[i])
+    }
+    s = []
+    wname(s, "name")
+    s.push(1)
+    uleb(s, sub.length)
+    for (const x of sub) { s.push(x) }
+    section(m, 0, s)
+
+    let prelude = `const __w = await __av.wasm(new URL(${jsonStr(`./${stem}.wasm`)}, import.meta.url), import.meta.url, {\n`
+    for (let i = 0; i < g.thunks.length; i++) {
+        prelude += `  h${i}: ${g.thunks[i].js},\n`
+    }
+    const locs: string[] = []
+    for (const (o, sp) of relLocs) {
+        const (l, c) = sources.get(sp.file).lineCol(sp.lo)
+        locs.push(`[${payloadStart + o},${sp.file},${l},${c}]`)
+    }
+    const files: string[] = []
+    for (const f of sources.files) { files.push(jsonStr(fileUrl(f.path))) }
+    const fns: string[] = []
+    for (const n of names) { fns.push(jsonStr(n)) }
+    prelude += `}, { fns: [${fns.join(",")}], files: [${files.join(",")}], locs: [${locs.join(",")}] });`
+    const glueFns: Map<string, (string[], string)> = new Map()
+    for (const c of active) {
+        const ps: string[] = []
+        for (const p of c.params) { ps.push(p.1.ch()) }
+        glueFns.set(c.key, (ps, c.ret.ch()))
+    }
+    return WasmOut { bytes: m, glue: Glue { fns: glueFns, prelude: prelude } }
+}
+
+function candidate(info: Info, f: FnDecl, owner: string || null): Cand || null {
+    const key = if (owner != null) { `${owner}.${f.name.name}` } else { f.name.name }
+    if (info.asyncFns.has(key)) {
+        return null
+    }
+    let sigParams: (string, Ty)[] = []
+    let sigRet = Ty.Void
+    let sigTparams = 0
+    if (owner != null) {
+        const si = info.structs.get(owner!)
+        if (si == null) { return null }
+        const ms = si!.methods.get(f.name.name)
+        if (ms == null) { return null }
+        sigParams = ms!.0.params
+        sigRet = ms!.0.ret
+        sigTparams = ms!.0.tparams.length
+    } else {
+        const sig = info.fns.get(f.name.name)
+        if (sig == null) { return null }
+        sigParams = sig!.params
+        sigRet = sig!.ret
+        sigTparams = sig!.tparams.length
+    }
+    if (sigParams.length != f.params.length) {
+        return null
+    }
+    // Generic code stays in JS: it gets the formatters of its type parameters there, as hidden parameters or
+    // from its object, `js.av` `tfmt`
+    let genericClass = false
+    if (owner != null) {
+        const si = info.structs.get(owner!)
+        genericClass = si != null && si!.tparams.length > 0
+    }
+    if (sigTparams > 0 || genericClass) {
+        return null
+    }
+    const params: (string, Cls)[] = []
+    if (owner != null && !f.isStatic) {
+        params.push(("this", Cls.R))
+    }
+    for (let i = 0; i < f.params.length; i++) {
+        params.push((f.params[i].name.name, cls(sigParams[i].1)))
+    }
+    const display = if (owner != null) { `${demangle(owner!)}.${f.name.name}` } else { demangle(f.name.name) }
+    return Cand { key: key, display: display, decl: f, params: params, ret: cls(sigRet) }
+}
+
+function newFn(ret: Cls, nparams: integer): FnState => FnState { code: [], nparams: nparams, locals: [], ctrl: [], locs: [], ret: ret }
+
+function numeric(t: Ty): boolean => t is Ty.Int || t is Ty.Float
+
+// The kind both operands take when `op` runs in WebAssembly (`null`: the host does it).
+function operandCls(op: BinOp, ta: Ty, tb: Ty): Cls || null {
+    if (op.isBit()) {
+        // `integer` bit operations are single instructions.
+        if (ta is Ty.Int && tb is Ty.Int) {
+            return Cls.I
+        }
+        if (ta is Ty.Num(a) && tb is Ty.Num(b) && a == b && !a.isFloat() && !a.wide() && !op.isShift()) {
+            return Cls.I
+        }
+        return null
+    }
+    if (ta is Ty.Int && tb is Ty.Int) {
+        return if (op != BinOp.Pow) { Cls.I } else { null }
+    }
+    if (ta is Ty.Num(a) && tb is Ty.Num(b) && a == b && !a.wide()) {
+        if (a.isFloat()) {
+            return if (op != BinOp.Rem && op != BinOp.Pow) { Cls.F } else { null }
+        }
+        return if (op != BinOp.Pow) { Cls.I } else { null }
+    }
+    if (numeric(ta) && numeric(tb)) {
+        return if (op != BinOp.Rem && op != BinOp.Pow) { Cls.F } else { null }
+    }
+    if (ta is Ty.Bool && tb is Ty.Bool) {
+        return if (op == BinOp.Eq || op == BinOp.Ne) { Cls.B } else { null }
+    }
+    return null
+}
+
+class Gen {
+    declare {
+        info: Info
+        thunker: Thunker
+        thunks: Thunk[]
+        thunkIx: Map<string, integer>
+        // Functions compiled in this round: key -> (position, parameter kinds, result kind).
+        fnIx: Map<string, (integer, Cls[], Cls)>
+        nimports: integer
+        scopes: Map<string, (integer, Cls)>[]
+        f: FnState
+        // Set when the current function uses something this backend leaves to JS.
+        bail: boolean
+    }
+
+    function op(b: integer) {
+        self.f.code.push(u8(b))
+    }
+    function u(v: integer) {
+        uleb(self.f.code, v)
+    }
+    function ty(e: Expr): Ty {
+        // An `any` that is checked and used as a known type has that type from outside
+        const t = self.info.casts.get(e.id)
+        if (t != null) {
+            return t!
+        }
+        return self.info.ty(e.id)
+    }
+    function newLocal(c: Cls): integer {
+        self.f.locals.push(c.vt())
+        return self.f.nparams + self.f.locals.length - 1
+    }
+    function getLocal(i: integer) {
+        self.op(0x20)
+        self.u(i)
+    }
+    function setLocal(i: integer) {
+        self.op(0x21)
+        self.u(i)
+    }
+    function lookup(n: string): (integer, Cls) || null {
+        for (let k = self.scopes.length - 1; k >= 0; k--) {
+            const v = self.scopes[k].get(n)
+            if (v != null) {
+                return v
+            }
+        }
+        return null
+    }
+    function declareVar(name: Ident, fallback: Cls): (integer, Cls) {
+        const d = self.info.decls.get(spanKey(name.span))
+        let c = if (d != null) { cls(d!.0) } else { fallback }
+        if (c == Cls.V) {
+            c = Cls.R
+        }
+        const i = self.newLocal(c)
+        self.scopes[self.scopes.length - 1].set(name.name, (i, c))
+        return (i, c)
+    }
+    function open(opcode: integer, bt: integer, kind: Ctrl) {
+        self.op(opcode)
+        self.op(bt)
+        self.f.ctrl.push(kind)
+    }
+    function close() {
+        self.op(0x0B)
+        self.f.ctrl.pop()
+    }
+    function br(opcode: integer, kind: Ctrl) {
+        for (let pos = self.f.ctrl.length - 1; pos >= 0; pos--) {
+            if (self.f.ctrl[pos] == kind) {
+                const depth = self.f.ctrl.length - 1 - pos
+                self.op(opcode)
+                self.u(depth)
+                return
+            }
+        }
+        self.bail = true
+    }
+
+    // The import running `lines` then returning `expr` in JS; parameters are `$0`, `$1`, ...
+    function thunk(params: Cls[], ret: Cls, lines0: string, expr: string): integer {
+        const names: string[] = []
+        for (let i = 0; i < params.length; i++) { names.push(`$${i}`) }
+        let body = ""
+        for (let i = 0; i < params.length; i++) {
+            if (params[i] == Cls.B) {
+                body += `$${i} = !!$${i}; `
+            }
+        }
+        const lines = lines0.trim()
+        let js = ""
+        if (body == "" && lines == "" && expr != "" && ret != Cls.V) {
+            js = `(${names.join(", ")}) => (${expr})`
+        } else {
+            if (lines != "") {
+                body += lines
+                body += " "
+            }
+            if (expr != "") {
+                body += if (ret == Cls.V) { `${expr};` } else { `return ${expr};` }
+            }
+            js = `(${names.join(", ")}) => { ${body.trimEnd()} }`
+        }
+        const key = `${clsKinds(params)}>${ret.ch()}|${js}`
+        const have = self.thunkIx.get(key)
+        if (have != null) {
+            return have!
+        }
+        const i = self.thunks.length
+        self.thunks.push(Thunk { params: params.copy(), ret: ret, js: js })
+        self.thunkIx.set(key, i)
+        return i
+    }
+    // Calls an import whose arguments are on the stack (integers already converted).
+    function callThunk(ix: integer, ret: Cls, sp: Span) {
+        self.f.locs.push((self.f.code.length, sp))
+        self.op(0x10)
+        self.u(ix)
+        if (ret == Cls.I) {
+            self.op(0xFC)
+            self.u(6) // i64.trunc_sat_f64_s
+        }
+    }
+    // An argument for the host: the value, as a number if it is an integer.
+    function toHost(c: Cls) {
+        if (c == Cls.I) {
+            self.op(0xB9) // f64.convert_i64_s
+        }
+    }
+    // A condition: an `any` counts as true only when it holds `true`; `conv` would give the host's ToInt32 of
+    // it (`7` true).
+    function condition(e: Expr) {
+        if (self.ty(e) is Ty.Dyn) {
+            self.expr(e, Cls.R)
+            const ix = self.thunk([Cls.R], Cls.B, "", "$0 === true")
+            self.callThunk(ix, Cls.B, e.span)
+        } else {
+            self.expr(e, Cls.B)
+        }
+    }
+    // Converts the value on the stack from one kind to another.
+    function conv(have: Cls, want: Cls, sp: Span) {
+        if (have == want) {
+            return
+        }
+        if (want == Cls.V) {
+            self.op(0x1A)
+        } else if (have == Cls.V && want == Cls.R) {
+            self.op(0xD0)
+            self.op(EXTERN)
+        } else if (have == Cls.V) {
+            self.op(0x00)
+        } else if (have == Cls.I && want == Cls.F) {
+            self.op(0xB9)
+        } else if (have == Cls.F && want == Cls.I) {
+            self.op(0xFC)
+            self.u(6)
+        } else if ((have == Cls.I || have == Cls.F || have == Cls.B) && want == Cls.R) {
+            self.toHost(have)
+            const h = if (have == Cls.B) { Cls.B } else { Cls.F }
+            const ix = self.thunk([h], Cls.R, "", "$0")
+            self.callThunk(ix, Cls.R, sp)
+        } else if (have == Cls.R && (want == Cls.I || want == Cls.F || want == Cls.B)) {
+            const ix = self.thunk([Cls.R], want, "", "$0")
+            self.callThunk(ix, want, sp)
+        } else {
+            self.bail = true
+        }
+    }
+
+    // Sub-expressions that JS prints itself: they need nothing from this function's variables.
+    function inlineJs(k: Expr): boolean {
+        switch (k.kind) {
+            case ExprKind.Int(_): return true
+            case ExprKind.Float(_): return true
+            case ExprKind.Bool(_): return true
+            case ExprKind.Str(_): return true
+            case ExprKind.Null: return true
+            // A global that can change is read here instead, in evaluation order
+            case ExprKind.Ident(n): return self.lookup(n) == null && !self.mutableGlobal(k)
+            case ExprKind.Field(_, _): return self.info.variants.has(k.id)
+            default: return false
+        }
+    }
+    function mutableGlobal(e: Expr): boolean {
+        const r = self.info.idents.get(e.id)
+        if (r == null || r! != IdentRes.Global) {
+            return false
+        }
+        const d = self.info.defs.get(e.id)
+        if (d == null) {
+            return true
+        }
+        const decl = self.info.decls.get(spanKey(d!))
+        return decl == null || decl!.1
+    }
+
+    // Evaluates the sub-expressions `kids` here and returns their replacement names and kinds.
+    function hostArgs(kids: Expr[]): (Map<integer, string>, Cls[]) {
+        const subst: Map<integer, string> = new Map()
+        const params: Cls[] = []
+        for (const k of kids) {
+            if (self.inlineJs(k)) {
+                continue
+            }
+            const c = if (self.info.floatsIntoAny.has(k.id)) { Cls.R } else { cls(self.ty(k)) }
+            if (c == Cls.V) {
+                self.expr(k, Cls.V)
+                subst.set(k.id, "undefined")
+                continue
+            }
+            self.expr(k, c)
+            self.toHost(c)
+            subst.set(k.id, `$${params.length}`)
+            params.push(c)
+        }
+        return (subst, params)
+    }
+
+    // An expression the JS host evaluates, given the values of its sub-expressions.
+    function hostExpr(e: Expr): Cls {
+        const kids: Expr[] = []
+        switch (e.kind) {
+            case ExprKind.Interp(parts):
+                for (const p of parts) {
+                    if (p is InterpPart.Expr(x)) { kids.push(x) }
+                }
+                break
+            case ExprKind.Array(items):
+                for (const x of items) { kids.push(x) }
+                break
+            case ExprKind.Unary(_, x):
+                kids.push(x)
+                break
+            case ExprKind.Is(x, _, _):
+                kids.push(x)
+                break
+            case ExprKind.Binary(_, a, b):
+                kids.push(a)
+                kids.push(b)
+                break
+            case ExprKind.Call(callee, args):
+                const ck = self.info.calls.get(e.id)
+                if (ck == null || ck! is CallKind.Value || ck! is CallKind.Dyn) {
+                    kids.push(callee)
+                }
+                for (const a of args) { kids.push(a.value) }
+                break
+            case ExprKind.MethodCall(recv, _, args):
+                self.methodKids(e, recv, args, kids)
+                break
+            case ExprKind.OptMethodCall(recv, _, args):
+                // `recv?.m(f())` must not run `f` when `recv` is null: JS handles that case.
+                if (args.some((a) => !exprPure(a.value))) {
+                    self.bail = true
+                    return Cls.V
+                }
+                self.methodKids(e, recv, args, kids)
+                break
+            case ExprKind.Index(a, b):
+                kids.push(a)
+                kids.push(b)
+                break
+            case ExprKind.Field(b, _):
+                if (!self.info.variants.has(e.id)) { kids.push(b) }
+                break
+            case ExprKind.OptField(b, _):
+                if (!self.info.variants.has(e.id)) { kids.push(b) }
+                break
+            case ExprKind.StructLit(_, fields):
+                for (const (_, v) of fields) { kids.push(v) }
+                break
+            case ExprKind.New(_, args):
+                for (const a of args) { kids.push(a.value) }
+                break
+            case ExprKind.Ident(_): break
+            case ExprKind.Str(_): break
+            case ExprKind.Null: break
+            case ExprKind.Int(_): break
+            default:
+                self.bail = true
+                return Cls.V
+        }
+        const (subst, params) = self.hostArgs(kids)
+        const ret = cls(self.ty(e))
+        const (lines, ex) = self.thunker.expr(e, subst)
+        const ix = self.thunk(params, ret, lines, ex)
+        // A method call is placed at the method's name in stack traces, as on the other targets
+        let at = e.span
+        if (e.kind is ExprKind.MethodCall(_, method, _)) {
+            at = method.span
+        } else if (e.kind is ExprKind.OptMethodCall(_, method, _)) {
+            at = method.span
+        }
+        self.callThunk(ix, ret, at)
+        return ret
+    }
+    // The `MethodCall` / `OptMethodCall` case of `hostExpr`.
+    function methodKids(e: Expr, recv: Expr, args: Arg[], kids: Expr[]) {
+        const mk = self.info.methods.get(e.id)
+        const isType = self.info.variants.has(e.id) || (mk != null && mk! is MethodKind.Static)
+        if (!isType) {
+            kids.push(recv)
+        }
+        for (const a of args) { kids.push(a.value) }
+    }
+
+    function hostStmt(s: Stmt, kids: Expr[]) {
+        const (subst, params) = self.hostArgs(kids)
+        const lines = self.thunker.stmt(s, subst)
+        const ix = self.thunk(params, Cls.V, lines, "")
+        self.callThunk(ix, Cls.V, s.span())
+    }
+
+    function function(c: Cand) {
+        self.bail = false
+        self.f = newFn(c.ret, c.params.length)
+        // A `ref` names a variable, which a WebAssembly local cannot be shared as: a function that takes,
+        // makes or uses one stays in the JS module.
+        const info = self.info
+        // The same for a function that copies a value of a value type: the copy is the JS module's work.
+        if (c.decl.params.some((p) => p.isRef) || blockAny(c.decl.body, (e) => refPlace(e) != null || info.refIdents.has(e.id) || info.copies.has(e.id) || info.deepCopies.has(e.id) || info.copyLoops.has(e.id))) {
+            self.bail = true
+            return
+        }
+        const scope: Map<string, (integer, Cls)> = new Map()
+        for (let i = 0; i < c.params.length; i++) {
+            const (n, k) = c.params[i]
+            scope.set(n, (i, k))
+        }
+        self.scopes = [scope]
+        // A stack overflow is reported at the start of the function it happens in
+        self.f.locs.push((0, c.decl.name.span))
+        self.blockValue(c.decl.body, c.ret)
+        self.op(0x0B)
+    }
+
+    // Emits a block, leaving its value (of kind `want`) on the stack.
+    function blockValue(b: Block, want: Cls) {
+        const fresh: Map<string, (integer, Cls)> = new Map()
+        self.scopes.push(fresh)
+        for (const s of b.stmts) {
+            self.stmt(s)
+        }
+        if (b.tail != null) {
+            self.expr(b.tail!, want)
+        } else {
+            self.conv(Cls.V, want, b.span)
+        }
+        self.scopes.pop()
+    }
+
+    function stmt(s: Stmt) {
+        if (self.bail) {
+            return
+        }
+        switch (s.kind) {
+            case StmtKind.Let(id, _, name, _, value, _):
+                // By the statement's id: hidden variables the compiler makes can share a span
+                let c = Cls.V
+                const lt = self.info.locals.get(id)
+                if (lt != null) {
+                    c = cls(lt!)
+                } else {
+                    const d = self.info.decls.get(spanKey(name.span))
+                    c = if (d != null) { cls(d!.0) } else { cls(self.ty(value)) }
+                }
+                if (c == Cls.V) {
+                    c = Cls.R
+                }
+                self.expr(value, c)
+                const i = self.newLocal(c)
+                self.scopes[self.scopes.length - 1].set(name.name, (i, c))
+                self.setLocal(i)
+                break
+            case StmtKind.Assign(op, target, value, _):
+                self.assign(s, op, target, value)
+                break
+            case StmtKind.Expr(e):
+                self.expr(e, Cls.V)
+                break
+            case StmtKind.Return(v, _):
+                if (v != null) {
+                    const r = self.f.ret
+                    self.expr(v!, r)
+                }
+                self.op(0x0F)
+                break
+            case StmtKind.Break(_):
+                self.br(0x0C, Ctrl.Brk)
+                break
+            case StmtKind.Continue(_):
+                self.br(0x0C, Ctrl.Cont)
+                break
+            case StmtKind.While(cond, body, _):
+                self.open(0x02, EMPTY, Ctrl.Brk)
+                self.open(0x03, EMPTY, Ctrl.Other)
+                self.condition(cond)
+                self.op(0x45)
+                self.op(0x0D)
+                self.u(1)
+                self.open(0x02, EMPTY, Ctrl.Cont)
+                self.blockValue(body, Cls.V)
+                self.close()
+                self.op(0x0C)
+                self.u(0)
+                self.close()
+                self.close()
+                break
+            case StmtKind.CFor(init, cond, update, body, _):
+                const fresh: Map<string, (integer, Cls)> = new Map()
+                self.scopes.push(fresh)
+                if (init != null) {
+                    self.stmt(init!)
+                }
+                self.open(0x02, EMPTY, Ctrl.Brk)
+                self.open(0x03, EMPTY, Ctrl.Other)
+                if (cond != null) {
+                    self.condition(cond!)
+                    self.op(0x45)
+                    self.op(0x0D)
+                    self.u(1)
+                }
+                self.open(0x02, EMPTY, Ctrl.Cont)
+                self.blockValue(body, Cls.V)
+                self.close()
+                if (update != null) {
+                    self.stmt(update!)
+                }
+                self.op(0x0C)
+                self.u(0)
+                self.close()
+                self.close()
+                self.scopes.pop()
+                break
+            case StmtKind.For(forId, _, variable, iter, body, span):
+                self.forStmt(forId, variable, iter, body, span)
+                break
+            case StmtKind.Throw(v, _):
+                // Reported at the thrown value, as on the other targets
+                const (subst, params) = self.hostArgs([v])
+                const lines = self.thunker.stmt(s, subst)
+                const ix = self.thunk(params, Cls.V, lines, "")
+                self.callThunk(ix, Cls.V, v.span)
+                self.op(0x00)
+                break
+            case StmtKind.Try(_, _, _, _):
+                self.bail = true
+                break
+        }
+    }
+
+    function assign(s: Stmt, op: BinOp || null, target: Expr, value: Expr) {
+        if (target.kind is ExprKind.Ident(n)) {
+            const found = self.lookup(n)
+            if (found != null) {
+                const (i, c) = found!
+                if (op == null) {
+                    self.expr(value, c)
+                } else {
+                    const ta = self.ty(target)
+                    const tb = self.ty(value)
+                    const oc = operandCls(op!, ta, tb)
+                    if (oc != null) {
+                        self.getLocal(i)
+                        self.conv(c, oc!, target.span)
+                        self.expr(value, oc!)
+                        const r = self.apply(op!, oc!, s.span())
+                        self.wrapNum(ta, op!)
+                        self.conv(r, c, s.span())
+                    } else {
+                        const ca = cls(ta)
+                        const cb = cls(tb)
+                        if (ca == Cls.V || cb == Cls.V || op! == BinOp.And || op! == BinOp.Or || op! == BinOp.Coalesce) {
+                            self.bail = true
+                            return
+                        }
+                        self.getLocal(i)
+                        self.conv(c, ca, target.span)
+                        self.toHost(ca)
+                        self.expr(value, cb)
+                        self.toHost(cb)
+                        const js = self.thunker.binop(op!, ta, tb)
+                        const ix = self.thunk([ca, cb], ca, "", js)
+                        self.callThunk(ix, ca, s.span())
+                        self.conv(ca, c, s.span())
+                    }
+                }
+                self.setLocal(i)
+                return
+            }
+        }
+        if (op != null && !exprPure(value)) {
+            self.compoundOrdered(s, op!, target, value)
+            return
+        }
+        const kids: Expr[] = []
+        switch (target.kind) {
+            case ExprKind.Field(b, _):
+                kids.push(b)
+                break
+            case ExprKind.Index(b, i):
+                kids.push(b)
+                kids.push(i)
+                break
+            case ExprKind.Ident(_): break
+            default:
+                self.bail = true
+                return
+        }
+        kids.push(value)
+        self.hostStmt(s, kids)
+    }
+
+    function forStmt(forId: NodeId, variable: Ident, iter: Expr, body: Block, span: Span) {
+        const fresh: Map<string, (integer, Cls)> = new Map()
+        self.scopes.push(fresh)
+        const k = self.newLocal(Cls.I)
+        // The array being walked, or the end of a range
+        let arr: integer || null = null
+        let end = 0
+        let inclusive = false
+        if (iter.kind is ExprKind.Range(lo, hi, inc)) {
+            self.expr(lo, Cls.I)
+            self.setLocal(k)
+            end = self.newLocal(Cls.I)
+            self.expr(hi, Cls.I)
+            self.setLocal(end)
+            inclusive = inc
+        } else {
+            const it = self.ty(iter)
+            if (cls(it) != Cls.R) {
+                self.bail = true
+                return
+            }
+            self.expr(iter, Cls.R)
+            if (!(it is Ty.Array)) {
+                const js = if (it is Ty.Dyn) { "Array.from(__av.iter($0))" } else { "Array.from($0)" }
+                const ix = self.thunk([Cls.R], Cls.R, "", js)
+                self.callThunk(ix, Cls.R, iter.span)
+            }
+            const a = self.newLocal(Cls.R)
+            self.setLocal(a)
+            // The counter starts at 0 every time the loop starts, also inside another loop
+            self.op(0x42)
+            sleb(self.f.code, 0)
+            self.setLocal(k)
+            arr = a
+        }
+        self.open(0x02, EMPTY, Ctrl.Brk)
+        self.open(0x03, EMPTY, Ctrl.Other)
+        self.getLocal(k)
+        if (arr == null) {
+            self.getLocal(end)
+            self.op(if (inclusive) { 0x57 } else { 0x53 })
+        } else {
+            self.getLocal(arr!)
+            const ix = self.thunk([Cls.R], Cls.I, "", "$0.length")
+            self.callThunk(ix, Cls.I, span)
+            self.op(0x53)
+        }
+        self.op(0x45)
+        self.op(0x0D)
+        self.u(1)
+        const inner: Map<string, (integer, Cls)> = new Map()
+        self.scopes.push(inner)
+        let v = 0
+        let vc = Cls.I
+        const lt = self.info.locals.get(forId)
+        if (lt != null) {
+            let c = cls(lt!)
+            if (c == Cls.V) {
+                c = Cls.R
+            }
+            const i = self.newLocal(c)
+            self.scopes[self.scopes.length - 1].set(variable.name, (i, c))
+            v = i
+            vc = c
+        } else {
+            const (i, c) = self.declareVar(variable, Cls.I)
+            v = i
+            vc = c
+        }
+        if (arr == null) {
+            self.getLocal(k)
+            self.conv(Cls.I, vc, span)
+        } else {
+            self.getLocal(arr!)
+            self.getLocal(k)
+            self.op(0xB9)
+            const ix = self.thunk([Cls.R, Cls.I], vc, "", "$0[$1]")
+            self.callThunk(ix, vc, span)
+        }
+        self.setLocal(v)
+        self.open(0x02, EMPTY, Ctrl.Cont)
+        self.blockValue(body, Cls.V)
+        self.close()
+        self.scopes.pop()
+        self.getLocal(k)
+        self.op(0x42)
+        sleb(self.f.code, 1)
+        self.op(0x7C)
+        self.setLocal(k)
+        self.op(0x0C)
+        self.u(0)
+        self.close()
+        self.close()
+        self.scopes.pop()
+    }
+
+    // `target op= value` where `value` may change `target` (it calls something): the value is computed first
+    // and the target is read after it, as the other targets do.
+    function compoundOrdered(s: Stmt, op: BinOp, target: Expr, value: Expr) {
+        let base: Expr || null = null
+        if (target.kind is ExprKind.Field(b, _)) {
+            if (b.kind is ExprKind.Ident(n) && self.lookup(n) != null) {
+                base = b
+            } else {
+                self.bail = true
+                return
+            }
+        } else if (!(target.kind is ExprKind.Ident)) {
+            self.bail = true
+            return
+        }
+        const ta = self.ty(target)
+        const tb = self.ty(value)
+        const ca = cls(ta)
+        const cb = cls(tb)
+        if (ca == Cls.V || cb == Cls.V || op == BinOp.And || op == BinOp.Or || op == BinOp.Coalesce) {
+            self.bail = true
+            return
+        }
+        // The value runs first; the target is read after it.
+        let r = Cls.V
+        const oc = operandCls(op, ta, tb)
+        if (oc != null) {
+            const v = self.newLocal(oc!)
+            self.expr(value, oc!)
+            self.setLocal(v)
+            self.expr(target, oc!)
+            self.getLocal(v)
+            r = self.apply(op, oc!, s.span())
+            self.wrapNum(ta, op)
+        } else {
+            const v = self.newLocal(cb)
+            self.expr(value, cb)
+            self.setLocal(v)
+            self.expr(target, ca)
+            self.toHost(ca)
+            self.getLocal(v)
+            self.toHost(cb)
+            const js = self.thunker.binop(op, ta, tb)
+            const ix = self.thunk([ca, cb], ca, "", js)
+            self.callThunk(ix, ca, s.span())
+            r = ca
+        }
+        self.conv(r, ca, s.span())
+        const tmp = self.newLocal(ca)
+        self.setLocal(tmp)
+        const subst: Map<integer, string> = new Map()
+        const params: Cls[] = []
+        if (base != null) {
+            self.expr(base!, Cls.R)
+            subst.set(base!.id, "$0")
+            params.push(Cls.R)
+        }
+        self.getLocal(tmp)
+        self.toHost(ca)
+        const (_, tjs) = self.thunker.expr(target, subst)
+        const lines = `${tjs} = $${params.length};`
+        params.push(ca)
+        const ix = self.thunk(params, Cls.V, lines, "")
+        self.callThunk(ix, Cls.V, s.span())
+    }
+
+    // Emits `e`, leaving a value of kind `want` on the stack (nothing for `V`).
+    function expr(e: Expr, want: Cls) {
+        if (self.bail) {
+            return
+        }
+        // An `any` used as a known type (`const p: Point = data`): the JS host checks it.
+        const castTo = self.info.casts.get(e.id)
+        if (castTo != null) {
+            const to = castTo!
+            const ret = cls(to)
+            let have = Cls.V
+            const local = self.localOf(e)
+            if (local != null) {
+                const (i, c) = local!
+                self.getLocal(i)
+                self.conv(c, Cls.R, e.span)
+                const js = self.thunker.castJs(to)
+                const ix = self.thunk([Cls.R], ret, "", js)
+                self.callThunk(ix, ret, e.span)
+                have = ret
+            } else {
+                // Anything else is printed by `js.av`, check included
+                have = self.hostExpr(e)
+            }
+            self.conv(have, want, e.span)
+            return
+        }
+        // An `any` used as an interface value: the JS host checks it too.
+        let ifTo = self.info.ifaceCasts.get(e.id)
+        if (ifTo == null) {
+            ifTo = self.info.fnCasts.get(e.id)
+        }
+        if (ifTo != null) {
+            let have = Cls.V
+            const local = self.localOf(e)
+            if (local != null) {
+                const (i, c) = local!
+                self.getLocal(i)
+                self.conv(c, Cls.R, e.span)
+                const js = self.thunker.ifaceCastJs(ifTo!)
+                if (js != null) {
+                    const ix = self.thunk([Cls.R], Cls.R, "", js!)
+                    self.callThunk(ix, Cls.R, e.span)
+                }
+                have = Cls.R
+            } else {
+                have = self.hostExpr(e)
+            }
+            self.conv(have, want, e.span)
+            return
+        }
+        // An array going into an `any`, or an `any` read as an array: the JS host remembers / converts it.
+        const held = heldMark(self.info, e.id)
+        if (held != null) {
+            const (f, to) = held!
+            let have = Cls.V
+            const local = self.localOf(e)
+            if (local != null) {
+                const (i, c) = local!
+                self.getLocal(i)
+                self.conv(c, Cls.R, e.span)
+                const js = self.thunker.heldJs(f, to)
+                const ix = self.thunk([Cls.R], Cls.R, "", js)
+                self.callThunk(ix, Cls.R, e.span)
+                have = Cls.R
+            } else {
+                have = self.hostExpr(e)
+            }
+            self.conv(have, want, e.span)
+            return
+        }
+        // A `number` going into an `any`: the JS host boxes a whole one (`aevium_rt.mjs` `fbox`).
+        if (want == Cls.R && self.info.floatsIntoAny.has(e.id)) {
+            const have = self.exprRaw(e)
+            const p = if (have == Cls.R) { Cls.R } else { Cls.F }
+            self.conv(have, p, e.span)
+            const (pre, post) = self.thunker.intoAnyJs(self.ty(e))
+            const ix = self.thunk([p], Cls.R, "", `${pre}$0${post}`)
+            self.callThunk(ix, Cls.R, e.span)
+            return
+        }
+        const have = self.exprRaw(e)
+        self.conv(have, want, e.span)
+    }
+    function localOf(e: Expr): (integer, Cls) || null {
+        if (e.kind is ExprKind.Ident(n)) {
+            return self.lookup(n)
+        }
+        return null
+    }
+
+    // After arithmetic on a sized number: brings the result on the stack back into its range.
+    function wrapNum(t: Ty, op: BinOp) {
+        if (!(t is Ty.Num)) {
+            return
+        }
+        if (!op.isArith()) {
+            return
+        }
+        if (t is Ty.Num(k)) {
+            switch (k) {
+                case NumKind.I8:
+                    self.op(0xC2) // i64.extend8_s
+                    break
+                case NumKind.I16:
+                    self.op(0xC3) // i64.extend16_s
+                    break
+                case NumKind.I32:
+                    self.op(0xC4) // i64.extend32_s
+                    break
+                case NumKind.U8:
+                case NumKind.U16:
+                case NumKind.U32:
+                    self.op(0x42)
+                    sleb(self.f.code, (1 << k.bits()) - 1)
+                    self.op(0x83) // i64.and
+                    break
+                case NumKind.F32:
+                    self.op(0xB6) // f32.demote_f64
+                    self.op(0xBB) // f64.promote_f32
+                    break
+                case NumKind.U64: break
+                case NumKind.USize: break
+            }
+        }
+    }
+
+    // Applies a binary operator to two operands of kind `oc` on the stack.
+    function apply(op: BinOp, oc: Cls, sp: Span): Cls {
+        if (oc == Cls.I && (op == BinOp.Div || op == BinOp.Rem)) {
+            // Division by zero is a panic with a message, not a trap.
+            const d = self.newLocal(Cls.I)
+            self.op(0x22)
+            self.u(d)
+            self.op(0x50)
+            self.op(0x04)
+            self.op(EMPTY)
+            const msg = if (op == BinOp.Div) { "attempt to divide by zero" } else { "attempt to calculate the remainder with a divisor of zero" }
+            const ix = self.thunk([], Cls.V, "", `__av.panic(${jsonStr(msg)})`)
+            self.callThunk(ix, Cls.V, sp)
+            self.op(0x0B)
+            self.getLocal(d)
+            self.op(if (op == BinOp.Div) { 0x7F } else { 0x81 })
+            return Cls.I
+        }
+        const r = applyCode(oc, op)
+        if (r == null) {
+            self.bail = true
+            self.op(0x00)
+            return Cls.V
+        }
+        const (code, out) = r!
+        self.op(code)
+        return out
+    }
+
+    // Emits `e` in its natural kind and returns that kind.
+    function exprRaw(e: Expr): Cls {
+        switch (e.kind) {
+            case ExprKind.Int(v):
+                const t = self.ty(e)
+                if (t is Ty.Num(k) && k.wide()) {
+                    return self.hostExpr(e)
+                }
+                self.op(0x42)
+                sleb(self.f.code, v)
+                return Cls.I
+            case ExprKind.Float(v0):
+                const v = if (isNumKind(self.ty(e), NumKind.F32)) { number(f32(v0)) } else { v0 }
+                self.op(0x44)
+                for (const b of bits.floatBytes(v)) { self.f.code.push(b) }
+                return Cls.F
+            case ExprKind.Bool(b):
+                self.op(0x41)
+                self.op(if (b) { 1 } else { 0 })
+                return Cls.B
+            case ExprKind.Null:
+                self.op(0xD0)
+                self.op(EXTERN)
+                return Cls.R
+            case ExprKind.Ident(n):
+                const found = self.lookup(n)
+                if (found == null) {
+                    return self.hostExpr(e)
+                }
+                const (i, c) = found!
+                self.getLocal(i)
+                // A variable narrowed by a null check is read as the narrower type.
+                const nat = cls(self.ty(e))
+                if (nat == Cls.V || nat == c) {
+                    return c
+                }
+                self.conv(c, nat, e.span)
+                return nat
+            case ExprKind.Unary(op, x):
+                const tx = self.ty(x)
+                if (op == UnOp.Neg && tx is Ty.Int) {
+                    self.op(0x42)
+                    self.op(0)
+                    self.expr(x, Cls.I)
+                    self.op(0x7D)
+                    return Cls.I
+                }
+                if (op == UnOp.Neg && tx is Ty.Float) {
+                    self.expr(x, Cls.F)
+                    self.op(0x9A)
+                    return Cls.F
+                }
+                if (op == UnOp.Not && tx is Ty.Bool) {
+                    self.expr(x, Cls.B)
+                    self.op(0x45)
+                    return Cls.B
+                }
+                return self.hostExpr(e)
+            case ExprKind.Binary(op, a, b):
+                return self.binary(e, op, a, b)
+            case ExprKind.If(cond, then, els):
+                const n = if (els == null) { Cls.V } else { cls(self.ty(e)) }
+                self.condition(cond)
+                self.open(0x04, n.vt(), Ctrl.Other)
+                self.blockValue(then, n)
+                if (els != null) {
+                    self.op(0x05)
+                    self.expr(els!, n)
+                }
+                self.close()
+                return n
+            case ExprKind.Block(b):
+                const n = cls(self.ty(e))
+                self.blockValue(b, n)
+                return n
+            case ExprKind.Match(scrut, arms): return self.matchExpr(e, scrut, arms)
+            case ExprKind.Call(_, args):
+                const ck = self.info.calls.get(e.id)
+                if (ck != null && ck! is CallKind.Fn(name)) {
+                    const target = self.fnIx.get(name)
+                    if (target != null) {
+                        const (pos, params, ret) = target!
+                        if (args.length == params.length && !args.some((a) => a.name != null)) {
+                            for (let k = 0; k < args.length; k++) {
+                                self.expr(args[k].value, params[k])
+                            }
+                            self.f.locs.push((self.f.code.length, e.span))
+                            self.op(0x10)
+                            self.u(self.nimports + pos)
+                            // A generic function returns a host value where the caller knows the type.
+                            const nat = cls(self.ty(e))
+                            if (ret != Cls.V && nat != Cls.V && nat != ret) {
+                                self.conv(ret, nat, e.span)
+                                return nat
+                            }
+                            return ret
+                        }
+                    }
+                }
+                return self.hostExpr(e)
+            case ExprKind.Lambda(_, _, _):
+                self.bail = true
+                return Cls.V
+            case ExprKind.Await(_):
+                self.bail = true
+                return Cls.V
+            case ExprKind.Range(_, _, _):
+                self.bail = true
+                return Cls.V
+            default: return self.hostExpr(e)
+        }
+    }
+    function binary(e: Expr, op: BinOp, a: Expr, b: Expr): Cls {
+        const ta = self.ty(a)
+        const tb = self.ty(b)
+        if (op == BinOp.And || op == BinOp.Or) {
+            if (!(ta is Ty.Bool) || !(tb is Ty.Bool)) {
+                self.bail = true
+                return Cls.V
+            }
+            self.expr(a, Cls.B)
+            self.open(0x04, I32, Ctrl.Other)
+            if (op == BinOp.And) {
+                self.expr(b, Cls.B)
+                self.op(0x05)
+                self.op(0x41)
+                self.op(0)
+            } else {
+                self.op(0x41)
+                self.op(1)
+                self.op(0x05)
+                self.expr(b, Cls.B)
+            }
+            self.close()
+            return Cls.B
+        }
+        if (op == BinOp.Coalesce) {
+            const n = cls(self.ty(e))
+            if (n == Cls.V) {
+                self.bail = true
+                return Cls.V
+            }
+            const tmp = self.newLocal(Cls.R)
+            self.expr(a, Cls.R)
+            self.op(0x22)
+            self.u(tmp)
+            const ix = self.thunk([Cls.R], Cls.B, "", "$0 == null")
+            self.callThunk(ix, Cls.B, e.span)
+            self.open(0x04, n.vt(), Ctrl.Other)
+            self.expr(b, n)
+            self.op(0x05)
+            self.getLocal(tmp)
+            self.conv(Cls.R, n, e.span)
+            self.close()
+            return n
+        }
+        const oc = operandCls(op, ta, tb)
+        if (oc == null) {
+            return self.hostExpr(e)
+        }
+        self.expr(a, oc!)
+        self.expr(b, oc!)
+        const r = self.apply(op, oc!, e.span)
+        self.wrapNum(ta, op)
+        return r
+    }
+
+    function matchExpr(e: Expr, scrut: Expr, arms: Arm[]): Cls {
+        const n = cls(self.ty(e))
+        const sc = cls(self.ty(scrut))
+        if (sc == Cls.V) {
+            self.bail = true
+            return Cls.V
+        }
+        const m = self.newLocal(sc)
+        self.expr(scrut, sc)
+        self.setLocal(m)
+        self.open(0x02, n.vt(), Ctrl.Other)
+        for (const arm of arms) {
+            self.open(0x02, EMPTY, Ctrl.Other)
+            if (!arm.pats.some((p) => p.isCatchAll())) {
+                for (let i = 0; i < arm.pats.length; i++) {
+                    self.patTest(arm.pats[i], m, sc, arm.span)
+                    if (i > 0) {
+                        self.op(0x72)
+                    }
+                }
+                self.op(0x45)
+                self.op(0x0D)
+                self.u(0)
+            }
+            const fresh: Map<string, (integer, Cls)> = new Map()
+            self.scopes.push(fresh)
+            for (const p of arm.pats) {
+                if (p is Pattern.Bind(id)) {
+                    const (v, vc) = self.declareVar(id, sc)
+                    self.getLocal(m)
+                    self.conv(sc, vc, id.span)
+                    self.setLocal(v)
+                } else if (p is Pattern.Variant(_, _, binds, _)) {
+                    for (let k = 0; k < binds.length; k++) {
+                        if (binds[k] is Pattern.Bind(id)) {
+                            const (v, vc) = self.declareVar(id, Cls.R)
+                            self.getLocal(m)
+                            self.toHost(sc)
+                            const ix = self.thunk([sc], vc, "", `$0.$v[${k}]`)
+                            self.callThunk(ix, vc, id.span)
+                            self.setLocal(v)
+                        }
+                    }
+                }
+            }
+            if (arm.guard != null) {
+                self.condition(arm.guard!)
+                self.op(0x45)
+                self.op(0x0D)
+                self.u(0)
+            }
+            self.expr(arm.body, n)
+            self.op(0x0C)
+            self.u(1)
+            self.scopes.pop()
+            self.close()
+        }
+        // No arm matched (the checker makes matches exhaustive).
+        self.op(0x00)
+        self.close()
+        return n
+    }
+
+    // Leaves 1 on the stack if the value in local `m` matches `p`.
+    function patTest(p: Pattern, m: integer, sc: Cls, sp: Span) {
+        if (p is Pattern.Int(v, _) && sc == Cls.I) {
+            self.getLocal(m)
+            self.op(0x42)
+            sleb(self.f.code, v)
+            self.op(0x51)
+        } else if (p is Pattern.Range(lo, hi, inclusive, _) && sc == Cls.I) {
+            self.getLocal(m)
+            self.op(0x42)
+            sleb(self.f.code, lo)
+            self.op(0x59)
+            self.getLocal(m)
+            self.op(0x42)
+            sleb(self.f.code, hi)
+            self.op(if (inclusive) { 0x57 } else { 0x53 })
+            self.op(0x71)
+        } else if (p is Pattern.Bool(b, _) && sc == Cls.B) {
+            self.getLocal(m)
+            self.op(0x41)
+            self.op(if (b) { 1 } else { 0 })
+            self.op(0x46)
+        } else {
+            self.getLocal(m)
+            self.toHost(sc)
+            const js = self.thunker.patCond(p, "$0")
+            const ix = self.thunk([sc], Cls.B, "", js)
+            self.callThunk(ix, Cls.B, sp)
+        }
+    }
+}
+
+function applyCode(oc: Cls, op: BinOp): (integer, Cls) || null {
+    if (oc == Cls.I) {
+        switch (op) {
+            case BinOp.BitAnd: return (0x83, Cls.I)
+            case BinOp.BitOr: return (0x84, Cls.I)
+            case BinOp.BitXor: return (0x85, Cls.I)
+            case BinOp.Shl: return (0x86, Cls.I)
+            case BinOp.Shr: return (0x87, Cls.I)
+            case BinOp.UShr: return (0x88, Cls.I)
+            case BinOp.Add: return (0x7C, Cls.I)
+            case BinOp.Sub: return (0x7D, Cls.I)
+            case BinOp.Mul: return (0x7E, Cls.I)
+            case BinOp.Eq: return (0x51, Cls.B)
+            case BinOp.Ne: return (0x52, Cls.B)
+            case BinOp.Lt: return (0x53, Cls.B)
+            case BinOp.Gt: return (0x55, Cls.B)
+            case BinOp.Le: return (0x57, Cls.B)
+            case BinOp.Ge: return (0x59, Cls.B)
+            default: return null
+        }
+    }
+    if (oc == Cls.F) {
+        switch (op) {
+            case BinOp.Add: return (0xA0, Cls.F)
+            case BinOp.Sub: return (0xA1, Cls.F)
+            case BinOp.Mul: return (0xA2, Cls.F)
+            case BinOp.Div: return (0xA3, Cls.F)
+            case BinOp.Eq: return (0x61, Cls.B)
+            case BinOp.Ne: return (0x62, Cls.B)
+            case BinOp.Lt: return (0x63, Cls.B)
+            case BinOp.Gt: return (0x64, Cls.B)
+            case BinOp.Le: return (0x65, Cls.B)
+            case BinOp.Ge: return (0x66, Cls.B)
+            default: return null
+        }
+    }
+    if (oc == Cls.B) {
+        switch (op) {
+            case BinOp.Eq: return (0x46, Cls.B)
+            case BinOp.Ne: return (0x47, Cls.B)
+            default: return null
+        }
+    }
+    return null
+}

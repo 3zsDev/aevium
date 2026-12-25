@@ -1,0 +1,188 @@
+//! The certificates the operating system trusts, for `x509.verifyChain`: on Windows the "ROOT" store (through
+//! `crypt32.dll`), on Linux and macOS the bundle file of the system. Native code only (it calls C); on other
+//! targets, give `verifyChain` a list of roots of your own (`x509.parsePem`).
+"use manual memory"
+
+import * as x509 from internal.x509
+import * as asn1 from internal.asn1
+import * as fs from internal.fs
+import * as text from internal.text
+import * as digest from internal.digest
+import * as mem from internal.mem
+import * as process from internal.process
+import * as time from internal.time
+
+extern "crypt32" stdcall function CertOpenSystemStoreA(provider: usize, name: string): usize
+extern "crypt32" stdcall function CertEnumCertificatesInStore(store: usize, previous: usize): usize
+extern "crypt32" stdcall function CertCloseStore(store: usize, flags: u32): i32
+extern "crypt32" stdcall function CertGetCertificateContextProperty(context: usize, property: u32, data: usize, size: usize): i32
+
+// Properties Windows keeps beside a certificate of a store: the uses it is limited to, the uses it is refused
+// for, both an ExtKeyUsage in DER, and the FILETIME from which it is refused.
+const PROP_USES = 9
+const PROP_REFUSED_USES = 122
+const PROP_REFUSED_FROM = 104
+
+/**
+ * CERT_CONTEXT: a pointer-sized field after 4 bytes and padding, so its offsets follow the size of a pointer
+ * (8 on 64-bit systems, 4 on 32-bit ones).
+ */
+raw class PointerCell {
+    declare {
+        value: usize
+    }
+}
+
+/** The places `systemRoots` looks for a bundle of PEM certificates outside Windows, in order. */
+export const BUNDLE_FILES: string[] = ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/cert.pem"]
+
+/**
+ * The files of `BUNDLE_FILES` to look at on `platform` (`process.platform()`): none on Windows, where
+ * `/etc/ssl/cert.pem` is a file on the current drive that any user of the computer may be able to make.
+ */
+export function bundleFiles(platform: string = process.platform()): string[] => if (platform == "windows") { [] } else { BUNDLE_FILES }
+
+/**
+ * The DER bytes of every certificate in a Windows system store (`"ROOT"`: the trusted roots, `"CA"`:
+ * intermediate CAs), or an error when the store cannot be opened.
+ */
+export function windowsStore(name: string = "ROOT"): u8[][] || Error {
+    if (comptime target.os != "windows") {
+        return new x509.CertError("the Windows certificate store exists only on Windows")
+    }
+    const out: u8[][] = []
+    for (const c of storeEntries(name)?) {
+        out.push(c.der)
+    }
+    return out
+}
+
+/** A certificate of a Windows store with the properties that limit what it is trusted for (empty: none). */
+class StoreEntry {
+    declare {
+        der: u8[]
+        uses: u8[]
+        refusedUses: u8[]
+        refusedFrom: u8[]
+    }
+}
+
+function storeEntries(name: string): StoreEntry[] || Error {
+    const none = usize(0)
+    const store = CertOpenSystemStoreA(none, name)
+    if (store == none) {
+        return new x509.CertError(`the system store \`${name}\` cannot be opened`)
+    }
+    const out: StoreEntry[] = []
+    const pointer = sizeOf(PointerCell)
+    let ctx = CertEnumCertificatesInStore(store, none)
+    while (ctx != none) {
+        const data = integer(mem.readUsize(integer(ctx) + pointer))
+        const size = integer(mem.readU32(integer(ctx) + 2 * pointer))
+        out.push(StoreEntry { der: bytesAt(data, size), uses: property(ctx, PROP_USES), refusedUses: property(ctx, PROP_REFUSED_USES), refusedFrom: property(ctx, PROP_REFUSED_FROM) })
+        // Passing the context back frees it
+        ctx = CertEnumCertificatesInStore(store, ctx)
+    }
+    CertCloseStore(store, 0)
+    return out
+}
+
+function bytesAt(data: integer, size: integer): u8[] {
+    const out: u8[] = []
+    out.reserve(size)
+    for (const i of 0..size) {
+        out.push(mem.readU8(data + i))
+    }
+    return out
+}
+
+/** The bytes of property `id` of a certificate context ([]: it has none). */
+function property(ctx: usize, id: integer): u8[] {
+    const size = mem.alloc(8)
+    mem.writeU32(size, 0)
+    let out: u8[] = []
+    if (CertGetCertificateContextProperty(ctx, u32(id), usize(0), usize(size)) != 0) {
+        const n = integer(mem.readU32(size))
+        const buf = mem.alloc(n + 8)
+        if (n > 0 && CertGetCertificateContextProperty(ctx, u32(id), usize(buf), usize(size)) != 0) {
+            out = bytesAt(buf, integer(mem.readU32(size)))
+        }
+        mem.free(buf)
+    }
+    mem.free(size)
+    return out
+}
+
+/**
+ * Whether a root of the Windows "ROOT" store with these properties is trusted for TLS servers at `timeMs` (ms
+ * since 1970): its uses must have serverAuth, the uses it is refused for must not, and the FILETIME it is
+ * refused from ([]: none) must not be past. A property that does not parse refuses it.
+ */
+export function rootForTls(uses: u8[], refusedUses: u8[], refusedFrom: u8[], timeMs: integer): boolean {
+    if (uses.length > 0 && !hasServerAuth(uses, false)) {
+        return false
+    }
+    if (refusedUses.length > 0 && hasServerAuth(refusedUses, true)) {
+        return false
+    }
+    if (refusedFrom.length >= 8) {
+        // A FILETIME: 100 ns steps since 1601, the low 4 bytes first; 0 refuses it at all times
+        let t = 0
+        for (const i of 0..8) {
+            t = t * 256 + integer(refusedFrom[7 - i])
+        }
+        return t / 10000 - 11644473600000 > timeMs
+    }
+    return true
+}
+
+function hasServerAuth(eku: u8[], otherwise: boolean): boolean {
+    const node = asn1.decode(eku) else null
+    if (node == null) {
+        return otherwise
+    }
+    try {
+        for (const c of node.children) {
+            const name = asn1.oidName(c.asOid())
+            if (name == "serverAuth" || name == "anyExtendedKeyUsage") {
+                return true
+            }
+        }
+        return false
+    } catch (e) {
+        return otherwise
+    }
+}
+
+/**
+ * The certificates the system trusts for TLS servers: the Windows "ROOT" store without the roots Windows
+ * limits to other uses or refuses, or the first bundle file of `BUNDLE_FILES` that exists. Certificates that
+ * do not parse are left out.
+ */
+export function systemRoots(): x509.Certificate[] || Error {
+    if (comptime target.os == "windows") {
+        const out: x509.Certificate[] = []
+        // A computer without the "Disallowed" store refuses none
+        const refused: Map<string, boolean> = new Map()
+        for (const der of windowsStore("Disallowed") else []) {
+            refused.set(text.toHex(digest.sha256(der)), true)
+        }
+        const now = time.now()
+        for (const e of storeEntries("ROOT")?) {
+            if (!rootForTls(e.uses, e.refusedUses, e.refusedFrom, now) || refused.has(text.toHex(digest.sha256(e.der)))) {
+                continue
+            }
+            const c = x509.parse(e.der) else null
+            if (c != null) {
+                out.push(c)
+            }
+        }
+        return out
+    }
+    for (const path of bundleFiles()) {
+        if (fs.exists(path)) {
+            return x509.parsePem(fs.readFile(path), true)
+        }
+    }
+    return new x509.CertError(`no bundle of trusted certificates found (looked at ${BUNDLE_FILES.join(", ")})`)
+}

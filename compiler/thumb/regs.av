@@ -1,0 +1,534 @@
+// Keeping the busiest variables of a function in registers, and a peephole pass.
+import * as process from internal.process
+import { Gen, Place, Var, signed, wide } from "../thumb.av"
+import { Expr, ExprKind, Stmt, StmtKind, Block, BinOp, NodeId, refPlace } from "../ast.av"
+import { Info, Ty, NumKind, spanKey, sameTy } from "../check.av"
+import { visitExprs, VisitFn } from "../cgen.av"
+import { Span } from "../source.av"
+
+class Counter {
+    declare {
+        info: Info
+        weights: Map<string, integer> = new Map()
+        hasTry: boolean = false
+        // A `ref` is made in the body: a variable it names must be in memory (none gets a register).
+        hasRef: boolean = false
+    }
+
+    function block(b: Block, depth: integer) {
+        for (const s of b.stmts) {
+            self.stmt(s, depth)
+        }
+        if (b.tail != null) {
+            self.expr(b.tail!, depth)
+        }
+    }
+
+    function stmt(s: Stmt, depth: integer) {
+        switch (s.kind) {
+            case StmtKind.Let(_, _, _, _, value, _):
+                self.expr(value, depth)
+                break
+            case StmtKind.Assign(_, target, value, _):
+                self.expr(target, depth)
+                self.expr(value, depth)
+                break
+            case StmtKind.Expr(e):
+                self.expr(e, depth)
+                break
+            case StmtKind.Return(v, _):
+                if (v != null) {
+                    self.expr(v!, depth)
+                }
+                break
+            case StmtKind.Break(_):
+                break
+            case StmtKind.Continue(_):
+                break
+            case StmtKind.While(cond, body, _):
+                self.expr(cond, depth + 1)
+                self.block(body, depth + 1)
+                break
+            case StmtKind.For(_, _, _, iter, body, _):
+                self.expr(iter, depth)
+                self.block(body, depth + 1)
+                break
+            case StmtKind.CFor(init, cond, update, body, _):
+                if (init != null) {
+                    self.stmt(init!, depth)
+                }
+                if (cond != null) {
+                    self.expr(cond!, depth + 1)
+                }
+                if (update != null) {
+                    self.stmt(update!, depth + 1)
+                }
+                self.block(body, depth + 1)
+                break
+            case StmtKind.Throw(v, _):
+                self.expr(v, depth)
+                break
+            case StmtKind.Try(_, _, _, _):
+                self.hasTry = true
+                break
+            default:
+                break
+        }
+    }
+
+    function expr(e: Expr, depth: integer) {
+        switch (e.kind) {
+            case ExprKind.If(cond, then, els):
+                self.expr(cond, depth)
+                self.block(then, depth)
+                if (els != null) {
+                    self.expr(els!, depth)
+                }
+                return
+            case ExprKind.Block(b):
+                self.block(b, depth)
+                return
+            case ExprKind.Match(scrut, arms):
+                self.expr(scrut, depth)
+                for (const a of arms) {
+                    if (a.guard != null) {
+                        self.expr(a.guard!, depth)
+                    }
+                    self.expr(a.body, depth)
+                }
+                return
+            default:
+                break
+        }
+        let w = 1
+        for (let i = 0; i < depth && i < 4; i++) { w = w * 8 }
+        const info = self.info
+        const c = self
+        visitExprs(e, VisitFn {
+            f: (x: Expr) => {
+                if (refPlace(x) != null) {
+                    c.hasRef = true
+                }
+                if (x.kind is ExprKind.Ident) {
+                    const decl = info.defs.get(x.id)
+                    if (decl != null) {
+                        const k = spanKey(decl!)
+                        c.weights.set(k, (c.weights.get(k) ?? 0) + w)
+                    }
+                }
+            }
+        })
+    }
+}
+
+// The declarations of a function's body that may live in a register: (span, type) of `let`s and loop
+// variables of whole numbers and booleans.
+function candidates(b: Block, out: (Span, NodeId)[]) {
+    for (const s of b.stmts) {
+        candStmt(s, out)
+    }
+}
+
+// The inner `stmt` of `candidates`.
+function candStmt(s: Stmt, out: (Span, NodeId)[]) {
+    switch (s.kind) {
+        case StmtKind.Let(id, _, name, _, value, _):
+            out.push((name.span, id))
+            candExpr(value, out)
+            break
+        case StmtKind.For(id, _, variable, iter, body, _):
+            if (iter.kind is ExprKind.Range) {
+                out.push((variable.span, id))
+            }
+            candidates(body, out)
+            break
+        case StmtKind.CFor(init, _, _, body, _):
+            if (init != null) {
+                candStmt(init!, out)
+            }
+            candidates(body, out)
+            break
+        case StmtKind.While(_, body, _):
+            candidates(body, out)
+            break
+        case StmtKind.Expr(e):
+            candExpr(e, out)
+            break
+        default:
+            break
+    }
+}
+
+// The inner `expr` of `candidates`.
+function candExpr(e: Expr, out: (Span, NodeId)[]) {
+    switch (e.kind) {
+        case ExprKind.If(_, then, els):
+            candidates(then, out)
+            if (els != null) {
+                candExpr(els!, out)
+            }
+            break
+        case ExprKind.Block(b):
+            candidates(b, out)
+            break
+        default:
+            break
+    }
+}
+
+// Which variables of this function live in registers (params: name, declaration, type).
+export function planRegisters(g: Gen, body: Block, params: (string, Span, Ty)[]) {
+    g.h.regs = new Map()
+    g.h.savedRegs = []
+    // Not on a Cortex-M0: r8-r11 can only be moved there, thumb1.av
+    if (process.env("AEVIUM_THUMB_NOREGS") != null || !g.opts.layout.cpu.thumb2) {
+        return
+    }
+    const c = Counter { info: g.info }
+    c.block(body, 0)
+    if (c.hasTry || c.hasRef) {
+        return
+    }
+    const cands: (Span, Ty)[] = []
+    for (const (_, sp, t) of params) { cands.push((sp, t)) }
+    const lets0: (Span, NodeId)[] = []
+    candidates(body, lets0)
+    // Declarations the checker made share one place, `for (const (k, v) of map)`: a register is found by the
+    // place, so none of them gets one
+    const count: Map<string, integer> = new Map()
+    for (const (sp, _) of lets0) {
+        const k = spanKey(sp)
+        count.set(k, (count.get(k) ?? 0) + 1)
+    }
+    for (const (sp, id) of lets0) {
+        if (count.get(spanKey(sp)) != 1) { continue }
+        const t = g.localTy(id)
+        if (t != null) {
+            cands.push((sp, t!))
+        }
+    }
+    const scored: (integer, Span, integer)[] = []
+    const seen: Set<string> = new Set()
+    for (const (sp, t) of cands) {
+        let words = 0
+        if (t is Ty.Int || sameTy(t, Ty.Num(NumKind.U64))) {
+            words = 2
+        } else if (t is Ty.Num(k) && !k.isFloat()) {
+            words = 1
+        } else if (t is Ty.Bool) {
+            words = 1
+        } else {
+            continue
+        }
+        const key = spanKey(sp)
+        if (g.h.captured.has(key) || seen.has(key)) {
+            continue
+        }
+        seen.add(key)
+        const w = c.weights.get(key) ?? 0
+        if (w >= 8) {
+            scored.push((w, sp, words))
+        }
+    }
+    scored.sort((a, b) => if (a.0 != b.0) { b.0 - a.0 } else { a.1.lo - b.1.lo })
+    const free: integer[] = [4, 5, 6, 8, 9, 10, 11]
+    for (const (_, sp, words) of scored) {
+        if (free.length < words) {
+            continue
+        }
+        const a = free.remove(0)
+        const b = if (words == 2) { free.remove(0) } else { 255 }
+        g.h.regs.set(spanKey(sp), (a, b))
+        g.h.savedRegs.push(a)
+        if (b != 255) {
+            g.h.savedRegs.push(b)
+        }
+    }
+    g.h.savedRegs.sort()
+}
+
+// The parameters given registers: moved there from the frame at the start of the body.
+export function paramsToRegisters(g: Gen, spans: (string, Span)[]) {
+    for (const (name, span) of spans) {
+        const r = g.h.regs.get(spanKey(span))
+        if (r == null) { continue }
+        const (a, b) = r!
+        const v0 = g.scopes[0].get(name)
+        if (v0 == null) { continue }
+        const v = v0!
+        if (!(v.place is Place.Frame)) { continue }
+        const off = if (v.place is Place.Frame(o)) { o } else { 0 }
+        const w = if (b == 255) { 1 } else { 2 }
+        g.load(Place.Frame(off), w)
+        const nv = Var { place: Place.Reg(a, b), ty: v.ty }
+        g.store(nv.place, w)
+        g.scopes[0].set(name, nv)
+    }
+}
+
+// The peephole pass over a function's lines.
+export function peephole(lines: string[]): string[] {
+    const out: string[] = []
+    // Register number -> the frame offset whose value it holds
+    let holds: Map<integer, integer> = new Map()
+    let dead = false
+    for (const l of lines) {
+        const t = l.trim()
+        if (t.endsWith(":") && !t.includes(" ")) {
+            const label = t.slice(0, t.length - 1)
+            // A label: anything may come here
+            holds = new Map()
+            dead = false
+            if (out.length > 0 && out[out.length - 1].trim() == `b ${label}`) {
+                out.pop()
+            }
+            out.push(l)
+            continue
+        }
+        if (dead) {
+            continue
+        }
+        const sp = t.indexOf(" ")
+        const op = if (sp >= 0) { t.slice(0, sp) } else { t }
+        const args = if (sp >= 0) { t.slice(sp + 1).trim() } else { "" }
+        const parts = splitArgs(args)
+        // Moves
+        if (op == "mov" && parts.length == 2) {
+            if (parts[0] == parts[1]) {
+                continue
+            }
+            if (out.length > 0 && out[out.length - 1].trim() == `mov ${parts[1]}, ${parts[0]}`) {
+                continue
+            }
+        }
+        // Loads of a frame word the register holds already
+        if (op == "ldr" && parts.length == 2) {
+            const r = regNum(parts[0])
+            const off = frameOff(parts[1])
+            if (r != null && off != null && holds.get(r!) == off!) {
+                continue
+            }
+        }
+        if (op == "ldrd" && parts.length == 3) {
+            const a = regNum(parts[0])
+            const b = regNum(parts[1])
+            const off = frameOff(parts[2])
+            if (a != null && b != null && off != null && holds.get(a!) == off! && holds.get(b!) == off! + 4) {
+                continue
+            }
+        }
+        // What the instruction changes
+        if ((op == "str" || op == "strb" || op == "strh") && parts.length == 2) {
+            const r = regNum(parts[0])
+            const off = frameOff(parts[1])
+            if (off != null) {
+                const size = if (op == "str") { 4 } else { 1 }
+                holds = retainOutside(holds, off!, size)
+                if (r != null && op == "str") {
+                    holds.set(r!, off!)
+                }
+            } else {
+                // Memory elsewhere: it may be the frame through another register
+                holds = new Map()
+            }
+        } else if (op == "strd" && parts.length == 3) {
+            const off = frameOff(parts[2])
+            if (off != null) {
+                holds = retainOutside(holds, off!, 8)
+                const a = regNum(parts[0])
+                const b = regNum(parts[1])
+                if (a != null && b != null) {
+                    holds.set(a!, off!)
+                    holds.set(b!, off! + 4)
+                }
+            } else {
+                holds = new Map()
+            }
+        } else if (op == "ldr" && parts.length == 2) {
+            const r = regNum(parts[0])
+            if (r != null) {
+                holds.delete(r!)
+                const off = frameOff(parts[1])
+                if (off != null) {
+                    holds.set(r!, off!)
+                }
+            } else {
+                holds = new Map()
+            }
+        } else if (op == "ldrd" && parts.length == 3) {
+            const a = regNum(parts[0])
+            const b = regNum(parts[1])
+            if (a != null) {
+                holds.delete(a!)
+            }
+            if (b != null) {
+                holds.delete(b!)
+            }
+            const off = frameOff(parts[2])
+            if (a != null && b != null && off != null) {
+                holds.set(a!, off!)
+                holds.set(b!, off! + 4)
+            }
+        } else if (KEEPS.includes(op)) {
+        } else if (op.startsWith("b") && !op.startsWith("bic") && !op.startsWith("bfi") && !op.startsWith("bfc")) {
+            // A branch or a call: forget everything; after `b` / `bx` nothing runs until the next label
+            holds = new Map()
+            if (op == "b" || op == "bx") {
+                dead = true
+            }
+        } else if (op == "pop") {
+            holds = new Map()
+            if (args.includes("pc")) {
+                dead = true
+            }
+        } else {
+            let base = op
+            while (base.endsWith(".w")) { base = base.slice(0, base.length - 2) }
+            if (base == "umull" || base == "smull" || base == "umlal" || base == "smlal") {
+                for (let k = 0; k < parts.length && k < 2; k++) {
+                    const r = regNum(parts[k])
+                    if (r != null) {
+                        holds.delete(r!)
+                    } else {
+                        holds = new Map()
+                    }
+                }
+            } else {
+                // Anything else: its first operand is written; an unknown form: forget all
+                const r = if (parts.length > 0) { regNum(parts[0]) } else { null }
+                if (r != null && !op.startsWith("ldm") && !op.startsWith("stm") && !op.startsWith("v")) {
+                    holds.delete(r!)
+                } else {
+                    holds = new Map()
+                }
+            }
+        }
+        out.push(l)
+    }
+    return out
+}
+
+// The instructions `peephole` lets keep every register's copy.
+const KEEPS: string[] = ["cmp", "cmn", "tst", "teq", "push", "it", "ite", "itt", "itte", "ittt", "itet", "itee", "cbz", "cbnz", "dsb", "isb", "dmb", "nop", "cpsid", "cpsie", "msr"]
+
+function retainOutside(holds: Map<integer, integer>, off: integer, size: integer): Map<integer, integer> {
+    const out: Map<integer, integer> = new Map()
+    for (const (r, o) of holds) {
+        if (o + 4 <= off || o >= off + size) {
+            out.set(r, o)
+        }
+    }
+    return out
+}
+
+// The operands of an instruction, split at the commas outside brackets and braces.
+function splitArgs(s: string): string[] {
+    const out: string[] = []
+    let depth = 0
+    let cur = ""
+    for (const c of s.chars()) {
+        if (c == "[" || c == "{") {
+            depth += 1
+        } else if (c == "]" || c == "}") {
+            depth -= 1
+        }
+        if (c == "," && depth == 0) {
+            out.push(cur.trim())
+            cur = ""
+        } else {
+            cur += c
+        }
+    }
+    if (cur.trim() != "") {
+        out.push(cur.trim())
+    }
+    return out
+}
+
+function regNum(s0: string): integer || null {
+    const s = s0.trim()
+    if (s == "lr") { return 14 }
+    if (s == "sp") { return 13 }
+    if (s == "pc") { return 15 }
+    if (!s.startsWith("r")) { return null }
+    const n = parseDec(s.slice(1), false)
+    return n
+}
+
+// `[r7, #n]` / `[r7]`: n.
+function frameOff(s0: string): integer || null {
+    const s = s0.trim()
+    if (!s.startsWith("[") || !s.endsWith("]")) { return null }
+    const inner = s.slice(1, s.length - 1)
+    const it = inner.split(",")
+    if (it[0].trim() != "r7") {
+        return null
+    }
+    if (it.length == 1) {
+        return 0
+    }
+    const n = it[1].trim()
+    if (!n.startsWith("#")) { return null }
+    return parseDec(n.slice(1), true)
+}
+
+function parseDec(s: string, sign: boolean): integer || null {
+    let i = 0
+    let neg = false
+    const b = s.chars()
+    if (b.length > 0 && b[0] == "+") {
+        i = 1
+    } else if (sign && b.length > 0 && b[0] == "-") {
+        i = 1
+        neg = true
+    }
+    if (i >= b.length) { return null }
+    let v = 0
+    for (; i < b.length; i++) {
+        const c = b[i].codePointAt(0)
+        if (c < 48 || c > 57) { return null }
+        v = v * 10 + (c - 48)
+    }
+    return if (neg) { -v } else { v }
+}
+
+// Compares r0(:r1) with the constant `k` (0 ... 255) and branches to `label` when `op` holds; false when this
+// form is not made here (then the caller compares as usual).
+export function compareConst(g: Gen, op0: BinOp, t: Ty, k0: integer, label: string): boolean {
+    const s = signed(t)
+    if (!wide(t)) {
+        g.emit(`cmp r0, #${k0}`)
+        g.emit(`b${cc(op0, s)} ${label}`)
+        return true
+    }
+    // A > k is a >= k + 1, a <= k is a < k + 1
+    let op = op0
+    let k = k0
+    if (op0 == BinOp.Gt || op0 == BinOp.Le) {
+        if (k0 >= 255) { return false }
+        op = if (op0 == BinOp.Gt) { BinOp.Ge } else { BinOp.Lt }
+        k = k0 + 1
+    }
+    if (op == BinOp.Eq || op == BinOp.Ne) {
+        g.emit("cmp r1, #0")
+        g.emit("it eq")
+        g.emit(`cmpeq r0, #${k}`)
+    } else {
+        g.emit(`cmp r0, #${k}`)
+        g.emit("sbcs r12, r1, #0")
+    }
+    g.emit(`b${cc(op, s)} ${label}`)
+    return true
+}
+
+function cc(op: BinOp, s: boolean): string {
+    switch (op) {
+        case BinOp.Eq: return "eq"
+        case BinOp.Ne: return "ne"
+        case BinOp.Lt: return if (s) { "lt" } else { "lo" }
+        case BinOp.Ge: return if (s) { "ge" } else { "hs" }
+        case BinOp.Gt: return if (s) { "gt" } else { "hi" }
+        case BinOp.Le: return if (s) { "le" } else { "ls" }
+        default: return "ls"
+    }
+}

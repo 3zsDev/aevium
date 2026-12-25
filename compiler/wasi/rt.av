@@ -1,0 +1,487 @@
+// The wasi target's runtime written in Aevium: runtime/thumb/core.av and float.av, runtime/wasi/wasi.av,
+// checked as one program of their own and compiled by this backend with labels `rt_<name>`: only the
+// functions the program reaches. Their `extern` functions are instructions (`intrinsic`) or WASI's imports.
+
+import * as fs from internal.fs
+import * as process from internal.process
+import { Item, StmtKind } from "../ast.av"
+import { check } from "../check.av"
+import { Diagnostic, Level } from "../diag.av"
+import { Sources, Span } from "../source.av"
+import * as modules from "../modules.av"
+import * as modes from "../modes.av"
+import * as pathbuf from "../pathbuf.av"
+import { caseRows, sigmaRuns } from "../x86.av"
+import { Gen, FnEntry, WasiFail, TOOL_FAILED, sym, pushWord, zeros, L_CONVPOS, L_HEAP, L_HEAP_END, L_STACK_TOP, L_GLOBALS, L_GLOBALS_END, L_MANUAL, L_LIBPOS } from "../wasi.av"
+import { Module, WASI, I32, G_SP, G_EXC, G_HANDLERS } from "./enc.av"
+
+const SOURCES: (string, string)[] = [
+    ("core.av", embed("../../runtime/thumb/core.av")),
+    ("float.av", embed("../../runtime/thumb/float.av")),
+    ("libm.av", embed("../../runtime/thumb/libm.av")),
+    // `any`, fixed-size array fields, `ref`s of values held in place: fixed.av
+    ("any.av", embed("../../runtime/thumb/any.av")),
+    ("wasi.av", embed("../../runtime/wasi/wasi.av")),
+]
+
+const MAPS_AV: string = embed("../../runtime/thumb/maps.av")
+
+function heapCheckHook(core: string, name: string): string {
+    const HEAD = "function alloc(n: usize, flags: usize): usize {\n"
+    if (process.env(name) == "1") {
+        const at = core.indexOf(HEAD)
+        if (at < 0) { return core }
+        return core.slice(0, at) + HEAD + "    heap_check()\n" + core.slice(at + HEAD.length)
+    }
+    return core
+}
+
+// core.av's `case_other`, `is_cased` and `is_ign` (the small table-free versions for firmware) become
+// searches of the full tables (`caseParagraph`). The text must be core.av's exactly
+// (`case_compact_is_core_text` checks it).
+const CASE_COMPACT: string = [
+    `function case_other(p: usize, c: usize, up: boolean): usize {\n`,
+    `    return put_cp(p, case_cp(c, up))\n`,
+    `}\n`,
+    `function is_cased(c: usize): boolean => if (c < 0x80) { (c >= 65 && c <= 90) || (c >= 97 && c <= 122) } else { case_cp(c, true) != c || case_cp(c, false) != c || c == 0xDF || c == 0xAA || c == 0xBA }\n`,
+    `function is_ign(c: usize): boolean => c == 0x27 || c == 0x2E || c == 0x3A || c == 0x5E || c == 0x60 || c == 0xA8 || c == 0xAD || c == 0xAF || c == 0xB4 || c == 0xB7 || c == 0xB8 || (c >= 0x2B0 && c <= 0x36F) || c == 0x374 || c == 0x375 || c == 0x37A || c == 0x384 || c == 0x385 || c == 0x387 || (c >= 0x200B && c <= 0x200F) || c == 0x2018 || c == 0x2019`,
+].join("")
+const CASE_FULL: string = [
+    `extern function av_case_table(up: usize): usize\n`,
+    `\n`,
+    `/* * * Whether \`c\` is in one of the runs of table \`k\` (2 cased, 3 case-ignorable: a count, then * pairs first, last; in order) */\n`,
+    `function in_runs(k: usize, c: usize): boolean {\n`,
+    `    const t = av_case_table(k)\n`,
+    `    const n = rd32(t)\n`,
+    `    let lo: usize = 0\n`,
+    `    let hi = n\n`,
+    `    while (lo < hi) {\n`,
+    `        const mid = (lo + hi) / 2\n`,
+    `        if (rd32(t + 8 + 8 * mid) < c) { lo = mid + 1 } else { hi = mid }\n`,
+    `    }\n`,
+    `    return lo < n && rd32(t + 4 + 8 * lo) <= c\n`,
+    `}\n`,
+    `function is_cased(c: usize): boolean => in_runs(2, c)\n`,
+    `function is_ign(c: usize): boolean => in_runs(3, c)\n`,
+    `\n`,
+    `function rd32(a: usize): usize => usize(av_ld8(a)) | (usize(av_ld8(a + 1)) << 8) | (usize(av_ld8(a + 2)) << 16) | (usize(av_ld8(a + 3)) << 24)\n`,
+    `\n`,
+    `function case_other(p: usize, c: usize, up: boolean): usize {\n`,
+    `    if (c < 0x80) { return put_cp(p, case_cp(c, up)) }\n`,
+    `    let u: usize = 0\n`,
+    `    if (up) { u = 1 }\n`,
+    `    const t = av_case_table(u)\n`,
+    `    let lo: usize = 0\n`,
+    `    let hi = rd32(t)\n`,
+    `    while (lo < hi) {\n`,
+    `        const mid = (lo + hi) / 2\n`,
+    `        const r = t + 4 + 12 * mid\n`,
+    `        const k = rd32(r)\n`,
+    `        if (k == c) {\n`,
+    `            const len = rd32(r + 8)\n`,
+    `            if (p != 0) { av_mcopy(p, t + 4 + 12 * rd32(t) + rd32(r + 4), len) }\n`,
+    `            return len\n`,
+    `        }\n`,
+    `        if (k < c) { lo = mid + 1 } else { hi = mid }\n`,
+    `    }\n`,
+    `    return put_cp(p, c)\n`,
+    `}`,
+].join("")
+
+// The runtime's source (`AEVIUM_WASI_RT=dir` reads wasi.av from that folder, `AEVIUM_THUMB_RT` the thumb
+// files, for work on them without building `av` again).
+function source(): string {
+    let out = ""
+    for (const (name, text) of SOURCES) {
+        const v = if (name == "wasi.av") { "AEVIUM_WASI_RT" } else { "AEVIUM_THUMB_RT" }
+        let one = text
+        const d = process.env(v)
+        if (d != null) {
+            try {
+                one = fs.readFile(pathbuf.join(d!, name))
+            } catch (e) {
+            }
+        }
+        // Upper / lower with the whole table, as arm64 has them: `av_case_table`
+        if (name == "core.av") {
+            one = growable(heapCheckHook(one.replaceAll(CASE_COMPACT, CASE_FULL), "AEVIUM_WASI_GC_CHECK"))
+        }
+        out = out + one + "\n"
+    }
+    // last: a Map's deletes, maps.av
+    out = out + MAPS_AV
+    return out
+}
+
+// The heap of a wasi module grows: core.av's `alloc` counts the bytes asked since the last collection. Each
+// replaced text must be there (else a bug here).
+function growable(core: string): string {
+    const pairs: (string, string)[] = [
+        ("let bump: usize = 0\n", "let bump: usize = 0\nlet grow_since: usize = 0\nextern function av_heap_grow(bytes: usize): usize\n"),
+        ("    if (n > heap_end - heap_lo) { av_oom() }\n", "    if (n >= 0x80000000) { av_oom() }\n"),
+        ("        if (tries == 1) { av_oom() }\n        tries = 1\n        av_collect()\n", "        if (tries == 1) {\n            heap_grow(size, true)\n        } else {\n            tries = 1\n            if (!heap_grow(size, false)) { av_collect() }\n        }\n"),
+        ("    if (size < 4 * W) { size = 4 * W }\n    let tries", "    if (size < 4 * W) { size = 4 * W }\n    grow_since += size\n    let tries"),
+    ]
+    let out = core
+    for (const (from, to) of pairs) {
+        if (!out.includes(from)) {
+            panic(`wasi heap growth: core.av has no \`${from}\``)
+        }
+        out = out.replaceAll(from, to)
+    }
+    return out + HEAP_GROW
+}
+
+const HEAP_GROW: string = [
+    `\n`,
+    `/* * * (wasi) The heap is full: it grows by its size when \`must\` or when less than * half of it was asked for since the last collection; false: collect instead (or it cannot grow). */\n`,
+    `function heap_grow(size: usize, must: boolean): boolean {\n`,
+    `    const have = heap_end - bins\n`,
+    `    const since = grow_since\n`,
+    `    grow_since = 0\n`,
+    `    if (!must && since >= have / 2) { return false }\n`,
+    `    let want = have\n`,
+    `    if (want < size + 0x100000) { want = size + 0x100000 }\n`,
+    `    // (32-bit addresses: the memory stays below 4 GiB - 64 KiB; when the doubling does not fit,\n`,
+    `    // only the request + 1 MiB is asked for)\n`,
+    `    const room = 0xFFFF0000 - heap_end\n`,
+    `    if (want > room) { want = room }\n`,
+    `    let end: usize = 0\n`,
+    `    if (want > size) { end = av_heap_grow(want) }\n`,
+    `    if (end == 0 && want > size + 0x100000) { end = av_heap_grow(size + 0x100000) }\n`,
+    `    if (end == 0) {\n`,
+    `        if (must) { av_oom() }\n`,
+    `        return false\n`,
+    `    }\n`,
+    `    heap_end = end\n`,
+    `    return true\n`,
+    `}\n`,
+].join("")
+
+// The tables of `upper()` / `lower()` outside ASCII (x86's `caseRows`): [count, rows of (character, offset,
+// length), the text of the results], for upper and for lower.
+function caseTable(g: Gen, up: boolean): integer {
+    const key = `\u{0}case ${up}`
+    const have = g.strings.get(key)
+    if (have != null) {
+        return have!
+    }
+    const (rows, text) = caseRows(up)
+    const b: u8[] = []
+    pushWord(b, rows.length)
+    for (const (c, at, n) of rows) {
+        for (const w of [c, at, n]) {
+            pushWord(b, w)
+        }
+    }
+    for (const x of text) { b.push(x) }
+    const a = g.m.addData(b, 4)
+    g.strings.set(key, a)
+    return a
+}
+
+// The runs of cased (`which` 0) or case-ignorable (1) characters for a final sigma (x86's `sigmaRuns`):
+// [count, pairs of (first, last)].
+function sigmaTable(g: Gen, which: integer): integer {
+    const key = `\u{0}sigma ${which}`
+    const have = g.strings.get(key)
+    if (have != null) {
+        return have!
+    }
+    const runs = sigmaRuns()[which]
+    const b: u8[] = []
+    pushWord(b, runs.length)
+    for (const (first, last) of runs) {
+        pushWord(b, first)
+        pushWord(b, last)
+    }
+    const a = g.m.addData(b, 4)
+    g.strings.set(key, a)
+    return a
+}
+
+// The diagnostics of a runtime that did not compile, as one: a bug in Aevium.
+function bug(diags: Diagnostic[], sources: Sources): WasiFail {
+    let msg = ""
+    for (const d of diags) {
+        if (d.level != Level.Error) { continue }
+        let at = ""
+        const s = d.primarySpan()
+        if (s != null) {
+            const f = sources.get(s!.file)
+            const (l, c) = f.lineCol(s!.lo)
+            at = ` at ${f.name}:${l}:${c}`
+        }
+        msg = msg + `\n  ${d.msg}${at}`
+    }
+    return new WasiFail([Diagnostic.error(TOOL_FAILED, `the wasi target's runtime did not compile:${msg}`).help("this is a bug in Aevium: please report it")])
+}
+
+function hasError(diags: Diagnostic[]): boolean {
+    for (const d of diags) {
+        if (d.level == Level.Error) { return true }
+    }
+    return false
+}
+
+// Compiles the runtime's functions the module uses (and those they use) into it.
+export function compileReached(m: Module, stress: boolean): Module || WasiFail {
+    if (!m.undefined().some((n) => n.startsWith("rt_"))) {
+        return m
+    }
+    const path = "<wasi>/core.av"
+    const loaded = modules.loadWith(path, source())
+    const sources = loaded.sources
+    const prog = loaded.prog
+    const diags = loaded.diags
+    if (hasError(diags)) {
+        return bug(diags, sources)
+    }
+    modes.take(sources, prog, loaded.ctx)
+    const (info, cdiags) = check(prog, false, loaded.ctx)
+    for (const d of cdiags) { diags.push(d) }
+    if (hasError(diags)) {
+        return bug(diags, sources)
+    }
+    const g = Gen { m: m, info: info, sources: sources, rt: true }
+    g.gcStress = stress
+    g.declareGlobals(prog)
+    for (const it of prog.items) {
+        if (it is Item.Fn(f)) {
+            if (f.external) {
+                continue
+            }
+            const sig = info.fns.get(f.name.name)
+            if (sig != null) {
+                g.fnDecls.set(`rt_${sym(f.name.name)}`, FnEntry { decl: f.copy(), owner: null, sig: sig!.copy(), map: new Map() })
+            }
+        }
+        // No top-level code of the runtime runs: its variables start as zeros
+        if (it is Item.Stmt(s)) {
+            if (s.kind is StmtKind.Let(_, mutable, name, _, value, _)) {
+                if (!mutable && !g.consts.has(name.name) && g.constInt(value) != 0) {
+                    g.diags.push(Diagnostic.error(TOOL_FAILED, `\`${name.name}\` of the runtime starts with a value that is not a constant known while compiling`).primary(name.span, "this would start as 0"))
+                }
+            }
+        }
+    }
+    while (true) {
+        const want: string[] = []
+        for (const n of g.m.undefined()) {
+            if (n.startsWith("rt_") && g.fnDecls.has(n)) { want.push(n) }
+        }
+        if (want.length == 0) {
+            break
+        }
+        for (const n of want) { g.todo.push(n) }
+        g.drain()
+    }
+    for (const n of g.m.undefined()) {
+        if (n.startsWith("rt_")) {
+            g.diags.push(Diagnostic.error(TOOL_FAILED, `the wasi target's runtime has no function \`${n.slice(3)}\``).help("this is a bug in Aevium: please report it"))
+            break
+        }
+    }
+    if (g.diags.length > 0) {
+        const d = g.diags
+        g.diags = []
+        return bug(d, sources)
+    }
+    return g.m
+}
+
+// A call of an `extern` function of the runtime (its arguments are on the stack).
+export function intrinsic(g: Gen, name: string, span: Span) {
+    switch (name) {
+        case "av_alloc":
+            g.call(if (g.gcStress) { "rt_stress_alloc" } else { "rt_alloc" })
+            return
+        case "av_collect":
+            g.gget(G_SP)
+            g.call("rt_collect")
+            return
+        case "av_oom":
+            g.call("rt_wasi_oom")
+            return
+        case "av_panic_at":
+            // Place 0, the runtime's checks of an `any` (any.av `any_fail`): the place of the conversion
+            // being made, if one is (wasi.av `convert`)
+            const x = g.tmp(I32)
+            g.ltee(x)
+            g.op(0x45)
+            g.open(0x04, I32)
+            g.i32c(L_CONVPOS)
+            g.mem(0x28, 2, 0)
+            g.elseBranch()
+            g.lget(x)
+            g.end()
+            g.free(x)
+            // Read once: a panic caught by a `try` leaves the conversion before its own clear
+            g.i32c(L_CONVPOS)
+            g.i32c(0)
+            g.mem(0x36, 2, 0)
+            g.call("rt_wasi_panic")
+            return
+        case "av_str_ptr":
+            g.op(0xA7)
+            return
+        case "av_str_len":
+            g.i64c(32)
+            g.op(0x88)
+            g.op(0xA7)
+            return
+        case "av_mkstr":
+            const n = g.tmp(I32)
+            g.lset(n)
+            g.op(0xAD)
+            g.lget(n)
+            g.op(0xAD)
+            g.i64c(32)
+            g.op(0x86)
+            g.op(0x84)
+            g.free(n)
+            return
+        case "av_heap_start": layoutWord(g, L_HEAP); return
+        case "av_heap_end": layoutWord(g, L_HEAP_END); return
+        // (bytes) -> the new end of the memory (= of the heap), or 0 when it cannot grow
+        case "av_heap_grow":
+            g.i32c(65535)
+            g.op(0x6A)
+            g.i32c(16)
+            g.op(0x76)
+            const pages = g.tmp(I32)
+            g.lset(pages)
+            g.lget(pages)
+            g.op(0x40)
+            g.op(0x00)
+            const old = g.tmp(I32)
+            g.lset(old)
+            g.lget(old)
+            g.lget(pages)
+            g.op(0x6A)
+            g.i32c(16)
+            g.op(0x74)
+            g.i32c(0)
+            g.lget(old)
+            g.i32c(-1)
+            g.op(0x47)
+            g.op(0x1B)
+            g.free(pages)
+            g.free(old)
+            return
+        case "av_stack_top": layoutWord(g, L_STACK_TOP); return
+        case "av_globals_start": layoutWord(g, L_GLOBALS); return
+        case "av_globals_end": layoutWord(g, L_GLOBALS_END); return
+        // The first block of `mem.alloc`'s list: a word the collector starts from, wasi.av `L_MANUAL`
+        case "av_manual_head": g.i32c(L_MANUAL); return
+        case "av_lib_pos": g.i32c(L_LIBPOS); return
+        case "av_mark_stack":
+            g.i32c(area(g, "av_mark_room", 64 * 4))
+            return
+        case "av_fmt_area":
+            g.i32c(area(g, "av_fmt_area", 180 * 4))
+            return
+        case "av_scratch":
+            g.i32c(area(g, "av_scratch", 64))
+            return
+        // The Map hashes' secret: random_get, wasi.av `wasi_hash_seed`
+        case "av_hash_seed":
+            g.call("rt_wasi_hash_seed")
+            return
+        case "av_ascii":
+            let a = 0
+            const have = g.strings.get("\u{0}ascii")
+            if (have != null) {
+                a = have!
+            } else {
+                const b: u8[] = []
+                for (let k = 0; k < 128; k++) { b.push(u8(k)) }
+                a = g.m.addData(b, 1)
+                g.strings.set("\u{0}ascii", a)
+            }
+            g.i32c(a)
+            return
+        case "av_ld":
+        case "av_ld32":
+            g.mem(0x28, 2, 0)
+            return
+        case "av_st":
+        case "av_st32":
+            g.mem(0x36, 2, 0)
+            return
+        case "av_ld8": g.mem(0x2D, 0, 0); return
+        case "av_st8": g.mem(0x3A, 0, 0); return
+        case "av_mcopy":
+            g.opBytes([0xFC, 0x0A, 0x00, 0x00])
+            return
+        case "av_mzero":
+            const nz = g.tmp(I32)
+            g.lset(nz)
+            g.i32c(0)
+            g.lget(nz)
+            g.opBytes([0xFC, 0x0B, 0x00])
+            g.free(nz)
+            return
+        case "av_case_table":
+            // 1 upper, 0 lower; 2 / 3: the runs of cased / case-ignorable characters, `sigmaTable`
+            const up = caseTable(g, true)
+            const low = caseTable(g, false)
+            const cased = sigmaTable(g, 0)
+            const ign = sigmaTable(g, 1)
+            const u = g.tmp(I32)
+            g.lset(u)
+            // select(u >= 2 ? (u == 2 ? cased: ign): (u ? up: low))
+            g.i32c(cased)
+            g.i32c(ign)
+            g.lget(u)
+            g.i32c(2)
+            g.op(0x46)
+            g.op(0x1B)
+            g.i32c(up)
+            g.i32c(low)
+            g.lget(u)
+            g.op(0x1B)
+            g.lget(u)
+            g.i32c(2)
+            g.op(0x4F)
+            g.op(0x1B)
+            g.free(u)
+            return
+        case "av_sp": g.gget(G_SP); return
+        case "av_handlers": g.gget(G_HANDLERS); return
+        case "av_set_exc": g.gset(G_EXC); return
+        case "av_f2u": g.op(0xBD); return
+        case "av_u2f": g.op(0xBF); return
+        case "av_b2f32": g.op(0xBE); return
+        default:
+            break
+    }
+    for (const w of WASI) {
+        if (w.0 == name) {
+            g.call(name)
+            return
+        }
+    }
+    if (name.startsWith("av_")) {
+        g.call(name)
+        return
+    }
+    g.unsupported(span, `the runtime's \`extern function ${name}\``)
+}
+
+function layoutWord(g: Gen, at: integer) {
+    g.i32c(0)
+    g.mem(0x28, 2, at)
+}
+
+// Zeroed memory of the runtime's own (once per name): its address.
+function area(g: Gen, name: string, bytes: integer): integer {
+    const key = `\u{0}area ${name}`
+    const have = g.strings.get(key)
+    if (have != null) {
+        return have!
+    }
+    const a = g.m.addData(zeros(bytes), 8)
+    g.strings.set(key, a)
+    return a
+}

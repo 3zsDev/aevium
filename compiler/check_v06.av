@@ -1,0 +1,1002 @@
+// Classes with cases (`type Shape = ...`), string unions and other pieces the checker rewrites into what the
+// backends already handle.
+
+import { Span, span, demangle } from "./source.av"
+import { Diagnostic, Level } from "./diag.av"
+import {
+    Expr, ExprKind, Stmt, StmtKind, Block, Ident, Arg, Param, TypeExpr, TypeKind, Program, Item, BinOp, UnOp, NodeId,
+    VisitMut, walkProgramExprs, SPREAD, OR_TYPE, USIZE_MAX, operatorDisplay,
+} from "./ast.av"
+import { isTuple } from "./modules.av"
+import { atLeast, NOTE_TRY_RECEIVE } from "./fix.av"
+import { typeExpr } from "./check_decided.av"
+import { hiddenMember } from "./check_classes.av"
+import { litToBase } from "./check_unions.av"
+import * as genops from "./check_genops.av"
+import { Checker, Ty, FnSig, MethodKind, nonNull, compat, unify, subst, spanKey } from "./check.av"
+
+export class V06State {
+    declare {
+        // Plain object literals that got their type's name (by id): no "not imported" error for a type the
+        // program never wrote.
+        plain: Set<integer> = new Set()
+        // `ch.tryReceive()` calls of code written for 0.6 (by call id): `lowerV06` makes them
+        // `ch.receiveWithin(0)`.
+        tryNow: Set<integer> = new Set()
+        // Generic functions with hidden operator parameters: for each, the type parameter and the operator
+        // method (`("T", "__op_add")`), in order.
+        hidden: Map<string, (string, string)[]> = new Map()
+        // The arguments `checkArgsWith` added for them (taken off again when a call is checked twice).
+        hiddenArgs: Set<integer> = new Set()
+        // Set while the visible part of such a call is checked
+        plainCall: boolean = false
+    }
+}
+
+// The operator of an operator method (`__op_add` -> `+`).
+export function opOf(m: string): BinOp || null {
+    switch (m) {
+        case "__op_add": return BinOp.Add
+        case "__op_sub": return BinOp.Sub
+        case "__op_mul": return BinOp.Mul
+        case "__op_div": return BinOp.Div
+        case "__op_rem": return BinOp.Rem
+        case "__op_lt": return BinOp.Lt
+        case "__op_eq": return BinOp.Eq
+        default: return null
+    }
+}
+
+// The operators numbers have (an interface that asks only for these fits every number type).
+const NUMBER_OPS: string[] = ["__op_add", "__op_sub", "__op_mul", "__op_div", "__op_rem", "__op_lt", "__op_eq", "__op_neg"]
+
+// `t` with `Self` replaced by the type parameter `with`.
+export function replaceSelf(t: TypeExpr, with: Ident): TypeExpr {
+    switch (t.kind) {
+        case TypeKind.Named(id):
+            if (id.name == "Self") {
+                return TypeExpr { kind: TypeKind.Named(Ident { name: with.name, span: id.span }) }
+            }
+            return t.copy()
+        case TypeKind.Array(x, s): return TypeExpr { kind: TypeKind.Array(replaceSelf(x, with), s) }
+        case TypeKind.Nullable(x, s): return TypeExpr { kind: TypeKind.Nullable(replaceSelf(x, with), s) }
+        case TypeKind.Fn(ps, r, s):
+            const ps2: TypeExpr[] = []
+            for (const p of ps) { ps2.push(replaceSelf(p, with)) }
+            const r2: TypeExpr || null = if (r != null) { replaceSelf(r, with) } else { null }
+            return TypeExpr { kind: TypeKind.Fn(ps2, r2, s) }
+        case TypeKind.Applied(n, xs, s):
+            const xs2: TypeExpr[] = []
+            for (const x of xs) { xs2.push(replaceSelf(x, with)) }
+            return TypeExpr { kind: TypeKind.Applied(n.copy(), xs2, s) }
+        default: return t.copy()
+    }
+}
+
+// `t` with `Self` (an interface's "the type that implements this") replaced by `with`.
+export function selfSubst(t: Ty, with: Ty): Ty {
+    switch (t) {
+        case Ty.Param(n, _):
+            return if (n == "Self") { with } else { t }
+        case Ty.Array(x): return Ty.Array(selfSubst(x, with))
+        case Ty.Nullable(x): return Ty.Nullable(selfSubst(x, with))
+        case Ty.Fn(ps, r):
+            const ps2: Ty[] = []
+            for (const p of ps) { ps2.push(selfSubst(p, with)) }
+            return Ty.Fn(ps2, selfSubst(r, with))
+        case Ty.App(n, xs):
+            const xs2: Ty[] = []
+            for (const x of xs) { xs2.push(selfSubst(x, with)) }
+            return Ty.App(n, xs2)
+        default: return t
+    }
+}
+
+const I64_MIN = -9223372036854775807 - 1
+
+function parseI64Text(s: string): integer || null {
+    const bs = s.split("")
+    let k = 0
+    let neg = false
+    if (bs.length > 0 && (bs[0] == "+" || bs[0] == "-")) {
+        neg = bs[0] == "-"
+        k = 1
+    }
+    if (k >= bs.length) { return null }
+    let v = 0
+    while (k < bs.length) {
+        const ch = bs[k]
+        if (ch < "0" || ch > "9") { return null }
+        const d = ch.codePointAt(0) - 48
+        if (neg) {
+            if (v < -922337203685477580 || (v == -922337203685477580 && d > 8)) { return null }
+            v = v * 10 - d
+        } else {
+            if (v > 922337203685477580 || (v == 922337203685477580 && d > 7)) { return null }
+            v = v * 10 + d
+        }
+        k += 1
+    }
+    return v
+}
+
+// The key of an entry of a `Map` object literal: a whole number for a `Map<integer, V>`.
+function mapKey(k: Ty, name: string): ExprKind {
+    if (k is Ty.Int) {
+        const n = parseI64Text(name)
+        if (n != null) { return ExprKind.Int(n!) }
+    }
+    return ExprKind.Str(name)
+}
+
+function letStmt(id: NodeId, mutable: boolean, name: Ident, ty: TypeExpr || null, value: Expr, sp: Span): Stmt {
+    return Stmt { kind: StmtKind.Let(id, mutable, name, ty, value, sp) }
+}
+
+// The type a plain object literal stands for where `t` is expected: a `class` / `define` type (also through
+// `T | null` and `T or Error`); `null` for anything else.
+export function objectTarget(c: Checker, t: Ty): string || null {
+    switch (t) {
+        case Ty.Nullable(inner): return objectTarget(c, inner)
+        case Ty.App(n, args):
+            if (n == OR_TYPE) {
+                return if (args.length > 0) { objectTarget(c, args[0]) } else { null }
+            }
+            return structTarget(c, n)
+        case Ty.Struct(n): return structTarget(c, n)
+        default: return null
+    }
+}
+
+function structTarget(c: Checker, n: string): string || null {
+    const s = c.info.structs.get(n)
+    const ok = !isTuple(n) && s != null && s.variants == null
+    return if (ok) { n } else { null }
+}
+
+// A `Map` literal (A7): `pairs` become `{ const __mapN: Map<K, V> = new Map(); __mapN.set(k, v); ...; __mapN
+// }`. `want` is the expected `Map<K, V>` (else the first pair says what it holds).
+export function mapLiteral(c: Checker, e: Expr, pairs: (Expr, Expr)[], want0: Ty || null): Ty {
+    const sp = e.span
+    const at = span(sp.file, sp.lo, sp.lo)
+    let want: Ty || null = null
+    if (want0 != null) {
+        const w = nonNull(want0)
+        if (w is Ty.App(m, xs)) {
+            if (m == "Map" && xs.length == 2) { want = w }
+        }
+    }
+    let k: Ty = Ty.Err
+    let v: Ty = Ty.Err
+    if (want != null && want is Ty.App(_, xs)) {
+        k = xs[0]
+        v = xs[1]
+    } else {
+        if (pairs.length == 0) {
+            c.err(
+                Diagnostic.error("E0371", "cannot tell what this empty `Map` will hold")
+                    .primary(sp, "type unknown")
+                    .help("add a type annotation: `const ages: Map<string, integer> = new Map()`"),
+            )
+            return Ty.Err
+        }
+        const a = pairs[0].0.copy()
+        const b = pairs[0].1.copy()
+        const kt = litToBase(c.expr(a, null))
+        const vt = litToBase(c.expr(b, null))
+        if (kt is Ty.Err || vt is Ty.Err) {
+            return Ty.Err
+        }
+        k = kt
+        v = vt
+    }
+    const mapTy = Ty.App("Map", [k, v])
+    const n = c.stmtId()
+    const map = `__map${n}`
+    const ty = typeExpr(mapTy, at)
+    const created = c.node(at, ExprKind.New(Ident { name: "Map", span: at }, []))
+    const stmts: Stmt[] = [letStmt(c.stmtId(), false, Ident { name: map, span: at }, ty, created, at)]
+    for (const (key, value) of pairs) {
+        const recv = c.node(at, ExprKind.Ident(map))
+        const set = c.node(sp, ExprKind.MethodCall(recv, Ident { name: "set", span: at }, [Arg { name: null, value: key }, Arg { name: null, value: value }]))
+        stmts.push(Stmt { kind: StmtKind.Expr(set) })
+    }
+    const tail = c.node(at, ExprKind.Ident(map))
+    e.kind = ExprKind.Block(Block { stmts: stmts, tail: tail, span: sp })
+    return c.exprInner(e, mapTy)
+}
+
+// `{ ...a, "x": 1, ...b }` where a `Map<K, V>` is expected (see `mapObject`).
+function mapSpread(c: Checker, e: Expr, fields: (Ident, Expr)[], want: Ty): Ty {
+    const sp = e.span
+    const at = span(sp.file, sp.lo, sp.lo)
+    let k0: Ty = Ty.Err
+    if (want is Ty.App(_, xs)) { k0 = xs[0] }
+    const n = c.stmtId()
+    const map = `__map${n}`
+    const ty = typeExpr(want, at)
+    const created = c.node(at, ExprKind.New(Ident { name: "Map", span: at }, []))
+    const stmts: Stmt[] = [letStmt(c.stmtId(), false, Ident { name: map, span: at }, ty, created, at)]
+    for (const (f, value) of fields) {
+        const recv = c.node(at, ExprKind.Ident(map))
+        if (f.name == SPREAD) {
+            // The source is held once: `{ const __srcN = value; for (const __keyN of __srcN.keys()) {
+            // map.set(__keyN, __srcN.get(__keyN)!) } }`
+            const mark = c.diags.length
+            const look = c.freshCopy(value)
+            const found = c.expr(look, want)
+            while (c.diags.length > mark) { c.diags.pop() }
+            if (!(found is Ty.Err) && !compat(want, found)) {
+                c.mismatch(want, found, value.span, (f.span, "`...` puts in the entries of a map of the literal's type"))
+                return Ty.Err
+            }
+            const src = `__src${c.stmtId()}`
+            const key = `__key${c.stmtId()}`
+            const hold = letStmt(c.stmtId(), false, Ident { name: src, span: at }, null, value, f.span)
+            const s1 = c.node(at, ExprKind.Ident(src))
+            const keys = c.node(at, ExprKind.MethodCall(s1, Ident { name: "keys", span: at }, []))
+            const s2 = c.node(at, ExprKind.Ident(src))
+            const k1 = c.node(at, ExprKind.Ident(key))
+            const k2 = c.node(at, ExprKind.Ident(key))
+            const get = c.node(at, ExprKind.Index(s2, k2))
+            // `src[key]`, not `get(key)!`: a value that is `null` is still copied
+            const got = get
+            const set = c.node(sp, ExprKind.MethodCall(recv, Ident { name: "set", span: at }, [Arg { name: null, value: k1 }, Arg { name: null, value: got }]))
+            const body = Block { stmts: [Stmt { kind: StmtKind.Expr(set) }], tail: null, span: at }
+            const forLoop = Stmt { kind: StmtKind.For(c.stmtId(), false, Ident { name: key, span: at }, keys, body, at) }
+            stmts.push(Stmt { kind: StmtKind.Expr(c.node(at, ExprKind.Block(Block { stmts: [hold, forLoop], tail: null, span: at }))) })
+            continue
+        }
+        const key = c.node(f.span, mapKey(k0, f.name))
+        const set = c.node(sp, ExprKind.MethodCall(recv, Ident { name: "set", span: at }, [Arg { name: null, value: key }, Arg { name: null, value: value }]))
+        stmts.push(Stmt { kind: StmtKind.Expr(set) })
+    }
+    const tail = c.node(at, ExprKind.Ident(map))
+    e.kind = ExprKind.Block(Block { stmts: stmts, tail: tail, span: sp })
+    return c.exprInner(e, want)
+}
+
+// `{ "a": 1, 2: x }` where a `Map<K, V>` is expected: the keys are text or whole numbers.
+function mapObject(c: Checker, e: Expr, want: Ty): Ty {
+    let fields: (Ident, Expr)[] = []
+    if (e.kind is ExprKind.StructLit(nm, fs)) {
+        fields = fs
+        e.kind = ExprKind.StructLit(nm, [])
+    }
+    let k0: Ty = Ty.Err
+    if (want is Ty.App(_, xs)) { k0 = xs[0] }
+    const pairs: (Expr, Expr)[] = []
+    // `{ ...a, "x": 1, ...b }`: the entries of the maps are put in where they stand (a later one wins), as a
+    // loop over the keys
+    if (fields.some((fe) => fe.0.name == SPREAD)) {
+        return mapSpread(c, e, fields, want)
+    }
+    for (const (f, value) of fields) {
+        pairs.push((c.node(f.span, mapKey(k0, f.name)), value))
+    }
+    return mapLiteral(c, e, pairs, want)
+}
+
+// `{ name: value, ... }` (`e` is a `StructLit` named `ast.PLAIN_OBJECT`).
+export function plainObject(c: Checker, e: Expr, expected: Ty || null): Ty {
+    if (expected != null) {
+        const t = nonNull(expected)
+        if (t is Ty.App(m, xs)) {
+            if (m == "Map" && xs.length == 2) {
+                return mapObject(c, e, t)
+            }
+        }
+    }
+    const target: string || null = if (expected != null) { objectTarget(c, expected) } else { null }
+    const id = e.id
+    const sp = e.span
+    let name = Ident { name: "", span: sp }
+    let fields: (Ident, Expr)[] = []
+    if (e.kind is ExprKind.StructLit(nm, fs)) {
+        name = nm
+        fields = fs
+    }
+    if (target != null) {
+        name.name = target!
+        c.v6.plain.add(id)
+        return c.exprInner(e, expected)
+    }
+    // `{ ...p, x: 5 }` with nothing else saying the type: it is the type of `p`
+    if (expected == null) {
+        if (fields.length > 0 && fields[0].0.name == SPREAD) {
+            const base = fields[0].1
+            const mark = c.diags.length
+            const look = c.freshCopy(base)
+            const found = c.expr(look, null)
+            while (c.diags.length > mark) { c.diags.pop() }
+            if (found is Ty.Struct(n)) {
+                const s = c.info.structs.get(n)
+                if (s != null && s.variants == null) {
+                    name.name = n
+                    c.v6.plain.add(id)
+                    return c.exprInner(e, null)
+                }
+            }
+        }
+    }
+    const what = if (expected == null) { "nothing here says which type it is" } else { `\`${expected!.show()}\` is expected here, which is not a \`class\` type` }
+    for (const (_, v) of fields) {
+        c.expr(v, null)
+    }
+    const open = span(sp.file, sp.lo, sp.lo + 1)
+    c.err(
+        Diagnostic.error("E0960", "this object literal has no type")
+            .primary(open, what)
+            .note("`{ name: value }` without a type name is allowed only where the type is known: an argument, a variable or field with a written type, a `return`, an element of an array of a known type")
+            .help("write the type name before the `{` (`Point { x: 1, y: 2 }`), or give the variable a type (`const p: Point = { x: 1, y: 2 }`)"),
+    )
+    return Ty.Err
+}
+
+// `for (const i of 10..0)`: a range whose constant start is above its constant end, without `step` (it would
+// run zero times).
+export function backwardRange(c: Checker, lo: Expr, hi: Expr, inclusive: boolean, sp: Span) {
+    if (lo.kind is ExprKind.Int(a)) {
+        if (hi.kind is ExprKind.Int(b)) {
+            if (a <= b || !atLeast(0, 6)) {
+                return
+            }
+            const dots = if (inclusive) { "..=" } else { ".." }
+            c.err(
+                Diagnostic.error("E0961", `this range starts at ${a}, above its end ${b}: without a \`step\` it runs zero times`)
+                    .primary(sp, "counts down")
+                    .note("a range without `step` counts up; to count down, give the step")
+                    .help(`add \`step -1\`: \`${a}${dots}${b} step -1\``),
+            )
+        }
+    }
+}
+
+// `__object_rest(tmp, "a", "b")`: the other fields of `tmp`'s type that any code may read, as a
+// `Map<string, any>`:
+export function objectRest(c: Checker, e: Expr, expected: Ty || null): Ty {
+    const sp = e.span
+    const at = span(sp.file, sp.lo, sp.lo)
+    let args: Arg[] = []
+    if (e.kind is ExprKind.Call(callee, xs)) {
+        args = xs
+        e.kind = ExprKind.Call(callee, [])
+    }
+    const base = args.remove(0).value
+    const taken: string[] = []
+    for (const a of args) {
+        if (a.value.kind is ExprKind.Str(s)) { taken.push(s) }
+    }
+    const probe = base.copy()
+    const bt = c.expr(probe, null)
+    let fields: string[] || null = null
+    let sn: string || null = null
+    if (bt is Ty.Struct(n)) { sn = n }
+    if (bt is Ty.App(n, _)) { sn = n }
+    if (sn != null) {
+        const n = sn!
+        const s = c.info.structs.get(n)
+        if (s != null && s.variants == null) {
+            const out: string[] = []
+            for (const (f, _) of s.fields) {
+                if (!taken.includes(f) && hiddenMember(c, n, f) == null && !genops.isHiddenField(f)) { out.push(f) }
+            }
+            fields = out
+        }
+    } else if (bt is Ty.Err) {
+        e.kind = ExprKind.Null
+        return Ty.Err
+    }
+    if (fields == null) {
+        c.err(
+            Diagnostic.error("E0963", `\`...rest\` takes apart an object of a \`class\` type, but this value is \`${bt.show()}\``)
+                .primary(sp, "the other fields of what?")
+                .help("name the fields you need (`const { x, y } = value`), or take the value apart after checking what it is"),
+        )
+        e.kind = ExprKind.Null
+        return Ty.Err
+    }
+    const n = c.stmtId()
+    const map = `__rest${n}`
+    const ty = TypeExpr { kind: TypeKind.Applied(Ident { name: "Map", span: at }, [TypeExpr { kind: TypeKind.Named(Ident { name: "string", span: at }) }, TypeExpr { kind: TypeKind.Named(Ident { name: "any", span: at }) }], at) }
+    const created = c.node(at, ExprKind.New(Ident { name: "Map", span: at }, []))
+    const stmts: Stmt[] = [letStmt(c.stmtId(), false, Ident { name: map, span: at }, ty, created, at)]
+    for (const f of fields!) {
+        const recv = c.node(at, ExprKind.Ident(map))
+        const key = c.node(at, ExprKind.Str(f))
+        const from = base.copy()
+        from.id = c.stmtId()
+        const value = c.node(at, ExprKind.Field(from, Ident { name: f, span: at }))
+        const set = c.node(at, ExprKind.MethodCall(recv, Ident { name: "set", span: at }, [Arg { name: null, value: key }, Arg { name: null, value: value }]))
+        stmts.push(Stmt { kind: StmtKind.Expr(set) })
+    }
+    const tail = c.node(at, ExprKind.Ident(map))
+    e.kind = ExprKind.Block(Block { stmts: stmts, tail: tail, span: sp })
+    return c.exprInner(e, expected)
+}
+
+// A whole number written out, also negative.
+function litInt(e: Expr): integer || null {
+    if (e.kind is ExprKind.Int(v)) { return v }
+    if (e.kind is ExprKind.Unary(op, x)) {
+        if (op == UnOp.Neg && x.kind is ExprKind.Int(v)) {
+            return if (v == I64_MIN) { null } else { -v }
+        }
+    }
+    return null
+}
+
+// `for (x of lo..=hi)` in a file with `full_ranges` (0.6), unless `hi` is a number written out below the
+// largest `integer`: written by `fullRangeLoop`.
+export function fullRangeWanted(c: Checker, iter: Expr, sp: Span): boolean {
+    // `lo..hi step s` / `lo..=hi step s`: unless `hi` and `s` are numbers written out that cannot pass the
+    // ends of `integer` together.
+    if (iter.kind is ExprKind.MethodCall(recv, method, args)) {
+        if (method.name != "step" || args.length != 1 || args[0].name != null) {
+            return false
+        }
+        if (!(recv.kind is ExprKind.Range)) { return false }
+        let safe = false
+        if (recv.kind is ExprKind.Range(_, hi, _)) {
+            const h = litInt(hi)
+            const s = litInt(args[0].value)
+            if (h != null && s != null) {
+                // `|h| + |s|` is below the largest integer, worked out without overflow
+                if (h! != I64_MIN && s! != I64_MIN) {
+                    const ah = if (h! < 0) { -h! } else { h! }
+                    const as0 = if (s! < 0) { -s! } else { s! }
+                    safe = ah < USIZE_MAX - as0
+                }
+            }
+        }
+        return !safe && c.fileFlag(c.modules.fullRanges, sp)
+    }
+    if (iter.kind is ExprKind.Range(_, hi, inclusive)) {
+        if (!inclusive) { return false }
+        if (hi.kind is ExprKind.Int(v)) {
+            if (v != USIZE_MAX) { return false }
+        }
+        return c.fileFlag(c.modules.fullRanges, sp)
+    }
+    return false
+}
+
+function rd(c: Checker, at: Span, v: string): Expr => c.node(at, ExprKind.Ident(v))
+function bin(c: Checker, at: Span, op: BinOp, a: Expr, b: Expr): Expr => c.node(at, ExprKind.Binary(op, a, b))
+function iff(c: Checker, at: Span, cond: Expr, a: Expr, b: Expr): Expr {
+    const els = c.node(at, ExprKind.Block(Block { stmts: [], tail: b, span: at }))
+    return c.node(at, ExprKind.If(cond, Block { stmts: [], tail: a, span: at }, els))
+}
+function namedType(s: string, at: Span): TypeExpr => TypeExpr { kind: TypeKind.Named(Ident { name: s, span: at }) }
+function stepUp(c: Checker, at: Span, vst: string): Expr {
+    const s = rd(c, at, vst)
+    const z = c.node(at, ExprKind.Int(0))
+    return bin(c, at, BinOp.Gt, s, z)
+}
+// I OP (hi - st).
+function stepMinus(c: Checker, at: Span, op: BinOp, i: string, vhi: string, vst: string): Expr {
+    const h = rd(c, at, vhi)
+    const s = rd(c, at, vst)
+    const lim = bin(c, at, BinOp.Sub, h, s)
+    const ii = rd(c, at, i)
+    return bin(c, at, op, ii, lim)
+}
+// (i + st) OP hi.
+function stepPlus(c: Checker, at: Span, op: BinOp, i: string, vhi: string, vst: string): Expr {
+    const ii = rd(c, at, i)
+    const s = rd(c, at, vst)
+    const next = bin(c, at, BinOp.Add, ii, s)
+    const h = rd(c, at, vhi)
+    return bin(c, at, op, next, h)
+}
+
+// A range loop with a `step` that ends properly at either end of `integer` (the counter is never moved past
+// `hi`; `full_ranges`):
+export function fullStepLoop(c: Checker, mutable: boolean, variable: Ident, iter: Expr, body: Block, sp: Span): Stmt {
+    let recv: Expr || null = null
+    let args: Arg[] = []
+    if (iter.kind is ExprKind.MethodCall(r, _, xs)) {
+        recv = r
+        args = xs
+    }
+    let lo: Expr || null = null
+    let hi: Expr || null = null
+    let inclusive = false
+    if (recv!.kind is ExprKind.Range(l, h, inc)) {
+        lo = l
+        hi = h
+        inclusive = inc
+    }
+    const step = args.pop().value
+    const at = span(sp.file, sp.lo, sp.lo)
+    const n = c.stmtId()
+    const vlo = `__lo${n}`
+    const vhi = `__hi${n}`
+    const vst = `__st${n}`
+    const i = `__i${n}`
+    const go = `__go${n}`
+    const stmts: Stmt[] = []
+    const inits: (string, Expr)[] = [(vlo, lo!), (vhi, hi!), (vst, step)]
+    for (const (v, x) of inits) {
+        stmts.push(letStmt(c.stmtId(), false, Ident { name: v, span: at }, namedType("integer", at), x, at))
+    }
+    // `if (__st == 0) { panic(...) }`
+    const s0 = rd(c, at, vst)
+    const z0 = c.node(at, ExprKind.Int(0))
+    const zero = bin(c, at, BinOp.Eq, s0, z0)
+    const p = c.node(at, ExprKind.Ident("panic"))
+    const msg = c.node(at, ExprKind.Str("the step of a range cannot be 0"))
+    const stop0 = c.node(sp, ExprKind.Call(p, [Arg { name: null, value: msg }]))
+    const check = c.node(at, ExprKind.If(zero, Block { stmts: [Stmt { kind: StmtKind.Expr(stop0) }], tail: null, span: at }, null))
+    stmts.push(Stmt { kind: StmtKind.Expr(check) })
+    const start = rd(c, at, vlo)
+    stmts.push(letStmt(c.stmtId(), true, Ident { name: i, span: at }, namedType("integer", at), start, at))
+    const upOp = if (inclusive) { BinOp.Le } else { BinOp.Lt }
+    const downOp = if (inclusive) { BinOp.Ge } else { BinOp.Gt }
+    // Past the end going up / down: `>` / `<` (`>=` / `<=` for `..`)
+    const pastUp = if (inclusive) { BinOp.Gt } else { BinOp.Ge }
+    const pastDown = if (inclusive) { BinOp.Lt } else { BinOp.Le }
+    const a1 = rd(c, at, i)
+    const b1 = rd(c, at, vhi)
+    const firstUp = bin(c, at, upOp, a1, b1)
+    const a2 = rd(c, at, i)
+    const b2 = rd(c, at, vhi)
+    const firstDown = bin(c, at, downOp, a2, b2)
+    const u1 = stepUp(c, at, vst)
+    const first = iff(c, at, u1, firstUp, firstDown)
+    stmts.push(letStmt(c.stmtId(), true, Ident { name: go, span: at }, namedType("boolean", at), first, at))
+    const h1 = rd(c, at, vhi)
+    const z1 = c.node(at, ExprKind.Int(0))
+    const hiPos = bin(c, at, BinOp.Ge, h1, z1)
+    const a3 = stepMinus(c, at, pastUp, i, vhi, vst)
+    const b3 = stepPlus(c, at, pastUp, i, vhi, vst)
+    const lastUp = iff(c, at, hiPos, a3, b3)
+    const h2 = rd(c, at, vhi)
+    const z2 = c.node(at, ExprKind.Int(0))
+    const hiNeg = bin(c, at, BinOp.Lt, h2, z2)
+    const a4 = stepMinus(c, at, pastDown, i, vhi, vst)
+    const b4 = stepPlus(c, at, pastDown, i, vhi, vst)
+    const lastDown = iff(c, at, hiNeg, a4, b4)
+    const u2 = stepUp(c, at, vst)
+    const last = iff(c, at, u2, lastUp, lastDown)
+    const g = rd(c, at, go)
+    const no = c.node(at, ExprKind.Bool(false))
+    const stop = Block { stmts: [Stmt { kind: StmtKind.Assign(null, g, no, at) }], tail: null, span: at }
+    const ci = rd(c, at, i)
+    const by = rd(c, at, vst)
+    const next0 = Block { stmts: [Stmt { kind: StmtKind.Assign(BinOp.Add, ci, by, at) }], tail: null, span: at }
+    const next = c.node(at, ExprKind.Block(next0))
+    const update = c.node(at, ExprKind.If(last, stop, next))
+    const value = rd(c, at, i)
+    const inner: Stmt[] = [letStmt(c.stmtId(), mutable, variable.copy(), namedType("integer", at), value, variable.span)]
+    for (const s of body.stmts) { inner.push(s) }
+    body.stmts = inner
+    const cond = rd(c, at, go)
+    stmts.push(Stmt { kind: StmtKind.CFor(null, cond, Stmt { kind: StmtKind.Expr(update) }, body, sp) })
+    return Stmt { kind: StmtKind.Expr(c.node(sp, ExprKind.Block(Block { stmts: stmts, tail: null, span: sp }))) }
+}
+
+// An inclusive range loop that ends properly when `hi` is the largest `integer` (the counter is never moved
+// past `hi`):
+export function fullRangeLoop(c: Checker, mutable: boolean, variable: Ident, iter: Expr, body: Block, sp: Span): Stmt {
+    let lo: Expr || null = null
+    let hi: Expr || null = null
+    if (iter.kind is ExprKind.Range(l, h, _)) {
+        lo = l
+        hi = h
+    }
+    const at = span(sp.file, sp.lo, sp.lo)
+    const n = c.stmtId()
+    const i = `__i${n}`
+    const h = `__hi${n}`
+    const go = `__go${n}`
+    const stmts: Stmt[] = []
+    stmts.push(letStmt(c.stmtId(), true, Ident { name: i, span: at }, namedType("integer", at), lo!, at))
+    stmts.push(letStmt(c.stmtId(), false, Ident { name: h, span: at }, namedType("integer", at), hi!, at))
+    const a1 = rd(c, at, i)
+    const b1 = rd(c, at, h)
+    const first = c.node(at, ExprKind.Binary(BinOp.Le, a1, b1))
+    stmts.push(letStmt(c.stmtId(), true, Ident { name: go, span: at }, namedType("boolean", at), first, at))
+    // `if (__i == __hi) { __go = false } else { __i += 1 }`
+    const a2 = rd(c, at, i)
+    const b2 = rd(c, at, h)
+    const last = c.node(at, ExprKind.Binary(BinOp.Eq, a2, b2))
+    const g = rd(c, at, go)
+    const no = c.node(at, ExprKind.Bool(false))
+    const stop = Block { stmts: [Stmt { kind: StmtKind.Assign(null, g, no, at) }], tail: null, span: at }
+    const ci = rd(c, at, i)
+    const one = c.node(at, ExprKind.Int(1))
+    const step0 = Block { stmts: [Stmt { kind: StmtKind.Assign(BinOp.Add, ci, one, at) }], tail: null, span: at }
+    const step = c.node(at, ExprKind.Block(step0))
+    const update = c.node(at, ExprKind.If(last, stop, step))
+    const value = rd(c, at, i)
+    const inner: Stmt[] = [letStmt(c.stmtId(), mutable, variable.copy(), namedType("integer", at), value, variable.span)]
+    for (const s of body.stmts) { inner.push(s) }
+    body.stmts = inner
+    const cond = rd(c, at, go)
+    stmts.push(Stmt { kind: StmtKind.CFor(null, cond, Stmt { kind: StmtKind.Expr(update) }, body, sp) })
+    return Stmt { kind: StmtKind.Expr(c.node(sp, ExprKind.Block(Block { stmts: stmts, tail: null, span: sp }))) }
+}
+
+// A `tryReceive()` written by the program (`method` has a real span; the one of `channelLoop` has none):
+// noted for `av fix`, and on 0.6 made `receiveWithin(0)`.
+export function noteTryReceive(c: Checker, id: NodeId, method: Ident) {
+    if (method.span.hi <= method.span.lo) {
+        return
+    }
+    c.info.versionNotes.push((NOTE_TRY_RECEIVE, method.span))
+    if (atLeast(0, 6)) {
+        c.v6.tryNow.add(id)
+    }
+}
+
+class Lower implements VisitMut {
+    declare {
+        calls: Set<integer>
+        c: Checker
+    }
+    function expr(e: Expr) {
+        if (!self.calls.has(e.id)) {
+            return
+        }
+        let method: Ident || null = null
+        let args: Arg[] || null = null
+        if (e.kind is ExprKind.MethodCall(_, m, xs)) {
+            method = m
+            args = xs
+        } else if (e.kind is ExprKind.OptMethodCall(_, m, xs)) {
+            method = m
+            args = xs
+        }
+        if (method != null) {
+            const m = method!
+            m.name = "receiveWithin"
+            self.c.nextId += 1
+            const at = span(m.span.file, m.span.hi, m.span.hi)
+            args!.push(Arg { name: null, value: Expr { id: self.c.nextId, span: at, kind: ExprKind.Int(0) } })
+            self.c.info.types.set(self.c.nextId, Ty.Int)
+            self.c.info.methods.set(e.id, MethodKind.Channel("receiveWithin"))
+        }
+    }
+}
+
+// Runs once at the end (like `lowerDivision`): `ch.tryReceive()` -> `ch.receiveWithin(0)`.
+export function lowerV06(c: Checker, prog: Program) {
+    if (c.v6.tryNow.size == 0) {
+        return
+    }
+    const calls = c.v6.tryNow
+    c.v6.tryNow = new Set()
+    walkProgramExprs(prog, Lower { calls: calls, c: c })
+}
+
+// Operators on generic values: an interface may declare `operator` lines, with `Self` for "the type that
+// implements this"
+
+// The operator methods (`__op_add`, ...) each interface declares, with their written types.
+function ifaceOps(prog: Program): genops.Ops {
+    const out: genops.Ops = new Map()
+    for (const it of prog.items) {
+        if (it is Item.Interface(i)) {
+            const ops: (string, TypeExpr[], TypeExpr || null)[] = []
+            for (const (m, ps, r) of i.methods) {
+                if (!NUMBER_OPS.includes(m.name)) { continue }
+                const tys: TypeExpr[] = []
+                for (const p of ps) {
+                    const pt = p.ty
+                    if (pt != null) { tys.push(pt.copy()) }
+                }
+                ops.push((m.name, tys, r?.copy()))
+            }
+            // The built-in `Numeric` also turns whole-number literals into a `T`: `check_genops.av`
+            if (genops.isBuiltinNumeric(i.name.name) && ops.length > 0) {
+                ops.push((genops.OP_LIT, [], null))
+            }
+            if (ops.length > 0) {
+                out.set(i.name.name, ops)
+            }
+        }
+    }
+    return out
+}
+
+// Before the signatures are read: a top-level generic function whose type parameter is bounded by an
+// interface with `operator` lines gets one hidden parameter per operator.
+export function operatorParams(c: Checker, prog: Program) {
+    const ops = ifaceOps(prog)
+    if (ops.size == 0) {
+        return
+    }
+    for (const it of prog.items) {
+        if (it is Item.Fn(f)) {
+            const hidden: (string, string)[] = []
+            const tps: (Ident, Ident || null)[] = []
+            for (const (a, b) of f.tparams) { tps.push((a.copy(), b?.copy())) }
+            for (const (t, b) of tps) {
+                if (b == null) { continue }
+                const list = ops.get(b.name)
+                if (list == null) { continue }
+                for (const (m, ps, r) of list) {
+                    const at = span(t.span.file, t.span.lo, t.span.lo)
+                    const ty = genops.hiddenType(t, m, ps, r)
+                    f.params.push(Param { name: Ident { name: `${m}_${t.name}`, span: at }, ty: ty, default: null, isRef: false })
+                    hidden.push((t.name, m))
+                }
+            }
+            if (hidden.length > 0) {
+                c.v6.hidden.set(spanKey(f.name.span), hidden)
+            }
+        }
+    }
+    // Methods and classes: `check_genops.av`
+    genops.memberOperatorParams(c, prog, ops)
+}
+
+// `const f = sum` where `sum` uses the operators of its type parameter: E0964 (each call passes the operators
+// of the type it chose, which a function value cannot know).
+export function operatorFnValue(c: Checker, name: string, sp: Span) {
+    const shown = demangle(name)
+    c.err(
+        Diagnostic.error("E0964", `\`${shown}\` uses the operators of its type parameter, so it can only be called, not used as a value`)
+            .primary(sp, "each call passes the operators of the type it chooses")
+            .help(`wrap it in a lambda with the types written out: \`(xs: integer[], zero: integer) => ${shown}(xs, zero)\``),
+    )
+}
+
+// Does interface `b` declare operator method `m`?
+function ifaceHas(c: Checker, b: string, m: string): boolean {
+    const ii = c.info.interfaces.get(b)
+    return ii != null && ii.methods.some((x) => x.0 == m)
+}
+
+// `t` is a type parameter whose bound declares operator method `m` (`v += w` on a `T`).
+export function paramHasOp(c: Checker, t: Ty, m: string): boolean {
+    if (t is Ty.Param(_, b)) {
+        return b != null && ifaceHas(c, b!, m)
+    }
+    return false
+}
+
+// A number type that fits interface `b` by rule: `b` asks only for operators numbers have.
+export function numberFits(c: Checker, b: string, t: Ty): boolean {
+    if (!(t is Ty.Int || t is Ty.Float || t is Ty.Num)) { return false }
+    const ii = c.info.interfaces.get(b)
+    return ii != null && ii.fields.length == 0 && ii.methods.length > 0 && ii.methods.every((x) => NUMBER_OPS.includes(x.0))
+}
+
+// The hidden parameter for operator method `m` of type parameter `t`, when the code being checked has it;
+// E0964 otherwise.
+export function hiddenOp(c: Checker, t: string, m: string, sp: Span): Expr || null {
+    const name = `${m}_${t}`
+    const at = span(sp.file, sp.lo, sp.lo)
+    if (c.lookup(name) != null) {
+        return c.node(at, ExprKind.Ident(name))
+    }
+    // A type parameter of the class: the operator travels with the object, `check_genops.av`
+    const e = genops.classOp(c, name, at)
+    if (e != null) {
+        return e
+    }
+    const shown = if (m == genops.OP_LIT) { "a number literal" } else { `\`${operatorDisplay(m) ?? ""}\`` }
+    c.err(
+        Diagnostic.error("E0964", `${shown} of the type parameter \`${t}\` cannot be used here`)
+            .primary(sp, `\`${t}\` comes from a static method or from code outside its function`)
+            .note("operators on a type parameter work in generic functions, in generic methods and in the methods of a generic class: `function sum<T extends Numeric>(xs: T[]): T`")
+            .help("move the code into a generic function or a method, or call a method of the type instead"),
+    )
+    return null
+}
+
+// The bound of the first of `ta`, `tb` that is a type parameter with one, and that parameter.
+function boundParam(ta: Ty, tb: Ty): (string, string) || null {
+    if (ta is Ty.Param(t, b)) {
+        if (b != null) { return (t, b!) }
+    }
+    if (tb is Ty.Param(t, b)) {
+        if (b != null) { return (t, b!) }
+    }
+    return null
+}
+
+// `a op b` where `a` (or `b`) is a `T` whose bound declares the operator: a call of the hidden parameter (`>`
+// / `<=` / `>=` / `!=` through `<` and `==`). `false`: not such a case.
+export function paramOpApplies(c: Checker, op: BinOp, ta: Ty, tb: Ty): boolean {
+    const tbnd = boundParam(ta, tb)
+    if (tbnd == null) { return false }
+    const plan = paramOpPlan(op)
+    return plan != null && ifaceHas(c, tbnd.1, plan.0)
+}
+
+function paramOpPlan(op: BinOp): (string, boolean, boolean) || null {
+    switch (op) {
+        case BinOp.Add: return ("__op_add", false, false)
+        case BinOp.Sub: return ("__op_sub", false, false)
+        case BinOp.Mul: return ("__op_mul", false, false)
+        case BinOp.Div: return ("__op_div", false, false)
+        case BinOp.Rem: return ("__op_rem", false, false)
+        case BinOp.Eq: return ("__op_eq", false, false)
+        case BinOp.Ne: return ("__op_eq", false, true)
+        case BinOp.Lt: return ("__op_lt", false, false)
+        case BinOp.Gt: return ("__op_lt", true, false)
+        case BinOp.Le: return ("__op_lt", true, true)
+        case BinOp.Ge: return ("__op_lt", false, true)
+        default: return null
+    }
+}
+
+function simpleOperand(x: Expr): boolean {
+    return x.kind is ExprKind.Ident || x.kind is ExprKind.Int || x.kind is ExprKind.Float || x.kind is ExprKind.Str || x.kind is ExprKind.Bool
+}
+
+export function paramOperator(c: Checker, e: Expr, op: BinOp, ta: Ty, tb: Ty, expected: Ty || null): Ty || null {
+    const tbnd = boundParam(ta, tb)
+    if (tbnd == null) { return null }
+    const (t, b) = tbnd!
+    // The same table as `paramOpPlan`
+    const plan = paramOpPlan(op)
+    if (plan == null) { return null }
+    const (m, swap, negate) = plan!
+    if (!ifaceHas(c, b, m)) {
+        return null
+    }
+    const sp = e.span
+    const func = hiddenOp(c, t, m, sp)
+    if (func == null) { return Ty.Err }
+    const at = span(sp.file, sp.lo, sp.lo)
+    let a = Expr { id: 0, span: sp, kind: ExprKind.Null }
+    let bx = Expr { id: 0, span: sp, kind: ExprKind.Null }
+    if (e.kind is ExprKind.Binary(_, l, r)) {
+        a = l
+        bx = r
+    }
+    e.kind = ExprKind.Null
+    const stmts: Stmt[] = []
+    let x = a
+    let y = bx
+    if (swap && !(simpleOperand(a) && simpleOperand(bx))) {
+        // The two sides are worked out left to right, then change places
+        const n = c.stmtId()
+        const l = `__opl${n}`
+        const r = `__opr${n}`
+        stmts.push(letStmt(c.stmtId(), false, Ident { name: l, span: at }, null, a, at))
+        stmts.push(letStmt(c.stmtId(), false, Ident { name: r, span: at }, null, bx, at))
+        const lv = c.node(at, ExprKind.Ident(l))
+        const rv = c.node(at, ExprKind.Ident(r))
+        x = rv
+        y = lv
+    } else if (swap) {
+        x = bx
+        y = a
+    }
+    let call = c.node(sp, ExprKind.Call(func!, [Arg { name: null, value: x }, Arg { name: null, value: y }]))
+    if (negate) {
+        call = c.node(sp, ExprKind.Unary(UnOp.Not, call))
+    }
+    e.kind = if (stmts.length == 0) { call.kind } else { ExprKind.Block(Block { stmts: stmts, tail: call, span: sp }) }
+    return c.expr(e, expected)
+}
+
+// `-x` where `x` is a `T` whose bound declares `operator -()`: `__op_neg_T(x)`.
+export function paramNeg(c: Checker, e: Expr, t: Ty, expected: Ty || null): Ty || null {
+    let name = ""
+    let b = ""
+    if (t is Ty.Param(n, bn)) {
+        if (bn == null) { return null }
+        name = n
+        b = bn!
+    } else {
+        return null
+    }
+    if (!ifaceHas(c, b, "__op_neg")) {
+        return null
+    }
+    const sp = e.span
+    const func = hiddenOp(c, name, "__op_neg", sp)
+    if (func == null) { return Ty.Err }
+    let x = Expr { id: 0, span: sp, kind: ExprKind.Null }
+    if (e.kind is ExprKind.Unary(_, v)) { x = v }
+    e.kind = ExprKind.Call(func!, [Arg { name: null, value: x }])
+    return c.expr(e, expected)
+}
+
+function cut<T>(xs: T[], n: integer) {
+    while (xs.length > n) { xs.pop() }
+}
+
+function copyTyMap(m: Map<string, Ty>): Map<string, Ty> {
+    const out: Map<string, Ty> = new Map()
+    for (const (k, v) of m) { out.set(k, v) }
+    return out
+}
+
+// A call of a function with hidden operator parameters: the written arguments are checked against the visible
+// parameters, then one argument per hidden one is added.
+export function callWithOperators(c: Checker, what: string, sig: FnSig, args: Arg[], callSpan: Span, map0: Map<string, Ty>, expected: Ty || null): Ty {
+    const hidden = c.v6.hidden.get(spanKey(sig.span))!.copy()
+    const added = c.v6.hiddenArgs
+    c.v6.hiddenArgs = new Set()
+    for (let k = args.length - 1; k >= 0; k--) {
+        if (added.has(args[k].value.id)) { args.remove(k) }
+    }
+    c.v6.hiddenArgs = added
+    const k = hidden.length
+    const n = if (sig.params.length > k) { sig.params.length - k } else { 0 }
+    const vis = sig.copy()
+    cut(vis.params, n)
+    cut(vis.defaults, n)
+    cut(vis.paramSpans, n)
+    cut(vis.refs, n)
+    const hiddenTys: Ty[] = []
+    for (let j = n; j < sig.params.length; j++) { hiddenTys.push(sig.params[j].1) }
+    c.v6.plainCall = true
+    let mark = c.diags.length
+    const ret = c.checkArgsWith(what, vis, args, callSpan, copyTyMap(map0), expected)
+    // Kept for the caller: the hidden arguments are checked below, `Info.callTargs`
+    const targs = c.lastTargs
+    c.lastTargs = null
+    c.v6.plainCall = false
+    let failed = false
+    for (let j = mark; j < c.diags.length; j++) {
+        if (c.diags[j].level == Level.Error) { failed = true }
+    }
+    if (failed || args.length != n) {
+        return ret
+    }
+    // The type arguments, as `checkArgsWith` worked them out.
+    const map = map0
+    if (expected != null && !expected.lenient() && !(expected is Ty.Void)) {
+        unify(sig.ret, expected!, map)
+    }
+    for (let j = 0; j < args.length; j++) {
+        const t = c.info.types.get(args[j].value.id)
+        if (t != null) {
+            unify(vis.params[j].1, t, map)
+        }
+    }
+    const at = span(callSpan.file, callSpan.hi, callSpan.hi)
+    const count = if (hidden.length < hiddenTys.length) { hidden.length } else { hiddenTys.length }
+    for (let j = 0; j < count; j++) {
+        const (t, m) = hidden[j]
+        const raw = hiddenTys[j]
+        const pt = subst(raw, map)
+        // The type chosen for `t`, also read from the hidden parameter's type: a copy in a child class may
+        // have renamed `t`
+        let chosen = genops.chosenType(m, pt)
+        if (chosen == null) { chosen = map.get(t) }
+        let value: Expr || null = null
+        if (chosen != null && chosen is Ty.Param(u, _)) {
+            value = hiddenOp(c, u, m, callSpan)
+            if (value == null) { continue }
+        } else {
+            const other = chosen ?? Ty.Infer
+            value = genops.opLambda(c, m, other, at)
+        }
+        const v = value!
+        mark = c.diags.length
+        let got = c.expr(v, pt)
+        if (v.kind is ExprKind.Lambda(_, _, body)) {
+            // What the type's operator gives, for the message
+            const r = c.info.types.get(body.id)
+            if (r != null) {
+                if (got is Ty.Fn(ps, _)) {
+                    got = Ty.Fn(ps, r)
+                }
+            }
+        }
+        if (!compat(pt, got) || c.diags.length > mark) {
+            cut(c.diags, mark)
+            const shown = operatorDisplay(m) ?? ""
+            const tt = map.get(t)
+            const ty = if (tt != null) { tt.show() } else { "" }
+            c.err(
+                Diagnostic.error("E0965", `\`${shown}\` on \`${ty}\` does not give what the interface says`)
+                    .primary(callSpan, `\`${t}\` is \`${ty}\` here: its \`${shown}\` is \`${got.show()}\`, the interface asks for \`${pt.show()}\``)
+                    .help("change the interface's `operator` line, or the type's operator"),
+            )
+        }
+        c.v6.hiddenArgs.add(v.id)
+        args.push(Arg { name: null, value: v })
+    }
+    c.lastTargs = targs
+    return ret
+}

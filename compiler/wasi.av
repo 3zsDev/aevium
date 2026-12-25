@@ -1,0 +1,3309 @@
+// The wasi target: Aevium -> a stand-alone WebAssembly program (WASI preview 1), made by Aevium alone (no C
+// compiler, no JavaScript host). `av build app.av --os wasi`.
+
+import * as bits from internal.bits
+import * as process from internal.process
+import { toBytes } from internal.text
+import { Program, Item, UseKind, Expr, ExprKind, Stmt, StmtKind, Block, InterpPart, Pattern, Ident, Arm, Arg, FnDecl, BinOp, UnOp, NodeId, refPlace } from "./ast.av"
+import { CallKind, IdentRes, Info, MethodKind, NumKind, Ty, FnSig, sameTy, nonNull, wrappingNeg, TO_FNPTR, FNPTR_AT, OFFSET_OF, BYTES, TO_NUMBER, textBytes } from "./check.av"
+import { MAIN_TASK } from "./check_tasks.av"
+import { dispatchIface } from "./check_genifaces.av"
+import { prune, Roots } from "./check_reach.av"
+import { Diagnostic } from "./diag.av"
+import { Sources, Span, demangle } from "./source.av"
+import { Layout } from "./layout.av"
+import { selfLambda } from "./cgen.av"
+import { f32Bits } from "./shader_spirv.av"
+import { sleb, uleb } from "./wasm.av"
+import { Module, Body, ModuleFail, I32, I64, F32, F64, G_EXC, G_HANDLERS, G_SP, pad5, isWasi } from "./wasi/enc.av"
+import * as heap from "./wasi/heap.av"
+import * as anys from "./wasi/anys.av"
+import * as enums from "./wasi/enums.av"
+import * as maps from "./wasi/maps.av"
+import * as lang from "./wasi/lang.av"
+import * as rt from "./wasi/rt.av"
+import * as generics from "./wasi/generics.av"
+import * as libs from "./wasi/libs.av"
+import * as values from "./wasi/values.av"
+import * as refs from "./wasi/refs.av"
+import * as fixed from "./wasi/fixed.av"
+
+export class Options {
+    declare {
+        // The function called after the top-level statements (`main`).
+        entry: string
+        // Bytes of the heap.
+        heap: integer
+    }
+}
+
+// The error code of everything this target refuses.
+export const UNSUPPORTED = "E0957"
+// The code of a failure inside this target (a bug in Aevium).
+export const TOOL_FAILED = "E0958"
+
+export class WasiFail extends Error {
+    declare {
+        diags: Diagnostic[]
+    }
+    constructor(diags: Diagnostic[]) {
+        super(if (diags.length > 0) { diags[0].msg } else { "wasi generation failed" })
+        this.diags = diags
+    }
+}
+
+// Bytes of the stack of frames.
+const STACK = 8 << 20
+// Where the data starts. Below it is the stack, which grows down to address 0: a recursion that is too deep
+// ends in a trap there, at no cost for each call, and never reaches the program's data.
+export const DATA_BASE = 1024 + STACK
+// The words at the start of the data that say where things are (written at the end): heap start, heap end,
+// stack top, globals start, globals end.
+export const L_HEAP = DATA_BASE
+export const L_HEAP_END = DATA_BASE + 4
+export const L_STACK_TOP = DATA_BASE + 8
+export const L_GLOBALS = DATA_BASE + 12
+export const L_GLOBALS_END = DATA_BASE + 16
+// The first block of `mem.alloc`'s list (runtime/wasi/wasi.av): the first word the collector looks at among
+// the globals.
+export const L_MANUAL = DATA_BASE + 24
+// The place of the program's latest call of a library module (a panic there shows it).
+export const L_LIBPOS = DATA_BASE + 20
+// The place of the conversion out of an `any` being made, 0 when none.
+export const L_CONVPOS = DATA_BASE - 4
+// The stack's top, just below that word.
+const STACK_TOP = DATA_BASE - 16
+
+export enum Place {
+    // At this offset in the frame.
+    Frame(off: integer)
+    // At this address (a top-level variable).
+    Global(addr: integer)
+    // Shared with a lambda: the frame slot holds the address of the box that holds the value.
+    Boxed(off: integer)
+    // A `ref` name: the frame slot holds the reference (refs.av), declared at the span.
+    Ref(off: integer, span: Span)
+}
+
+export class Var {
+    declare {
+        place: Place
+        ty: Ty
+    }
+}
+
+// Something that can be assigned to.
+export enum LValue {
+    Var(v: Var)
+    // A field: the object at frame slot `slot`, the field at `off`.
+    Field(slot: integer, off: integer, ty: Ty, raw: boolean)
+    // An element of an array: the array at frame slot `arr`, the index (an integer) at `at`.
+    Elem(arr: integer, at: integer, ty: Ty, span: Span)
+}
+
+// A `try` around the code being compiled: the label its throws go to, the local that holds `$handlers` from
+// before it, its `finally`.
+export class TryCtx {
+    declare {
+        catchLabel: integer
+        saved: integer
+        finallyBlock: Block || null
+    }
+}
+
+// The function being compiled.
+export class Fs {
+    declare {
+        code: u8[] = []
+        relocs: integer[] = []
+        params: integer[] = []
+        locals: integer[] = []
+        fp: integer = 0
+        rv: integer || null = null
+        frame: integer = 0
+        maxFrame: integer = 0
+        ctl: integer[] = []
+        ret: integer = 0
+        retTy: Ty = Ty.Void
+        loops: (integer, integer, integer)[] = []
+        tries: TryCtx[] = []
+        catchVars: integer[] = []
+        scopes: Map<string, Var>[] = []
+        free: Map<integer, integer[]> = new Map()
+    }
+}
+
+// Declaration, the class of `this`, signature, what the type parameters stand for.
+export class FnEntry {
+    declare {
+        decl: FnDecl
+        owner: string || null
+        sig: FnSig
+        map: Map<string, Ty>
+    }
+}
+
+// `recvOverride` and `retOverride`.
+export class Override {
+    declare {
+        id: NodeId
+        slot: integer
+        ty: Ty
+    }
+}
+
+export class Gen {
+    declare {
+        m: Module
+        info: Info
+        sources: Sources
+        rt: boolean
+        f: Fs = Fs {}
+        ids: integer = 0
+        strings: Map<string, integer> = new Map()
+        globals: Map<string, Var> = new Map()
+        consts: Map<string, integer> = new Map()
+        // (class, method) by `class\u{0}method` -> label
+        methods: Map<string, string> = new Map()
+        diags: Diagnostic[] = []
+        // Function bodies still to compile (program functions and methods, by symbol).
+        todo: string[] = []
+        fnDecls: Map<string, FnEntry> = new Map()
+        h: heap.State = heap.State {}
+        gcStress: boolean = false
+        // Where the variables are declared that lambdas share (lang.av `capturedVariables`): span keys.
+        captured: Set<string> = new Set()
+        recvOverride: Override || null = null
+        retOverride: Override || null = null
+        // The place of the `any` being converted: a conversion out of an `any` writes it to `CONV_PLACE` for
+        // its panics.
+        convAt: Span || null = null
+        // The functions of the hidden library modules by their plain names, libs.av.
+        libFns: Map<string, string> = new Map()
+        // A function of a hidden library module is being compiled.
+        inLib: boolean = false
+    }
+
+    function unsupported(span: Span, what: string) {
+        for (const d of self.diags) {
+            const p = d.primarySpan()
+            if (p != null && p! == span) { return }
+        }
+        if (self.rt) {
+            self.diags.push(Diagnostic.error(TOOL_FAILED, `the wasi target's runtime could not be compiled: ${what}`).help("this is a bug in Aevium: please report it"))
+        } else {
+            self.diags.push(Diagnostic.error(UNSUPPORTED, `not supported by the wasi target yet: ${what}`)
+                .primary(span, "the wasi target compiles only part of the language so far")
+                .help("build with the C route instead (`-t native --os wasi`, which needs Zig), or for the browser (`-t wasm`)"))
+        }
+    }
+
+    function ty(e: Expr): Ty {
+        const ro = self.recvOverride
+        if (ro != null && ro!.id == e.id) { return ro!.ty }
+        const rr = self.retOverride
+        if (rr != null && rr!.id == e.id) { return rr!.ty }
+        return norm(self.info.ty(e.id))
+    }
+
+    // The symbol of a function of the program (by its name).
+    function flabel(name: string): string {
+        if (self.rt) { return `rt_${sym(name)}` }
+        return `f_${sym(name)}`
+    }
+
+    // A string's bytes in the data: its address.
+    function string(s: string): integer {
+        const have = self.strings.get(s)
+        if (have != null) { return have! }
+        let a = self.m.addData(toBytes(s), 1)
+        // An empty string still needs an address that is not 0: 0 is `null`
+        if (s.length == 0) { a = self.m.addData([u8(0)], 1) }
+        self.strings.set(s, a)
+        return a
+    }
+
+    // A place in the source as text with a 0 after it ("file:line:col"): its address.
+    function position(span: Span): integer {
+        // In a library module: the place of the program's call of the library, which the program wrote at
+        // L_LIBPOS before it, as the interpreter shows it
+        if (!self.rt && !isNoSpan(span) && libs.isLibFile(self.sources, span.file)) {
+            return 1
+        }
+        let text = "?"
+        if (!isNoSpan(span)) {
+            const f = self.sources.get(span.file)
+            const (l, c) = f.lineCol(span.lo)
+            text = `${f.name}:${l}:${c}`
+        }
+        const key = `\u{0}${text}`
+        const have = self.strings.get(key)
+        if (have != null) { return have! }
+        const b = toBytes(text)
+        b.push(u8(0))
+        const a = self.m.addData(b, 1)
+        self.strings.set(key, a)
+        return a
+    }
+
+    // A string constant onto the stack.
+    function strConst(s: string) {
+        const a = self.string(s)
+        self.i64c(a | (toBytes(s).length << 32))
+    }
+
+    function op(b: integer) {
+        self.f.code.push(u8(b))
+    }
+    function uleb(v: integer) {
+        uleb(self.f.code, v)
+    }
+    function i32c(v: integer) {
+        self.op(0x41)
+        sleb(self.f.code, integer(i32(v)))
+    }
+    function i64c(v: integer) {
+        self.op(0x42)
+        sleb(self.f.code, v)
+    }
+    function f64c(v: number) {
+        self.op(0x44)
+        const bs = bits.floatBytes(v)
+        for (const b of bs) { self.f.code.push(b) }
+    }
+    function f32c(v: number) {
+        self.op(0x43)
+        const w = f32Bits(v)
+        for (let k = 0; k < 4; k++) { self.f.code.push(u8((w >> (8 * k)) & 0xFF)) }
+    }
+    function lget(l: integer) {
+        self.op(0x20)
+        self.uleb(l)
+    }
+    function lset(l: integer) {
+        self.op(0x21)
+        self.uleb(l)
+    }
+    function ltee(l: integer) {
+        self.op(0x22)
+        self.uleb(l)
+    }
+    function gget(g: integer) {
+        self.op(0x23)
+        self.uleb(g)
+    }
+    function gset(g: integer) {
+        self.op(0x24)
+        self.uleb(g)
+    }
+    // A memory instruction with its alignment (log 2) and offset.
+    function mem(op: integer, align: integer, off: integer) {
+        self.op(op)
+        self.uleb(align)
+        self.uleb(off)
+    }
+    function zero(t: integer) {
+        if (t == I64) {
+            self.i64c(0)
+        } else if (t == F64) {
+            self.f64c(0.0)
+        } else if (t == F32) {
+            self.f32c(0.0)
+        } else {
+            self.i32c(0)
+        }
+    }
+
+    // A local of the function for a moment (given back with `free`).
+    function tmp(t: integer): integer {
+        const list = self.f.free.get(t)
+        if (list != null && list!.length > 0) {
+            return list!.pop()!
+        }
+        self.f.locals.push(t)
+        return self.f.params.length + self.f.locals.length - 1
+    }
+    function free(l: integer) {
+        const t = self.localType(l)
+        const list = self.f.free.get(t)
+        if (list != null) {
+            list!.push(l)
+        } else {
+            self.f.free.set(t, [l])
+        }
+    }
+    function localType(l: integer): integer {
+        const n = self.f.params.length
+        if (l < n) { return self.f.params[l] }
+        return self.f.locals[l - n]
+    }
+    // A local of its own for the whole function.
+    function local(t: integer): integer {
+        self.f.locals.push(t)
+        return self.f.params.length + self.f.locals.length - 1
+    }
+
+    function newId(): integer {
+        self.ids += 1
+        return self.ids
+    }
+    // `block` / `loop` / `if` (with the type of its value, 0x40 for none): its label.
+    function open(kind: integer, result: integer): integer {
+        self.op(kind)
+        self.op(result)
+        const id = self.newId()
+        self.f.ctl.push(id)
+        return id
+    }
+    function elseBranch() {
+        self.op(0x05)
+    }
+    function end() {
+        self.op(0x0B)
+        self.f.ctl.pop()
+    }
+    function depth(id: integer): integer {
+        let k = self.f.ctl.length - 1
+        while (k >= 0 && self.f.ctl[k] != id) { k -= 1 }
+        if (k < 0) { panic("label") }
+        return self.f.ctl.length - 1 - k
+    }
+    function br(id: integer) {
+        const d = self.depth(id)
+        self.op(0x0C)
+        self.uleb(d)
+    }
+    function brIf(id: integer) {
+        const d = self.depth(id)
+        self.op(0x0D)
+        self.uleb(d)
+    }
+
+    // A call of a function by symbol; then, unless it cannot throw, the branch out when it did.
+    function call(name: string) {
+        const s = self.m.sym(name)
+        self.op(0x10)
+        self.f.relocs.push(self.f.code.length)
+        for (const b of pad5(s)) { self.f.code.push(b) }
+        if (!nothrow(name)) {
+            self.excCheck()
+        }
+        if (!self.m.defined(name) && !self.todo.includes(name) && self.fnDecls.has(name)) {
+            self.todo.push(name)
+        }
+    }
+
+    // Where a throw goes from here: the innermost `try` of the function, else its end.
+    function excTarget(): integer {
+        if (self.f.tries.length > 0) { return self.f.tries[self.f.tries.length - 1].catchLabel }
+        return self.f.ret
+    }
+    function excCheck() {
+        if (self.f.ctl.length == 0) { return }
+        self.gget(G_EXC)
+        const t = self.excTarget()
+        self.brIf(t)
+    }
+
+    function alloc(bytes: integer): integer {
+        const at = (self.f.frame + 7) & ~7
+        const b = if (bytes > 8) { bytes } else { 8 }
+        self.f.frame = at + div(b + 7, 8) * 8
+        if (self.f.frame > self.f.maxFrame) { self.f.maxFrame = self.f.frame }
+        return at
+    }
+
+    function declare(name: string, ty: Ty): Var {
+        const v = Var { place: Place.Frame(self.alloc(8)), ty: ty }
+        self.f.scopes[self.f.scopes.length - 1].set(name, v)
+        return v
+    }
+
+    // A variable declared at `span`: in a box when a lambda shares it (made now: a value on the stack must be
+    // `root`ed first).
+    function declareAt(name: string, ty: Ty, span: Span): Var {
+        if (!self.captured.has(spanKeyOf(span))) {
+            return self.declare(name, ty)
+        }
+        const slot = self.alloc(8)
+        lang.newBox(self, slot, ty)
+        const v = Var { place: Place.Boxed(slot), ty: ty }
+        self.f.scopes[self.f.scopes.length - 1].set(name, v)
+        return v
+    }
+
+    function lookup(name: string): Var || null {
+        for (let k = self.f.scopes.length - 1; k >= 0; k--) {
+            const v = self.f.scopes[k].get(name)
+            if (v != null) { return v }
+        }
+        return self.globals.get(name)
+    }
+
+    // The base address of a place onto the stack, and the offset to use with it.
+    function base(p: Place): integer {
+        switch (p) {
+            case Place.Frame(o):
+                self.lget(self.f.fp)
+                return o
+            case Place.Global(a):
+                self.i32c(0)
+                return a
+            case Place.Boxed(o):
+                self.lget(self.f.fp)
+                self.mem(0x28, 2, o)
+                return 0
+            // Load / store go through refs.av first
+            case Place.Ref(o, _):
+                self.lget(self.f.fp)
+                self.mem(0x28, 2, o)
+                return 0
+        }
+    }
+
+    // Loads the variable's value.
+    function load(p: Place, t: Ty) {
+        const w = vt(t)
+        if (w == null) { return }
+        if (p is Place.Ref(slot, span)) {
+            refs.refAccess(self, slot, t, span, false)
+            return
+        }
+        const off = self.base(p)
+        self.loadVt(w!, off)
+    }
+    function loadVt(w: integer, off: integer) {
+        if (w == I64) {
+            self.mem(0x29, 3, off)
+        } else if (w == F64) {
+            self.mem(0x2B, 3, off)
+        } else if (w == F32) {
+            self.mem(0x2A, 2, off)
+        } else {
+            self.mem(0x28, 2, off)
+        }
+    }
+    function storeVt(w: integer, off: integer) {
+        if (w == I64) {
+            self.mem(0x37, 3, off)
+        } else if (w == F64) {
+            self.mem(0x39, 3, off)
+        } else if (w == F32) {
+            self.mem(0x38, 2, off)
+        } else {
+            self.mem(0x36, 2, off)
+        }
+    }
+    // Stores the value on the stack into the variable.
+    function store(p: Place, t: Ty) {
+        const w = vt(t)
+        if (w == null) { return }
+        if (p is Place.Ref(slot, span)) {
+            refs.refAccess(self, slot, t, span, true)
+            return
+        }
+        const tmp = self.tmp(w!)
+        self.lset(tmp)
+        const off = self.base(p)
+        self.lget(tmp)
+        self.storeVt(w!, off)
+        self.free(tmp)
+    }
+
+    static function sizeOf(t: Ty): integer {
+        if (t is Ty.Bool || isKind(t, NumKind.U8) || isKind(t, NumKind.I8)) { return 1 }
+        if (isKind(t, NumKind.U16) || isKind(t, NumKind.I16)) { return 2 }
+        const w = vt(t)
+        if (w == I64 || w == F64) { return 8 }
+        return 4
+    }
+
+    // Loads a value of type `t` from [address on the stack + off] (in its size in memory).
+    function loadAt(off: integer, t: Ty) {
+        if (t is Ty.Bool || isKind(t, NumKind.U8)) {
+            self.mem(0x2D, 0, off)
+        } else if (isKind(t, NumKind.I8)) {
+            self.mem(0x2C, 0, off)
+        } else if (isKind(t, NumKind.U16)) {
+            self.mem(0x2F, 1, off)
+        } else if (isKind(t, NumKind.I16)) {
+            self.mem(0x2E, 1, off)
+        } else {
+            const w = vt(t)
+            if (w != null) {
+                self.loadVt(w!, off)
+            } else {
+                self.op(0x1A)
+            }
+        }
+    }
+    // Stores the value on the stack (above the address) at [address + off].
+    function storeAt(off: integer, t: Ty) {
+        if (t is Ty.Bool || isKind(t, NumKind.U8) || isKind(t, NumKind.I8)) {
+            self.mem(0x3A, 0, off)
+        } else if (isKind(t, NumKind.U16) || isKind(t, NumKind.I16)) {
+            self.mem(0x3B, 1, off)
+        } else {
+            const w = vt(t)
+            if (w != null) {
+                self.storeVt(w!, off)
+            } else {
+                self.op(0x1A)
+            }
+        }
+    }
+
+    // The value on the stack (of type `t`) also gets a copy in the frame, where the collector sees it while
+    // the code goes on (the value stays on the stack).
+    function root(t: Ty) {
+        // The runtime written in Aevium keeps addresses of blocks in `usize` values
+        const libWord = self.inLib && (t is Ty.Int || isKind(t, NumKind.U32))
+        if (!heap.holdsAddresses(t) && !(self.rt && isKind(t, NumKind.U32)) && !libWord) {
+            return
+        }
+        const w = vt(t)
+        if (w == null) { return }
+        const slot = self.alloc(8)
+        const tmp = self.tmp(w!)
+        self.ltee(tmp)
+        const fp = self.f.fp
+        self.lset(tmp)
+        self.lget(fp)
+        self.lget(tmp)
+        self.storeVt(w!, slot)
+        self.lget(tmp)
+        self.free(tmp)
+    }
+
+    // The value on the stack into a new frame slot: its offset.
+    function keep(t: Ty): integer {
+        const slot = self.alloc(8)
+        self.store(Place.Frame(slot), t)
+        return slot
+    }
+    function keepExpr(e: Expr, to: Ty): integer {
+        self.expr(e)
+        const from = self.ty(e)
+        self.convert(from, to)
+        return self.keep(to)
+    }
+
+    // Starts a function: its parameters (in WebAssembly and in the frame).
+    function begin(params: (string, Ty)[], ret: Ty): Fs {
+        const saved = self.f
+        self.f = Fs {}
+        self.f.scopes = [new Map()]
+        const ps: integer[] = []
+        for (const (_, t) of params) {
+            const w = vt(t)
+            if (w != null) { ps.push(w!) }
+        }
+        self.f.params = ps
+        self.f.fp = self.local(I32)
+        const rw = vt(ret)
+        self.f.rv = if (rw != null) { self.local(rw!) } else { null }
+        self.f.retTy = ret
+        self.f.ret = self.open(0x02, 0x40)
+        let k = 0
+        for (const (n, t) of params) {
+            const w = vt(t)
+            if (w == null) { continue }
+            const v = self.declare(n, t)
+            const off = self.base(v.place)
+            self.lget(k)
+            self.storeVt(w!, off)
+            k += 1
+        }
+        return saved
+    }
+
+    // Ends the function begun with `begin` and adds it to the module as `name`.
+    function endFn(name: string, saved: Fs) {
+        self.end()
+        // A `raw` object made in a function is on the heap, as on every target: docs/reference/value-types.md
+        const size = (self.f.maxFrame + 15) & ~15
+        const pro: u8[] = []
+        // Fp = sp - size; sp = fp
+        pro.push(u8(0x23))
+        pro.push(u8(G_SP))
+        pro.push(u8(0x41))
+        sleb(pro, size)
+        pro.push(u8(0x6B))
+        pro.push(u8(0x22))
+        uleb(pro, self.f.fp)
+        pro.push(u8(0x24))
+        pro.push(u8(G_SP))
+        // The frame starts zeroed: no old addresses in it for the collector
+        if (size > 0) {
+            pro.push(u8(0x20))
+            uleb(pro, self.f.fp)
+            pro.push(u8(0x41))
+            pro.push(u8(0x00))
+            pro.push(u8(0x41))
+            sleb(pro, size)
+            pro.push(u8(0xFC))
+            pro.push(u8(0x0B))
+            pro.push(u8(0x00))
+        }
+        const shift = pro.length
+        const code = pro
+        for (const b of self.f.code) { code.push(b) }
+        // sp = fp + size
+        const fp = self.f.fp
+        code.push(u8(0x20))
+        uleb(code, fp)
+        code.push(u8(0x41))
+        sleb(code, size)
+        code.push(u8(0x6A))
+        code.push(u8(0x24))
+        code.push(u8(G_SP))
+        const rv = self.f.rv
+        if (rv != null) {
+            code.push(u8(0x20))
+            uleb(code, rv!)
+        }
+        const relocs: integer[] = []
+        for (const r of self.f.relocs) { relocs.push(r + shift) }
+        const results: integer[] = []
+        const rw = vt(self.f.retTy)
+        if (rw != null) { results.push(rw!) }
+        const ty = self.m.ty(self.f.params.copy(), results)
+        const locals = self.f.locals
+        self.f.locals = []
+        self.m.define(name, Body { ty: ty, locals: locals, code: code, relocs: relocs })
+        self.f = saved
+    }
+
+    // Compiles the functions called so far that are not compiled yet.
+    function drain() {
+        while (self.todo.length > 0) {
+            const name = self.todo.pop()!
+            if (self.m.defined(name)) { continue }
+            const d = self.fnDecls.get(name)
+            if (d == null) { continue }
+            const saved = generics.setSubst(d!.map)
+            self.function(name, d!.decl, d!.owner, d!.sig)
+            generics.setSubst(saved)
+        }
+    }
+
+    function function(name: string, f: FnDecl, owner: string || null, sig: FnSig) {
+        if (sig.tparams.length > 0) {
+            self.unsupported(f.name.span, "this generic function (compiled without its types)")
+            return
+        }
+        const params: (string, Ty)[] = []
+        if (owner != null) {
+            params.push(("this", Ty.Struct(owner!)))
+        }
+        // A `ref` parameter is the reference the caller made, refs.av
+        for (let k = 0; k < sig.params.length; k++) {
+            const (n, t) = sig.params[k]
+            const isRef = k < f.params.length && f.params[k].isRef
+            params.push((n, if (isRef) { refs.REF_TY } else { norm(t) }))
+        }
+        const ret = norm(sig.ret)
+        const wasLib = self.inLib
+        self.inLib = !self.rt && libs.isLibFile(self.sources, f.name.span.file)
+        const saved = self.begin(params, ret)
+        const spans: (string, Span)[] = []
+        for (const p of f.params) {
+            if (!p.isRef) { spans.push((p.name.name, p.name.span)) }
+        }
+        lang.boxParams(self, spans)
+        refs.refParams(self, f, sig)
+        const tt0 = self.block(f.body)
+        if (tt0 != null) {
+            const tt = tt0!
+            self.convert(tt, ret)
+            const rv = self.f.rv
+            if (rv != null) {
+                if (vt(tt) != null || tt is Ty.Never) {
+                    if (tt is Ty.Never) {
+                        self.op(0x00)
+                    } else {
+                        self.lset(rv!)
+                    }
+                }
+            } else if (vt(tt) != null && !(ret is Ty.Void)) {
+                self.op(0x1A)
+            } else if (vt(tt) != null) {
+                self.op(0x1A)
+            }
+        }
+        self.endFn(name, saved)
+        self.inLib = wasLib
+    }
+
+    // Top-level constants known now are numbers; the other top-level variables live in the data (where the
+    // collector looks for addresses).
+    function declareGlobals(prog: Program) {
+        for (const it of prog.items) {
+            if (!(it is Item.Stmt)) { continue }
+            if (it is Item.Stmt(s) && s.kind is StmtKind.Let(id, mutable, name, _, value, _)) {
+                const ty = norm(self.info.locals.get(id) ?? Ty.Err)
+                // A top-level `ref`: the reference in the data, refs.av
+                const p = refPlace(value)
+                if (p != null) {
+                    const a = self.m.addData(zeros(8), 8)
+                    const pt = self.ty(p!)
+                    self.globals.set(name.name, Var { place: Place.Ref(refs.GLOBAL_REF | a, name.span), ty: pt })
+                    continue
+                }
+                if (!mutable && (ty.isInteger() || ty is Ty.Bool)) {
+                    const v = self.constInt(value)
+                    if (v != null) {
+                        self.consts.set(name.name, v!)
+                        continue
+                    }
+                }
+                const a = self.m.addData(zeros(8), 8)
+                self.globals.set(name.name, Var { place: Place.Global(a), ty: ty })
+            }
+        }
+    }
+
+    function topLevel(stmts: Stmt[], entry: string || null) {
+        const saved = self.begin([], Ty.Void)
+        for (const s of stmts) {
+            if (s.kind is StmtKind.Let(_, _, name, _, value, _)) {
+                if (self.consts.has(name.name)) { continue }
+                const var0 = self.globals.get(name.name)
+                if (var0 == null) { continue }
+                const v = var0!
+                const tf = self.f.frame
+                const p = refPlace(value)
+                if (p != null && v.place is Place.Ref(home, _)) {
+                    if (refs.makeRef(self, p!)) {
+                        const h = refs.refHome(self, home)
+                        self.store(h, refs.REF_TY)
+                    }
+                    self.f.frame = tf
+                    continue
+                }
+                self.expr(value)
+                const vty = self.ty(value)
+                self.convert(vty, v.ty)
+                self.store(v.place, v.ty)
+                self.f.frame = tf
+            } else {
+                self.stmt(s)
+            }
+        }
+        if (entry != null) {
+            self.call(entry!)
+        }
+        self.endFn("av_top", saved)
+    }
+
+    // `_start`: the top level, then the entry function; the exit code is 0.
+    function start() {
+        const saved = self.begin([], Ty.Void)
+        self.call("av_top")
+        self.endFn("_start", saved)
+    }
+
+    function block(b: Block): Ty || null {
+        self.f.scopes.push(new Map())
+        for (const s of b.stmts) {
+            const saved = self.f.frame
+            self.stmt(s)
+            // Slots of values kept for a moment are free again; variables stay
+            if (!(s.kind is StmtKind.Let)) {
+                self.f.frame = saved
+            }
+        }
+        let t: Ty || null = null
+        const tail = b.tail
+        if (tail != null) {
+            self.expr(tail!)
+            t = self.ty(tail!)
+        }
+        self.f.scopes.pop()
+        return t
+    }
+
+    // A block whose value is not used.
+    function blockStmt(b: Block) {
+        const t = self.block(b)
+        if (t != null && vt(t!) != null) {
+            self.op(0x1A)
+        }
+    }
+
+    // An expression whose value is not used.
+    function exprStmt(e: Expr) {
+        self.expr(e)
+        const t = self.ty(e)
+        if (vt(t) != null && !self.noValue(e)) {
+            self.op(0x1A)
+        }
+    }
+
+    // Expressions that leave nothing on the stack although their type has a value (calls of `print`,
+    // `panic`).
+    function noValue(e: Expr): boolean {
+        const c = self.info.calls.get(e.id)
+        if (c != null && c! is CallKind.Builtin(n)) {
+            return n == "print" || n == "panic" || n == "assert"
+        }
+        return false
+    }
+
+    function stmt(s: Stmt) {
+        // No conversion place is carried from one statement to the next: `expr`
+        self.convAt = null
+        switch (s.kind) {
+            case StmtKind.Let(id, _, name, _, value, _):
+                self.letStmt(id, name, value)
+                break
+            case StmtKind.Assign(op, target, value, span):
+                self.assign(op, target, value, span)
+                break
+            case StmtKind.Expr(e):
+                self.exprStmt(e)
+                break
+            case StmtKind.Return(v, _):
+                const to = self.f.retTy
+                if (v != null) {
+                    self.expr(v!)
+                    const vty = self.ty(v!)
+                    self.convert(vty, to)
+                    const rv = self.f.rv
+                    if (rv != null) {
+                        self.lset(rv!)
+                    } else if (vt(vty) != null) {
+                        self.op(0x1A)
+                    }
+                }
+                heap.leaveTries(self, 0)
+                self.br(self.f.ret)
+                break
+            case StmtKind.Break(_):
+                if (self.f.loops.length > 0) {
+                    const (brk, _, depth) = self.f.loops[self.f.loops.length - 1]
+                    heap.leaveTries(self, depth)
+                    self.br(brk)
+                }
+                break
+            case StmtKind.Continue(_):
+                if (self.f.loops.length > 0) {
+                    const (_, cont, depth) = self.f.loops[self.f.loops.length - 1]
+                    heap.leaveTries(self, depth)
+                    self.br(cont)
+                }
+                break
+            case StmtKind.While(cond, body, _):
+                const brk = self.open(0x02, 0x40)
+                const top = self.open(0x03, 0x40)
+                self.cond(cond)
+                self.op(0x45)
+                self.brIf(brk)
+                const cont = self.open(0x02, 0x40)
+                self.f.loops.push((brk, cont, self.f.tries.length))
+                self.blockStmt(body)
+                self.f.loops.pop()
+                self.end()
+                self.br(top)
+                self.end()
+                self.end()
+                break
+            case StmtKind.CFor(init, cond, update, body, _):
+                self.cforStmt(init, cond, update, body)
+                break
+            case StmtKind.For(id, _, variable, iter, body, _):
+                self.forStmt(id, variable, iter, body)
+                break
+            case StmtKind.Throw(v, sp):
+                heap.throwValue(self, v, sp)
+                break
+            case StmtKind.Try(body, handler, finallyBlock, _):
+                heap.tryStmt(self, body, handler, finallyBlock)
+                break
+        }
+    }
+
+    function letStmt(id: NodeId, name: Ident, value: Expr) {
+        const lt = self.info.locals.get(id)
+        const ty = if (lt != null) { norm(lt!) } else { self.ty(value) }
+        const p = refPlace(value)
+        if (p != null) {
+            const pt = self.ty(p!)
+            refs.refLet(self, name, p!, pt)
+            return
+        }
+        // A `raw` literal is on the heap, as everywhere: `rawHeapObject`
+        if (self.captured.has(spanKeyOf(name.span)) && selfLambda(name, value, self.info)) {
+            const v = self.declareAt(name.name, ty, name.span)
+            self.expr(value)
+            self.store(v.place, v.ty)
+            return
+        }
+        self.expr(value)
+        const vty = self.ty(value)
+        self.convert(vty, ty)
+        if (self.captured.has(spanKeyOf(name.span))) {
+            self.root(ty)
+        }
+        const v = self.declareAt(name.name, ty, name.span)
+        self.store(v.place, v.ty)
+    }
+
+    function cforStmt(init: Stmt || null, cond: Expr || null, update: Stmt || null, body: Block) {
+        self.f.scopes.push(new Map())
+        if (init != null) {
+            self.stmt(init!)
+        }
+        const brk = self.open(0x02, 0x40)
+        const top = self.open(0x03, 0x40)
+        if (cond != null) {
+            self.cond(cond!)
+            self.op(0x45)
+            self.brIf(brk)
+        }
+        const cont = self.open(0x02, 0x40)
+        self.f.loops.push((brk, cont, self.f.tries.length))
+        self.blockStmt(body)
+        self.f.loops.pop()
+        self.end()
+        // A loop variable that a lambda keeps: each time round has its own box, which starts with the value
+        // the one before ended with
+        if (init != null && init!.kind is StmtKind.Let(_, _, name, _, _, _)) {
+            const v = self.lookup(name.name)
+            if (v != null && self.captured.has(spanKeyOf(name.span)) && v!.place is Place.Boxed(slot)) {
+                const ty = v!.ty
+                self.load(Place.Boxed(slot), ty)
+                self.root(ty)
+                lang.newBox(self, slot, ty)
+                self.store(Place.Boxed(slot), ty)
+            }
+        }
+        if (update != null) {
+            const saved = self.f.frame
+            self.stmt(update!)
+            self.f.frame = saved
+        }
+        self.br(top)
+        self.end()
+        self.end()
+        self.f.scopes.pop()
+    }
+
+    function forStmt(id: NodeId, variable: Ident, iter: Expr, body: Block) {
+        if (!(iter.kind is ExprKind.Range)) {
+            heap.forOf(self, id, variable, iter, body)
+            return
+        }
+        if (iter.kind is ExprKind.Range(lo, hi, inclusive)) {
+            self.f.scopes.push(new Map())
+            const lt = self.info.locals.get(id)
+            const ty = if (lt != null) { norm(lt!) } else { Ty.Int }
+            const counter = self.keepExpr(lo, ty)
+            const endSlot = self.keepExpr(hi, ty)
+            const brk = self.open(0x02, 0x40)
+            const top = self.open(0x03, 0x40)
+            self.load(Place.Frame(counter), ty)
+            self.load(Place.Frame(endSlot), ty)
+            self.compare(if (inclusive) { BinOp.Gt } else { BinOp.Ge }, ty)
+            self.brIf(brk)
+            self.f.scopes.push(new Map())
+            const v = self.declareAt(variable.name, ty, variable.span)
+            self.load(Place.Frame(counter), ty)
+            self.store(v.place, ty)
+            const cont = self.open(0x02, 0x40)
+            self.f.loops.push((brk, cont, self.f.tries.length))
+            self.blockStmt(body)
+            self.f.loops.pop()
+            self.end()
+            self.f.scopes.pop()
+            // The counter after the last value: an inclusive range up to the largest value ends here
+            if (inclusive) {
+                self.load(Place.Frame(counter), ty)
+                self.load(Place.Frame(endSlot), ty)
+                self.compare(BinOp.Eq, ty)
+                self.brIf(brk)
+            }
+            self.load(Place.Frame(counter), ty)
+            self.one(ty)
+            self.arith(BinOp.Add, ty, noSpan())
+            self.store(Place.Frame(counter), ty)
+            self.br(top)
+            self.end()
+            self.end()
+            self.f.scopes.pop()
+        }
+    }
+
+    // The number 1 of type `t`.
+    function one(t: Ty) {
+        const w = vt(t)
+        if (w == I64) {
+            self.i64c(1)
+        } else if (w == F64) {
+            self.f64c(1.0)
+        } else if (w == F32) {
+            self.f32c(1.0)
+        } else {
+            self.i32c(1)
+        }
+    }
+
+    // The place an assignment writes to (its parts worked out now, into the frame).
+    function lvalue(target: Expr): LValue || null {
+        const fl = fixed.fixedLvalue(self, target)
+        if (fl != null) { return fl!.lv }
+        switch (target.kind) {
+            case ExprKind.Ident(n):
+                const v = self.lookup(n)
+                if (v != null) {
+                    if (v!.place is Place.Ref(o, _)) {
+                        return LValue.Var(Var { place: Place.Ref(o, target.span), ty: v!.ty })
+                    }
+                    return LValue.Var(v!)
+                }
+                self.unsupported(target.span, "assigning to this")
+                return null
+            case ExprKind.Field(obj, f):
+                const fo = heap.fieldOf(self, obj, f.name, target.span)
+                if (fo == null) { return null }
+                const (off, ft, raw) = fo!
+                const ot = self.ty(obj)
+                const slot = self.keepExpr(obj, ot)
+                return LValue.Field(slot, off, ft, raw)
+            case ExprKind.Index(base, idx):
+                const bt = self.ty(base)
+                if (bt is Ty.Array(et)) {
+                    // The array and the index now; the element's place after the value is worked out, which
+                    // may make the array longer
+                    const arr = self.keepExpr(base, bt)
+                    const at = self.keepExpr(idx, Ty.Int)
+                    return LValue.Elem(arr, at, norm(et), target.span)
+                }
+                self.unsupported(target.span, "assigning to this")
+                return null
+            default:
+                self.unsupported(target.span, "assigning to this")
+                return null
+        }
+    }
+
+    static function lvTy(lv: LValue): Ty {
+        switch (lv) {
+            case LValue.Var(v): return v.ty
+            case LValue.Field(_, _, ty, _): return ty
+            case LValue.Elem(_, _, ty, _): return ty
+        }
+    }
+
+    function loadLv(lv: LValue) {
+        switch (lv) {
+            case LValue.Var(v):
+                self.load(v.place, v.ty)
+                break
+            case LValue.Field(slot, off, ty, raw):
+                self.load(Place.Frame(slot), U32)
+                heap.fieldLoad(self, off, ty, raw)
+                break
+            case LValue.Elem(arr, at, ty, span):
+                heap.elementAddr(self, arr, at, ty, span)
+                self.loadAt(0, ty)
+                break
+        }
+    }
+
+    // Stores the value on the stack into the place.
+    function storeLv(lv: LValue) {
+        switch (lv) {
+            case LValue.Var(v):
+                self.store(v.place, v.ty)
+                break
+            case LValue.Field(slot, off, ty, raw):
+                const w = vt(ty) ?? I32
+                const x = self.tmp(w)
+                self.lset(x)
+                self.load(Place.Frame(slot), U32)
+                self.lget(x)
+                heap.fieldStore(self, off, ty, raw)
+                self.free(x)
+                break
+            case LValue.Elem(arr, at, ty, span):
+                const w = vt(ty) ?? I32
+                const x = self.tmp(w)
+                self.lset(x)
+                heap.elementAddr(self, arr, at, ty, span)
+                self.lget(x)
+                self.storeAt(0, ty)
+                self.free(x)
+                break
+        }
+    }
+
+    function assign(op: BinOp || null, target: Expr, value: Expr, span: Span) {
+        if (op == null && fixed.fixedAssign(self, target, value)) {
+            return
+        }
+        // Through an `any`, anys.av
+        if (anys.anyAssign(self, op, target, value, span)) {
+            return
+        }
+        const lv0 = self.lvalue(target)
+        if (lv0 == null) { return }
+        const lv = lv0!
+        const t = Gen.lvTy(lv)
+        if (op == null) {
+            self.expr(value)
+            const vty = self.ty(value)
+            self.convert(vty, t)
+        } else {
+            // A value with effects is worked out first, then the old value is read, as on the other targets
+            const tt = norm(nonNull(t))
+            const vty = self.ty(value)
+            // An `any` element or field: `dyn_op` on the two as `any`s, as anys.av does for an `any` variable
+            if (tt is Ty.Interface) {
+                self.unsupported(span, `the operator \`${op!.symbol()}\` on an interface value`)
+                return
+            }
+            if (tt is Ty.Dyn) {
+                const kept = self.keepExpr(value, tt)
+                self.loadLv(lv)
+                self.convert(t, tt)
+                const cur = self.keep(tt)
+                anys.compoundAny(self, op!, cur, kept, span)
+                self.convert(tt, t)
+                self.storeLv(lv)
+                return
+            }
+            let frameVar = false
+            if (lv is LValue.Var(v) && v.place is Place.Frame) { frameVar = true }
+            if (effectFree(value, frameVar)) {
+                self.loadLv(lv)
+                self.convert(t, tt)
+                self.root(tt)
+                self.expr(value)
+                self.convert(vty, tt)
+            } else {
+                const kept = self.keepExpr(value, tt)
+                self.loadLv(lv)
+                self.convert(t, tt)
+                self.load(Place.Frame(kept), tt)
+            }
+            self.binop(op!, tt, span)
+            self.convert(tt, t)
+        }
+        self.storeLv(lv)
+    }
+
+    function expr(e: Expr) {
+        // A conversion site: its panic is at this place, as on the other targets.
+        if (self.info.casts.has(e.id) || self.info.ifaceCasts.has(e.id) || self.info.fnCasts.has(e.id) || self.info.anyContainerReads.has(e.id)) {
+            const saved = self.convAt
+            self.convAt = e.span
+            self.exprInner(e)
+            if (self.convAt == null) {
+                self.convAt = saved
+            }
+        } else {
+            self.exprInner(e)
+        }
+        if (self.info.deepCopies.has(e.id)) {
+            // `xs.slice(1)`, `xs.pop()`, `m.get(k)` of values: copies, values.av
+            const t = self.ty(e)
+            values.deepCopy(self, t, e.span)
+        }
+        // A value of a value type that is kept: a copy of its own
+        if (self.info.copies.has(e.id)) {
+            const t = self.ty(e)
+            if (t is Ty.Struct(s) && self.info.valueTypes.has(s)) {
+                values.copyValue(self, s)
+            }
+        }
+    }
+
+    function exprInner(e: Expr) {
+        const ro = self.recvOverride
+        if (ro != null && ro!.id == e.id) {
+            self.load(Place.Frame(ro!.slot), ro!.ty)
+            return
+        }
+        const t = self.ty(e)
+        if (!(e.kind is ExprKind.Int) && (t.isInteger() || t is Ty.Bool)) {
+            const v = self.constInt(e)
+            if (v != null) {
+                self.intConst(v!, t)
+                return
+            }
+        }
+        const k = e.kind
+        if (k is ExprKind.Int(v)) {
+            if (t is Ty.Float) {
+                self.f64c(number(v))
+            } else if (isKind(t, NumKind.F32)) {
+                self.f32c(number(v))
+            } else if (t is Ty.Num(nk)) {
+                self.intConst(nk.wrap(v), t)
+            } else {
+                self.intConst(v, t)
+            }
+        } else if (k is ExprKind.Float(v)) {
+            if (isKind(t, NumKind.F32)) {
+                self.f32c(v)
+            } else {
+                self.f64c(v)
+            }
+        } else if (k is ExprKind.Bool(b)) {
+            self.i32c(if (b) { 1 } else { 0 })
+        } else if (k is ExprKind.Str(s)) {
+            self.strConst(s)
+        } else if (k is ExprKind.Null) {
+            self.i32c(0)
+        } else if (k is ExprKind.Ident(n)) {
+            const v = self.lookup(n)
+            if (v != null) {
+                // A `ref` that names an element no longer there stops where it is used
+                let place = v!.place
+                if (place is Place.Ref(o, _)) { place = Place.Ref(o, e.span) }
+                self.load(place, v!.ty)
+                self.convert(v!.ty, t)
+            } else if (self.info.fns.has(n) && t is Ty.Fn) {
+                lang.functionValue(self, n)
+            } else if (self.info.idents.get(e.id) == IdentRes.Std) {
+                self.stdConst(e, n, t)
+            } else {
+                self.unsupported(e.span, "this name as a value")
+            }
+        } else if (k is ExprKind.Unary(op, x)) {
+            if (self.ty(x) is Ty.Dyn) {
+                anys.anyUnary(self, e, op, x)
+            } else {
+                self.unary(op, x, t)
+            }
+        } else if (k is ExprKind.Binary(op, a, b)) {
+            self.binary(e, op, a, b, t)
+        } else if (k is ExprKind.If(cond, then, els)) {
+            self.ifExpr(cond, then, els, t)
+        } else if (k is ExprKind.Block(b)) {
+            const bt = self.block(b)
+            if (bt != null) {
+                self.convert(bt!, t)
+            } else {
+                const w = vt(t)
+                if (w != null) { self.zero(w!) }
+            }
+        } else if (k is ExprKind.Match(scrut, arms)) {
+            self.matchExpr(e, scrut, arms)
+        } else if (k is ExprKind.Call(callee, args)) {
+            self.callExpr(e, callee, args)
+        } else if (k is ExprKind.MethodCall(recv, method, args)) {
+            self.method(e, recv, method, args)
+        } else if (k is ExprKind.Field(obj, f)) {
+            if (self.info.variants.has(e.id)) {
+                enums.variantNew(self, e, [])
+            } else if (self.ty(obj) is Ty.Dyn) {
+                anys.anyField(self, obj, f.name, e.span)
+            } else if (self.ty(obj) is Ty.Interface) {
+                heap.ifaceField(self, e, obj, f.name)
+            } else if (fixed.isFixedField(self, obj, f.name)) {
+                fixed.fixedRead(self, obj, f.name, e.span)
+            } else {
+                const fo = heap.fieldOf(self, obj, f.name, e.span)
+                if (fo == null) { return }
+                const (off, ft, raw) = fo!
+                self.expr(obj)
+                // A value held in place: its address is inside the outer block, which must stay
+                if (raw && values.inlineValue(self, ft) != null) {
+                    const ot = self.ty(obj)
+                    self.root(ot)
+                }
+                heap.fieldLoad(self, off, ft, raw)
+                self.convert(ft, t)
+            }
+        } else if (k is ExprKind.Index(base, idx)) {
+            // An element of a fixed-size array field, fixed.av
+            if (fixed.fixedIndexGet(self, base, idx)) { return }
+            const bt = self.ty(base)
+            if (bt is Ty.Array(et0)) {
+                const et = norm(et0)
+                heap.indexGet(self, base, idx, et, e.span)
+                self.convert(et, t)
+            } else if (bt is Ty.Str) {
+                const s = self.keepExpr(base, Ty.Str)
+                self.load(Place.Frame(s), Ty.Str)
+                self.expr(idx)
+                const it = self.ty(idx)
+                self.convert(it, Ty.Int)
+                // The place of a panic is the whole `s[i]`, as the interpreter shows it
+                const pos = self.position(e.span)
+                self.i32c(pos)
+                self.call("rt_str_at")
+            } else if (bt is Ty.Dyn) {
+                anys.anyIndex(self, e, base, idx)
+            } else {
+                self.unsupported(e.span, "indexing this")
+            }
+        } else if (k is ExprKind.StructLit(name, fields)) {
+            const key = if (t is Ty.Struct(sk)) { sk } else { name.name }
+            if (self.info.rawTypes.has(key)) {
+                heap.rawHeapObject(self, key, fields)
+            } else {
+                heap.objectLiteral(self, e, key, fields)
+            }
+        } else if (k is ExprKind.Interp(parts)) {
+            heap.interp(self, parts)
+        } else if (k is ExprKind.OptField(obj, f)) {
+            heap.optField(self, e, obj, f)
+        } else if (k is ExprKind.Array(items)) {
+            heap.arrayLiteral(self, e, items)
+        } else if (k is ExprKind.New(name, args)) {
+            if (maps.isCollection(t)) {
+                maps.mapNew(self, e, t, args)
+            } else {
+                const key = if (t is Ty.Struct(sk)) { sk } else { name.name }
+                heap.newObject(self, e, key, args)
+            }
+        } else if (k is ExprKind.Await(x)) {
+            self.expr(x)
+        } else if (k is ExprKind.Is(value, _, negated)) {
+            heap.isExpr(self, e, value, negated)
+        } else if (k is ExprKind.Lambda(params, _, body)) {
+            lang.lambda(self, e, params, body)
+        } else if (k is ExprKind.OptMethodCall(recv, method, args)) {
+            self.optMethodCall(e, recv, method, args, t)
+        } else if (k is ExprKind.Range) {
+            self.unsupported(e.span, "ranges outside `for` loops")
+        }
+    }
+
+    function unary(op: UnOp, x: Expr, t: Ty) {
+        const xt = self.ty(x)
+        self.expr(x)
+        switch (op) {
+            case UnOp.Not:
+                self.op(0x45)
+                break
+            case UnOp.Neg:
+                const w = vt(xt)
+                if (w == F64) {
+                    self.op(0x9A)
+                } else if (w == F32) {
+                    self.op(0x8C)
+                } else if (w == I64) {
+                    const tmp = self.tmp(I64)
+                    self.lset(tmp)
+                    self.i64c(0)
+                    self.lget(tmp)
+                    self.op(0x7D)
+                    self.free(tmp)
+                } else {
+                    const tmp = self.tmp(I32)
+                    self.lset(tmp)
+                    self.i32c(0)
+                    self.lget(tmp)
+                    self.op(0x6B)
+                    self.free(tmp)
+                    self.wrap(xt)
+                }
+                break
+            case UnOp.BitNot:
+                if (vt(xt) == I64) {
+                    self.i64c(-1)
+                    self.op(0x85)
+                } else {
+                    self.i32c(-1)
+                    self.op(0x73)
+                    self.wrap(xt)
+                }
+                break
+        }
+        self.convert(xt, t)
+    }
+
+    function binary(e: Expr, op: BinOp, a: Expr, b: Expr, t: Ty) {
+        if (isCompare(op) || op == BinOp.And || op == BinOp.Or) {
+            self.cond(e)
+            return
+        }
+        // `m.n!` where `m.n != null` narrowed it: a string, number or boolean that is not `T || null` cannot
+        // be null, and its 0 is not `null`
+        if (op == BinOp.Coalesce) {
+            const at = self.ty(a)
+            if (at is Ty.Str || at is Ty.Int || at is Ty.Float || at is Ty.Bool || at is Ty.Num) {
+                self.expr(a)
+                self.convert(at, t)
+                return
+            }
+        }
+        if (op == BinOp.Coalesce) {
+            const at = self.ty(a)
+            const inner = norm(nonNull(at))
+            const w = vt(t) ?? I32
+            self.expr(a)
+            const x = self.tmp(vt(at) ?? I32)
+            self.ltee(x)
+            self.isNullTest(at)
+            self.open(0x04, w)
+            self.expr(b)
+            const bt = self.ty(b)
+            self.convert(bt, t)
+            // `x ?? panic(...)`: no value comes from there
+            if (bt is Ty.Never) {
+                self.op(0x00)
+            }
+            self.elseBranch()
+            self.lget(x)
+            heap.fromNullable(self, inner)
+            self.convert(inner, t)
+            self.end()
+            self.free(x)
+            return
+        }
+        // A side is an `any`: json.av's `dyn_op`, anys.av
+        if (self.ty(a) is Ty.Dyn || self.ty(b) is Ty.Dyn) {
+            anys.anyBinary(self, e, op, a, b)
+            return
+        }
+        if (op == BinOp.Add && t is Ty.Str) {
+            self.expr(a)
+            self.root(Ty.Str)
+            self.expr(b)
+            self.call("rt_concat")
+            return
+        }
+        const at = self.ty(a)
+        if (!isNum(at) || !isNum(self.ty(b))) {
+            self.unsupported(e.span, `the operator \`${op.symbol()}\` on these values`)
+            return
+        }
+        self.expr(a)
+        self.convert(at, t)
+        self.expr(b)
+        const bt = self.ty(b)
+        // A shift count is the right side's own type: brought to the left's
+        self.convert(bt, t)
+        self.binop(op, t, e.span)
+    }
+
+    function ifExpr(cond: Expr, then: Block, els: Expr || null, t: Ty) {
+        const w = vt(t)
+        self.cond(cond)
+        self.open(0x04, w ?? 0x40)
+        const tt0 = self.block(then)
+        if (tt0 != null) {
+            const tt = tt0!
+            self.convert(tt, t)
+            if (w == null && vt(tt) != null) {
+                self.op(0x1A)
+            }
+            if (w != null && tt is Ty.Never) {
+                self.op(0x00)
+            }
+        } else {
+            if (w != null) {
+                self.op(0x00)
+            }
+        }
+        self.elseBranch()
+        if (els != null) {
+            const x = els!
+            self.expr(x)
+            const xt = self.ty(x)
+            self.convert(xt, t)
+            if (w == null && vt(xt) != null && !self.noValue(x)) {
+                self.op(0x1A)
+            }
+            if (w != null && xt is Ty.Never) {
+                self.op(0x00)
+            }
+        } else {
+            if (w != null) {
+                self.zero(w!)
+            }
+        }
+        self.end()
+    }
+
+    function optMethodCall(e: Expr, recv: Expr, method: Ident, args: Arg[], t: Ty) {
+        // Null when the receiver is null; else the call, with the receiver as its `T`
+        const rt0 = self.ty(recv)
+        const inner = norm(nonNull(rt0))
+        const or0 = self.info.optRet.get(e.id)
+        const ret = if (or0 != null) { norm(or0!) } else { nonNull(t) }
+        const s = self.keepExpr(recv, rt0)
+        // A method without a result: the `if` has none either, then a null
+        const w = if (vt(ret) == null) { null } else { vt(t) }
+        self.load(Place.Frame(s), rt0)
+        self.isNullTest(rt0)
+        self.open(0x04, w ?? 0x40)
+        if (w != null) {
+            self.zero(w!)
+        }
+        self.elseBranch()
+        self.load(Place.Frame(s), rt0)
+        self.convert(rt0, inner)
+        const s2 = self.keep(inner)
+        const savedRecv = self.recvOverride
+        const savedRet = self.retOverride
+        self.recvOverride = Override { id: recv.id, slot: s2, ty: inner }
+        self.retOverride = Override { id: e.id, slot: 0, ty: ret }
+        self.method(e, recv, method, args)
+        self.recvOverride = savedRecv
+        self.retOverride = savedRet
+        self.convert(ret, t)
+        if (w == null && vt(ret) != null) {
+            self.op(0x1A)
+        }
+        self.end()
+        if (w == null) {
+            const tw = vt(t)
+            if (tw != null) {
+                self.zero(tw!)
+            }
+        }
+    }
+
+    function intConst(v: integer, t: Ty) {
+        const w = vt(t)
+        if (w == I64) {
+            self.i64c(v)
+        } else if (w == F64) {
+            self.f64c(number(v))
+        } else if (w == F32) {
+            self.f32c(number(v))
+        } else {
+            self.i32c(v)
+        }
+    }
+
+    // The value of an expression made of whole-number constants only (as its type holds it).
+    function constInt(e: Expr): integer || null {
+        const t = self.ty(e)
+        switch (e.kind) {
+            case ExprKind.Int(v): return fitConst(t, v)
+            case ExprKind.Bool(b):
+                if (t is Ty.Bool) { return if (b) { 1 } else { 0 } }
+                return null
+            case ExprKind.Ident(n):
+                if (self.lookup(n) != null) { return null }
+                const c = self.consts.get(n)
+                if (c == null) { return null }
+                return fitConst(t, c!)
+            case ExprKind.Unary(op, x):
+                if ((op == UnOp.Neg || op == UnOp.BitNot) && sameTy(self.ty(x), t)) {
+                    const v = self.constInt(x)
+                    if (v == null) { return null }
+                    return fitConst(t, if (op == UnOp.Neg) { wrappingNeg(v!) } else { ~v! })
+                }
+                return null
+            case ExprKind.Binary(op, a, b):
+                if (!(sameTy(self.ty(a), t) && sameTy(self.ty(b), t) && t.isInteger())) { return null }
+                const x0 = self.constInt(a)
+                if (x0 == null) { return null }
+                const y0 = self.constInt(b)
+                if (y0 == null) { return null }
+                const x = x0!
+                const y = y0!
+                const nbits = if (t is Ty.Num(nk)) { nk.bits() } else { 64 }
+                const count = y & (nbits - 1)
+                switch (op) {
+                    case BinOp.Add: return fitConst(t, x + y)
+                    case BinOp.Sub: return fitConst(t, x - y)
+                    case BinOp.Mul: return fitConst(t, x * y)
+                    case BinOp.BitAnd: return fitConst(t, x & y)
+                    case BinOp.BitOr: return fitConst(t, x | y)
+                    case BinOp.BitXor: return fitConst(t, x ^ y)
+                    case BinOp.Shl: return fitConst(t, x << count)
+                    case BinOp.Shr:
+                        if (!signed(t)) { return fitConst(t, (if (nbits == 64) { x } else { x & ((1 << nbits) - 1) }) >>> count) }
+                        return fitConst(t, x >> count)
+                    case BinOp.UShr: return fitConst(t, (if (nbits == 64) { x } else { x & ((1 << nbits) - 1) }) >>> count)
+                    default: return null
+                }
+            default: return null
+        }
+    }
+
+    // Brings a whole number held in an i32 back into its type's range.
+    function wrap(t: Ty) {
+        if (isKind(t, NumKind.I8)) {
+            self.op(0xC0)
+        } else if (isKind(t, NumKind.I16)) {
+            self.op(0xC1)
+        } else if (isKind(t, NumKind.U8)) {
+            self.i32c(255)
+            self.op(0x71)
+        } else if (isKind(t, NumKind.U16)) {
+            self.i32c(0xFFFF)
+            self.op(0x71)
+        }
+    }
+
+    // Changes the value on the stack of type `from` into one of type `to`.
+    function convert(from0: Ty, to0: Ty) {
+        const from = norm(from0)
+        const to = norm(to0)
+        if (sameTy(from, to) || to is Ty.Void || to is Ty.Never || to is Ty.Err || from is Ty.Never || from is Ty.Err) {
+            return
+        }
+        if (from is Ty.Null) {
+            const w = vt(to)
+            if (w != null && w! != I32) {
+                self.op(0x1A)
+                self.zero(w!)
+            }
+            return
+        }
+        if (to is Ty.Dyn) {
+            anys.toDyn(self, from)
+            return
+        }
+        if (from is Ty.Dyn) {
+            const ca = self.convAt
+            self.convAt = null
+            if (ca != null && !isNoSpan(ca!)) {
+                // The place for a panic of the check, read by `av_panic_at` (rt.av), then cleared
+                const word = L_CONVPOS
+                const pos = self.position(ca!)
+                self.i32c(word)
+                self.i32c(pos)
+                self.mem(0x36, 2, 0)
+                anys.fromDyn(self, to)
+                self.i32c(word)
+                self.i32c(0)
+                self.mem(0x36, 2, 0)
+            } else {
+                anys.fromDyn(self, to)
+            }
+            return
+        }
+        if (from is Ty.Nullable && to is Ty.Nullable) {
+            return
+        }
+        if (from is Ty.Nullable(inner0)) {
+            const inner = norm(inner0)
+            heap.fromNullable(self, inner)
+            self.convert(inner, to)
+            return
+        }
+        if (to is Ty.Nullable(inner0)) {
+            const inner = norm(inner0)
+            self.convert(from, inner)
+            heap.toNullable(self, inner)
+            return
+        }
+        // An enum's value has no class record for the interface routines to pick by
+        if (to is Ty.Interface) {
+            const sn = structOrEnumName(from)
+            if (sn != null && enums.isEnum(self, sn!)) {
+                anys.toDyn(self, Ty.Enum(sn!))
+                return
+            }
+        }
+        if ((from is Ty.Struct && to is Ty.Interface) || (from is Ty.Interface && to is Ty.Struct) || (from is Ty.Struct && to is Ty.Struct)) {
+            return
+        }
+        const a = vt(from)
+        const b = vt(to)
+        if (a == I32 && b == I64) {
+            self.op(if (signed(from)) { 0xAC } else { 0xAD })
+        } else if (a == I64 && b == I32) {
+            self.op(0xA7)
+            self.wrap(to)
+        } else if (a == I32 && b == I32) {
+            if (!(from is Ty.Bool)) {
+                self.wrap(to)
+            }
+        } else if (a == I64 && b == F64) {
+            self.op(if (isKind(from, NumKind.U64)) { 0xBA } else { 0xB9 })
+        } else if (a == I32 && b == F64) {
+            self.op(if (signed(from)) { 0xB7 } else { 0xB8 })
+        } else if (a == I64 && b == F32) {
+            self.op(if (isKind(from, NumKind.U64)) { 0xB5 } else { 0xB4 })
+        } else if (a == I32 && b == F32) {
+            self.op(if (signed(from)) { 0xB2 } else { 0xB3 })
+        } else if (a == F64 && b == F32) {
+            self.op(0xB6)
+        } else if (a == F32 && b == F64) {
+            self.op(0xBB)
+        } else if (a != null && b == null) {
+            self.op(0x1A)
+        }
+    }
+
+    // Left and right on the stack (of type `t`): the result.
+    function binop(op: BinOp, t: Ty, span: Span) {
+        if (t is Ty.Str && op == BinOp.Add) {
+            self.call("rt_concat")
+            return
+        }
+        if (isCompare(op)) {
+            self.compare(op, t)
+            return
+        }
+        self.arith(op, t, span)
+    }
+
+    function arith(op: BinOp, t: Ty, span: Span) {
+        const w = vt(t)
+        if (w == F64 || w == F32) {
+            const d = w == F64
+            switch (op) {
+                case BinOp.Add:
+                    self.op(if (d) { 0xA0 } else { 0x92 })
+                    break
+                case BinOp.Sub:
+                    self.op(if (d) { 0xA1 } else { 0x93 })
+                    break
+                case BinOp.Mul:
+                    self.op(if (d) { 0xA2 } else { 0x94 })
+                    break
+                case BinOp.Div:
+                    self.op(if (d) { 0xA3 } else { 0x95 })
+                    break
+                case BinOp.Rem:
+                case BinOp.Pow:
+                    // In the runtime's routines, on the bits of doubles
+                    const r = self.tmp(F64)
+                    if (!d) {
+                        self.op(0xBB)
+                    }
+                    self.lset(r)
+                    if (!d) {
+                        self.op(0xBB)
+                    }
+                    self.op(0xBD)
+                    self.lget(r)
+                    self.op(0xBD)
+                    self.free(r)
+                    self.call(if (op == BinOp.Rem) { "rt_f64_rem" } else { "rt_f64_pow" })
+                    self.op(0xBF)
+                    if (!d) {
+                        self.op(0xB6)
+                    }
+                    break
+                default:
+                    self.unsupported(span, `the operator \`${op.symbol()}\` on numbers with a fraction`)
+                    break
+            }
+            return
+        }
+        if (w == I64) {
+            const s = signed(t)
+            switch (op) {
+                case BinOp.Add:
+                    self.op(0x7C)
+                    break
+                case BinOp.Sub:
+                    self.op(0x7D)
+                    break
+                case BinOp.Mul:
+                    self.op(0x7E)
+                    break
+                case BinOp.BitAnd:
+                    self.op(0x83)
+                    break
+                case BinOp.BitOr:
+                    self.op(0x84)
+                    break
+                case BinOp.BitXor:
+                    self.op(0x85)
+                    break
+                case BinOp.Shl:
+                    self.op(0x86)
+                    break
+                case BinOp.Shr:
+                    self.op(if (s) { 0x87 } else { 0x88 })
+                    break
+                case BinOp.UShr:
+                    self.op(0x88)
+                    break
+                case BinOp.Div:
+                case BinOp.Rem:
+                    self.divide(op, true, s, span)
+                    break
+                case BinOp.Pow:
+                    const pos = self.position(span)
+                    self.i32c(pos)
+                    self.call(if (s) { "rt_wasi_ipow" } else { "rt_wasi_upow" })
+                    break
+                default:
+                    self.unsupported(span, "this operator on whole numbers")
+                    break
+            }
+            return
+        }
+        const s = signed(t)
+        const nbits = if (t is Ty.Num(k)) { k.bits() } else { 32 }
+        switch (op) {
+            case BinOp.Add:
+                self.op(0x6A)
+                break
+            case BinOp.Sub:
+                self.op(0x6B)
+                break
+            case BinOp.Mul:
+                self.op(0x6C)
+                break
+            case BinOp.BitAnd:
+                self.op(0x71)
+                break
+            case BinOp.BitOr:
+                self.op(0x72)
+                break
+            case BinOp.BitXor:
+                self.op(0x73)
+                break
+            case BinOp.Shl:
+            case BinOp.Shr:
+            case BinOp.UShr:
+                self.i32c(nbits - 1)
+                self.op(0x71)
+                if (op == BinOp.Shl) {
+                    self.op(0x74)
+                } else if (op == BinOp.Shr && s) {
+                    self.op(0x75)
+                } else {
+                    // A narrow signed type: its own bits, shifted in zeros
+                    if (s && nbits < 32) {
+                        const c = self.tmp(I32)
+                        self.lset(c)
+                        self.i32c(if (nbits == 8) { 255 } else { 0xFFFF })
+                        self.op(0x71)
+                        self.lget(c)
+                        self.free(c)
+                    }
+                    self.op(0x76)
+                }
+                break
+            case BinOp.Div:
+            case BinOp.Rem:
+                self.divide(op, false, s, span)
+                break
+            case BinOp.Pow:
+                // As an integer, then cut to the type
+                const r = self.tmp(I32)
+                self.lset(r)
+                self.op(if (s) { 0xAC } else { 0xAD })
+                self.lget(r)
+                self.op(if (s) { 0xAC } else { 0xAD })
+                self.free(r)
+                const pos = self.position(span)
+                self.i32c(pos)
+                self.call(if (s) { "rt_wasi_ipow" } else { "rt_wasi_upow" })
+                self.op(0xA7)
+                break
+            default:
+                self.unsupported(span, "this operator on whole numbers")
+                break
+        }
+        if (nbits < 32 || op == BinOp.Pow) {
+            self.wrap(t)
+        }
+    }
+
+    // `/` and `%` of whole numbers: a panic for a divisor of 0; the smallest number divided by -1 is itself
+    // (remainder 0), as the other targets give it.
+    function divide(op: BinOp, wide: boolean, s: boolean, span: Span) {
+        const w = if (wide) { I64 } else { I32 }
+        const a = self.tmp(w)
+        const b = self.tmp(w)
+        self.lset(b)
+        self.lset(a)
+        self.lget(b)
+        self.op(if (wide) { 0x50 } else { 0x45 })
+        self.open(0x04, 0x40)
+        const msg = if (op == BinOp.Div) { "attempt to divide by zero" } else { "attempt to calculate the remainder with a divisor of zero" }
+        heap.panicText(self, msg, span)
+        self.end()
+        if (s) {
+            self.lget(b)
+            if (wide) {
+                self.i64c(-1)
+                self.op(0x51)
+            } else {
+                self.i32c(-1)
+                self.op(0x46)
+            }
+            self.open(0x04, w)
+            if (op == BinOp.Div) {
+                self.zero(w)
+                self.lget(a)
+                self.op(if (wide) { 0x7D } else { 0x6B })
+            } else {
+                self.zero(w)
+            }
+            self.elseBranch()
+        }
+        self.lget(a)
+        self.lget(b)
+        const isDiv = op == BinOp.Div
+        let code = 0
+        if (wide) {
+            code = if (isDiv) { if (s) { 0x7F } else { 0x80 } } else { if (s) { 0x81 } else { 0x82 } }
+        } else {
+            code = if (isDiv) { if (s) { 0x6D } else { 0x6E } } else { if (s) { 0x6F } else { 0x70 } }
+        }
+        self.op(code)
+        if (s) {
+            self.end()
+        }
+        self.free(a)
+        self.free(b)
+    }
+
+    // Compares the two values on the stack (of type `t`): 1 when `op` holds.
+    function compare(op: BinOp, t: Ty) {
+        if (op == BinOp.Eq || op == BinOp.Ne) {
+            const sn = structOrEnumName(t)
+            if (sn != null && enums.isEnum(self, sn!)) {
+                enums.enumEq(self, sn!)
+                if (op == BinOp.Ne) {
+                    self.op(0x45)
+                }
+                return
+            }
+        }
+        if (t is Ty.Str || isNullableStr(t)) {
+            if (op == BinOp.Eq) {
+                self.call("rt_str_eq")
+            } else if (op == BinOp.Ne) {
+                self.call("rt_str_eq")
+                self.op(0x45)
+            } else {
+                self.call("rt_str_cmp")
+                self.i32c(0)
+                self.op(if (op == BinOp.Lt) { 0x48 } else if (op == BinOp.Le) { 0x4C } else if (op == BinOp.Gt) { 0x4A } else { 0x4E })
+            }
+            return
+        }
+        const s = signed(t)
+        const w = vt(t)
+        let code = 0
+        if (w == F64) {
+            code = if (op == BinOp.Eq) { 0x61 } else if (op == BinOp.Ne) { 0x62 } else if (op == BinOp.Lt) { 0x63 } else if (op == BinOp.Gt) { 0x64 } else if (op == BinOp.Le) { 0x65 } else { 0x66 }
+        } else if (w == F32) {
+            code = if (op == BinOp.Eq) { 0x5B } else if (op == BinOp.Ne) { 0x5C } else if (op == BinOp.Lt) { 0x5D } else if (op == BinOp.Gt) { 0x5E } else if (op == BinOp.Le) { 0x5F } else { 0x60 }
+        } else if (w == I64) {
+            if (op == BinOp.Eq) {
+                code = 0x51
+            } else if (op == BinOp.Ne) {
+                code = 0x52
+            } else if (op == BinOp.Lt) {
+                code = if (s) { 0x53 } else { 0x54 }
+            } else if (op == BinOp.Gt) {
+                code = if (s) { 0x55 } else { 0x56 }
+            } else if (op == BinOp.Le) {
+                code = if (s) { 0x57 } else { 0x58 }
+            } else {
+                code = if (s) { 0x59 } else { 0x5A }
+            }
+        } else {
+            if (op == BinOp.Eq) {
+                code = 0x46
+            } else if (op == BinOp.Ne) {
+                code = 0x47
+            } else if (op == BinOp.Lt) {
+                code = if (s) { 0x48 } else { 0x49 }
+            } else if (op == BinOp.Gt) {
+                code = if (s) { 0x4A } else { 0x4B }
+            } else if (op == BinOp.Le) {
+                code = if (s) { 0x4C } else { 0x4D }
+            } else {
+                code = if (s) { 0x4E } else { 0x4F }
+            }
+        }
+        self.op(code)
+    }
+
+    // A condition: 1 or 0 onto the stack.
+    function cond(e: Expr) {
+        const k = e.kind
+        if (k is ExprKind.Binary(op, a, b) && op == BinOp.And) {
+            self.cond(a)
+            self.open(0x04, I32)
+            self.cond(b)
+            self.elseBranch()
+            self.i32c(0)
+            self.end()
+            return
+        }
+        if (k is ExprKind.Binary(op, a, b) && op == BinOp.Or) {
+            self.cond(a)
+            self.open(0x04, I32)
+            self.i32c(1)
+            self.elseBranch()
+            self.cond(b)
+            self.end()
+            return
+        }
+        if (k is ExprKind.Unary(op, x) && op == UnOp.Not) {
+            self.cond(x)
+            self.op(0x45)
+            return
+        }
+        // A side is an `any`: json.av's `dyn_cmp`, anys.av
+        if (k is ExprKind.Binary(op, a, b) && isCompare(op) && (self.ty(a) is Ty.Dyn || self.ty(b) is Ty.Dyn) && !(a.kind is ExprKind.Null) && !(b.kind is ExprKind.Null)) {
+            anys.anyBinary(self, e, op, a, b)
+            return
+        }
+        if (k is ExprKind.Binary(op, a, b) && isCompare(op)) {
+            const at = self.ty(a)
+            const bt = self.ty(b)
+            // With `null`: is the other side null?
+            if ((op == BinOp.Eq || op == BinOp.Ne) && (at is Ty.Null || bt is Ty.Null)) {
+                const x = if (at is Ty.Null) { b } else { a }
+                const xt = if (at is Ty.Null) { bt } else { at }
+                self.expr(x)
+                if (xt is Ty.Null) {
+                    self.op(0x1A)
+                    self.i32c(1)
+                } else {
+                    self.isNullTest(xt)
+                }
+                if (op == BinOp.Ne) {
+                    self.op(0x45)
+                }
+                return
+            }
+            const t = compareType(at, bt)
+            self.expr(a)
+            self.convert(at, t)
+            self.root(t)
+            self.expr(b)
+            self.convert(bt, t)
+            if (op == BinOp.Eq || op == BinOp.Ne) {
+                enums.equal(self, t)
+                if (op == BinOp.Ne) {
+                    self.op(0x45)
+                }
+            } else {
+                self.compare(op, t)
+            }
+            return
+        }
+        self.expr(e)
+        const t = self.ty(e)
+        // An `any` holds when it holds `true`
+        if (t is Ty.Dyn) {
+            anys.truth(self)
+        } else if (!(t is Ty.Bool)) {
+            self.convert(t, Ty.Bool)
+        }
+    }
+
+    // The value on the stack (of the nullable type `t`): 1 when it is `null`.
+    function isNullTest(t: Ty) {
+        const w = vt(t)
+        if (w == I64) {
+            self.op(0xA7)
+            self.op(0x45)
+        } else if (w == I32) {
+            self.op(0x45)
+        } else {
+            self.op(0x1A)
+            self.i32c(0)
+        }
+    }
+
+    // Works out the arguments of a call (in written order) onto the stack, as the parameters want them.
+    function args(args: Arg[], params0: (string, Ty)[], defaults: (Expr || null)[], span: Span): boolean {
+        const slots: (Expr || null)[] = []
+        for (let k = 0; k < params0.length; k++) { slots.push(null) }
+        let pos = 0
+        for (const a of args) {
+            const an = a.name
+            if (an != null) {
+                for (let k = 0; k < params0.length; k++) {
+                    if (params0[k].0 == an!.name) {
+                        slots[k] = a.value
+                        break
+                    }
+                }
+            } else {
+                if (pos < slots.length) {
+                    slots[pos] = a.value
+                }
+                pos += 1
+            }
+        }
+        const named = args.some((a) => a.name != null)
+        const order: (integer, Expr)[] = []
+        for (let k = 0; k < params0.length; k++) {
+            let e = slots[k]
+            if (e == null && k < defaults.length) {
+                e = defaults[k]
+            }
+            if (e == null) {
+                self.unsupported(span, "this call (an argument is missing)")
+                return false
+            }
+            order.push((k, e!))
+        }
+        // A `ref place` argument is passed as the reference, refs.av
+        const params: (string, Ty)[] = []
+        for (let k = 0; k < params0.length; k++) {
+            const (n, t) = params0[k]
+            let isRef = false
+            for (const (j, e) of order) {
+                if (j == k && refPlace(e) != null) { isRef = true }
+            }
+            params.push((n, if (isRef) { refs.REF_TY } else { t }))
+        }
+        if (named) {
+            // Named arguments are worked out in the order written, then put in place
+            const kept: integer[] = []
+            const done: boolean[] = []
+            for (let k = 0; k < params.length; k++) {
+                kept.push(0)
+                done.push(false)
+            }
+            const seq: integer[] = []
+            for (const a of args) {
+                for (let j = 0; j < order.length; j++) {
+                    if (order[j].1 == a.value) {
+                        seq.push(j)
+                        break
+                    }
+                }
+            }
+            for (let k = 0; k < params.length; k++) { seq.push(k) }
+            for (const k of seq) {
+                if (done[k]) { continue }
+                done[k] = true
+                const e = order[k].1
+                const p = refPlace(e)
+                if (p != null) {
+                    if (!refs.makeRef(self, p!)) {
+                        return false
+                    }
+                    kept[k] = self.keep(refs.REF_TY)
+                } else {
+                    kept[k] = self.keepExpr(e, params[k].1)
+                }
+            }
+            for (let k = 0; k < params.length; k++) {
+                self.load(Place.Frame(kept[k]), params[k].1)
+            }
+            return true
+        }
+        const n = order.length
+        for (let i = 0; i < n; i++) {
+            const (k, e) = order[i]
+            const p = refPlace(e)
+            if (p != null) {
+                if (!refs.makeRef(self, p!)) {
+                    return false
+                }
+            } else {
+                self.expr(e)
+                const et = self.ty(e)
+                self.convert(et, params[k].1)
+            }
+            if (i + 1 < n) {
+                const pt = params[k].1
+                self.root(pt)
+            }
+        }
+        return true
+    }
+
+    function callExpr(e: Expr, callee: Expr, args: Arg[]) {
+        const ck = self.info.calls.get(e.id)
+        if (ck == null) {
+            self.unsupported(e.span, "this kind of call")
+            return
+        }
+        switch (ck!) {
+            case CallKind.Fn(name):
+                const sig0 = self.info.fns.get(name)
+                if (sig0 == null) { return }
+                const sig = sig0!
+                if (sig.tparams.length > 0) {
+                    generics.genericCall(self, e, name, args)
+                    return
+                }
+                const params = normParams(sig.params)
+                if (self.rt && self.info.externs.has(name)) {
+                    if (!self.args(args, params, sig.defaults, e.span)) {
+                        return
+                    }
+                    rt.intrinsic(self, name, e.span)
+                    return
+                }
+                if (self.info.externs.has(name)) {
+                    if (self.args(args, params, sig.defaults, e.span)) {
+                        const ret = norm(sig.ret)
+                        libs.libExtern(self, name, ret, e.span)
+                        const t = self.ty(e)
+                        self.convert(ret, t)
+                    }
+                    return
+                }
+                if (!self.args(args, params, sig.defaults, e.span)) {
+                    return
+                }
+                const label = self.flabel(name)
+                self.call(label)
+                return
+            case CallKind.Builtin(b):
+                self.builtin(e, b, args)
+                return
+            case CallKind.Std(f):
+                self.stdCall(e, f.module, f.name, args)
+                return
+            case CallKind.Value:
+                if (self.ty(callee) is Ty.FnPtr) {
+                    lang.callFnptr(self, e, callee, args)
+                } else {
+                    lang.callValue(self, e, callee, args)
+                }
+                return
+            // A function held in an `any`: anys.av `anyCall`
+            case CallKind.Dyn:
+                if (args.every((a) => a.name == null)) {
+                    anys.anyCall(self, e, callee, args)
+                } else {
+                    self.unsupported(e.span, "this kind of call")
+                }
+                return
+        }
+    }
+
+    function method(e: Expr, recv: Expr, method: Ident, args: Arg[]) {
+        if (self.info.variants.has(e.id)) {
+            enums.variantNew(self, e, args)
+            return
+        }
+        const rop = self.info.rawOps.get(e.id)
+        if (rop == "address") {
+            self.expr(recv)
+            const t = self.ty(e)
+            self.convert(U32, t)
+            return
+        }
+        if (rop != null && recv.kind is ExprKind.Ident(tyName)) {
+            if (rop! == "sizeOf") {
+                const l = heap.rawLayout(self.info, tyName)
+                const size = if (l != null) { l!.size } else { 0 }
+                const t = self.ty(e)
+                self.intConst(size, t)
+            } else {
+                self.expr(args[0].value)
+                const at = self.ty(args[0].value)
+                self.convert(at, U32)
+            }
+            return
+        }
+        let kind = self.info.methods.get(e.id)
+        // A method of an instance of a generic class or enum: the instance's own, generics.av
+        if (kind != null && kind! is MethodKind.Struct(_)) {
+            const rn = structOrEnumName(nonNull(self.ty(recv)))
+            if (rn != null && generics.instance(rn!) != null) {
+                kind = MethodKind.Struct(rn!)
+            }
+        }
+        if (kind != null) {
+            let sname: string || null = null
+            if (kind! is MethodKind.Struct(s1)) { sname = s1 }
+            if (kind! is MethodKind.Static(s2)) { sname = s2 }
+            if (sname != null) {
+                const s = sname!
+                const generic = (self.info.structs.get(s)?.tparams.length ?? 0) > 0
+                if (heap.isClass(self, s) || self.info.rawTypes.has(s) || enums.isEnum(self, s) || generic) {
+                    const original = self.info.methods.get(e.id)
+                    const staticCall = original != null && original! is MethodKind.Static
+                    heap.classMethodCall(self, e, s, if (staticCall) { null } else { recv }, method, args)
+                    return
+                }
+            }
+            if (kind! is MethodKind.Iface(i)) {
+                const rt0 = self.ty(recv)
+                if (rt0 is Ty.Struct(k) && heap.isClass(self, k)) {
+                    heap.classMethodCall(self, e, k, recv, method, args)
+                } else if (rt0 is Ty.Enum(k) && enums.isEnum(self, k)) {
+                    // A generic function compiled for an enum: `T extends Named` is that enum
+                    heap.classMethodCall(self, e, k, recv, method, args)
+                } else if (rt0 is Ty.Interface(r)) {
+                    heap.ifaceMethodCall(self, e, dispatchIface(i, r), recv, method, args)
+                } else {
+                    self.unsupported(e.span, "calls through an interface type")
+                }
+                return
+            }
+            if (kind! is MethodKind.Array(m)) {
+                heap.arrayMethod(self, e, recv, m, args)
+                return
+            }
+            if (kind! is MethodKind.Dyn) {
+                anys.anyMethod(self, e, recv, method, args)
+                return
+            }
+            if (kind! is MethodKind.Str(m)) {
+                if (m == "len" && recv.kind is ExprKind.Str(s)) {
+                    self.i64c(s.length)
+                    return
+                }
+                heap.strMethod(self, e, recv, m, args)
+                return
+            }
+            if (kind! is MethodKind.Map(m)) {
+                maps.mapMethod(self, e, recv, m, args)
+                return
+            }
+            if (kind! is MethodKind.Set(m)) {
+                maps.mapMethod(self, e, recv, m, args)
+                return
+            }
+        }
+        self.unsupported(e.span, `the method \`${method.name}\` here`)
+    }
+
+    function builtin(e: Expr, b: string, args: Arg[]) {
+        const t = self.ty(e)
+        const at = if (args.length > 0) { self.ty(args[0].value) } else { Ty.Void }
+        // `fnptr(f)` / a function where a `fnptr` is expected: its place in the table (lang.av)
+        if (b == TO_FNPTR) {
+            if (args.length > 0 && args[0].value.kind is ExprKind.Ident(n) && self.info.fns.has(n) && !self.info.externs.has(n)) {
+                lang.fnptrValue(self, n)
+            } else {
+                self.unsupported(e.span, "a function pointer to anything but a top-level function of the program")
+            }
+            return
+        }
+        if (b == FNPTR_AT) {
+            if (args.length > 0) {
+                self.expr(args[0].value)
+                const a0 = self.ty(args[0].value)
+                self.convert(a0, U32)
+            }
+            return
+        }
+        // `__main_task()` (library modules): the program has one task, the main one
+        if (b == MAIN_TASK) {
+            self.i32c(1)
+            return
+        }
+        // `__offset_of(this, "field")`: where a field of a `raw` type starts
+        if (b == OFFSET_OF) {
+            let off: integer || null = null
+            if (args.length > 1) {
+                const a0 = self.ty(args[0].value)
+                if (a0 is Ty.Struct(s) && args[1].value.kind is ExprKind.Str(fname)) {
+                    const l = heap.rawLayout(self.info, s)
+                    if (l != null) {
+                        for (const x of l!.fields) {
+                            if (x.0 == fname) {
+                                off = x.1
+                                break
+                            }
+                        }
+                    }
+                }
+            } else if (args.length == 1) {
+                off = null
+            }
+            self.intConst(off ?? 0, Ty.Int)
+            return
+        }
+        // What `embed_bytes` became (`check.BYTES`): the bytes in the data, copied into a new array.
+        if (b == BYTES) {
+            let bytes: u8[] = []
+            if (args.length > 0 && args[0].value.kind is ExprKind.Str(s)) {
+                bytes = textBytes(s)
+            }
+            if (!(t is Ty.Array)) { return }
+            if (t is Ty.Array(et0)) {
+                const et = norm(et0)
+                heap.newArray(self, bytes.length, et)
+                if (bytes.length > 0) {
+                    const arr = self.keep(t)
+                    const src = self.m.addData(bytes, 1)
+                    self.load(Place.Frame(arr), U32)
+                    self.mem(0x28, 2, 8)
+                    self.i32c(src)
+                    self.i32c(bytes.length)
+                    self.opBytes([0xFC, 0x0A, 0x00, 0x00])
+                    self.load(Place.Frame(arr), U32)
+                }
+            }
+            return
+        }
+        switch (b) {
+            case "print":
+                self.printBuiltin(e, args)
+                return
+            case "assert":
+            case "panic":
+                const ok = self.open(0x02, 0x40)
+                if (b == "assert") {
+                    self.cond(args[0].value)
+                    self.brIf(ok)
+                }
+                const msgArg: Arg || null = if (b == "assert") { if (args.length > 1) { args[1] } else { null } } else { if (args.length > 0) { args[0] } else { null } }
+                let head = ""
+                if (b == "assert") {
+                    head = if (msgArg != null) { "assertion failed: " } else { "assertion failed" }
+                }
+                if (msgArg != null && !(msgArg!.value.kind is ExprKind.Str)) {
+                    const m = msgArg!.value
+                    self.strConst(head)
+                    self.root(Ty.Str)
+                    self.expr(m)
+                    const mt = self.ty(m)
+                    heap.toText(self, mt, m.span)
+                    self.call("rt_concat")
+                } else {
+                    if (msgArg != null && msgArg!.value.kind is ExprKind.Str(s)) {
+                        head = head + s
+                    }
+                    self.strConst(head)
+                }
+                const pos = self.position(e.span)
+                self.i32c(pos)
+                self.call("rt_wasi_panic")
+                // A panic inside a `try` comes back here with the error being thrown
+                const tgt = self.excTarget()
+                self.br(tgt)
+                self.end()
+                return
+            case "int":
+            case "i8":
+            case "i16":
+            case "i32":
+            case "u8":
+            case "u16":
+            case "u32":
+            case "u64":
+            case "usize":
+                self.expr(args[0].value)
+                if ((at is Ty.Float || isKind(at, NumKind.F32)) && b != "int") {
+                    // A sized number: toward zero, saturated (NaN is 0), then cut to the type
+                    if (!(at is Ty.Float)) {
+                        self.op(0xBB)
+                    }
+                    self.opBytes([0xFC, 0x06])
+                    self.convert(Ty.Int, t)
+                } else if (at is Ty.Float || isKind(at, NumKind.F32)) {
+                    if (!(at is Ty.Float)) {
+                        self.op(0xBB)
+                    }
+                    self.op(0xBD)
+                    const pos = self.position(e.span)
+                    self.i32c(pos)
+                    self.call("rt_f64_to_int")
+                    self.convert(Ty.Int, t)
+                } else if (at is Ty.Int || at is Ty.Num || at is Ty.Bool) {
+                    const from = if (at is Ty.Bool) { Ty.Num(NumKind.U8) } else { at }
+                    self.convert(from, t)
+                } else if (at is Ty.Str && b == "int") {
+                    const pos = self.position(e.span)
+                    self.i32c(pos)
+                    self.call("rt_parse_int")
+                } else {
+                    self.unsupported(e.span, `converting a \`${demangle(at.show())}\``)
+                }
+                return
+            case "float":
+            case "f32":
+            case TO_NUMBER:
+                self.expr(args[0].value)
+                if (at is Ty.Str) {
+                    const pos = self.position(e.span)
+                    self.i32c(pos)
+                    self.call("rt_parse_f64")
+                    self.op(0xBF)
+                    self.convert(Ty.Float, t)
+                } else {
+                    self.convert(at, t)
+                }
+                return
+            case "str":
+                const x = args[0].value
+                self.expr(x)
+                const xt = self.ty(x)
+                heap.toText(self, xt, x.span)
+                return
+            default:
+                break
+        }
+        if ((b == "sqrt" || b == "floor" || b == "ceil" || b == "trunc" || b == "abs" || b == "round") && (t is Ty.Float || isKind(t, NumKind.F32))) {
+            self.expr(args[0].value)
+            self.convert(at, t)
+            self.floatUnary(b, t)
+            return
+        }
+        if (b == "abs" && t.isInteger()) {
+            self.expr(args[0].value)
+            self.convert(at, t)
+            if (signed(t)) {
+                const w = vt(t)!
+                const x = self.tmp(w)
+                self.ltee(x)
+                self.zero(w)
+                self.compare(BinOp.Lt, t)
+                self.open(0x04, w)
+                self.zero(w)
+                self.lget(x)
+                self.arith(BinOp.Sub, t, e.span)
+                self.elseBranch()
+                self.lget(x)
+                self.end()
+                self.free(x)
+            }
+            return
+        }
+        if (b == "min" || b == "max" || b == "pow") {
+            const x = self.keepExpr(args[0].value, t)
+            const y = self.keepExpr(args[1].value, t)
+            if (b == "pow") {
+                self.load(Place.Frame(x), t)
+                self.load(Place.Frame(y), t)
+                self.arith(BinOp.Pow, t, e.span)
+                return
+            }
+            const w = vt(t) ?? I32
+            self.load(Place.Frame(x), t)
+            self.load(Place.Frame(y), t)
+            self.compare(if (b == "min") { BinOp.Lt } else { BinOp.Gt }, t)
+            self.open(0x04, w)
+            self.load(Place.Frame(x), t)
+            self.elseBranch()
+            self.load(Place.Frame(y), t)
+            self.end()
+            return
+        }
+        if (b == "__rethrow") {
+            heap.rethrow(self, e.span)
+            return
+        }
+        if (b == "__exact_div") {
+            const params: (string, Ty)[] = [("a0", Ty.Float), ("a1", Ty.Float)]
+            const none: (Expr || null)[] = []
+            if (self.args(args, params, none, e.span)) {
+                self.call("rt_lm_exact_div")
+                self.convert(Ty.Float, t)
+            }
+            return
+        }
+        self.unsupported(e.span, `\`${trimUnderscores(b)}\``)
+    }
+
+    function printBuiltin(e: Expr, args: Arg[]) {
+        const saved = self.f.frame
+        // Every value is worked out first, then turned into text: an array a later argument changes is shown
+        // as it is then
+        const pieces: heap.Piece[] = []
+        for (let i = 0; i < args.length; i++) {
+            if (i > 0) {
+                heap.textPiece(pieces, " ")
+            }
+            heap.printValue(self, args[i].value, pieces)
+        }
+        heap.textPiece(pieces, "\n")
+        let acc: integer || null = null
+        for (const p of pieces) {
+            switch (p) {
+                case heap.Piece.Text(s):
+                    acc = heap.pieceText(self, s, acc)
+                    break
+                case heap.Piece.Value(slot, t):
+                    if (acc == null) {
+                        acc = heap.pieceText(self, "", acc)
+                    }
+                    const a = acc!
+                    self.load(Place.Frame(a), Ty.Str)
+                    self.load(Place.Frame(slot), t)
+                    heap.toText(self, t, e.span)
+                    self.call("rt_concat")
+                    self.store(Place.Frame(a), Ty.Str)
+                    break
+            }
+        }
+        const slot = acc!
+        self.i32c(1)
+        self.load(Place.Frame(slot), Ty.Str)
+        self.call("rt_wasi_write")
+        self.f.frame = saved
+    }
+
+    // Bytes of code as they are.
+    function opBytes(bs: integer[]) {
+        for (const b of bs) { self.f.code.push(u8(b)) }
+    }
+
+    // Sqrt, floor, ceil, trunc, abs, round of the value on the stack.
+    function floatUnary(f: string, t: Ty) {
+        const d = t is Ty.Float
+        switch (f) {
+            case "sqrt":
+                self.op(if (d) { 0x9F } else { 0x91 })
+                break
+            case "floor":
+                self.op(if (d) { 0x9C } else { 0x8E })
+                break
+            case "ceil":
+                self.op(if (d) { 0x9B } else { 0x8D })
+                break
+            case "trunc":
+                self.op(if (d) { 0x9D } else { 0x8F })
+                break
+            case "abs":
+                self.op(if (d) { 0x99 } else { 0x8B })
+                break
+            default:
+                // round: halfway away from zero, as the runtime's routine does it
+                if (!d) {
+                    self.op(0xBB)
+                }
+                self.op(0xBD)
+                self.call("rt_f64_round")
+                self.op(0xBF)
+                if (!d) {
+                    self.op(0xB6)
+                }
+                break
+        }
+    }
+
+    // A `std` constant (`math.PI`).
+    function stdConst(e: Expr, n: string, t: Ty) {
+        let last = n
+        for (let i = n.length - 1; i >= 0; i--) {
+            const c = n.slice(i, i + 1)
+            if (c == "." || c == ":") {
+                last = n.slice(i + 1)
+                break
+            }
+        }
+        let v = 0.0
+        switch (last) {
+            case "PI":
+                v = 3.141592653589793
+                break
+            case "E":
+                v = 2.718281828459045
+                break
+            case "TAU":
+                v = 6.283185307179586
+                break
+            case "INFINITY":
+                v = 1.0 / 0.0
+                break
+            case "NAN":
+                v = Math.NAN
+                break
+            default:
+                self.unsupported(e.span, `the constant \`${n}\``)
+                return
+        }
+        if (isKind(t, NumKind.F32)) {
+            self.f32c(v)
+        } else {
+            self.f64c(v)
+        }
+    }
+
+    function stdCall(e: Expr, module: string, name: string, args: Arg[]) {
+        const t = self.ty(e)
+        // Second call stacks: WebAssembly cannot switch stacks; runtime/x86/fiber.av is x86's
+        if (module == "fiber") {
+            self.unsupported(e.span, `\`fiber.${name}\` (WebAssembly cannot switch call stacks)`)
+            return
+        }
+        // No other programs in WASI's sandbox, no file of its own; times not done yet
+        if ((module == "process" && (name == "spawn" || name == "writeTo" || name == "closeInput" || name == "readLineFrom" || name == "readBytesFrom" || name == "wait" || name == "kill" || name == "exePath")) || (module == "fs" && name == "setModified")) {
+            self.unsupported(e.span, `\`${module}.${name}\``)
+            return
+        }
+        // A WASI program sees only the folders the runtime shares, under the names it gives them: there is no
+        // real path to give
+        if (module == "fs" && name == "realPath") {
+            self.unsupported(e.span, "`fs.realPath` (a WASI program sees only the folders the runtime shares, not real paths)")
+            return
+        }
+        // No allocation counter in this runtime yet; no `poll` of standard input in WASI's calls here
+        if (module == "process" && (name == "allocCount" || name == "allocBytes")) {
+            self.unsupported(e.span, `\`${module}.${name}\``)
+            return
+        }
+        if (module == "process" && name == "readBytes" && args.length > 1) {
+            self.unsupported(e.span, "`process.readBytes` with a time limit")
+            return
+        }
+        if (module == "math" && (name == "sqrt" || name == "floor" || name == "ceil" || name == "trunc" || name == "abs" || name == "round") && t is Ty.Float) {
+            self.expr(args[0].value)
+            const at = self.ty(args[0].value)
+            self.convert(at, t)
+            self.floatUnary(name, t)
+            return
+        }
+        if (module == "math" && name == "pow" && t is Ty.Float) {
+            self.builtin(e, "pow", args)
+            return
+        }
+        if (module == "math" && (name == "min" || name == "max") && (t is Ty.Float || isKind(t, NumKind.F32))) {
+            const d = t is Ty.Float
+            const w = if (d) { F64 } else { F32 }
+            const x = self.keepExpr(args[0].value, t)
+            const y = self.keepExpr(args[1].value, t)
+            for (const (a, b) of [(x, y), (y, x)]) {
+                self.load(Place.Frame(a), t)
+                self.load(Place.Frame(a), t)
+                self.op(if (d) { 0x62 } else { 0x5C })
+                self.open(0x04, w)
+                self.load(Place.Frame(b), t)
+                self.elseBranch()
+            }
+            self.load(Place.Frame(x), t)
+            self.load(Place.Frame(y), t)
+            self.op(if (name == "min" && d) { 0xA4 } else if (name == "max" && d) { 0xA5 } else if (name == "min") { 0x96 } else { 0x97 })
+            self.end()
+            self.end()
+            return
+        }
+        if (module == "process" && name == "exit") {
+            self.expr(args[0].value)
+            const at = self.ty(args[0].value)
+            self.convert(at, U32)
+            self.call("proc_exit")
+            return
+        }
+        if (module == "mem" && libs.memCall(self, e, name, args)) {
+            return
+        }
+        if (libs.libStd(self, e, module, name, args)) {
+            return
+        }
+        self.unsupported(e.span, `\`${module}.${name}\``)
+    }
+
+    // A pattern's test on the stack, and (for a value that may be null) that it is not null.
+    function andNotNull(nn: integer || null) {
+        if (nn != null) {
+            self.load(Place.Frame(nn!), U32)
+            self.op(0x71)
+        }
+    }
+
+    function matchExpr(e: Expr, scrut: Expr, arms: Arm[]) {
+        const t = self.ty(e)
+        const st = self.ty(scrut)
+        const w = vt(t)
+        const done = self.open(0x02, w ?? 0x40)
+        const s = self.keepExpr(scrut, st)
+        // A value that may be null: the value itself (0 when null) and whether it is there, for the patterns
+        // of values
+        let vs = s
+        let vty = st
+        let nn: integer || null = null
+        if (st is Ty.Nullable(inner0)) {
+            const inner = norm(inner0)
+            self.load(Place.Frame(s), st)
+            self.isNullTest(st)
+            self.op(0x45)
+            nn = self.keep(U32)
+            const iw = vt(inner) ?? I32
+            self.load(Place.Frame(s), st)
+            self.isNullTest(st)
+            self.open(0x04, iw)
+            self.zero(iw)
+            self.elseBranch()
+            self.load(Place.Frame(s), st)
+            heap.fromNullable(self, inner)
+            self.end()
+            vs = self.keep(inner)
+            vty = inner
+        }
+        for (const arm of arms) {
+            const next = self.open(0x02, 0x40)
+            self.f.scopes.push(new Map())
+            let ok = true
+            // Any of the patterns
+            const any = self.open(0x02, 0x40)
+            let allCatch = false
+            let pending: Pending || null = null
+            for (const p of arm.pats) {
+                // On an `any`: by the record of what it holds, anys.av
+                if (st is Ty.Dyn && !(p is Pattern.Wild || p is Pattern.Bind)) {
+                    const r = anys.anyPattern(self, p, s)
+                    if (r != null) {
+                        self.brIf(any)
+                        const named = r!.named
+                        if (named != null && p is Pattern.Variant(_, _, binds, span)) {
+                            if (arm.pats.length == 1) {
+                                pending = Pending { en: named!.en, tag: named!.tag, binds: binds, slot: named!.slot }
+                            } else {
+                                self.unsupported(span, "names in a variant pattern of an arm with several patterns")
+                            }
+                        }
+                    } else {
+                        self.unsupported(p.span(), "this pattern on an `any`")
+                        ok = false
+                    }
+                    continue
+                }
+                switch (p) {
+                    case Pattern.Wild(_):
+                        allCatch = true
+                        break
+                    case Pattern.Bind(id):
+                        const v = self.declare(id.name, st)
+                        self.load(Place.Frame(s), st)
+                        self.store(v.place, st)
+                        allCatch = true
+                        break
+                    case Pattern.Int(v, _):
+                        self.load(Place.Frame(vs), vty)
+                        self.intConst(v, vty)
+                        self.compare(BinOp.Eq, vty)
+                        self.andNotNull(nn)
+                        self.brIf(any)
+                        break
+                    case Pattern.Bool(v, _):
+                        self.load(Place.Frame(vs), vty)
+                        self.i32c(if (v) { 1 } else { 0 })
+                        self.op(0x46)
+                        self.andNotNull(nn)
+                        self.brIf(any)
+                        break
+                    case Pattern.Str(v, _):
+                        self.load(Place.Frame(vs), vty)
+                        self.convert(vty, Ty.Str)
+                        self.strConst(v)
+                        self.call("rt_str_eq")
+                        self.andNotNull(nn)
+                        self.brIf(any)
+                        break
+                    case Pattern.Null(_):
+                        self.load(Place.Frame(s), st)
+                        self.isNullTest(st)
+                        self.brIf(any)
+                        break
+                    case Pattern.Range(lo, hi, inclusive, _):
+                        self.load(Place.Frame(vs), vty)
+                        self.intConst(lo, vty)
+                        self.compare(BinOp.Ge, vty)
+                        self.load(Place.Frame(vs), vty)
+                        self.intConst(hi, vty)
+                        self.compare(if (inclusive) { BinOp.Le } else { BinOp.Lt }, vty)
+                        self.op(0x71)
+                        self.andNotNull(nn)
+                        self.brIf(any)
+                        break
+                    case Pattern.Variant(_, variant, binds, span):
+                        const en0 = structOrEnumName(nonNull(st))
+                        if (en0 == null || !enums.isEnum(self, en0!)) {
+                            self.unsupported(span, "this pattern")
+                            ok = false
+                            break
+                        }
+                        const en = en0!
+                        const tag = enums.variantTest(self, en, variant, s)
+                        if (tag != null) {
+                            self.andNotNull(nn)
+                            self.brIf(any)
+                            if (binds.some((x) => !(x is Pattern.Wild))) {
+                                if (arm.pats.length == 1) {
+                                    pending = Pending { en: en, tag: tag!, binds: binds, slot: s }
+                                } else {
+                                    self.unsupported(span, "names in a variant pattern of an arm with several patterns")
+                                }
+                            }
+                        } else {
+                            ok = false
+                        }
+                        break
+                }
+            }
+            if (!allCatch) {
+                self.br(next)
+            }
+            self.end()
+            if (pending != null) {
+                const pd = pending!
+                pending = null
+                enums.variantBinds(self, pd.en, pd.tag, pd.binds, pd.slot)
+            }
+            if (ok) {
+                const g = arm.guard
+                if (g != null) {
+                    self.cond(g!)
+                    self.op(0x45)
+                    self.brIf(next)
+                }
+                self.expr(arm.body)
+                const bt = self.ty(arm.body)
+                self.convert(bt, t)
+                if (w == null && vt(bt) != null && !self.noValue(arm.body)) {
+                    self.op(0x1A)
+                }
+                if (w != null && bt is Ty.Never) {
+                    self.op(0x00)
+                }
+                self.br(done)
+            }
+            self.f.scopes.pop()
+            self.end()
+        }
+        // No arm matched: the checker made sure this cannot happen
+        self.op(0x00)
+        self.end()
+    }
+}
+
+class Pending {
+    declare {
+        en: string
+        tag: integer
+        binds: Pattern[]
+        slot: integer
+    }
+}
+
+// The WebAssembly type a value of this type is held in (null: no value).
+export function vt(t: Ty): integer || null {
+    switch (t) {
+        case Ty.Int: return I64
+        case Ty.Str: return I64
+        case Ty.Num(k):
+            if (k == NumKind.U64) { return I64 }
+            if (k == NumKind.F32) { return F32 }
+            return I32
+        case Ty.Nullable(inner):
+            if (inner is Ty.Str) { return I64 }
+            return I32
+        case Ty.Float: return F64
+        case Ty.Void: return null
+        case Ty.Never: return null
+        default: return I32
+    }
+}
+
+// A type as this target holds it: `usize` is 32 bits.
+export function norm(t: Ty): Ty {
+    switch (t) {
+        case Ty.Num(k):
+            if (k == NumKind.USize) { return Ty.Num(NumKind.U32) }
+            return t
+        case Ty.Array(x): return Ty.Array(norm(x))
+        case Ty.Nullable(x):
+            const n = norm(x)
+            // `T | null` with T itself nullable
+            if (n is Ty.Nullable) { return n }
+            return Ty.Nullable(n)
+        case Ty.Fn(ps, r):
+            const nps: Ty[] = []
+            for (const p of ps) { nps.push(norm(p)) }
+            return Ty.Fn(nps, norm(r))
+        case Ty.Param(n, _):
+            const x = generics.param(n)
+            if (x != null) { return norm(x!) }
+            return t
+        case Ty.App(n, xs):
+            const nxs: Ty[] = []
+            for (const x of xs) { nxs.push(norm(x)) }
+            const r = generics.inst(n, nxs)
+            if (r is Ty.Struct(k)) {
+                const i = generics.instance(k)
+                if (i != null && generics.isEnumBase(i!.0)) { return Ty.Enum(k) }
+            }
+            return r
+        case Ty.Interface(n):
+            const c = generics.ifaceCopy(n)
+            if (c != null) { return Ty.Interface(c!) }
+            return t
+        default: return t
+    }
+}
+
+export function signed(t: Ty): boolean {
+    switch (t) {
+        case Ty.Int: return true
+        case Ty.Num(k): return k.signed()
+        default: return false
+    }
+}
+
+// A name as a symbol part.
+export function sym(name: string): string {
+    const out: string[] = []
+    for (const c of name.chars()) {
+        const code = c.codePointAt(0)
+        const ok = (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || c == "_"
+        out.push(if (ok) { c } else { "$" })
+    }
+    return out.join("")
+}
+
+// The layout of a `raw` / `packed` / `union` type in this target's code (for the checker's `sizeOf(T)`:
+// layout.av `targetLayout`).
+export function rawLayout(info: Info, name: string): Layout || null {
+    return heap.rawLayout(info, name)
+}
+
+export function wantsLibs(prog: Program, info: Info): boolean => libs.wantsLibs(prog, info)
+export function servedByLib(module: string, name: string): boolean => libs.servedByLib(module, name)
+export function libModule(module: string): boolean => libs.libModule(module)
+export function adaptLib(module: string, text: string): string => libs.adaptLib(module, text)
+
+export function generate(prog: Program, info: Info, sources: Sources, opts: Options): u8[] || WasiFail {
+    const pruned = prune(prog, info, sources, Roots {})
+    if (pruned != null) {
+        return generateAll(pruned!.0, pruned!.1, sources, opts)
+    }
+    return generateAll(prog, info, sources, opts)
+}
+
+function generateAll(prog: Program, info: Info, sources: Sources, opts: Options): u8[] || WasiFail {
+    const m0 = Module {}
+    m0.dataBase = DATA_BASE
+    // The layout words, written at the end
+    m0.addData(zeros(32), 8)
+    generics.reset(info)
+    anys.reset()
+    const g = Gen { m: m0, info: info, sources: sources, rt: false }
+    g.gcStress = process.env("AEVIUM_WASI_GC_STRESS") == "1"
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Use(u):
+                if (!(u.kind == UseKind.Std || u.kind == UseKind.Local)) {
+                    g.unsupported(u.span, "npm and Python imports")
+                }
+                break
+            case Item.Impl(im):
+                for (const f of im.methods) {
+                    const label = `m_${sym(im.target.name)}_${sym(f.name.name)}`
+                    g.methods.set(pairKey(im.target.name, f.name.name), label)
+                    const owner: string || null = if (f.isStatic) { null } else { im.target.name }
+                    const si = info.structs.get(im.target.name)
+                    if (si != null) {
+                        const ms = si!.methods.get(f.name.name)
+                        if (ms != null) {
+                            g.fnDecls.set(label, FnEntry { decl: f.copy(), owner: owner, sig: ms!.0.copy(), map: new Map() })
+                        }
+                    }
+                }
+                break
+            case Item.Fn(f):
+                if (!f.external) {
+                    const sig = info.fns.get(f.name.name)
+                    if (sig != null) {
+                        g.fnDecls.set(`f_${sym(f.name.name)}`, FnEntry { decl: f.copy(), owner: null, sig: sig!.copy(), map: new Map() })
+                    }
+                    if (libs.isLibFile(sources, f.name.span.file)) {
+                        const plain = f.name.name.split("$")[0]
+                        if (!g.libFns.has(plain)) {
+                            g.libFns.set(plain, f.name.name)
+                        }
+                    }
+                } else if (libs.isLibFile(sources, f.name.span.file)) {
+                    // What the hidden library modules ask of the system: libs.av `libExtern`
+                } else {
+                    // The C route links C code compiled for WASI; this target makes the whole module itself
+                    g.diags.push(Diagnostic.error(UNSUPPORTED, "not supported by the wasi target: `extern function` (code from outside Aevium)")
+                        .primary(f.name.span, "the wasi target makes the whole module from Aevium and links nothing in")
+                        .help("build with the C route, which links C libraries compiled for WASI: `-t native --os wasi` (needs Zig)"))
+                }
+                break
+            default:
+                break
+        }
+    }
+    if (info.taskUses.length > 0) {
+        g.unsupported(info.taskUses[0], "tasks and channels")
+    }
+    g.captured = lang.capturedVariables(prog, info)
+    g.declareGlobals(prog)
+    const globalsEnd = g.m.dataEnd()
+    // The top level, then the entry function
+    const top: Stmt[] = []
+    for (const it of prog.items) {
+        if (it is Item.Stmt(s)) { top.push(s) }
+    }
+    const es = info.fns.get(opts.entry)
+    const entry: string || null = if (es != null && es!.params.length == 0) { `f_${sym(opts.entry)}` } else { null }
+    g.topLevel(top, entry)
+    g.start()
+    g.drain()
+    heap.finishHeap(g)
+    if (g.diags.length > 0) {
+        return new WasiFail(g.diags)
+    }
+    // The runtime written in Aevium: what the program reached of it
+    const m1 = g.m
+    g.m = Module {}
+    const r0 = rt.compileReached(m1, g.gcStress)
+    let m: Module = Module {}
+    switch (r0) {
+        case f: WasiFail: return f
+        case mm: Module:
+            m = mm
+            break
+    }
+    // The program's own routines that the runtime asked for: av_make_error, av_dyn_text...
+    while (m.undefined().some((n) => !n.startsWith("rt_"))) {
+        g.m = m
+        const before = g.m.undefined()
+        heap.lateNatives(g)
+        g.drain()
+        if (g.diags.length > 0) {
+            return new WasiFail(g.diags)
+        }
+        if (sameStrings(g.m.undefined(), before)) {
+            const names = before.join(", ")
+            return new WasiFail([Diagnostic.error(TOOL_FAILED, `the wasi target has no code for: ${names}`).help("this is a bug in Aevium: please report it, with the program")])
+        }
+        const m2 = g.m
+        g.m = Module {}
+        switch (rt.compileReached(m2, g.gcStress)) {
+            case f: WasiFail: return f
+            case mm: Module:
+                m = mm
+                break
+        }
+    }
+    // memory: the stack, the data, the heap
+    const heapStart = (m.dataEnd() + 15) & ~15
+    const heapEnd = heapStart + (opts.heap & ~7)
+    const b: u8[] = []
+    for (const w of [heapStart, heapEnd, STACK_TOP, L_MANUAL, globalsEnd]) {
+        pushWord(b, w)
+    }
+    m.writeData(L_HEAP, b)
+    m.spStart = STACK_TOP
+    m.pages = div(heapEnd + 65535, 65536)
+    m.start = "_start"
+    switch (m.finish()) {
+        case e: ModuleFail:
+            return new WasiFail([Diagnostic.error(TOOL_FAILED, `the wasi target could not make the module: ${e.message}`).help("this is a bug in Aevium: please report it, with the program")])
+        case out: u8[]:
+            return out
+    }
+}
+
+function isCompare(op: BinOp): boolean {
+    return op == BinOp.Eq || op == BinOp.Ne || op == BinOp.Lt || op == BinOp.Le || op == BinOp.Gt || op == BinOp.Ge
+}
+
+function isFl(t: Ty): boolean => t is Ty.Float || isKind(t, NumKind.F32)
+
+// The type two sides of a comparison are compared as.
+function compareType(a: Ty, b: Ty): Ty {
+    if (sameTy(a, b)) {
+        return a
+    }
+    if (isFl(a) || isFl(b)) {
+        return if (isKind(a, NumKind.F32) && isKind(b, NumKind.F32)) { a } else { Ty.Float }
+    }
+    if (a.isInteger() && b.isInteger()) {
+        if (vt(a) == I64) {
+            return a
+        }
+        if (vt(b) == I64) {
+            return b
+        }
+        return a
+    }
+    if (a is Ty.Str || b is Ty.Str) {
+        return Ty.Str
+    }
+    return a
+}
+
+// Routines that never throw (no check after their calls).
+function nothrow(name: string): boolean {
+    return isWasi(name) || name == "rt_concat" || name == "rt_str_eq" || name == "rt_str_cmp" || name == "rt_wasi_write" || name == "rt_str_i64" || name == "rt_str_u64" || name == "rt_fmt_f64" || name == "rt_fmt_f32"
+}
+
+export const U32 = Ty.Num(NumKind.U32)
+
+export function isKind(t: Ty, k: NumKind): boolean {
+    if (t is Ty.Num(x)) { return x == k }
+    return false
+}
+
+export function isNullableStr(t: Ty): boolean {
+    if (t is Ty.Nullable(inner)) { return inner is Ty.Str }
+    return false
+}
+
+export function structOrEnumName(t: Ty): string || null {
+    if (t is Ty.Struct(s)) { return s }
+    if (t is Ty.Enum(s)) { return s }
+    return null
+}
+
+function isNum(t: Ty): boolean => t.isInteger() || t is Ty.Float || isKind(t, NumKind.F32)
+
+export function noSpan(): Span => Span { file: 0, lo: 0, hi: 0 }
+export function isNoSpan(sp: Span): boolean => sp.file == 0 && sp.lo == 0 && sp.hi == 0
+// A place in the source as the key of a Set.
+export function spanKeyOf(sp: Span): string => `${sp.file}:${sp.lo}:${sp.hi}`
+// Two names as the key of a Map.
+export function pairKey(a: string, b: string): string => `${a}\u{0}${b}`
+
+export function zeros(n: integer): u8[] {
+    const out: u8[] = []
+    for (let k = 0; k < n; k++) { out.push(u8(0)) }
+    return out
+}
+
+// Adds a u32 to `b`, lowest byte first.
+export function pushWord(b: u8[], w: integer) {
+    for (let k = 0; k < 4; k++) { b.push(u8((w >> (8 * k)) & 0xFF)) }
+}
+
+// The parameters of a signature with their types as this target holds them.
+export function normParams(ps: (string, Ty)[]): (string, Ty)[] {
+    const out: (string, Ty)[] = []
+    for (const (n, t) of ps) { out.push((n, norm(t))) }
+    return out
+}
+
+function fitConst(t: Ty, v: integer): integer || null {
+    switch (t) {
+        case Ty.Int: return v
+        case Ty.Num(k):
+            if (k == NumKind.U64) { return v }
+            if (!k.isFloat()) { return k.wrap(v) }
+            return null
+        case Ty.Bool: return v
+        default: return null
+    }
+}
+
+function sameStrings(a: string[], b: string[]): boolean {
+    if (a.length != b.length) { return false }
+    for (let i = 0; i < a.length; i++) {
+        if (a[i] != b[i]) { return false }
+    }
+    return true
+}
+
+function trimUnderscores(b: string): string {
+    let s = b
+    while (s.startsWith("__")) { s = s.slice(2) }
+    return s
+}
+
+export function effectFree(e: Expr, callsOk: boolean): boolean {
+    switch (e.kind) {
+        case ExprKind.Int(_): return true
+        case ExprKind.Float(_): return true
+        case ExprKind.Bool(_): return true
+        case ExprKind.Str(_): return true
+        case ExprKind.Ident(_): return true
+        case ExprKind.Unary(_, x): return effectFree(x, callsOk)
+        case ExprKind.Field(x, _): return effectFree(x, callsOk)
+        case ExprKind.Binary(_, a, b): return effectFree(a, callsOk) && effectFree(b, callsOk)
+        case ExprKind.Index(a, b): return effectFree(a, callsOk) && effectFree(b, callsOk)
+        case ExprKind.Call(callee, args):
+            if (!callsOk) { return false }
+            return effectFree(callee, true) && args.every((a) => effectFree(a.value, true))
+        case ExprKind.MethodCall(recv, _, args):
+            if (!callsOk) { return false }
+            return effectFree(recv, true) && args.every((a) => effectFree(a.value, true))
+        case ExprKind.New(_, args):
+            if (!callsOk) { return false }
+            return args.every((a) => effectFree(a.value, true))
+        default: return false
+    }
+}

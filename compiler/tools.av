@@ -1,0 +1,2868 @@
+// The project tools: `aevium.toml` manifests, `av new`, `av fmt`, `av test`, `av watch` and the REPL.
+
+import * as pathbuf from "./pathbuf.av"
+import * as pkg from "./pkg.av"
+import * as firmware from "./firmware.av"
+import * as fs from "./inputs.av"
+import * as process from internal.process
+import { fromBytes, toBytes } from internal.text
+import { Tk, Token, lex, digitGroups } from "./lexer.av"
+import { Diagnostic, Level } from "./diag.av"
+import { parse, statementEnds } from "./parser.av"
+import { Dbg, dumpItems, dumpIdents, dumpAliases, dumpTypeArgs, escapeDebug, floatDebug } from "./dump.av"
+import { isWhitespace, isAlphanumeric, charCount } from "./chars.av"
+import { Opts, Target } from "./main_shared.av"
+import { current, languageLine } from "./fix.av"
+import { projectFiles } from "./web.av"
+import * as time from internal.time
+import * as interp from "./interp.av"
+import { FileCoverage } from "./interp_debug.av"
+import { Item, Program, UseKind } from "./ast.av"
+import { render } from "./diag.av"
+import { Sources } from "./source.av"
+import { frontend, Frontend, FrontFail, privateDir, PrivateDirError } from "./main_shared.av"
+import { announce } from "./fix.av"
+import { document } from "./ide.av"
+import { MODULES, libraryModules, CONSTANTS, FUNCTIONS, avModule, avModuleDoc, avModuleOf, allModules, moduleNames, fnSignature } from "./stdlib.av"
+import { Parser } from "./parser.av"
+import * as modules from "./modules.av"
+import * as modes from "./modes.av"
+import * as check from "./check.av"
+import { Info, Ty } from "./check.av"
+import { Span, demangle } from "./source.av"
+import { StmtKind } from "./ast.av"
+import { AV_VERSION } from "./fix.av"
+
+// How many brackets (and template strings / block comments) are still open in `text`; a positive result means
+// the input continues on the next line.
+function openDepth(src: string): integer {
+    const cs = src.chars()
+    let depth = 0
+    let i = 0
+    const stack: string[] = [] // "`" for templates, "{" for `${` inside them
+    while (i < cs.length) {
+        const c = cs[i]
+        const next = if (i + 1 < cs.length) { cs[i + 1] } else { "" }
+        const top = if (stack.length > 0) { stack[stack.length - 1] } else { "" }
+        if (top == "`") {
+            if (c == "\\") {
+                i += 1
+            } else if (c == "`") {
+                stack.pop()
+            } else if (c == "$" && next == "{") {
+                stack.push("{")
+                i += 1
+            }
+            i += 1
+            continue
+        }
+        if (c == "/" && next == "/") {
+            while (i < cs.length && cs[i] != "\n") { i += 1 }
+        } else if (c == "/" && next == "*") {
+            i += 2
+            while (i + 1 < cs.length && !(cs[i] == "*" && cs[i + 1] == "/")) { i += 1 }
+            if (i + 1 >= cs.length) {
+                return depth + 1 // unterminated comment
+            }
+            i += 1
+        } else if (c == "\"" || c == "'") {
+            i += 1
+            while (i < cs.length && cs[i] != c && cs[i] != "\n") {
+                if (cs[i] == "\\") { i += 1 }
+                i += 1
+            }
+        } else if (c == "`") {
+            stack.push("`")
+        } else if (c == "(" || c == "[" || c == "{") {
+            depth += 1
+        } else if (c == "}" && top == "{") {
+            stack.pop()
+        } else if (c == ")" || c == "]" || c == "}") {
+            depth -= 1
+        }
+        i += 1
+    }
+    let ticks = 0
+    for (const s of stack) { if (s == "`") { ticks += 1 } }
+    return depth + ticks
+}
+
+// The checked program for `session` + `input`, or the rendered errors that concern `input`.
+class ReplChecked {
+    declare {
+        prog: Program
+        info: Info
+        sources: Sources
+        entry: integer
+        // The warnings about the new input.
+        rendered: string[] = []
+    }
+}
+class ReplCheck {
+    declare {
+        ok: ReplChecked || null = null
+        errs: string[] = []
+    }
+}
+
+function replCheck(session: string, sessionBytes: integer, input: string, color: boolean): ReplCheck {
+    const path = pathbuf.join(process.cwd(), "<repl>")
+    const offset = sessionBytes
+    const body = `${session}${input}\n`
+    Parser.atPrompt()
+    const loaded = modules.loadWith(path, body)
+    const sources = loaded.sources
+    const prog = loaded.prog
+    const ctx = loaded.ctx
+    const diags = loaded.diags
+    // The project's division and float settings apply at the prompt too.
+    modes.settings(sources, ctx)
+    let hasErr = false
+    for (const d of diags) { if (d.level == Level.Error) { hasErr = true } }
+    let info: Info || null = null
+    if (!hasErr) {
+        const (inf, cdiags) = check.check(prog, false, ctx)
+        for (const d of cdiags) { diags.push(d) }
+        info = inf
+    }
+    // Only messages about the new input (earlier inputs were already accepted).
+    const canon = modules.canonical(path)
+    let entry = 0
+    for (let i = 0; i < sources.files.length; i++) {
+        if (sources.files[i].path == canon) { entry = i; break }
+    }
+    // At the prompt the value of a line such as `-3` is shown, so W0005 does not apply
+    const relevant = (d: Diagnostic): boolean => {
+        if (d.code == "W0005") { return false }
+        const sp = d.primarySpan()
+        return sp == null || sp!.file != entry || sp!.lo >= offset
+    }
+    const rendered: string[] = []
+    for (const d of diags) { if (relevant(d)) { rendered.push(render(d, sources, color)) } }
+    // Npm / JavaScript modules need the JS engine; the REPL runs on the interpreter.
+    for (const it of prog.items) {
+        if (it is Item.Use(u)) {
+            if (u.kind == UseKind.Js && u.span.lo >= offset) {
+                const d = Diagnostic.error("E0410", `\`${u.module}\` is a JavaScript module, which the REPL can't load`)
+                    .primary(u.span, "needs the JavaScript engine")
+                    .help("put the code in a file and run it with `av file.av` (it switches to Node.js automatically)")
+                rendered.push(render(d, sources, color))
+                return ReplCheck { errs: rendered }
+            }
+        }
+    }
+    for (const d of diags) {
+        if (d.level == Level.Error) {
+            if (rendered.length == 0) {
+                const all: string[] = []
+                for (const d2 of diags) { all.push(render(d2, sources, color)) }
+                return ReplCheck { errs: all }
+            }
+            return ReplCheck { errs: rendered }
+        }
+    }
+    return ReplCheck { ok: ReplChecked { prog: prog, info: info!, sources: sources, entry: entry, rendered: rendered } }
+}
+
+const REPL_HELP = "  Type Aevium code: statements, declarations (function, define, class, enum, import ...)\n  or an expression, whose value is shown. Unfinished brackets continue on the next line.\n\n  :type <expr>   show the type of an expression without running it\n  :reset         forget everything entered so far\n  :help          this help\n  :quit          leave (also Ctrl+D, or Ctrl+Z then Enter on Windows)"
+
+export function cmdRepl(o: Opts): integer => replLoop(o.color)
+
+function replLoop(color: boolean): integer {
+    const c = (code: string, s: string): string => if (color) { `\u{1b}[${code}m${s}\u{1b}[0m` } else { s }
+    process.write(`${c("1", `Aevium ${AV_VERSION}`)} ${c("2", "- type :help for help, :quit to leave")}\n`)
+    let session = ""
+    let sessionBytes = 0
+    let state = interp.ReplState {}
+    // Imported files whose top-level code has already run.
+    const ran: Set<string> = new Set()
+    while (true) {
+        // Read one input (more lines while brackets are open).
+        let input = ""
+        while (true) {
+            process.write(c("1;35", if (input == "") { ">>> " } else { "... " }))
+            process.flush()
+            const line = process.readLine()
+            if (line == null) {
+                process.write("\n")
+                return 0
+            }
+            input += line!
+            input += "\n"
+            if (openDepth(input) <= 0) { break }
+        }
+        const trimmed = input.trim()
+        if (trimmed == "") { continue }
+        if (trimmed == ":quit" || trimmed == ":q" || trimmed == ":exit" || trimmed == "exit" || trimmed == "quit") { return 0 }
+        if (trimmed == ":help" || trimmed == ":h" || trimmed == "help") {
+            process.write(`${REPL_HELP}\n`)
+            continue
+        }
+        if (trimmed == ":reset") {
+            session = ""
+            sessionBytes = 0
+            ran.clear()
+            state = interp.ReplState {}
+            process.write(`${c("2", "session cleared")}\n`)
+            continue
+        }
+        if (trimmed.startsWith(":type")) {
+            const expr = trimmed.slice(5)
+            const r = replCheck(session, sessionBytes, `${expr.trim()}\n`, color)
+            if (r.ok != null) {
+                const ok = r.ok!
+                let found: Ty || null = null
+                for (let k = ok.prog.items.length - 1; k >= 0 && found == null; k--) {
+                    const it = ok.prog.items[k]
+                    if (it is Item.Stmt(s)) {
+                        if (s.kind is StmtKind.Expr(e) && e.span.file == ok.entry && e.span.lo >= sessionBytes) {
+                            found = ok.info.ty(e.id)
+                        }
+                    }
+                }
+                if (found != null) {
+                    process.write(`${c("36", demangle(found!.show()))}\n`)
+                } else {
+                    process.write(`${c("2", "(not an expression)")}\n`)
+                }
+            } else {
+                for (const e of r.errs) { process.printErr(e) }
+            }
+            continue
+        }
+        const r = replCheck(session, sessionBytes, input, color)
+        if (r.ok == null) {
+            for (const e of r.errs) { process.printErr(e) }
+            continue
+        }
+        const ok = r.ok!
+        for (const w of ok.rendered) { process.printErr(w) }
+        const offset = sessionBytes
+        // Earlier inputs (and files they imported) already ran; only new code runs now.
+        const fresh: boolean[] = []
+        for (const f of ok.sources.files) { fresh.push(!ran.has(f.path)) }
+        const entry = ok.entry
+        const select = (s: Span): boolean => if (s.file == entry) { s.lo >= offset } else { fresh[s.file] }
+        const result = interp.replStep(state, ok.prog, ok.info, ok.sources, color, select)
+        for (let i = 0; i < ok.sources.files.length; i++) {
+            if (i != entry) { ran.add(ok.sources.files[i].path) }
+        }
+        switch (result) {
+            case v: string:
+                process.write(`${c("36", v)}\n`)
+                session += input
+                sessionBytes += toBytes(input).length
+                break
+            // A failed input is forgotten (its declarations may not have happened).
+            case e: Error:
+                process.writeErr(e.message)
+                break
+            default:
+                session += input
+                sessionBytes += toBytes(input).length
+                break
+        }
+    }
+    return 0
+}
+
+// A project's settings: `control/package.avm` (what the project is) and `control/config.avc` (how its code is
+// read and built).
+export class Manifest {
+    declare {
+        // The project folder (the one that holds `control/`, or the older `aevium.toml`).
+        root: string = ""
+        name: string = ""
+        version: string = ""
+        entry: string || null = null
+        // `[package] language`: the version of the Aevium language the code is written for, as written.
+        language: string || null = null
+        strict: boolean = false
+        // `typing = "static"`: variables and constants must say their type.
+        typingStatic: boolean = false
+        // `memory = "manual"`: raw memory, placed objects, assembly and outside code are allowed.
+        memoryManual: boolean = false
+        // `division = "exact"`: `/` on two whole numbers gives a `number` (7 / 2 is 3.5).
+        divisionExact: boolean = false
+        // `float = "single"`: a number written with a fraction is an `f32` unless its place says otherwise.
+        floatSingle: boolean = false
+        // `[language] overflow = "check"`: sized whole-number arithmetic that does not fit stops the program.
+        overflowCheck: boolean = false
+        // `[language] full_ranges = true`: an inclusive range that ends at the largest `integer` ends
+        // properly on every target.
+        fullRanges: boolean = false
+        // `[language] warnings`: `"show"` (the default), `"error"` (a warning stops the build) or `"hide"`.
+        warnings: Warnings = Warnings.Show
+        // `[build] target`: the target of `av run` / `av build` when no `-t` is given.
+        buildTarget: string || null = null
+        // `[build] output`: the folder `av build` writes to when no `-o` is given (relative to the project
+        // folder).
+        buildOutput: string || null = null
+        // `[build] mode = "release"`: optimized native code (`"debug"`, the default).
+        release: boolean = false
+        // `[build] kind = "app"`: a page entry makes an app (as `--app`), not a web site (`"site"`, the
+        // default)
+        buildApp: boolean = false
+        // `[build] circuitpython = "10"`: the major version of CircuitPython the board runs.
+        buildCircuitpython: string || null = null
+        // `[format] indent`: spaces per level for `av fmt` (0 means a tab).
+        fmtIndent: integer || null = null
+        // `[format] line_width`: `av fmt` lists the lines that are longer.
+        fmtLineWidth: integer || null = null
+        // `[format] number_separators`: `av fmt` writes `_` in long decimal numbers (`10_000`).
+        fmtSeparators: boolean = false
+        // `[language]` settings that were read but cannot be followed: (key, value, why).
+        problems: (string, string, string)[] = []
+        // The file that lists dependencies (for messages).
+        packageFile: string = ""
+        // `[dependencies]`: package name -> folder, or an inline table
+        // `{ git = "https://...", version = "1.2" }` as written.
+        deps: (string, string)[] = []
+        // `[pylib]` in package.avm: the Python packages `av install pylib:<name>` put into the project's
+        // environment, name -> the exact version installed (envs.av).
+        pylibs: (string, string)[] = []
+        // `[packages] install` in config.avc: "project" or "global", where `av install` puts a package when
+        // neither `--global` nor `--project` is given.
+        installScope: string || null = null
+    }
+    function copy(): Manifest {
+        const m = Manifest {
+            root: self.root, name: self.name, version: self.version, entry: self.entry, language: self.language,
+            strict: self.strict, typingStatic: self.typingStatic, memoryManual: self.memoryManual,
+            divisionExact: self.divisionExact, floatSingle: self.floatSingle, overflowCheck: self.overflowCheck,
+            fullRanges: self.fullRanges, warnings: self.warnings, buildTarget: self.buildTarget,
+            buildOutput: self.buildOutput, release: self.release, buildApp: self.buildApp, buildCircuitpython: self.buildCircuitpython, fmtIndent: self.fmtIndent,
+            fmtLineWidth: self.fmtLineWidth, fmtSeparators: self.fmtSeparators, problems: self.problems.copy(),
+            packageFile: self.packageFile, deps: self.deps.copy(), pylibs: self.pylibs.copy(), installScope: self.installScope,
+        }
+        return m
+    }
+}
+
+// `[language] warnings` in control/config.avc.
+export enum Warnings {
+    Show
+    // A warning stops `av run` / `av build` / `av check` like an error.
+    Error
+    // Warnings are not printed.
+    Hide
+}
+
+export class PackageError extends Error {
+    declare {
+        help: string
+    }
+    constructor(message: string, help: string) {
+        super(message)
+        this.help = help
+    }
+}
+
+// The manifest that says where package `name` is, for a file in `dir`: the project's.
+function manifestFor(dir: string, name: string): Manifest || null {
+    const m = findManifest(dir)
+    if (m != null && m!.deps.some((d) => d.0 == name)) { return m }
+    const g = pkg.globalEnvDir()
+    if (g != null && pathbuf.isFile(pathbuf.join(pathbuf.join(g!, "control"), PACKAGE_FILE))) {
+        const gm = findManifest(g!)
+        if (gm != null && gm!.root == g! && gm!.deps.some((d) => d.0 == name)) { return gm }
+    }
+    return m
+}
+
+// The entry file of package `name` as seen from a file in `dir`, or (message, help).
+export function resolvePackage(dir: string, name: string): string || PackageError {
+    const example = `[dependencies]\n${name} = "../${name}"`
+    const m0 = manifestFor(dir, name)
+    if (m0 == null) {
+        return new PackageError(`package \`${name}\` needs a \`control/package.avm\` that says where it is`, `create \`control/package.avm\` (or run \`av new\`) with:\n${example}`)
+    }
+    const m = m0!
+    let relPath: string || null = null
+    for (const (n, p) of m.deps) {
+        if (n == name) {
+            relPath = p
+            break
+        }
+    }
+    if (relPath == null) {
+        const known: string[] = []
+        for (const (n, _) of m.deps) { known.push(n) }
+        let help = `add it to \`${rel(m.packageFile)}\`:\n${example}`
+        if (known.length > 0) {
+            help += `\n(known packages: ${known.join(", ")})`
+        }
+        return new PackageError(`package \`${name}\` is not listed under \`[dependencies]\``, help)
+    }
+    // A package from a git host: its copy in the package store, as control/package.lock says
+    let base = ""
+    switch (pkg.parseSource(relPath!)) {
+        case s: pkg.Source:
+            if (s is pkg.Source.Folder(folder)) {
+                base = pathbuf.join(m.root, folder)
+            } else if (s is pkg.Source.Git(url, version)) {
+                switch (pkg.locate(m, name, url, version)) {
+                    case d: string:
+                        base = d
+                        break
+                    case e: PackageError:
+                        return e
+                }
+            }
+            break
+        case e: Error:
+            return new PackageError(`package \`${name}\` in \`${rel(m.packageFile)}\`: ${e.message}`, "write it as `name = \"../folder\"` or `name = { git = \"https://...\", version = \"1.2\" }`")
+    }
+    if (pathbuf.isFile(base)) {
+        return base
+    }
+    let libEntry: string || null = null
+    const pm = findManifest(base)
+    if (pm != null && pm.root == base) { libEntry = pm.entry }
+    for (const cand of ["src/lib.av", "lib.av", libEntry ?? "src/main.av"]) {
+        if (pathbuf.isFile(pathbuf.join(base, cand))) {
+            return pathbuf.join(base, cand)
+        }
+    }
+    return new PackageError(`package \`${name}\` has no entry file in \`${rel(base)}\``, "a package's code starts at `src/lib.av`")
+}
+
+// The names of the two control files, inside a project's `control/` folder.
+export const PACKAGE_FILE = "package.avm"
+export const CONFIG_FILE = "config.avc"
+
+// Finds the project that `dir` belongs to: the nearest folder (itself or a parent) with a `control/` folder
+// holding `package.avm` or `config.avc`, or with the older `aevium.toml`.
+export function findManifest(dir: string): Manifest || null {
+    let d: string || null = dir
+    while (d != null) {
+        const p = d!
+        const control = pathbuf.join(p, "control")
+        const pkgText = pathbuf.readToString(pathbuf.join(control, PACKAGE_FILE))
+        const config = pathbuf.readToString(pathbuf.join(control, CONFIG_FILE))
+        if (pkgText != null || config != null) {
+            const m = Manifest { root: p, packageFile: pathbuf.join(control, PACKAGE_FILE) }
+            parseManifest(pkgText ?? "", m)
+            parseManifest(config ?? "", m)
+            return m
+        }
+        const old = pathbuf.readToString(pathbuf.join(p, "aevium.toml"))
+        if (old != null) {
+            const m = Manifest { root: p, packageFile: pathbuf.join(p, "aevium.toml") }
+            parseManifest(old, m)
+            return m
+        }
+        d = pathbuf.parent(p)
+    }
+    return null
+}
+
+// A line without its comment (`//` or `#` outside quotes).
+export function withoutComment(line: string): string {
+    let quoted = false
+    const cs = line.chars()
+    for (let i = 0; i < cs.length; i++) {
+        const c = cs[i]
+        if (c == "\"") {
+            quoted = !quoted
+        } else if (c == "#" && !quoted) {
+            return line.slice(0, i)
+        } else if (c == "/" && !quoted && i + 1 < cs.length && cs[i + 1] == "/") {
+            return line.slice(0, i)
+        }
+    }
+    return line
+}
+
+// `s.trimMatches(chars)`: `s` without the characters of `chars` at its ends.
+function trimMatches(s: string, chars: string): string {
+    const cs = s.chars()
+    let lo = 0
+    let hi = cs.length
+    while (lo < hi && chars.includes(cs[lo])) { lo++ }
+    while (hi > lo && chars.includes(cs[hi - 1])) { hi-- }
+    return s.slice(lo, hi)
+}
+
+// The `key = value` lines of a control file (`package.avm`, `config.avc`, `package.lock`), each with the
+// `[section]` it is in: (section, key, value without its quotes).
+export function controlLines(input: string): (string, string, string)[] {
+    // A byte order mark, which some Windows editors write first, is not part of the first line
+    const t = if (input.startsWith("\u{FEFF}")) { input.slice(1) } else { input }
+    let section = ""
+    const out: (string, string, string)[] = []
+    for (const raw of t.lines()) {
+        const line = withoutComment(raw).trim()
+        if (line.startsWith("[")) {
+            section = trimMatches(line, "[]").trim()
+            continue
+        }
+        const eq = line.indexOf("=")
+        if (eq < 0) { continue }
+        const k = line.slice(0, eq)
+        const v = line.slice(eq + 1)
+        out.push((section, k.trim(), trimMatches(v.trim(), "\"")))
+    }
+    return out
+}
+
+// `build.output`: a folder inside the project.
+function insideFolder(v: string): boolean {
+    for (const c of pathbuf.components(v)) {
+        if (!(c is pathbuf.Component.Normal || c is pathbuf.Component.CurDir)) { return false }
+    }
+    return !v.includes(":")
+}
+
+export function parseManifest(input: string, m: Manifest) {
+    for (const (section, k, v) of controlLines(input)) {
+        const problems: (string, string, string)[] = []
+        const problem = (why: string) => { problems.push((k, v, why)) }
+        const lang = section == "language"
+        if ((section == "package") && k == "name") {
+            m.name = v
+        } else if (section == "package" && k == "version") {
+            m.version = v
+        } else if (section == "package" && k == "entry") {
+            m.entry = v
+        } else if (section == "package" && k == "language") {
+            m.language = v
+        } else if ((section == "compiler" || lang) && k == "strict") {
+            if (v == "true") { m.strict = true } else if (v == "false") { m.strict = false } else { problem("expected true or false") }
+        } else if (lang && k == "memory") {
+            if (v == "manual") { m.memoryManual = true } else if (v == "safe") { m.memoryManual = false } else { problem("expected \"safe\" or \"manual\"") }
+        } else if (lang && k == "typing") {
+            if (v == "static") { m.typingStatic = true } else if (v == "dynamic") { m.typingStatic = false } else { problem("expected \"dynamic\" or \"static\"") }
+        } else if (lang && k == "division") {
+            if (v == "whole") { m.divisionExact = false } else if (v == "exact") { m.divisionExact = true } else { problem("expected \"whole\" or \"exact\"") }
+        } else if (lang && k == "float") {
+            if (v == "double") { m.floatSingle = false } else if (v == "single") { m.floatSingle = true } else { problem("expected \"double\" or \"single\"") }
+        } else if (lang && k == "overflow") {
+            if (v == "wrap") { m.overflowCheck = false } else if (v == "check") { m.overflowCheck = true } else { problem("expected \"wrap\" or \"check\"") }
+        } else if (lang && k == "full_ranges") {
+            if (v == "true") { m.fullRanges = true } else if (v == "false") { m.fullRanges = false } else { problem("expected true or false") }
+        } else if (lang && k == "warnings") {
+            if (v == "show") {
+                m.warnings = Warnings.Show
+            } else if (v == "error") {
+                m.warnings = Warnings.Error
+            } else if (v == "hide") {
+                m.warnings = Warnings.Hide
+            } else {
+                problem("expected \"show\", \"error\" or \"hide\"")
+            }
+        } else if (lang) {
+            problem("this setting is not known")
+        } else if (section == "build" && k == "target") {
+            if (["interp", "js", "wasm", "wasi", "native", "x86", "arm64", "thumb", "riscv", "circuitpython", "python"].includes(v)) {
+                m.buildTarget = v
+            } else {
+                problem("expected \"interp\", \"js\", \"wasm\", \"wasi\", \"native\", \"x86\", \"arm64\", \"thumb\", \"riscv\", \"circuitpython\" or \"python\"")
+            }
+        } else if (section == "build" && k == "output") {
+            // A folder inside the project: a project that came from elsewhere must not make `av build` write
+            // its program into `~/.local/bin`, a Startup folder or over `~/.bashrc`
+            if (v != "" && insideFolder(v)) {
+                m.buildOutput = v
+            } else if (v != "") {
+                problem("expected a folder inside the project (no absolute path, no `..`)")
+            } else {
+                problem("expected the name of a folder")
+            }
+        } else if (section == "build" && k == "mode") {
+            if (v == "debug") { m.release = false } else if (v == "release") { m.release = true } else { problem("expected \"debug\" or \"release\"") }
+        } else if (section == "build" && k == "kind") {
+            if (v == "app") { m.buildApp = true } else if (v == "site") { m.buildApp = false } else { problem("expected \"app\" or \"site\"") }
+        } else if (section == "build" && k == "circuitpython") {
+            const n = firmware.parseNumber(v)
+            if (n != null && n! >= 1 && n! <= 99 && string(n!) == v) { m.buildCircuitpython = v } else { problem("expected the major version of CircuitPython on the board, such as \"10\"") }
+        } else if (section == "build") {
+            problem("this setting is not known")
+        } else if (section == "format" && k == "indent") {
+            if (v == "tab") {
+                m.fmtIndent = 0
+            } else {
+                const n = firmware.parseNumber(v)
+                if (n != null && n! >= 1 && n! <= 16) { m.fmtIndent = n } else { problem("expected a number of spaces from 1 to 16, or \"tab\"") }
+            }
+        } else if (section == "format" && k == "line_width") {
+            const n = firmware.parseNumber(v)
+            if (n != null && n! >= 20 && n! <= 1000) { m.fmtLineWidth = n } else { problem("expected a number of characters from 20 to 1000") }
+        } else if (section == "format" && k == "number_separators") {
+            if (v == "true") { m.fmtSeparators = true } else if (v == "false") { m.fmtSeparators = false } else { problem("expected true or false") }
+        } else if (section == "format") {
+            problem("this setting is not known")
+        } else if (section == "packages" && k == "install") {
+            if (v == "project" || v == "global") { m.installScope = v } else { problem("expected \"project\" or \"global\"") }
+        } else if (section == "packages") {
+            problem("this setting is not known")
+        } else if (section == "pylib") {
+            m.pylibs.push((k, v))
+        } else if (section == "dependencies") {
+            m.deps.push((k, v))
+        }
+        for (const p of problems) { m.problems.push(p) }
+    }
+}
+
+function rel(p: string): string => pathbuf.displayName(p)
+
+// The file to run when `av run` / `av build` / `av check` is given none: the manifest's entry.
+export function defaultEntry(): string || null {
+    const m = findManifest(process.cwd())
+    if (m == null) { return null }
+    const entry = pathbuf.join(m!.root, m!.entry ?? "src/main.av")
+    return if (fs.exists(entry)) { entry } else { null }
+}
+
+// `error: <msg>` (red when the output is a terminal), exit code 1.
+function err(msg: string, o: Opts): integer {
+    const head = if (o.color) { "\u{1b}[1;31merror\u{1b}[0m" } else { "error" }
+    process.printErr(`${head}: ${msg}`)
+    return 1
+}
+
+// `control/package.avm` of a new project: what the project is.
+const PACKAGE_TEMPLATE: string = [
+    `// What this project is. (The settings for how its code is read are in config.avc.)\n`,
+    `\n`,
+    `[package]\n`,
+    `name = "{pkg}"\n`,
+    `version = "0.1.0"               // the version of this project\n`,
+    `{language}\n`,
+    `entry = "src/main.av"           // the file \`av run\` starts when you name none\n`,
+    `\n`,
+    `// Other projects this one uses, by folder:   shapes = "../shapes"\n`,
+    `// Then, in code:   import { area } from pkg.shapes\n`,
+    `[dependencies]\n`,
+].join("")
+
+// `control/config.avc` of a new project: how its code is read and built.
+const CONFIG_TEMPLATE: string = [
+    `// How the code of this project is read, built and formatted. Every setting is shown with its default.\n`,
+    `// One file can choose differently with a first line such as "use static".\n`,
+    `\n`,
+    `[language]\n`,
+    `\n`,
+    `// typing: must variables and constants say their type?\n`,
+    `//   "dynamic"   the compiler works types out:     const n = 5\n`,
+    `//   "static"    every one is written:             const n: integer = 5\n`,
+    `typing = "dynamic"\n`,
+    `\n`,
+    `// memory: may the code reach past the language's own checks?\n`,
+    `//   "safe"      no raw memory, no assembly, no outside code: a mistake cannot damage memory\n`,
+    `//   "manual"    \`internal.mem\`, \`Type.at(address)\`, \`asm(...)\` and \`extern function\` are allowed\n`,
+    `//               (for drivers, kernels and talking to hardware)\n`,
+    `memory = "safe"\n`,
+    `\n`,
+    `// strict: must a type name its interfaces with \`implements\`?\n`,
+    `strict = false\n`,
+    `\n`,
+    `// division: what \`/\` gives for two whole numbers.\n`,
+    `//   "whole"     7 / 2 is 3          (the fraction is dropped)\n`,
+    `//   "exact"     7 / 2 is 3.5        (a \`number\`; write div(7, 2) for 3)\n`,
+    `// div(a, b) is whole-number division with either setting.\n`,
+    `// One file: "use exact division" or "use whole division" as a first line.\n`,
+    `division = "whole"\n`,
+    `\n`,
+    `// float: what a number written with a fraction, like 1.5, is.\n`,
+    `//   "double"    64 bits (about 15 digits): a \`number\`\n`,
+    `//   "single"    32 bits (about 7 digits): an \`f32\`\n`,
+    `// One file: "use single floats" or "use double floats" as a first line.\n`,
+    `float = "double"\n`,
+    `\n`,
+    `// overflow: what happens when a sized whole number (u8, i32, ...) does not fit.\n`,
+    `//   "wrap"      it wraps around as the machine does: a u8 250 + 10 is 4\n`,
+    `//   "check"     the program stops with an error that says so\n`,
+    `// One file: "use checked overflow" or "use wrapping overflow" as a first line.\n`,
+    `overflow = "wrap"\n`,
+    `\n`,
+    `// full_ranges: whether \`a..=b\` also ends properly at the largest integer (9223372036854775807).\n`,
+    `//   false       no test in each round; such a loop never ends in native code\n`,
+    `//   true        every \`..=\` loop tests for its last value (slower; a warning says it is on)\n`,
+    `// One file: "use full ranges" or "use fast ranges" as a first line.\n`,
+    `full_ranges = false\n`,
+    `\n`,
+    `// warnings: what a warning does.\n`,
+    `//   "show"      it is printed, and the program still runs\n`,
+    `//   "error"     it stops \`av run\`, \`av build\` and \`av check\`, like an error\n`,
+    `//   "hide"      it is not printed\n`,
+    `warnings = "show"\n`,
+    `\n`,
+    `[build]\n`,
+    `\n`,
+    `// target: what \`av run\` and \`av build\` use when no \`-t\` is given.\n`,
+    `//   "interp" (\`av run\` only), "native" (through a C compiler), "x86", "arm64", "js", "wasm",\n`,
+    `//   "wasi", "python", "circuitpython", "thumb" or "riscv"\n`,
+    `// (when not set: \`av run\` interprets, \`av build\` makes a program for this computer)\n`,
+    `// target = "interp"\n`,
+    `\n`,
+    `// output: the folder \`av build\` writes to when no \`-o\` is given.\n`,
+    `output = "dist"\n`,
+    `\n`,
+    `// mode: how native code is compiled (\`--debug\` / \`--release\` choose for one command).\n`,
+    `//   "debug"     every check on, compiled quickly (\`--debug\` on the command line also makes\n`,
+    `//               the program ready for an outside debugger: gdb, Visual Studio)\n`,
+    `//   "release"   every check still on, optimized harder: faster programs, slower builds\n`,
+    `mode = "debug"\n`,
+    `\n`,
+    `[format]\n`,
+    `\n`,
+    `// How \`av fmt\` lays out code.\n`,
+    `indent = 4          // spaces per level ("tab" for tabs)\n`,
+    `line_width = 100    // \`av fmt\` lists the lines that are longer (it never splits a line)\n`,
+    `\n`,
+    `// number_separators: whether \`av fmt\` writes \`_\` in long decimal numbers.\n`,
+    `//   false       numbers are left as written\n`,
+    `//   true        a whole-number part of 5 or more digits is grouped by three: 10000 becomes 10_000\n`,
+    `number_separators = false\n`,
+].join("")
+
+function makeFolder(dir: string): string || null {
+    try {
+        fs.mkdir(dir, false)
+    } catch (e) {
+        const m: string = e.message
+        return m
+    }
+    return null
+}
+
+function writeText(path: string, text: string): string || null {
+    try {
+        fs.writeFile(path, text)
+    } catch (e) {
+        const m: string = e.message
+        return m
+    }
+    return null
+}
+
+export function cmdNew(o: Opts): integer {
+    if (o.file == null) {
+        return err("`av new` needs a project name, e.g. `av new hello`", o)
+    }
+    const name = o.file!
+    const dir = name
+    if (fs.exists(dir)) {
+        let nonEmpty = true
+        try {
+            nonEmpty = fs.readDir(dir).length > 0
+        } catch (e) { }
+        if (nonEmpty) {
+            return err(`\`${name}\` already exists and is not empty`, o)
+        }
+    }
+    const pkg = pathbuf.fileName(dir) ?? name
+    let files: (string, string)[] = [
+        ("control/package.avm", PACKAGE_TEMPLATE.replaceAll("{pkg}", pkg).replaceAll("{language}", languageLine(current()))),
+        ("control/config.avc", CONFIG_TEMPLATE),
+        ("src/main.av", "import { greet } from \"./greet.av\"\n\nfunction main() {\n    print(greet(\"world\"))\n}\n"),
+        ("src/greet.av", "/**\n * Builds a friendly greeting.\n */\nexport function greet(name: string): string {\n    `Hello, " + "$" + "{name}!`\n}\n"),
+        ("tests/greet_test.av", "import { greet } from \"../src/greet.av\"\nimport { assertEq } from internal.test\n\nfunction testGreet() {\n    assertEq(greet(\"Ada\"), \"Hello, Ada!\")\n}\n"),
+        (".gitignore", "dist/\nnode_modules/\n.aevium/\n"),
+        ("README.md", `# ${pkg}\n\nAn [Aevium](https://github.com/3zsDev/aevium) project.\n\n\`\`\`sh\nav run          # run src/main.av\nav test         # run the tests in tests/\nav fmt          # format every .av file\nav build -t js  # compile to JavaScript in dist/\n\`\`\`\n`),
+    ]
+    if (o.web) {
+        // A web project: a page, a style and a web script.
+        const web2: (string, string)[] = [(files[0].0, webPackage(files[0].1)), files[1]]
+        for (const f of projectFiles(pkg)) { web2.push(f) }
+        files = web2
+    }
+    for (const (path, text) of files) {
+        const p = pathbuf.join(dir, path)
+        const parent = pathbuf.parent(p)
+        if (parent != null) {
+            const e = makeFolder(parent!)
+            if (e != null) {
+                return err(`cannot create \`${rel(parent!)}\`: ${e!}`, o)
+            }
+        }
+        const w = writeText(p, text)
+        if (w != null) {
+            return err(`cannot write \`${rel(p)}\`: ${w!}`, o)
+        }
+    }
+    const b = if (o.color) { "\u{1b}[1m" } else { "" }
+    const g = if (o.color) { "\u{1b}[32m" } else { "" }
+    const r = if (o.color) { "\u{1b}[0m" } else { "" }
+    process.write(`${g}Created${r} ${b}${pkg}${r} in \`${rel(dir)}\`\n\n`)
+    for (const (path, _) of files) {
+        process.write(`    ${path}\n`)
+    }
+    if (o.web) {
+        process.write(`\nNext:\n    cd ${name}\n    av serve\n`)
+    } else {
+        process.write(`\nNext:\n    cd ${name}\n    av run\n    av test\n`)
+    }
+    return 0
+}
+
+// `package.avm` of a web project: its entry is the page.
+function webPackage(text: string): string {
+    return text.replaceAll("entry = \"src/main.av\"           // the file `av run` starts when you name none", "entry = \"src/index.avp\"         // the page: `av build` and `av serve` start from it")
+}
+
+// `av init [folder]`: turns a folder (the current one when none is named) into a project.
+export function cmdInit(o: Opts): integer {
+    const dir = o.file ?? "."
+    if (fs.isFile(dir)) {
+        return err(`\`${rel(dir)}\` is a file; \`av init\` needs a folder`, o)
+    }
+    if (fs.isFile(pathbuf.join(dir, "aevium.toml"))) {
+        return err("this folder is a project with the older `aevium.toml`; run `av fix` to move it to `control/package.avm` and `control/config.avc`", o)
+    }
+    const made = makeFolder(dir)
+    if (made != null) {
+        return err(`cannot create \`${rel(dir)}\`: ${made!}`, o)
+    }
+    // The project is named after its folder.
+    const full = pathbuf.canonical(dir)
+    const pkg = pathbuf.fileName(full) ?? "project"
+    // An existing package.avm may name another entry file: then no src/main.av is added.
+    const hasPackage = fs.isFile(pathbuf.join(pathbuf.join(dir, "control"), PACKAGE_FILE))
+    let files: (string, string)[] = [
+        ("control/package.avm", PACKAGE_TEMPLATE.replaceAll("{pkg}", pkg).replaceAll("{language}", languageLine(current()))),
+        ("control/config.avc", CONFIG_TEMPLATE),
+    ]
+    if (o.web) {
+        const web2: (string, string)[] = [(files[0].0, webPackage(files[0].1)), files[1]]
+        if (!hasPackage) {
+            for (const f of projectFiles(pkg)) {
+                if (f.0.startsWith("src/")) { web2.push(f) }
+            }
+        }
+        files = web2
+    } else if (!hasPackage) {
+        files.push(("src/main.av", `// Where the program starts: \`av run\` calls main().\nfunction main() {\n    print("Hello from ${pkg}!")\n}\n`))
+    }
+    const b = if (o.color) { "\u{1b}[1m" } else { "" }
+    const g = if (o.color) { "\u{1b}[32m" } else { "" }
+    const d = if (o.color) { "\u{1b}[2m" } else { "" }
+    const r = if (o.color) { "\u{1b}[0m" } else { "" }
+    const lines: string[] = []
+    let created = 0
+    for (const (path, text) of files) {
+        const p = pathbuf.join(dir, path)
+        if (fs.exists(p)) {
+            lines.push(`    ${d}${path}  (already there, left as it is)${r}`)
+            continue
+        }
+        const parent = pathbuf.parent(p)
+        if (parent != null) {
+            const e = makeFolder(parent!)
+            if (e != null) {
+                return err(`cannot create \`${rel(parent!)}\`: ${e!}`, o)
+            }
+        }
+        const w = writeText(p, text)
+        if (w != null) {
+            return err(`cannot write \`${rel(p)}\`: ${w!}`, o)
+        }
+        created += 1
+        lines.push(`    ${path}`)
+    }
+    if (created == 0) {
+        process.write(`${b}${pkg}${r} is already a project; nothing was changed\n\n`)
+    } else {
+        process.write(`${g}Set up${r} ${b}${pkg}${r} in \`${rel(dir)}\`\n\n`)
+    }
+    for (const l of lines) {
+        process.write(`${l}\n`)
+    }
+    const next = if (o.web) { "av serve" } else { "av run" }
+    if (o.file != null && o.file! != ".") {
+        process.write(`\nNext:\n    cd ${o.file!}\n    ${next}\n`)
+    } else {
+        process.write(`\nNext:\n    ${next}\n`)
+    }
+    return 0
+}
+
+// `.av` files under `dir` (skipping dependency and output folders), sorted.
+export function avFiles(dir: string, out: string[]) {
+    filesWith(dir, [".av"], out)
+}
+
+// Like `avFiles`, with the other extensions that hold Aevium code too (the editor's find all uses and rename
+// also read web scripts, `.avw`).
+export function codeFiles(dir: string, out: string[]) {
+    filesWith(dir, [".av", ".avw"], out)
+}
+
+function endsWithAny(name: string, exts: string[]): boolean {
+    for (const e of exts) {
+        if (name.endsWith(e)) { return true }
+    }
+    return false
+}
+
+function filesWith(dir: string, exts: string[], out: string[]) {
+    let names: string[] = []
+    try {
+        names = fs.readDir(dir)
+    } catch (e) {
+        return
+    }
+    for (const name of names) {
+        const p = pathbuf.join(dir, name)
+        if (fs.isDir(p)) {
+            if (!(name == "node_modules" || name == "dist" || name == "target" || name == ".git") && !name.startsWith(".")) {
+                filesWith(p, exts, out)
+            }
+        } else if (endsWithAny(name, exts)) {
+            out.push(p)
+        }
+    }
+}
+
+function scriptsIn(dir: string, out: string[]) {
+    let names: string[] = []
+    try {
+        names = fs.readDir(dir)
+    } catch (e) {
+        return
+    }
+    for (const name of names) {
+        const p = pathbuf.join(dir, name)
+        if (fs.isDir(p)) {
+            if (!(name == "node_modules" || name == "dist" || name == "target") && !name.startsWith(".")) {
+                scriptsIn(p, out)
+            }
+        } else if (pathbuf.extension(p) == "avw") {
+            out.push(p)
+        }
+    }
+}
+
+// What `av test` / `av bench` works on: the given file or folder, else the project's `tests/` folder, else
+// the project.
+export class TestFiles {
+    declare {
+        target: string = ""
+        files: string[] = []
+        fail: integer = -1
+    }
+}
+
+export function testFiles(o: Opts): TestFiles {
+    let target = ""
+    if (o.file != null) {
+        target = o.file!
+    } else {
+        const m = findManifest(process.cwd())
+        if (m != null && pathbuf.isDir(pathbuf.join(m!.root, "tests"))) {
+            target = pathbuf.join(m!.root, "tests")
+        } else if (m != null) {
+            target = m!.root
+        } else {
+            return TestFiles { fail: err(`no project here (no \`control/package.avm\`); name the file or folder, e.g. \`av ${o.cmd} tests/\``, o) }
+        }
+    }
+    if (!fs.exists(target)) {
+        return TestFiles { fail: err(`\`${rel(target)}\` does not exist`, o) }
+    }
+    const files: string[] = []
+    if (fs.isDir(target)) {
+        avFiles(target, files)
+    } else {
+        files.push(target)
+    }
+    return TestFiles { target: target, files: files }
+}
+
+// The name filter of `av test` / `av bench`: `--filter text`, or the word after the file or folder (`av test
+// tests/ parse`).
+export class NameFilter {
+    declare {
+        filter: string || null = null
+        fail: integer = -1
+    }
+}
+
+export function nameFilter(o: Opts): NameFilter {
+    if (o.filter != null) {
+        return NameFilter { filter: o.filter! }
+    }
+    if (o.file != null && o.extra.length > 0) {
+        const word = o.extra[0]
+        // `av test a.av b.av` must not quietly run nothing
+        if (word.endsWith(".av") || fs.exists(word)) {
+            return NameFilter { fail: err(`\`av ${o.cmd}\` takes one file or folder; \`${word}\` looks like a second one (to run only some names, use \`--filter ${word}\`)`, o) }
+        }
+        return NameFilter { filter: word }
+    }
+    return NameFilter {}
+}
+
+// The parameterless functions of the file itself named with `prefix` (`test_`, `bench_`): written
+// `test_parse` or, camelCase, `testParse`.
+export function functionsNamed(prog: Program, prefix: string): string[] {
+    const out: string[] = []
+    for (const it of prog.items) {
+        if (it is Item.Fn(f)) {
+            if ((f.name.name.startsWith(prefix) || camelNamed(prefix, f.name.name)) && f.params.length == 0 && f.name.span.file == 0) {
+                out.push(f.name.name)
+            }
+        }
+    }
+    return out
+}
+
+// `prefix.stripSuffix('_')` then `n.stripPrefix(p)` starting with an ASCII capital.
+function camelNamed(prefix: string, n: string): boolean {
+    if (!prefix.endsWith("_")) { return false }
+    const p = prefix.slice(0, prefix.length - 1)
+    if (!n.startsWith(p)) { return false }
+    const rest = n.slice(p.length)
+    if (rest == "") { return false }
+    const c = rest.codePointAt(0)
+    return c >= 65 && c <= 90
+}
+
+// The functions `av test` runs around every test of a file: `beforeEach` / `afterEach` (and their spelling
+// before language 0.7, `before_each` / `after_each`).
+const BEFORE_EACH: string[] = ["beforeEach", "before_each"]
+const AFTER_EACH: string[] = ["afterEach", "after_each"]
+
+function colored(o: Opts, code: string, s: string): string => if (o.color) { `\u{1b}[${code}m${s}\u{1b}[0m` } else { s }
+
+function fixed1(x: number): string {
+    const s = x * 10.0
+    const fl = Math.floor(s)
+    if (s - fl == 0.5) {
+        const n = if (integer(fl) % 2 == 0) { integer(fl) } else { integer(fl) + 1 }
+        return `${div(n, 10)}.${n % 10}`
+    }
+    return x.toFixed(1)
+}
+
+// What the test reports of one file collect while it runs.
+class TestRun {
+    declare {
+        out: (string, boolean)[] = []
+        // Reports of the hooks around the current test, and the test waiting for `afterEach`.
+        hookReports: (string, string)[] = []
+        waiting: interp.TestOutcome || null = null
+    }
+}
+
+// `s` without line ends at its start and end.
+function trimNewlines(s: string): string {
+    let lo = 0
+    let hi = s.length
+    while (lo < hi && (s.slice(lo, lo + 1) == "\n" || s.slice(lo, lo + 1) == "\r")) { lo += 1 }
+    while (hi > lo && (s.slice(hi - 1, hi) == "\n" || s.slice(hi - 1, hi) == "\r")) { hi -= 1 }
+    return s.slice(lo, hi)
+}
+
+export function cmdTest(o: Opts): integer {
+    const tf = testFiles(o)
+    if (tf.fail >= 0) { return tf.fail }
+    const target = tf.target
+    const files = tf.files
+    // The project's language version, once for the whole command.
+    if (!announce(target, o.color)) {
+        return 1
+    }
+    const nf = nameFilter(o)
+    if (nf.fail >= 0) { return nf.fail }
+    const filter = nf.filter
+    let passed = 0
+    let failed = 0
+    let filesWithTests = 0
+    let filteredOut = 0
+    const failures: (string, string)[] = []
+    // `--coverage`: per file, each line that holds code and how often it ran, over all test files
+    const coverage = new Map<string, Map<integer, integer>>()
+    if (o.coverage && o.target != null && o.target! != Target.Interp) {
+        process.printErr(`${colored(o, "1;31", "error")} \`--coverage\` works with the interpreter only (without \`-t\`)`)
+        return 1
+    }
+    const start = time.clock()
+    for (const file of files) {
+        let feOpt: Frontend || null = null
+        switch (frontend(file, o.strict)) {
+            case x: FrontFail:
+                // A file that doesn't compile counts as one failure.
+                const failDiags: Diagnostic[] = x.diags
+                const failSources: Sources = x.sources
+                for (const d of failDiags) {
+                    process.printErr(render(d, failSources, o.color))
+                }
+                process.write(`${colored(o, "1;31", "error")} ${colored(o, "1", `${rel(file)} does not compile`)}\n`)
+                failed += 1
+                failures.push((rel(file), "does not compile (see the errors above)"))
+                break
+            case f: Frontend:
+                feOpt = f
+                break
+        }
+        if (feOpt == null) { continue }
+        const fe = feOpt!
+        // The project's `[language] warnings` setting, as for `av run`.
+        if (fe.warnings.length > 0 && functionsNamed(fe.prog, "test_").length > 0) {
+            const dir = pathbuf.parent(pathbuf.canonical(file)) ?? ""
+            const m = findManifest(dir)
+            const mode = if (m != null) { m!.warnings } else { Warnings.Show }
+            if (mode == Warnings.Show) {
+                for (const d of fe.warnings) {
+                    process.printErr(render(d, fe.sources, o.color))
+                }
+            } else if (mode == Warnings.Error) {
+                for (const d of fe.warnings) {
+                    process.printErr(render(d, fe.sources, o.color))
+                }
+                const n = fe.warnings.length
+                process.write(`${colored(o, "1;31", "error")} ${colored(o, "1", `${rel(file)} does not compile: ${n} warning${if (n == 1) { "" } else { "s" }} and \`warnings = "error"\` in control/config.avc`)}\n`)
+                failed += 1
+                failures.push((rel(file), "warnings, with `warnings = \"error\"` (see above)"))
+                continue
+            }
+        }
+        const onInterp = o.target == null || o.target! == Target.Interp
+        let importsJs = false
+        for (const it of fe.prog.items) {
+            if (it is Item.Use(u) && u.kind == UseKind.Js) { importsJs = true }
+        }
+        if (onInterp && importsJs) {
+            process.write(`${colored(o, "1;31", "error")} ${colored(o, "1", `${rel(file)} imports a JavaScript module, which the interpreter can't load; run these tests with \`av test -t js\``)}\n`)
+            failed += 1
+            failures.push((rel(file), "imports a JavaScript module"))
+            continue
+        }
+        // Tests are the parameterless `test_*` functions declared in this file itself.
+        let names = functionsNamed(fe.prog, "test_")
+        if (filter != null) {
+            const all = names.length
+            const kept: string[] = []
+            for (const n of names) {
+                if (n.includes(filter!)) { kept.push(n) }
+            }
+            names = kept
+            filteredOut += all - names.length
+        }
+        if (names.length == 0) {
+            continue
+        }
+        // `beforeEach()` / `afterEach()` in the file run around every one of its tests.
+        const beforeEach = hookOf(fe.prog, BEFORE_EACH)
+        const afterEach = hookOf(fe.prog, AFTER_EACH)
+        const hasAfter = afterEach != null
+        filesWithTests += 1
+        process.write(`\n${colored(o, "1", rel(file))} ${colored(o, "2", `(${names.length} test${if (names.length == 1) { "" } else { "s" }})`)}\n`)
+        if (o.target != null && o.target! != Target.Interp) {
+            // Other targets: compile the file plus a small runner and read the results it prints.
+            for (const (name, ok, detail) of testOnTarget(file, names, beforeEach, afterEach, o.target!, o)) {
+                const mark = if (o.color) { if (ok) { "\u{1b}[32m✓\u{1b}[0m" } else { "\u{1b}[31m✗\u{1b}[0m" } } else if (ok) { "ok  " } else { "FAIL" }
+                process.write(`  ${mark} ${name}\n`)
+                if (ok) {
+                    passed += 1
+                } else {
+                    process.write(`      ${detail}\n`)
+                    failed += 1
+                    failures.push((rel(file), name))
+                }
+            }
+            continue
+        }
+        const color = o.color
+        const cover = o.coverage
+        const fileName = rel(file)
+        // The interpreter calls the functions in this order: the hooks are woven in around each test.
+        const names2: string[] = []
+        for (const n of names) {
+            if (beforeEach != null) { names2.push(beforeEach!) }
+            names2.push(n)
+            if (afterEach != null) { names2.push(afterEach!) }
+        }
+        // The interpreter needs a big stack for deep recursion, like `av run`.
+        const run = TestRun {}
+        let cov: FileCoverage[] = []
+        const stack = fe.stack
+        const threadResult = interp.programThread(stack, () => {
+            cov = interp.runTests(fe.prog, fe.info, fe.sources, color, names2, cover, (r: interp.TestOutcome) => {
+                let test: interp.TestOutcome || null = null
+                if (beforeEach != null && r.name == beforeEach!) {
+                    if (!r.passed) {
+                        run.hookReports.push((beforeEach!, r.report))
+                    }
+                    return
+                } else if (afterEach != null && r.name == afterEach!) {
+                    if (!r.passed) {
+                        run.hookReports.push((afterEach!, r.report))
+                    }
+                    if (run.waiting == null) { return }
+                    test = run.waiting
+                    run.waiting = null
+                } else if (hasAfter) {
+                    run.waiting = r
+                    return
+                } else {
+                    test = r
+                }
+                const t = test!
+                const ok = t.passed && run.hookReports.length == 0
+                const mark = if (color) { if (ok) { "\u{1b}[32m✓\u{1b}[0m" } else { "\u{1b}[31m✗\u{1b}[0m" } } else if (ok) { "ok  " } else { "FAIL" }
+                const ms = if (color) { `\u{1b}[2m${fixed1(t.ms)} ms\u{1b}[0m` } else { `${fixed1(t.ms)} ms` }
+                process.write(`  ${mark} ${t.name} ${ms}\n`)
+                if (!t.passed) {
+                    for (const line of trimNewlines(t.report).lines()) {
+                        process.write(`      ${line}\n`)
+                    }
+                }
+                for (const (hook, report) of run.hookReports) {
+                    process.write(`      \`${hook}\` failed:\n`)
+                    for (const line of trimNewlines(report).lines()) {
+                        process.write(`      ${line}\n`)
+                    }
+                }
+                run.hookReports = []
+                run.out.push((t.name, ok))
+            })
+            return 0
+        })
+        switch (threadResult) {
+            case why: string:
+                interp.noThreadExit(stack, why)
+                break
+            case n: integer:
+                break
+        }
+        for (const fc of cov) {
+            let lines = coverage.get(fc.path)
+            if (lines == null) {
+                lines = new Map<integer, integer>()
+                coverage.set(fc.path, lines!)
+            }
+            for (const (line, n) of fc.lines) {
+                lines!.set(line, (lines!.get(line) ?? 0) + integer(n))
+            }
+        }
+        for (const (name, ok) of run.out) {
+            if (ok) {
+                passed += 1
+            } else {
+                failed += 1
+                failures.push((fileName, name))
+            }
+        }
+    }
+    const secs = (time.clock() - start) / 1000.0
+    if (filesWithTests == 0 && failed == 0) {
+        if (filter != null && filteredOut > 0) {
+            process.write(`no test in \`${rel(target)}\` has \`${filter!}\` in its name (${filteredOut} filtered out)\n`)
+        } else {
+            process.write(`no tests found in \`${rel(target)}\` (tests are functions named \`testX\` without parameters)\n`)
+        }
+        return 0
+    }
+    process.write("\n")
+    if (failures.length > 0) {
+        process.write(`${colored(o, "1", "failures:")}\n`)
+        for (const (f, n) of failures) {
+            process.write(`    ${f}: ${n}\n`)
+        }
+        process.write("\n")
+    }
+    const verdict = if (failed == 0) { colored(o, "1;32", "ok") } else { colored(o, "1;31", "FAILED") }
+    const filtered = if (filter != null) { `; ${filteredOut} filtered out` } else { "" }
+    process.write(`test result: ${verdict}. ${passed} passed; ${failed} failed${filtered} (${secs.toFixed(2)}s)\n`)
+    if (o.coverage && !coverageReport(coverage, target, o)) {
+        return 1
+    }
+    return if (failed == 0) { 0 } else { 1 }
+}
+
+// The first of `names` the file declares as a parameterless function, as it spells it.
+function hookOf(prog: Program, names: string[]): string || null {
+    for (const name of names) {
+        for (const n of functionsNamed(prog, name)) {
+            if (n == name) { return name }
+        }
+    }
+    return null
+}
+
+// `av test --coverage`: lines run / lines that hold code, per file of the project, and with
+// `--coverage-out dir` an annotated copy of each file (`<dir>/<path>.cov`). False when a copy could not be
+// written.
+function coverageReport(coverage: Map<string, Map<integer, integer>>, target: string, o: Opts): boolean {
+    const testsDir: string || null = if (fs.isDir(target)) { pathbuf.canonical(target) } else { null }
+    const paths: string[] = []
+    for (const (p, _) of coverage) { paths.push(p) }
+    paths.sort()
+    const shownFiles: string[] = []
+    for (const p of paths) {
+        if (!(testsDir != null && pathbuf.startsWith(pathbuf.canonical(p), testsDir!))) {
+            shownFiles.push(p)
+        }
+    }
+    process.write(`\n${colored(o, "1", "coverage (lines run / lines with code):")}\n`)
+    let allRun = 0
+    let allCode = 0
+    for (const path of shownFiles) {
+        const lines = coverage.get(path)!
+        let run = 0
+        for (const (_, n) of lines) {
+            if (n > 0) { run += 1 }
+        }
+        allRun += run
+        allCode += lines.size
+        const pct = if (lines.size == 0) { 100.0 } else { number(run) * 100.0 / number(lines.size) }
+        process.write(`  ${fixed1(pct).padStart(6)}%  ${`${run}`.padStart(5)} / ${`${lines.size}`.padEnd(5)}  ${rel(path)}\n`)
+    }
+    if (shownFiles.length == 0) {
+        process.write("  (no file of the project ran outside the tests)\n")
+    } else {
+        const pct = if (allCode == 0) { 100.0 } else { number(allRun) * 100.0 / number(allCode) }
+        process.write(`  ${fixed1(pct).padStart(6)}%  ${`${allRun}`.padStart(5)} / ${`${allCode}`.padEnd(5)}  ${colored(o, "1", "total")}\n`)
+    }
+    if (o.coverageOut == null) { return true }
+    const dir = o.coverageOut!
+    for (const path of shownFiles) {
+        const lines = coverage.get(path)!
+        const src = pathbuf.readToString(path)
+        if (src == null) { continue }
+        let text = ""
+        const ls = src!.lines()
+        for (let i = 0; i < ls.length; i++) {
+            const n = lines.get(i + 1)
+            const mark = if (n == null) { "-" } else if (n! == 0) { "#####" } else { `${n!}` }
+            text += `${mark.padStart(9)}: ${ls[i]}\n`
+        }
+        // The path as shown, below the folder; a path outside the current folder by its name
+        const shown = rel(path)
+        const inner = if (!pathbuf.isAbsolute(shown) && !shown.startsWith("..")) { shown } else { pathbuf.fileName(path) ?? "" }
+        const out = pathbuf.join(dir, `${inner}.cov`)
+        const parent = pathbuf.parent(out)
+        let why: string || null = null
+        if (parent != null) { why = makeFolder(parent!) }
+        if (why == null) { why = writeText(out, text) }
+        if (why != null) {
+            process.printErr(`${colored(o, "1;31", "error")} cannot write ${out}: ${why!}`)
+            return false
+        }
+    }
+    process.write(`  annotated copies in ${dir}\n`)
+    return true
+}
+
+// What a program run to the end gave:
+export class RunOutput {
+    declare {
+        started: boolean
+        success: boolean
+        stdout: string
+        stderr: string
+        error: string
+    }
+}
+
+// Runs `program` with `args` to the end.
+export function runCapture(program: string, args: string[], env: string[]): RunOutput {
+    try {
+        const code = process.exec(program, args, "", "", env)
+        return RunOutput { started: true, success: code == 0, stdout: process.lastOutput(), stderr: process.lastError(), error: "" }
+    } catch (e) {
+        const m: string = e.message
+        const prefix = `cannot run \`${program}\`: `
+        const why = if (m.startsWith(prefix)) { m.slice(prefix.length) } else { m }
+        return RunOutput { started: false, success: false, stdout: "", stderr: "", error: why }
+    }
+}
+
+export class RunnerFail extends Error {
+    constructor(message: string) {
+        super(message)
+    }
+}
+
+// A copy of a test file with a small runner appended, built for one target.
+export class Runner {
+    declare {
+        stem: string = ""
+        runner: string = ""
+        temp: string = ""
+        outDir: string = ""
+        target: Target = Target.Interp
+        strict: boolean = false
+        // Lines of the user's file: frames beyond them are inside the added runner.
+        ownLines: integer = 0
+    }
+
+    // Writes `file` + `tail` next to `file` and builds it (the interpreter needs no build).
+    static function create(file: string, tail: string, target: Target, o: Opts): Runner || RunnerFail {
+        let tname = "interp"
+        switch (target) {
+            case Target.Js: tname = "js"; break
+            case Target.Native: tname = "native"; break
+            case Target.Wasm: tname = "wasm"; break
+            case Target.Interp: tname = "interp"; break
+            case Target.X86: tname = "x86"; break
+            case Target.Thumb: tname = "thumb"; break
+            case Target.Riscv: tname = "riscv"; break
+            case Target.Arm64: tname = "arm64"; break
+            case Target.Wasi: tname = "wasi"; break
+            // `av test -t python`: not run yet, `run` below starts node
+            case Target.Python: tname = "python"; break
+        }
+        const fileName = pathbuf.fileName(file) ?? ""
+        let stem = fileName
+        const ext = pathbuf.extension(file)
+        if (ext != null) { stem = fileName.slice(0, fileName.length - ext!.length - 1) }
+        const runner = `${stem}_avtest_runner`
+        const parent = pathbuf.parent(file) ?? ""
+        const temp = pathbuf.join(parent, `${runner}.av`)
+        const own = pathbuf.readToString(file) ?? ""
+        let outDir = ""
+        switch (privateDir()) {
+            case e: PrivateDirError: return new RunnerFail(e.message)
+            case d: string:
+                outDir = pathbuf.join(d, `test_${stem}`)
+                break
+        }
+        const r = Runner {
+            outDir: outDir,
+            ownLines: own.lines().length,
+            stem: stem,
+            runner: runner,
+            temp: temp,
+            target: target,
+            strict: o.strict,
+        }
+        if (writeText(temp, `${own}\n\n${tail}`) != null) {
+            return new RunnerFail(`cannot write \`${rel(temp)}\``)
+        }
+        if (target == Target.Interp) {
+            return r
+        }
+        const args = ["build", temp, "--target", tname, "--no-color", "-o", r.outDir]
+        if (o.strict) { args.push("--strict") }
+        const b = runCapture(process.exePath(), args, [])
+        if (!b.started) {
+            r.close()
+            return new RunnerFail(`could not start the compiler: ${b.error}`)
+        }
+        if (b.success) {
+            return r
+        }
+        const shown = r.shown(b.stderr)
+        r.close()
+        return new RunnerFail(shown)
+    }
+
+    // Runs the built program with one argument (the function to run).
+    function run(arg: string): RunOutput {
+        let program = ""
+        let args: string[] = []
+        switch (self.target) {
+            case Target.Interp:
+                program = process.exePath()
+                args = ["run", self.temp, "--target", "interp", "--no-color"]
+                if (self.strict) { args.push("--strict") }
+                args.push("--")
+                break
+            case Target.Native:
+                program = pathbuf.join(self.outDir, if (process.platform() == "windows") { `${self.runner}.exe` } else { self.runner })
+                break
+            default:
+                program = "node"
+                args = ["--enable-source-maps", pathbuf.join(self.outDir, `${self.runner}.mjs`)]
+                break
+        }
+        args.push(arg)
+        return runCapture(program, args, ["NO_COLOR=1"])
+    }
+
+    // A report as the user should see it: it names their file, and frames inside the added runner are left
+    // out.
+    function shown(text0: string): string {
+        const marker = `${self.stem}.av:`
+        const text = text0.trim().replaceAll(`${self.runner}.av`, `${self.stem}.av`)
+        const lines: string[] = []
+        // Inside a code frame (` |`, `43 | code`) whose `-->` line pointed into the runner.
+        let hiddenFrame = false
+        for (const l of text.lines()) {
+            let inRunner = false
+            const at = lastIndexOfStr(l, marker)
+            if (at >= 0) {
+                const pos = l.slice(at + marker.length).split(":")[0]
+                const n = parseDigits(pos)
+                inRunner = n != null && n! > self.ownLines
+            }
+            if (inRunner) {
+                hiddenFrame = l.trimStart().startsWith("-->")
+                continue
+            }
+            if (hiddenFrame && afterDigits(l.trimStart()).trimStart().startsWith("|")) {
+                continue
+            }
+            hiddenFrame = false
+            lines.push(l)
+        }
+        // A trace whose only frames were the runner's
+        while (lines.length > 0 && (lines[lines.length - 1].trim() == "" || lines[lines.length - 1].trim() == "stack trace (most recent call first):")) {
+            lines.pop()
+        }
+        return lines.join("\n      ")
+    }
+
+    function close() {
+        try { fs.remove(self.temp) } catch (e) { }
+        try { fs.removeAll(self.outDir) } catch (e) { }
+    }
+}
+
+// `s.parse::<usize>()`: digits only, not empty.
+function parseDigits(s: string): integer || null {
+    if (s == "" || s.length > 18) { return null }
+    for (const c of s.chars()) {
+        const k = c.codePointAt(0)
+        if (k < 48 || k > 57) { return null }
+    }
+    return integer(s)
+}
+
+function afterDigits(s: string): string {
+    let i = 0
+    while (i < s.length) {
+        const k = s.codePointAt(i)
+        if (k < 48 || k > 57) { break }
+        i += 1
+    }
+    return s.slice(i)
+}
+
+// Runs the tests of `file` on a compiled target: (name, passed, failure detail).
+function testOnTarget(file: string, names: string[], before: string || null, after: string || null, target: Target, o: Opts): (string, boolean, string)[] {
+    // The built program runs the test named by its first argument.
+    let tail = "// The test runner that `av test` adds.\nimport { args as avtestArgs } from internal.process\nconst avtestWhich = avtestArgs()\nif (avtestWhich.length > 0) {\n"
+    for (const n of names) {
+        const pre = if (before != null) { `${before!}(); ` } else { "" }
+        const call = if (after != null) { `try { ${n}() } finally { ${after!}() }` } else { `${n}()` }
+        tail += `    if (avtestWhich[0] == "${n}") { ${pre}${call} }\n`
+    }
+    tail += "}\n"
+    const results: (string, boolean, string)[] = []
+    switch (Runner.create(file, tail, target, o)) {
+        case why: RunnerFail:
+            const reason: string = why.message
+            for (let i = 0; i < names.length; i++) {
+                results.push((names[i], false, if (i == 0) { reason } else { "did not run" }))
+            }
+            break
+        case made: Runner:
+            const runner: Runner = made
+            for (const n of names) {
+                const out = runner.run(n)
+                if (out.started) {
+                    process.write(out.stdout)
+                    results.push((n, out.success, runner.shown(out.stderr)))
+                } else {
+                    results.push((n, false, `could not run the test program: ${out.error}`))
+                }
+            }
+            runner.close()
+            break
+    }
+    return results
+}
+
+// `l.rsplit_once(needle)`: where the last `needle` starts, -1 when there is none.
+function lastIndexOfStr(s: string, needle: string): integer {
+    let i = s.length - needle.length
+    while (i >= 0) {
+        if (s.slice(i, i + needle.length) == needle) { return i }
+        i -= 1
+    }
+    return -1
+}
+
+// Prints the built-in library reference from the same table the compiler uses.
+export function cmdStd(o: Opts): integer {
+    const b = (s: string): string => if (o.color) { `\u{1b}[1m${s}\u{1b}[0m` } else { s }
+    const dim = (s: string): string => if (o.color) { `\u{1b}[2m${s}\u{1b}[0m` } else { s }
+    if (o.file == null) {
+        process.write(`${b("The Aevium built-in library")}\n\n`)
+        for (const (m, d) of MODULES) {
+            process.write(`  ${b(`internal.${m}`).padEnd(19)} ${d}\n`)
+        }
+        // The modules written in Aevium: the first paragraph of their `//!` description
+        for (const m of libraryModules()) {
+            const doc = avModuleDoc(m)
+            const first = doc.split("\n\n")[0].replaceAll("\n", " ")
+            process.write(`  ${b(`internal.${m}`).padEnd(19)} ${first}\n`)
+        }
+        process.write("\nImport with `import { name } from internal.<module>` or `import * as <alias> from internal.<module>`.\n")
+        process.write("Details: `av internal <module>`, e.g. `av internal fs`.\n")
+        return 0
+    }
+    const m = moduleArg(o.file!)
+    if (avModule(m) != null) {
+        switch (avModuleDocument(m)) {
+            case e: StdFail:
+                return err(e.message, o)
+            case text: string:
+                process.write(`${b(`internal.${m}`)}  ${avModuleDoc(m)}\n\n`)
+                printDocument(text, b, dim)
+                return 0
+        }
+    }
+    let desc: string || null = null
+    for (const (n, d) of MODULES) {
+        if (n == m) { desc = d }
+    }
+    if (desc == null) {
+        return err(`there is no module \`internal.${m}\` (modules: ${allModules().join(", ")})`, o)
+    }
+    process.write(`${b(`internal.${m}`)}  ${desc!}\n\n`)
+    for (const c of CONSTANTS) {
+        if (c.module == m) {
+            process.write(`  ${b(`const ${m}.${c.name}: ${c.ty}`)}\n`)
+            process.write(`      ${dim(c.doc)}\n`)
+        }
+    }
+    for (const f of FUNCTIONS) {
+        if (f.module == m) {
+            process.write(`  ${b(fnSignature(f))}\n`)
+            process.write(`      ${dim(f.doc)}\n`)
+        }
+    }
+    const names = moduleNames(m)
+    process.write(`\nimport { ${names.slice(0, 3).join(", ")} } from internal.${m}\n`)
+    return 0
+}
+
+// A module name as written after `av internal` / `av doc`: `csv`, `internal.csv`, `std.csv`, `module.csv`.
+function moduleArg(m: string): string {
+    for (const p of ["internal.", "module.", "std."]) {
+        if (m.startsWith(p)) { return m.slice(p.length) }
+    }
+    return m
+}
+
+class StdFail extends Error {
+    constructor(message: string) {
+        super(message)
+    }
+}
+
+// Markdown documentation of a library module written in Aevium (as `av doc` writes it for a file), from the
+// checked program `import * as m from internal.<name>`.
+function avModuleDocument(name: string): string || StdFail {
+    const entry = pathbuf.join(process.cwd(), "<av internal>")
+    const body = `import * as __library from internal.${name}\n`
+    const loaded = modules.loadWith(entry, body)
+    const sources = loaded.sources
+    const prog = loaded.prog
+    const ctx = loaded.ctx
+    const diags = loaded.diags
+    modes.take(sources, prog, ctx)
+    const (info, cdiags) = check.check(prog, false, ctx)
+    for (const d of cdiags) { diags.push(d) }
+    for (const d of diags) {
+        if (d.level == Level.Error) {
+            return new StdFail(`the library module \`internal.${name}\` does not compile (a bug in Aevium):\n${render(d, sources, false)}`)
+        }
+    }
+    let file = 0
+    for (let i = 0; i < sources.files.length; i++) {
+        if (avModuleOf(sources.files[i].path) == name) { file = i; break }
+    }
+    return document(prog, info, sources, file, `internal.${name}`)
+}
+
+// `av doc` Markdown for the terminal: signatures bold, their documentation dimmed and indented.
+function printDocument(md: string, b: (string) => string, dim: (string) => string) {
+    let code = false
+    const ls = md.lines()
+    for (let i = 1; i < ls.length; i++) {
+        const line = ls[i]
+        if (line.startsWith("```")) {
+            code = !code
+        } else if (code) {
+            process.write(`  ${b(line)}\n`)
+        } else if (line.startsWith("## ")) {
+            process.write(`${b(line.slice(3))}\n`)
+        } else if (!line.startsWith("### ") && line.trim() != "" && line.trim() != "---") {
+            // `**Methods:** …`: the label without its stars
+            const label = line.startsWith("**") ? line.indexOf(":** ") : -1
+            let plain = label > 0 ? `${line.slice(2, label)}: ${line.slice(label + 4)}` : line
+            // `Uses: [Page](#page), ...`: the names without their links
+            if (line.startsWith("Uses: [")) {
+                plain = `Uses: ${line.split("[").slice(1).map((s) => s.slice(0, Math.max(s.indexOf("]"), 0))).join(", ")}`
+            }
+            process.write(`      ${dim(plain)}\n`)
+        }
+    }
+}
+
+// A formatter bug: the text it would write is not the program it was given.
+export class FormatError extends Error {
+    constructor(message: string) {
+        super(message)
+    }
+}
+
+// The formatted text, or the original text when it cannot be formatted safely (see `formatChecked`).
+export function formatText(text: string, unit: string): string => formatTextWith(text, unit, false)
+
+// `formatText`; `separators`: also write `_` in long decimal numbers (`[format] number_separators`).
+export function formatTextWith(text: string, unit: string, separators: boolean): string {
+    const r = formatCheckedWith(text, unit, separators)
+    let out = text
+    switch (r) {
+        case s: string:
+            out = s
+            break
+        case e: FormatError:
+            break
+    }
+    return out
+}
+
+// Formats Aevium code: spacing inside lines, blank lines, indentation. A file with syntax errors in its
+// tokens (an unclosed string, a stray character) is only re-indented.
+export function formatChecked(text: string, unit: string): string || FormatError => formatCheckedWith(text, unit, false)
+
+function formatBug(why: string): FormatError {
+    return new FormatError(`formatting it would change the program (${why}). This is a bug in \`av fmt\`: please report it, with the file`)
+}
+
+// `formatChecked`; `separators`: number literals are grouped by `lexer.digitGroups`.
+export function formatCheckedWith(text: string, unit: string, separators: boolean): string || FormatError {
+    const crlf = text.includes("\r\n")
+    const lf = if (crlf) { text.replaceAll("\r\n", "\n") } else { text }
+    const doneOpt = formatTokens(lf, unit, separators)
+    if (doneOpt == null) {
+        return reindent(text, unit)
+    }
+    let done = doneOpt!
+    const same = sameTokens(lf, done)
+    if (same != null) {
+        return formatBug(same!)
+    }
+    // The `;` written at the ends of statements must leave the program as it was
+    const shape = programShape(lf)
+    if (shape != null) {
+        const after = programShape(done)
+        if (after == null || after! != shape!) {
+            const aft = after ?? ""
+            const sb = toBytes(shape!)
+            const ab = toBytes(aft)
+            let at = if (sb.length < ab.length) { sb.length } else { ab.length }
+            for (let k = 0; k < at; k++) {
+                if (sb[k] != ab[k]) {
+                    at = k
+                    break
+                }
+            }
+            return formatBug(`the formatted text reads as another program: \`${around(shape!, at)}\` became \`${around(aft, at)}\``)
+        }
+    }
+    if (crlf) {
+        done = done.replaceAll("\n", "\r\n")
+    }
+    // The self-check again, on exactly the text that would be written.
+    if (crlf && sameTokens(text, done) != null) {
+        return new FormatError("it mixes Windows and Unix line ends inside a multi-line string; make its line ends the same first")
+    }
+    return done
+}
+
+function around(s: string, at: integer): string {
+    const cs = s.chars()
+    const lo = if (at > 60) { at - 60 } else { 0 }
+    const out: string[] = []
+    for (let k = lo; k < cs.length && k < lo + 160; k++) { out.push(cs[k]) }
+    return out.join("")
+}
+
+function lexOk(text: string): Token[] || null {
+    const diags: Diagnostic[] = []
+    const toks = lex(text, 0, diags)
+    for (const d of diags) {
+        if (d.level == Level.Error) { return null }
+    }
+    return toks
+}
+
+// The text of a token, cut from the bytes of the file.
+function tokText(b: u8[], t: Token): string => fromBytes(b.slice(t.span.lo, t.span.hi))
+
+// The punctuation of a token ("" for any other token).
+function pOf(t: Token): string {
+    if (t.kind is Tk.P(p)) { return p }
+    return ""
+}
+
+// The keyword of a token ("" for any other token).
+function kwOf(t: Token): string {
+    if (t.kind is Tk.Kw(w)) { return w }
+    return ""
+}
+
+// The name of an identifier token ("" for any other token).
+function identOf(t: Token): string {
+    if (t.kind is Tk.Ident(n)) { return n }
+    return ""
+}
+
+function isP(t: Token, p: string): boolean => pOf(t) == p
+
+function isAngle(t: Token): boolean {
+    const p = pOf(t)
+    return p == "<" || p == ">" || p == "<=" || p == ">="
+}
+
+function isLiteralTok(t: Token): boolean => t.kind is Tk.Int || t.kind is Tk.Float || t.kind is Tk.Big || t.kind is Tk.Str
+
+function insideTypeArgs(t: Token): boolean => t.kind is Tk.Int || t.kind is Tk.Str || t.kind is Tk.Ident || isP(t, ",") || isP(t, "||") || isP(t, "-")
+
+// Is the `<` or `>` at `i` a bracket of type arguments with a number or a string among them? The `<` is
+// written right after a name, and only names, literals, commas and `||` stand between the brackets.
+function numberArgs(toks: Token[], i: integer): boolean {
+    // `-` for a negative constant: `times<-1>()`
+    let open = 0
+    const k = pOf(toks[i])
+    if (k == "<") {
+        open = i
+    } else if (k == ">") {
+        let found = -1
+        let n = 0
+        let j = i
+        while (j > 0 && n < 16) {
+            j -= 1
+            n += 1
+            if (!(insideTypeArgs(toks[j]) || isP(toks[j], "<"))) { break }
+            if (isP(toks[j], "<")) {
+                found = j
+                break
+            }
+        }
+        if (found < 0) { return false }
+        open = found
+    } else {
+        return false
+    }
+    if (open == 0 || !(toks[open - 1].kind is Tk.Ident) || toks[open - 1].span.hi != toks[open].span.lo) {
+        return false
+    }
+    let number = false
+    for (let j = open + 1; j < toks.length && j <= open + 16; j++) {
+        const t = toks[j]
+        if (isP(t, ">")) { return number }
+        if (!insideTypeArgs(t)) { return false }
+        number = number || t.kind is Tk.Int || t.kind is Tk.Str
+    }
+    return false
+}
+
+// Does the `>=` at `i` look like the end of type arguments followed by an `=` (`ptr<u32>=0`,
+// `Array<integer>=>x`, `Map<string, Array<integer>>=m`)?
+function closesTypeArguments(toks: Token[], i: integer): boolean {
+    let opens = 0
+    let closes = 0
+    let touching = false
+    let n = 0
+    let j = i
+    while (j > 0 && n < 32) {
+        j -= 1
+        n += 1
+        const p = pOf(toks[j])
+        if (p == "<") {
+            opens += 1
+            touching = touching || (j > 0 && toks[j - 1].kind is Tk.Ident && toks[j - 1].span.hi == toks[j].span.lo)
+        } else if (p == ">") {
+            closes += 1
+        } else if (toks[j].kind is Tk.Ident || p == "." || p == "," || p == "[" || p == "]" || p == "|" || p == "?" || p == "&") {
+        } else {
+            break
+        }
+        if (toks[j].nl) { break }
+    }
+    return touching && opens > closes
+}
+
+// For each token: is it inside the module path of an import (`from npm.lodash-es`)? The parser reads a `-`
+// there as part of the name only when nothing separates it from the name, so the spacing of these tokens is
+// never touched.
+function importPaths(toks: Token[]): boolean[] {
+    const mask: boolean[] = []
+    // 0: outside an import, 1: in `import ...` before `from`, 2: in the path after `from`.
+    let state = 0
+    let braces = 0
+    for (let i = 0; i < toks.length; i++) {
+        const t = toks[i]
+        if (state == 2 && t.nl) { state = 0 }
+        if (state == 1 && t.nl && braces == 0) { state = 0 }
+        if (kwOf(t) == "import") {
+            state = 1
+            braces = 0
+        } else if (state == 1 && isP(t, "{")) {
+            braces += 1
+        } else if (state == 1 && isP(t, "}")) {
+            braces -= 1
+        } else if (state == 1 && identOf(t) == "from" && braces == 0) {
+            state = 2
+        }
+        mask.push(state == 2)
+    }
+    return mask
+}
+
+// One token for `sameTokens`: its kind, whether a line break comes before it, whether it touches the token
+// before it where that matters.
+class TokKey {
+    declare {
+        kind: string
+        nl: boolean
+        touch: boolean
+    }
+}
+
+// `{k:?}` of a token kind.
+function kindDebug(k: Tk): string {
+    switch (k) {
+        case Tk.Int(v): return `Int(${v})`
+        case Tk.Float(x): return `Float(${floatDebug(x)})`
+        case Tk.Big(d): return `Big(${escapeDebug(d)})`
+        case Tk.Str(_): return "Str(..)"
+        case Tk.Ident(n): return `Ident(${escapeDebug(n)})`
+        case Tk.Kw(w): return `Kw(${escapeDebug(w)})`
+        case Tk.P(p): return `P(${escapeDebug(p)})`
+        case Tk.Eof: return "Eof"
+        default: return "Eof"
+    }
+}
+
+function tokenKeys(text: string): TokKey[] || null {
+    // `;` is left out: `av fmt` writes them at the ends of statements
+    const all = lexOk(text)
+    if (all == null) { return null }
+    const b = toBytes(text)
+    const toks: Token[] = []
+    for (const t of all!) {
+        if (!isP(t, ";")) { toks.push(t) }
+    }
+    const paths = importPaths(toks)
+    const out: TokKey[] = []
+    for (let i = 0; i < toks.length; i++) {
+        const t = toks[i]
+        const kind = if (t.kind is Tk.Str) { tokText(b, t) } else { kindDebug(t.kind) }
+        const touching = i > 0 && toks[i - 1].span.hi == t.span.lo
+        const matters = i > 0 && ((isAngle(t) && isAngle(toks[i - 1])) || paths[i])
+        out.push(TokKey { kind: kind, nl: t.nl || i == 0, touch: matters && touching })
+    }
+    return out
+}
+
+function semicolons(text: string): integer {
+    const ts = lexOk(text)
+    if (ts == null) { return 0 }
+    let n = 0
+    for (const t of ts!) {
+        if (isP(t, ";")) { n += 1 }
+    }
+    return n
+}
+
+// Do the two texts have the same tokens?
+function sameTokens(before: string, after: string): string || null {
+    const a = tokenKeys(before)
+    const b = tokenKeys(after)
+    if (a == null || b == null) {
+        return "the formatted text does not read as Aevium tokens"
+    }
+    if (a!.length != b!.length) {
+        return `the formatted text has ${b!.length} tokens, the original ${a!.length}`
+    }
+    for (let i = 0; i < a!.length; i++) {
+        const x = a![i]
+        const y = b![i]
+        if (x.kind != y.kind || x.nl != y.nl || x.touch != y.touch) {
+            return `token ${i + 1} would change from ${x.kind} to ${y.kind}`
+        }
+    }
+    // No `;` of the source goes away
+    if (semicolons(after) < semicolons(before)) {
+        return "a `;` would be lost"
+    }
+    return null
+}
+
+// The program `text` reads as (its syntax tree without places), or null when it has errors. The text is
+// the dump of dump.av: it only has to be equal for equal programs.
+function programShape(text: string): string || null {
+    const toks = lexOk(text)
+    if (toks == null) { return null }
+    const (program, diags, _) = parse(toks!, 0)
+    for (const d of diags) {
+        if (d.level == Level.Error) { return null }
+    }
+    const d = Dbg {}
+    dumpItems(d, program.items)
+    d.w(" ")
+    dumpIdents(d, program.exports)
+    d.w(" ")
+    dumpAliases(d, program.aliases)
+    d.w(" ")
+    dumpTypeArgs(d, program.typeArgs)
+    d.w(` ${program.strictEqs.size}`)
+    // The digits are left out, so that places and ids do not count
+    const shape = toBytes(d.text())
+    const kept: u8[] = []
+    for (let k = 0; k < shape.length; k++) {
+        const c = integer(shape[k])
+        if (c < 48 || c > 57) { kept.push(shape[k]) }
+    }
+    return fromBytes(kept)
+}
+
+// How a punctuation token is spaced.
+enum Role {
+    // Not an operator (names, literals, brackets, `,` ...).
+    Other
+    // `a + b`, `x = 1`, `a ? b: c`: one space on each side.
+    Binary
+    // `-x`, `!done`: nothing after it.
+    Prefix
+    // `not done`: a word, so one space after it.
+    PrefixWord
+    // `i++`, and the `?` of `string?`: nothing before it.
+    Postfix
+    // `name: type`, `field: value`: nothing before it, one space after it.
+    Colon
+    // `<`, `>`, `..` and operators whose role is unclear here: left as written.
+    Keep
+}
+
+const JOINING_WORDS: string[] = ["of", "in", "is", "as", "from", "extends", "implements", "step"]
+
+// Is token `i` a word that joins two things (`k of xs`, the old `k in xs`, `x is T`, `a as b`, `} from "f"`)
+// rather than a name?
+function joiningWord(toks: Token[], i: integer): boolean {
+    const n = identOf(toks[i])
+    if (n == "" || !JOINING_WORDS.includes(n) || i == 0 || toks[i].nl) { return false }
+    const prev = toks[i - 1]
+    const p = pOf(prev)
+    return prev.kind is Tk.Ident || prev.kind is Tk.Int || prev.kind is Tk.Float || prev.kind is Tk.Big || prev.kind is Tk.Str
+        || p == ")" || p == "]" || p == "}" || p == "*" || p == ">"
+}
+
+// Can a value end with token `i`? Then a `-` after it is a subtraction, not a sign.
+function endsOperand(toks: Token[], i: integer): boolean {
+    const t = toks[i]
+    if (t.kind is Tk.Ident(n)) {
+        // `for (const k of -3..3)`, `x is not T`
+        if (n == "yield") { return false }
+        return !joiningWord(toks, i)
+    }
+    if (t.kind is Tk.Int || t.kind is Tk.Float || t.kind is Tk.Big || t.kind is Tk.Str) { return true }
+    if (t.kind is Tk.Kw(k)) { return k == "this" || k == "true" || k == "false" || k == "null" }
+    if (t.kind is Tk.P(p)) { return p == ")" || p == "]" || p == "}" }
+    return false
+}
+
+const BINARY_PUNCT: string[] = ["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "??=", "&&=", "||=", "**=", "==", "!=", "&&", "||", "??", "|>", "=>", "->", "/", "%", "**", "^", "|"]
+
+function rolesOf(b: u8[], toks: Token[]): Role[] {
+    const out: Role[] = []
+    for (let i = 0; i < toks.length; i++) { out.push(Role.Other) }
+    // Open `cond ? a` waiting for their `:`, per open bracket.
+    const ternaries: integer[] = [0]
+    for (let i = 0; i < toks.length; i++) {
+        const t = toks[i]
+        if (!(t.kind is Tk.P)) { continue }
+        const p = pOf(t)
+        const c0 = integer(b[t.span.lo])
+        const word = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)
+        const firstOnLine = t.nl || i == 0
+        const afterOperand = i > 0 && !firstOnLine && endsOperand(toks, i - 1)
+        const spacedBefore = firstOnLine || (i > 0 && toks[i - 1].span.hi < t.span.lo)
+        let r = Role.Keep
+        if (p == "(" || p == "[" || p == "{") {
+            ternaries.push(0)
+            r = Role.Other
+        } else if (p == ")" || p == "]" || p == "}") {
+            if (ternaries.length > 1) { ternaries.pop() }
+            r = Role.Other
+        } else if (p == "," || p == ";") {
+            ternaries[ternaries.length - 1] = 0
+            r = Role.Other
+        } else if (p == "." || p == "?.") {
+            r = Role.Other
+        } else if (BINARY_PUNCT.includes(p)) {
+            r = Role.Binary
+        } else if (p == ">=" && closesTypeArguments(toks, i)) {
+            // `<<=` is `<` `<=`: next to another angle bracket they are left alone, see `gapBetween`
+            r = Role.Keep
+        } else if (p == "<=" || p == ">=") {
+            r = Role.Binary
+        } else if (p == "<" || p == ">") {
+            // `<` and `>` are comparisons or the brackets of `Map<string, integer>`; telling them apart needs
+            // the parser.
+            const before: Token || null = if (i >= 1) { toks[i - 1] } else { null }
+            const after: Token || null = if (i + 1 < toks.length) { toks[i + 1] } else { null }
+            const angleBefore = before != null && isAngle(before!)
+            const angleAfter = after != null && isAngle(after!)
+            const literal = (before != null && isLiteralTok(before!)) || (after != null && isLiteralTok(after!))
+            // `sumAll<4>(a)`, `Ring<integer, 3>`: numbers as type arguments, gen4's `const N`
+            if (numberArgs(toks, i)) {
+                r = Role.Keep
+            } else if (literal && !angleBefore && !angleAfter && !firstOnLine) {
+                r = Role.Binary
+            } else {
+                r = Role.Keep
+            }
+        } else if (p == ".." || p == "..=") {
+            r = Role.Keep
+        } else if (p == "-" || p == "+") {
+            // A `-` that starts a line starts a new statement (the parser's rule).
+            if (afterOperand) {
+                r = Role.Binary
+            } else if (firstOnLine && p == "+") {
+                r = Role.Keep
+            } else {
+                r = Role.Prefix
+            }
+        } else if (p == "*" || p == "&") {
+            if (afterOperand || (i > 0 && (kwOf(toks[i - 1]) == "import" || kwOf(toks[i - 1]) == "export"))) {
+                r = Role.Binary
+            } else {
+                r = Role.Keep
+            }
+        } else if (p == "!" && word) {
+            r = Role.PrefixWord
+        } else if (p == "!") {
+            r = if (afterOperand) { Role.Keep } else { Role.Prefix }
+        } else if (p == "~") {
+            r = Role.Prefix
+        } else if (p == "++" || p == "--") {
+            r = if (afterOperand) { Role.Postfix } else { Role.Prefix }
+        } else if (p == "?") {
+            // `cond ? a: b` is written with a space before the `?`; `string?` is not.
+            if (spacedBefore) {
+                ternaries[ternaries.length - 1] += 1
+                r = Role.Binary
+            } else {
+                r = Role.Postfix
+            }
+        } else if (p == ":") {
+            const top = ternaries.length - 1
+            if (ternaries[top] > 0) {
+                ternaries[top] -= 1
+                r = Role.Binary
+            } else if (i >= 3 && i + 1 < toks.length && toks[i + 1].kind is Tk.Int && toks[i - 1].kind is Tk.Ident && isP(toks[i - 2], ":") && toks[i - 3].kind is Tk.Ident) {
+                // `flags: u32: 3`: the bits of a bitfield, a space on both sides
+                r = Role.Binary
+            } else {
+                r = Role.Colon
+            }
+        } else {
+            r = Role.Keep
+        }
+        out[i] = r
+    }
+    return out
+}
+
+// Is token `j` the operator of an operator method's head (`operator +(`, `operator [](`)?
+function operatorSymbolAt(toks: Token[], j: integer): boolean {
+    if (j < 1 || identOf(toks[j - 1]) != "operator" || toks[j].nl) { return false }
+    const p = pOf(toks[j])
+    if (p == "[") {
+        return j + 1 < toks.length && isP(toks[j + 1], "]") && j + 2 < toks.length && isP(toks[j + 2], "(")
+    }
+    if (p == "+" || p == "-" || p == "*" || p == "/" || p == "%" || p == "==" || p == "<") {
+        return j + 1 < toks.length && isP(toks[j + 1], "(")
+    }
+    return false
+}
+
+function startsWithQuote(s: string): boolean => s.startsWith("\"") || s.startsWith("'") || s.startsWith("`")
+
+// May `a` and `b` be written with nothing between them and still be the same two tokens?
+function canTouch(a: string, b: string): boolean {
+    if (startsWithQuote(a) || startsWithQuote(b)) { return true }
+    const joined = a + b
+    const toks = lexOk(joined)
+    if (toks == null) { return false }
+    return toks!.length == 3 && toks![0].span.hi == toBytes(a).length && toks![1].span.hi == toBytes(joined).length
+}
+
+function tight(b: u8[], x: Token, y: Token): string => if (canTouch(tokText(b, x), tokText(b, y))) { "" } else { " " }
+
+const DECL_WORDS: string[] = ["define", "class", "enum", "interface", "import", "export", "struct", "impl", "use"]
+
+// Words that are followed by a value, not called or indexed: `of [1, 2]`, `from (x)`.
+function joinsValue(toks: Token[], i: integer, t: Token): boolean {
+    if (t.kind is Tk.Ident) { return !joiningWord(toks, i - 1) }
+    // After `.` a keyword is a name: `document.create("p")`
+    if (t.kind is Tk.Kw(k)) { return k == "this" || (i >= 2 && (isP(toks[i - 2], ".") || isP(toks[i - 2], "?."))) }
+    if (t.kind is Tk.Str) { return true }
+    if (t.kind is Tk.P(p)) { return p == ")" || p == "]" }
+    return false
+}
+
+function isWordTok(t: Token): boolean => t.kind is Tk.Ident || t.kind is Tk.Kw
+
+// The whitespace to write between tokens `i - 1` and `i` of one line (`written`: what is there now).
+function gapBetween(b: u8[], toks: Token[], roles: Role[], paths: boolean[], i: integer, written: string): string {
+    const a = toks[i - 1]
+    const c = toks[i]
+    const ra = roles[i - 1]
+    const rb = roles[i]
+    const keep = if (written == "") { "" } else { " " }
+    const pa = pOf(a)
+    const pb = pOf(c)
+    // Places where the parser looks at whether two tokens touch.
+    if ((isAngle(a) && isAngle(c)) || paths[i] || paths[i - 1]) {
+        return keep
+    }
+    // `operator +(other: T)`, `operator [](i: integer)`: a space after the word, none before the parameters.
+    if (operatorSymbolAt(toks, i)) {
+        return " "
+    }
+    if (pb == "(" && (operatorSymbolAt(toks, i - 1) || (pa == "]" && i >= 2 && operatorSymbolAt(toks, i - 2)))) {
+        return ""
+    }
+    if (pb == "," || pb == ";" || pa == "(" || pa == "[" || pb == ")" || pb == "]" || pa == "." || pb == "." || pa == "?." || pb == "?.") {
+        return tight(b, a, c)
+    }
+    if (pa == "{") {
+        return if (pb == "}") { "" } else { " " }
+    }
+    if (pb == "}" || pa == "," || pa == ";") {
+        return " "
+    }
+    // `interface Both<T extends A & B> {`, `class Box<T> {`: a space before the `{` of a body.
+    if ((pb == "{" && pa == ">") || (pa == "*" && i >= 2 && kwOf(toks[i - 2]) == "function" && c.kind is Tk.Ident)) {
+        return " "
+    }
+    if (ra == Role.Binary || rb == Role.Binary || ra == Role.PrefixWord || ra == Role.Colon) {
+        return " "
+    }
+    if (ra == Role.Prefix || rb == Role.Postfix || rb == Role.Colon) {
+        return tight(b, a, c)
+    }
+    if (ra == Role.Keep || rb == Role.Keep) {
+        return keep
+    }
+    // `) {`, `else {`, `Point {`; `} else`, `} from`.
+    if (pb == "{" || (pa == "}" && (c.kind is Tk.Ident || c.kind is Tk.Kw))) {
+        return " "
+    }
+    if (pb == "(" || pb == "[") {
+        const ka = kwOf(a)
+        if (ka == "function" || ka == "fn") {
+            return keep
+        }
+        // A word that starts a declaration is never followed by `(`: then it is the name of a method,
+        // `define(name: string) { ... }`
+        if (a.kind is Tk.Kw && DECL_WORDS.includes(ka) && pb == "(") {
+            return tight(b, a, c)
+        }
+        const joins = joinsValue(toks, i, a)
+        if ((a.kind is Tk.Kw || a.kind is Tk.Ident) && !joins) {
+            return " "
+        }
+        if (joins) {
+            return tight(b, a, c)
+        }
+        return keep
+    }
+    // A word next to a string: `return "zero"`, `from "./lib.av"`.
+    const strB = c.kind is Tk.Str
+    const strA = a.kind is Tk.Str
+    if ((isWordTok(a) && strB) || (strA && isWordTok(c))) {
+        return " "
+    }
+    // `return -1`, `of -3..3`; `) of`, `] as`.
+    if ((isWordTok(a) && (rb == Role.Prefix || rb == Role.PrefixWord)) || ((pa == ")" || pa == "]") && isWordTok(c))) {
+        return " "
+    }
+    return keep
+}
+
+function opens(t: Token): boolean {
+    const p = pOf(t)
+    return p == "(" || p == "[" || p == "{"
+}
+
+function closes(t: Token): boolean {
+    const p = pOf(t)
+    return p == ")" || p == "]" || p == "}"
+}
+
+const NOT_CONTINUING: string[] = ["-", "!", "~", "++", "--", "(", "[", "{", ")", "]", "}", ",", ";", "<", ">", "..", "..=", "..."]
+
+// Does the line that starts with token `i` continue the expression of the line before it?
+function continuesLine(toks: Token[], roles: Role[], i: integer): boolean {
+    const t = toks[i]
+    let leading = false
+    if (t.kind is Tk.P(p)) {
+        if (p == "." || p == "?.") {
+            leading = i + 1 < toks.length && (toks[i + 1].kind is Tk.Ident || toks[i + 1].kind is Tk.Kw)
+        } else if (p == "?") {
+            leading = true
+        } else if (p == ":") {
+            leading = roles[i] == Role.Binary
+        } else if (NOT_CONTINUING.includes(p)) {
+            leading = false
+        } else {
+            leading = true
+        }
+    }
+    // `name:` at the end of a line is not an operator; a ternary's `:` is
+    return leading || (i > 0 && roles[i - 1] == Role.Binary)
+}
+
+// The output of `formatTokens`: bytes, and where the last line starts.
+class Out {
+    declare {
+        bytes: u8[] = []
+        lineStart: integer = 0
+    }
+    function add(s: string) {
+        const bs = toBytes(s)
+        for (let k = 0; k < bs.length; k++) {
+            self.bytes.push(bs[k])
+            if (integer(bs[k]) == 10) { self.lineStart = self.bytes.length }
+        }
+    }
+    function endsWithNewline(): boolean => self.bytes.length > 0 && integer(self.bytes[self.bytes.length - 1]) == 10
+    // The characters of the last line.
+    function column(): integer => charCount(self.bytes, self.lineStart, self.bytes.length)
+    function lastLine(): string => fromBytes(self.bytes.slice(self.lineStart))
+    function text(): string => fromBytes(self.bytes)
+}
+
+// `av fmt` on text without errors in its tokens (`text` has `\n` line ends).
+function formatTokens(text: string, unit: string, separators: boolean): string || null {
+    const toksOpt = lexOk(text)
+    if (toksOpt == null) { return null }
+    const toks = toksOpt!
+    const b = toBytes(text)
+    const roles = rolesOf(b, toks)
+    const paths = importPaths(toks)
+    // Where a `;` is written: the end of each simple statement, unless the source already has one there.
+    const copies: Token[] = []
+    for (const t of toks) { copies.push(t.copy()) }
+    const ends = new Set<integer>()
+    const endList = statementEnds(copies)
+    if (endList != null) {
+        for (const e of endList!) { ends.add(e) }
+    }
+    let afterSemi = false
+    const out = Out {}
+    let prevHi = 0
+    // Open brackets: (line they are on, indentation level of the lines inside them).
+    const openLine: integer[] = []
+    const openLevel: integer[] = []
+    // For each open bracket: is it the `{` of a `switch`
+    const switchBody: boolean[] = []
+    let line = 0
+    // Is the current line a continuation line (one level deeper than its surroundings)?
+    let continued = false
+    for (let i = 0; i < toks.length; i++) {
+        const t = toks[i]
+        const gap = fromBytes(b.slice(prevHi, t.span.lo))
+        const eof = t.kind is Tk.Eof
+        const inside = if (openLevel.length > 0) { openLevel[openLevel.length - 1] } else { 0 }
+        const topSwitch = switchBody.length > 0 && switchBody[switchBody.length - 1]
+        if (i == 0 || t.nl) {
+            line += 1
+            // A line that starts by closing brackets lines up with the line that opened them.
+            let closers = 0
+            while (closes(toks[i + closers]) && (closers == 0 || !toks[i + closers].nl)) {
+                closers += 1
+            }
+            let level = 0
+            if (closers > 0) {
+                continued = false
+                const idx = if (openLevel.length > closers) { openLevel.length - closers } else { 0 }
+                if (idx < openLevel.length) {
+                    level = if (openLevel[idx] > 0) { openLevel[idx] - 1 } else { 0 }
+                }
+            } else {
+                // Not when the line it continues opened the bracket it is in: that bracket already indents
+                // it, `f(a |\n b)`
+                const fresh = openLine.length > 0 && openLine[openLine.length - 1] + 1 == line
+                continued = i > 0 && !eof && !fresh && continuesLine(toks, roles, i)
+                // The statements of a `case` stand one level further in than the `case`
+                const inCase = topSwitch && !eof && !isCaseWord(b, toks, i)
+                level = inside + (if (continued) { 1 } else { 0 }) + (if (inCase) { 1 } else { 0 })
+            }
+            // A comment line before a statement of a `case` stands with that statement
+            const comments = inside + (if (closers == 0 && topSwitch && !eof && !isCaseWord(b, toks, i)) { 1 } else { 0 })
+            writeGap(out, gap, i == 0, eof, unit.repeat(comments), unit.repeat(level), columnAt(b, prevHi))
+        } else if (isSpaces(gap)) {
+            // Two tokens on one line with only spaces between them.
+            if (!eof) {
+                // After a `;` written here: only a `}` can follow on the line
+                out.add(if (afterSemi) { " " } else { gapBetween(b, toks, roles, paths, i, gap) })
+            }
+        } else {
+            // A comment between two tokens of one line
+            writeGap(out, gap, false, eof, "", "", columnAt(b, prevHi))
+        }
+        let grouped: string || null = null
+        if (separators) {
+            const g = groupedNumberAt(b, toks, i)
+            if (g != null) { grouped = g! }
+        }
+        out.add(grouped ?? tokText(b, t))
+        prevHi = t.span.hi
+        afterSemi = !eof && ends.has(prevHi) && !(i + 1 < toks.length && isP(toks[i + 1], ";"))
+        if (afterSemi) {
+            out.add(";")
+        }
+        if (opens(t)) {
+            // Brackets opened on one line share one level: `call(x => {`.
+            let level = 0
+            if (openLine.length > 0 && openLine[openLine.length - 1] == line) {
+                level = openLevel[openLevel.length - 1]
+            } else {
+                level = inside + (if (continued) { 1 } else { 0 }) + 1
+            }
+            // A `switch (...) {`: its cases are at its level, their statements one further in
+            const inCase = topSwitch && openLine.length > 0 && openLine[openLine.length - 1] != line
+            level = level + (if (inCase) { 1 } else { 0 })
+            openLine.push(line)
+            openLevel.push(level)
+            switchBody.push(isP(t, "{") && switchBrace(toks, i))
+        } else if (closes(t)) {
+            openLine.pop()
+            openLevel.pop()
+            switchBody.pop()
+        }
+    }
+    return out.text()
+}
+
+function groupedNumberAt(b: u8[], toks: Token[], i: integer): string || null {
+    const t = toks[i]
+    if (!(t.kind is Tk.Int || t.kind is Tk.Float || t.kind is Tk.Big)) { return null }
+    if (i > 0 && (isP(toks[i - 1], ".") || isP(toks[i - 1], "?.")) && toks[i - 1].span.hi == t.span.lo) { return null }
+    const g = digitGroups(tokText(b, t))
+    if (g == null) { return null }
+    const (grouped, _) = g!
+    return grouped
+}
+
+function isSpaces(gap: string): boolean {
+    for (const c of gap.chars()) {
+        if (!isWhitespace(c.codePointAt(0))) { return false }
+    }
+    return true
+}
+
+// The `{` at `i` opens the cases of a `switch (...) {`.
+function switchBrace(toks: Token[], i: integer): boolean {
+    if (i == 0 || !isP(toks[i - 1], ")")) { return false }
+    let depth = 0
+    let k = i - 1
+    while (true) {
+        if (isP(toks[k], ")")) {
+            depth += 1
+        } else if (isP(toks[k], "(")) {
+            depth -= 1
+            if (depth == 0) {
+                return k > 0 && kwOf(toks[k - 1]) == "switch"
+            }
+        }
+        if (k == 0) { return false }
+        k -= 1
+    }
+    return false
+}
+
+// A line that starts with `case` or `default:` (in a `switch`).
+function isCaseWord(b: u8[], toks: Token[], i: integer): boolean {
+    const w = tokText(b, toks[i])
+    if (w == "case") { return true }
+    if (w == "default") { return i + 1 < toks.length && isP(toks[i + 1], ":") }
+    return false
+}
+
+// The column (in characters, from 0) of byte `at` of the text.
+function columnAt(b: u8[], at: integer): integer {
+    let s = at
+    while (s > 0 && integer(b[s - 1]) != 10) { s -= 1 }
+    return charCount(b, s, at)
+}
+
+// `gap[lo..hi]`.
+function cut(b: u8[], lo: integer, hi: integer): string => fromBytes(b.slice(lo, hi))
+
+// Writes the text between two tokens when it has line breaks or comments in it.
+function writeGap(out: Out, gap: string, atStart: boolean, atEnd: boolean, commentIndent: string, indent: string, col: integer) {
+    const b = toBytes(gap)
+    let i = 0
+    let first = true
+    // The column of the `//` comment at the end of the line just written: (in the original text, in the
+    // result).
+    let hasTrailing = false
+    let trailingOrig = 0
+    let trailingCol = 0
+    // The column in the original text where the current part of the gap starts.
+    let atCol = col
+    while (i < b.length) {
+        const start = i
+        const c = integer(b[i])
+        const next = if (i + 1 < b.length) { integer(b[i + 1]) } else { -1 }
+        if (c == 47 && next == 47) {
+            const column = out.column()
+            const continues = hasTrailing && trailingOrig == atCol
+            if (!continues) { hasTrailing = false }
+            if (!hasTrailing && !(first && atStart) && !out.endsWithNewline() && column > 0 && out.lastLine().trim() != "") {
+                // A comment after code on its line
+                hasTrailing = true
+                trailingOrig = atCol
+                trailingCol = column
+            }
+            while (i < b.length && integer(b[i]) != 10) { i += 1 }
+            out.add(cut(b, start, i).trimEnd())
+        } else if (c == 47 && next == 42) {
+            // Block comments nest
+            let depth = 0
+            while (i < b.length) {
+                const x = integer(b[i])
+                const y = if (i + 1 < b.length) { integer(b[i + 1]) } else { -1 }
+                if (x == 47 && y == 42) {
+                    depth += 1
+                    i += 2
+                } else if (x == 42 && y == 47) {
+                    depth -= 1
+                    i += 2
+                    if (depth == 0) { break }
+                } else {
+                    i += 1
+                }
+            }
+            const piece = cut(b, start, if (i < b.length) { i } else { b.length })
+            out.add(piece)
+            hasTrailing = false
+            atCol += piece.chars().length
+        } else {
+            while (i < b.length && integer(b[i]) != 47) { i += 1 }
+            const ws = cut(b, start, i)
+            const last = i >= b.length
+            let breaks = 0
+            let lastBreak = -1
+            const wb = toBytes(ws)
+            for (let k = 0; k < wb.length; k++) {
+                if (integer(wb[k]) == 10) {
+                    breaks += 1
+                    lastBreak = k
+                }
+            }
+            if (lastBreak >= 0) {
+                atCol = charCount(wb, lastBreak + 1, wb.length)
+            } else {
+                atCol = atCol + ws.chars().length
+            }
+            // A `//` comment in the next line, in the column of the one that ends this line.
+            if (hasTrailing) {
+                if (breaks == 1 && !last && trailingOrig == atCol) {
+                    out.add("\n")
+                    out.add(" ".repeat(trailingCol))
+                    first = false
+                    continue
+                }
+                if (breaks > 0) { hasTrailing = false }
+            }
+            if (first && atStart) {
+                // The file starts with its first comment or token, not with blank lines.
+                out.add(if (last) { indent } else { commentIndent })
+            } else if (last && atEnd) {
+                // ... and ends with one line break (if it had any).
+                if (breaks > 0) { out.add("\n") }
+            } else if (breaks == 0) {
+                // Spaces on one line, next to a comment.
+                out.add(ws)
+            } else {
+                out.add(if (breaks > 1) { "\n\n" } else { "\n" })
+                out.add(if (last) { indent } else { commentIndent })
+            }
+        }
+        first = false
+    }
+    if (b.length == 0 && atStart) {
+        out.add(indent)
+    }
+}
+
+// `av fmt` for text whose tokens have errors: it is only re-indented, one level per open bracket, with
+// continuation lines one deeper.
+function reindent(text: string, unit: string): string {
+    const TEMPLATE = -2
+    const out: string[] = []
+    let depth = 0
+    const stack: integer[] = [-1]
+    let inBlock = false
+    // Lines with code so far, and the line each open bracket is on.
+    let codeLine = 0
+    const openedOn: integer[] = []
+    for (const raw0 of text.split("\n")) {
+        const raw = if (raw0.endsWith("\r")) { raw0.slice(0, raw0.length - 1) } else { raw0 }
+        const top = stack[stack.length - 1]
+        const fresh = openedOn.length > 0 && openedOn[openedOn.length - 1] == codeLine
+        const trimmed = raw.trim()
+        if (!inBlock && top != TEMPLATE && trimmed != "" && !trimmed.startsWith("//")) {
+            codeLine += 1
+        }
+        const startsInside = inBlock || top == TEMPLATE
+        if (startsInside) {
+            out.push(if (top == TEMPLATE) { raw } else { raw.trimEnd() })
+        }
+        const depthStart = depth
+        let leadingClosers = 0
+        let seenCode = false
+        const cs = raw.chars()
+        let i = 0
+        while (i < cs.length) {
+            const c = cs[i]
+            const next = if (i + 1 < cs.length) { cs[i + 1] } else { "" }
+            const ctx = stack[stack.length - 1]
+            if (inBlock) {
+                if (c == "*" && next == "/") {
+                    inBlock = false
+                    i += 1
+                }
+                i += 1
+                continue
+            }
+            if (ctx == TEMPLATE) {
+                if (c == "\\") {
+                    i += 2
+                    continue
+                }
+                if (c == "`") {
+                    stack.pop()
+                } else if (c == "$" && next == "{") {
+                    stack.push(depth)
+                    openedOn.push(codeLine)
+                    depth += 1
+                    i += 1
+                }
+                i += 1
+                continue
+            }
+            if (c == "/" && next == "/") {
+                break
+            }
+            if (c == "/" && next == "*") {
+                inBlock = true
+                i += 2
+                continue
+            }
+            if (c == "\"" || c == "'") {
+                i += 1
+                while (i < cs.length && cs[i] != c) {
+                    if (cs[i] == "\\") { i += 1 }
+                    i += 1
+                }
+                seenCode = true
+                i += 1
+                continue
+            }
+            if (c == "`") {
+                stack.push(TEMPLATE)
+                seenCode = true
+                i += 1
+                continue
+            }
+            if (c == "(" || c == "[" || c == "{") {
+                openedOn.push(codeLine)
+                depth += 1
+                seenCode = true
+                i += 1
+                continue
+            }
+            if (c == ")" || c == "]" || c == "}") {
+                if (ctx >= 0) {
+                    if ((if (depth > 0) { depth - 1 } else { 0 }) == ctx && c == "}") {
+                        stack.pop()
+                        openedOn.pop()
+                        depth = if (depth > 0) { depth - 1 } else { 0 }
+                        i += 1
+                        continue
+                    }
+                }
+                openedOn.pop()
+                depth = if (depth > 0) { depth - 1 } else { 0 }
+                if (!seenCode) { leadingClosers += 1 }
+                i += 1
+                continue
+            }
+            if (!isWhitespace(c.codePointAt(0))) {
+                seenCode = true
+            }
+            i += 1
+        }
+        if (startsInside) { continue }
+        if (trimmed == "") {
+            out.push("")
+            continue
+        }
+        let level = if (depthStart > leadingClosers) { depthStart - leadingClosers } else { 0 }
+        if (isContinuation(trimmed) && !(fresh && leadingClosers == 0)) {
+            level += 1
+        }
+        out.push(`${unit.repeat(level)}${trimmed}`)
+    }
+    return out.join(if (text.includes("\r\n")) { "\r\n" } else { "\n" })
+}
+
+function wordAt(t: string, w: string): boolean {
+    if (!t.startsWith(w)) { return false }
+    const rest = t.slice(w.length)
+    if (rest == "") { return true }
+    const c = rest.chars()[0]
+    return !(isAlphanumeric(c.codePointAt(0)) || c == "_")
+}
+
+function isContinuation(t: string): boolean {
+    let dotName = false
+    if (t.startsWith(".") && t.length > 1) {
+        const c = t.chars()[1].codePointAt(0)
+        dotName = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 63
+    }
+    return t.startsWith("|>") || dotName || t.startsWith("?.") || t.startsWith("? ") || t.startsWith(": ") || t.startsWith("&&")
+        || t.startsWith("||") || wordAt(t, "and") || wordAt(t, "or")
+}
+
+// `[format]` of a file's project: the indentation, the width beyond which lines are listed, and whether long
+// numbers get `_`.
+class FmtSettings {
+    declare {
+        unit: string
+        width: integer || null
+        separators: boolean
+    }
+}
+
+export function cmdFmt(o: Opts): integer {
+    let files: string[] = []
+    if (o.file != null) { files.push(o.file!) }
+    for (const e of o.extra) { files.push(e) }
+    if (files.length == 0) {
+        const m = findManifest(process.cwd())
+        if (m == null) {
+            return err("no project here (no `control/package.avm`); name the files or folders to format, e.g. `av fmt src/`", o)
+        }
+        avFiles(m!.root, files)
+        scriptsIn(m!.root, files)
+    } else {
+        const expanded: string[] = []
+        for (const f of files) {
+            if (fs.isDir(f)) {
+                avFiles(f, expanded)
+                scriptsIn(f, expanded)
+            } else {
+                expanded.push(f)
+            }
+        }
+        files = expanded
+    }
+    // Pages and styles are not formatted yet: they are left exactly as they are
+    const kept: string[] = []
+    for (const f of files) {
+        const e = pathbuf.extension(f)
+        if (!(e == "avp" || e == "avs")) { kept.push(f) }
+    }
+    files = kept
+    const changed: string[] = []
+    let refused = 0
+    // `[format]` of each file's project: the indentation, and the width beyond which lines are listed (lines
+    // are never split).
+    const settings = new Map<string, FmtSettings>()
+    const longLines: string[] = []
+    for (const f of files) {
+        let text = ""
+        const read = pathbuf.readToString(f)
+        if (read == null) {
+            return err(`cannot read \`${rel(f)}\``, o)
+        }
+        text = read!
+        const dir = pathbuf.parent(pathbuf.canonical(f)) ?? ""
+        let st = settings.get(dir)
+        if (st == null) {
+            const m = findManifest(dir)
+            if (m != null) {
+                for (const (k, v, why) of m!.problems) {
+                    process.printErr(`warning[W0010]: project setting \`${k} = "${v}"\` is not followed: ${why}`)
+                }
+            }
+            let unit = "    "
+            if (m != null && m!.fmtIndent != null) {
+                unit = if (m!.fmtIndent! == 0) { "\t" } else { " ".repeat(m!.fmtIndent!) }
+            }
+            st = FmtSettings { unit: unit, width: if (m != null) { m!.fmtLineWidth } else { null }, separators: m != null && m!.fmtSeparators }
+            settings.set(dir, st!)
+        }
+        // The self-check: a result with different tokens is never written.
+        const r = formatCheckedWith(text, st!.unit, st!.separators)
+        let formatted = ""
+        let formatOk = true
+        switch (r) {
+            case t: string:
+                formatted = t
+                break
+            case e: FormatError:
+                err(`\`${rel(f)}\` was left as it is: ${e.message}`, o)
+                refused += 1
+                formatOk = false
+                break
+        }
+        if (!formatOk) { continue }
+        if (st!.width != null) {
+            const w = st!.width!
+            const ls = formatted.lines()
+            for (let i = 0; i < ls.length; i++) {
+                const n = ls[i].chars().length
+                if (n > w) {
+                    longLines.push(`${rel(f)}:${i + 1}: ${n} characters (line_width = ${w})`)
+                }
+            }
+        }
+        if (formatted != text) {
+            changed.push(rel(f))
+            if (!o.check) {
+                try {
+                    fs.writeFile(f, formatted)
+                } catch (e) {
+                    return err(`cannot write \`${rel(f)}\`: ${e.message}`, o)
+                }
+            }
+        }
+    }
+    if (longLines.length > 0) {
+        process.printErr(`note: ${longLines.length} line(s) are longer than the project's \`line_width\` (\`av fmt\` never splits a line; break them by hand):`)
+        for (const l of longLines) {
+            process.printErr(`  ${l}`)
+        }
+    }
+    if (refused > 0 && changed.length == 0) {
+        return 1
+    }
+    if (o.check) {
+        if (changed.length == 0) {
+            process.write(`${files.length} file(s) already formatted\n`)
+            return 0
+        }
+        for (const f of changed) {
+            process.write(`would reformat ${f}\n`)
+        }
+        process.write(`${changed.length} of ${files.length} file(s) need formatting (run \`av fmt\`)\n`)
+        return 1
+    }
+    for (const f of changed) {
+        process.write(`formatted ${f}\n`)
+    }
+    process.write(`${files.length} file(s) checked, ${changed.length} reformatted\n`)
+    return if (refused > 0) { 1 } else { 0 }
+}

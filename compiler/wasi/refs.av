@@ -1,0 +1,338 @@
+// `ref` on the wasi target.
+
+import { Expr, ExprKind, Ident, FnDecl } from "../ast.av"
+import { Ty, NumKind, FnSig } from "../check.av"
+import { FIXED_REF, INPLACE_REF, VARFIELD } from "../layout.av"
+import { Span } from "../source.av"
+import { Gen, Place, Var, vt, norm, sym, U32 } from "../wasi.av"
+import { I32 } from "./enc.av"
+import * as heap from "./heap.av"
+import * as values from "./values.av"
+import * as fixed from "./fixed.av"
+
+// The type a `ref` is kept as in the frame and passed as: an i64 whose low word is an address.
+export const REF_TY = Ty.Str
+
+// `Place.Ref(GLOBAL_REF | address, _)`: a top-level `ref`, kept in the data at that address (else the number
+// is a frame slot).
+export const GLOBAL_REF = 1 << 31
+
+// Where the reference of a `Place.Ref` is kept.
+export function refHome(g: Gen, slot: integer): Place {
+    if ((slot & GLOBAL_REF) != 0) {
+        return Place.Global(slot & ~GLOBAL_REF)
+    }
+    return Place.Frame(slot)
+}
+
+// Base (i32 on the stack) | index << 32, the index known now.
+export function refWord(g: Gen, index: integer) {
+    g.op(0xAD)
+    g.i64c(index << 32)
+    g.op(0x84)
+}
+
+// `ref place`: the reference (an i64) onto the stack. False (after saying why) for a place this target cannot
+// name.
+export function makeRef(g: Gen, p: Expr): boolean {
+    const k = p.kind
+    if (k is ExprKind.Ident(n)) {
+        const v0 = g.lookup(n)
+        if (v0 == null) {
+            g.unsupported(p.span, "`ref` of this")
+            return false
+        }
+        switch (v0!.place) {
+            case Place.Frame(o):
+                g.lget(g.f.fp)
+                if (o != 0) {
+                    g.i32c(o)
+                    g.op(0x6A)
+                }
+                break
+            case Place.Global(a):
+                g.i32c(a)
+                break
+            case Place.Boxed(o):
+                g.lget(g.f.fp)
+                g.mem(0x28, 2, o)
+                break
+            case Place.Ref(slot, _):
+                const home = refHome(g, slot)
+                g.load(home, REF_TY)
+                return true
+        }
+        refWord(g, -1)
+        return true
+    }
+    if (k is ExprKind.Index(base, idx)) {
+        const bt = g.ty(base)
+        if (!(bt is Ty.Array)) {
+            g.unsupported(p.span, "`ref` of this")
+            return false
+        }
+        let et = Ty.Void
+        if (bt is Ty.Array(x)) { et = x }
+        const arr = g.keepExpr(base, bt)
+        const at = g.keepExpr(idx, Ty.Int)
+        // Checked now, as `xs[i]` is
+        heap.elementAddr(g, arr, at, norm(et), p.span)
+        g.op(0x1A)
+        g.load(Place.Frame(arr), U32)
+        g.op(0xAD)
+        g.load(Place.Frame(at), Ty.Int)
+        g.i64c(32)
+        g.op(0x86)
+        g.op(0x84)
+        return true
+    }
+    if (k is ExprKind.Field(obj, f) && fixed.isFixedField(g, obj, f.name)) {
+        return fixed.fixedMakeRef(g, obj, f.name, p.span)
+    }
+    if (k is ExprKind.Field(obj, f)) {
+        const fo = heap.fieldOf(g, obj, f.name, p.span)
+        if (fo == null) { return false }
+        const (off, ft, raw) = fo!
+        // A value held in place in another
+        if (raw && values.inlineValue(g, ft) != null) {
+            g.expr(obj)
+            refWord(g, INPLACE_REF - off)
+            return true
+        }
+        // A field of a variable holding a value: the reference follows the variable
+        const ot = g.ty(obj)
+        if (obj.kind is ExprKind.Ident(n) && ot is Ty.Struct(s)) {
+            if (g.info.valueTypes.has(s) && off < (1 << 25)) {
+                const v = g.lookup(n)
+                if (v != null) {
+                    let ok = true
+                    switch (v!.place) {
+                        case Place.Frame(o):
+                            g.lget(g.f.fp)
+                            g.i32c(o)
+                            g.op(0x6A)
+                            break
+                        case Place.Global(a):
+                            g.i32c(a)
+                            break
+                        case Place.Boxed(o):
+                            g.lget(g.f.fp)
+                            g.mem(0x28, 2, o)
+                            break
+                        case Place.Ref(_, _):
+                            ok = false
+                            break
+                    }
+                    if (ok) {
+                        refWord(g, VARFIELD - off)
+                        return true
+                    }
+                }
+            }
+        }
+        g.expr(obj)
+        refWord(g, -2 - off)
+        return true
+    }
+    g.unsupported(p.span, "`ref` of this")
+    return false
+}
+
+// Reads (`store` false: the value onto the stack) or writes (the value on the stack) the place the `ref` at
+// frame slot `slot` names, as type `t`.
+export function refAccess(g: Gen, slot: integer, t: Ty, span: Span, store: boolean) {
+    const w = vt(t) ?? I32
+    const label = `ref_${if (store) { "set" } else { "get" }}_${sym(t.show())}`
+    if (!g.m.has(label)) {
+        g.m.sym(label)
+        refRoutine(g, label, t, store)
+    }
+    const x = g.tmp(w)
+    if (store) {
+        g.lset(x)
+    }
+    const home = refHome(g, slot)
+    g.load(home, REF_TY)
+    if (store) {
+        g.lget(x)
+    }
+    const pos = g.position(span)
+    g.i32c(pos)
+    g.call(label)
+    g.free(x)
+}
+
+// The end of each kind (the address on the stack): 0 memory of the type, 1 a whole frame or global slot, 2 a
+// value's own bytes.
+function refFinish(g: Gen, t: Ty, store: boolean, v: integer, r: integer, kind: integer) {
+    if (!store) {
+        if (kind == 0) {
+            g.loadAt(0, t)
+        } else if (kind == 1) {
+            g.loadVt(vt(t) ?? I32, 0)
+        }
+    } else {
+        if (kind == 0) {
+            g.lget(v)
+            g.storeAt(0, t)
+        } else if (kind == 1) {
+            g.lget(v)
+            g.storeVt(vt(t) ?? I32, 0)
+        } else {
+            g.lget(v)
+            const size = values.inlineValue(g, t) ?? 0
+            g.i32c(size)
+            g.opBytes([0xFC, 0x0A, 0x00, 0x00])
+        }
+    }
+    if (!store) {
+        const rv = g.f.rv
+        if (rv != null) {
+            g.lset(rv!)
+        }
+    }
+    g.br(r)
+}
+
+// The routine `ref_get_T(r, place): T` / `ref_set_T(r, value, place)`.
+function refRoutine(g: Gen, label: string, t: Ty, store: boolean) {
+    const ps: (string, Ty)[] = [("r", REF_TY)]
+    if (store) {
+        ps.push(("v", t))
+    }
+    ps.push(("p", U32))
+    const saved = g.begin(ps, if (store) { Ty.Void } else { t })
+    const v = if (store) { 1 } else { 0 }
+    const p = if (store) { 2 } else { 1 }
+    const r = g.f.ret
+    const b = g.local(I32)
+    const k = g.local(I32)
+    g.lget(0)
+    g.op(0xA7)
+    g.lset(b)
+    g.lget(0)
+    g.i64c(32)
+    g.op(0x87)
+    g.op(0xA7)
+    g.lset(k)
+    // An element (the index checked again: the array may have shrunk)
+    g.lget(k)
+    g.i32c(0)
+    g.op(0x4E)
+    g.open(0x04, 0x40)
+    g.lget(k)
+    g.lget(b)
+    g.mem(0x28, 2, 0)
+    g.op(0x4F)
+    g.open(0x04, 0x40)
+    g.lget(k)
+    g.op(0xAC)
+    g.lget(b)
+    g.mem(0x28, 2, 0)
+    g.call("rt_index_error")
+    g.lget(p)
+    g.call("rt_wasi_panic")
+    g.br(r)
+    g.end()
+    g.lget(b)
+    g.mem(0x28, 2, 8)
+    g.lget(k)
+    g.i32c(Gen.sizeOf(t))
+    g.op(0x6C)
+    g.op(0x6A)
+    refFinish(g, t, store, v, r, 0)
+    g.end()
+    // A variable
+    g.lget(k)
+    g.i32c(-1)
+    g.op(0x46)
+    g.open(0x04, 0x40)
+    g.lget(b)
+    refFinish(g, t, store, v, r, 1)
+    g.end()
+    // A field
+    g.lget(k)
+    g.i32c(VARFIELD + 1)
+    g.op(0x4E)
+    g.open(0x04, 0x40)
+    g.lget(b)
+    g.i32c(-2)
+    g.lget(k)
+    g.op(0x6B)
+    g.op(0x6A)
+    refFinish(g, t, store, v, r, 0)
+    g.end()
+    // A field of the value a variable holds now
+    g.lget(k)
+    g.i32c(VARFIELD - (1 << 26))
+    g.op(0x4E)
+    g.open(0x04, 0x40)
+    g.lget(b)
+    g.mem(0x28, 2, 0)
+    g.i32c(VARFIELD)
+    g.lget(k)
+    g.op(0x6B)
+    g.op(0x6A)
+    refFinish(g, t, store, v, r, 0)
+    g.end()
+    // A value held in place
+    if (values.inlineValue(g, t) != null) {
+        g.lget(k)
+        g.i32c(FIXED_REF + 1)
+        g.op(0x4E)
+        g.open(0x04, 0x40)
+        g.lget(b)
+        g.i32c(INPLACE_REF)
+        g.lget(k)
+        g.op(0x6B)
+        g.op(0x6A)
+        refFinish(g, t, store, v, r, 2)
+        g.end()
+    }
+    // A whole fixed-size array field of a `raw` object
+    if (t is Ty.Array && g.info.fixedFields.size > 0) {
+        fixed.fixedRefKind(g, t, b, k, v, p, store)
+    }
+    g.endFn(label, saved)
+}
+
+// The parameters of the function or method `label` as a routine that passes them on to it takes them (`vd_`
+// routines): a `ref` parameter is a reference (`REF_TY`).
+export function passedParams(g: Gen, label: string, params: (string, Ty)[]): (string, Ty)[] {
+    const d = g.fnDecls.get(label)
+    if (d == null) { return params }
+    const f = d!.decl
+    const out: (string, Ty)[] = []
+    for (let k = 0; k < params.length; k++) {
+        const isRef = k < f.params.length && f.params[k].isRef
+        out.push((params[k].0, if (isRef) { REF_TY } else { params[k].1 }))
+    }
+    return out
+}
+
+// `ref` parameters: the reference the caller made (an i64 in the frame) under the parameter's name.
+export function refParams(g: Gen, f: FnDecl, sig: FnSig) {
+    for (let k = 0; k < f.params.length && k < sig.params.length; k++) {
+        const p = f.params[k]
+        const (n, t) = sig.params[k]
+        if (!p.isRef) {
+            continue
+        }
+        const v0 = g.lookup(n)
+        if (v0 == null) { continue }
+        if (v0!.place is Place.Frame(slot)) {
+            const v = Var { place: Place.Ref(slot, p.name.span), ty: norm(t) }
+            g.f.scopes[g.f.scopes.length - 1].set(n, v)
+        }
+    }
+}
+
+// `ref name = place`: a variable that names the place.
+export function refLet(g: Gen, name: Ident, place: Expr, ty: Ty) {
+    if (!makeRef(g, place)) {
+        return
+    }
+    const slot = g.keep(REF_TY)
+    const v = Var { place: Place.Ref(slot, name.span), ty: ty }
+    g.f.scopes[g.f.scopes.length - 1].set(name.name, v)
+}

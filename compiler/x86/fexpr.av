@@ -1,0 +1,664 @@
+// The optimizer's first part: expressions of numbers with a fraction are worked out as a tree in the SSE
+// registers %xmm0..%xmm5 instead of going through %edx:%eax and the stack after every operator.
+
+import { Expr, ExprKind, BinOp, UnOp, Arg } from "../ast.av"
+import { Ty, CallKind, sameTy } from "../check.av"
+import { Gen, Place, Var, fraction, f64Bits } from "../x86.av"
+import { f32Bits } from "../shader_spirv.av"
+import { Span } from "../source.av"
+import * as opt from "./opt.av"
+import * as m64 from "./m64.av"
+import * as process from internal.process
+
+// How many SSE registers the tree uses (%xmm0..%xmm5).
+const REGS = 6
+
+// A part of a tree of numbers with a fraction (all of the same type: `number` or `f32`).
+enum Node {
+    Const(v: number)
+    // A variable of the tree's type, in memory.
+    Var(p: Place)
+    // An `integer` variable read as a `number`.
+    IntVar(p: Place)
+    Bin(op: BinOp, a: Node, b: Node)
+    // The argument of a function put in place (`fxInline`): worked out once into its slot of the frame, then
+    // the rest.
+    Let(slot: Place, value: Node, rest: Node)
+    // (the real 64-bit model) A `number` field of a class object held in a plain variable (`a.x`)
+    Field(base: Place, off: integer)
+    // `Math.sqrt(x)` of a `number`: `sqrtsd` in the register.
+    Sqrt(a: Node)
+    // Anything else: worked out by `expr` into the registers.
+    Other(e: Expr)
+
+    // Runs nothing that could change a variable: no `Other` in it.
+    function quiet(): boolean {
+        switch (this) {
+            case Node.Other(_): return false
+            case Node.Bin(_, a, b): return a.quiet() && b.quiet()
+            case Node.Let(_, a, b): return a.quiet() && b.quiet()
+            case Node.Sqrt(a): return a.quiet()
+            default: return true
+        }
+    }
+
+    // How many parts it has.
+    function size(): integer {
+        switch (this) {
+            case Node.Bin(_, a, b): return 1 + a.size() + b.size()
+            case Node.Let(_, a, b): return 1 + a.size() + b.size()
+            case Node.Sqrt(a): return 1 + a.size()
+            default: return 1
+        }
+    }
+}
+
+let ON: boolean || null = null
+
+// Is the optimizer on (`AEVIUM_X86_NO_OPT` unset)?
+export function on(): boolean {
+    if (ON == null) {
+        ON = process.env("AEVIUM_X86_NO_OPT") == null
+    }
+    return ON!
+}
+
+function hex64(n: integer): string {
+    const digits = "0123456789abcdef"
+    if (n == 0) { return "0" }
+    const out: string[] = []
+    let v = n
+    while (v != 0) {
+        const d = v & 15
+        out.push(digits.slice(d, d + 1))
+        v = v >>> 4
+    }
+    out.reverse()
+    return out.join("")
+}
+
+function viaF32(v: number): number => number(f32(v))
+
+// The tree of `e` (of the fraction type `t`); `Other(e)` when it is not one of ours.
+function fxTree(g: Gen, e: Expr, t: Ty): Node {
+    return fxTreeIn(g, e, t, null, 0)
+}
+
+// `fxTree` inside the body of a function being put in place of its call (`env`: its parameters, `depth`: how
+// many calls deep).
+function fxTreeIn(g: Gen, e: Expr, t: Ty, env: Map<string, Node> || null, depth: integer): Node {
+    const ro = g.recvOverride
+    const rt = g.retOverride
+    if (!sameTy(g.ty(e), t) || g.info.casts.has(e.id) || (g.rawCast != null && g.rawCast! == e.id) || (ro != null && ro!.id == e.id) || (rt != null && rt!.id == e.id)) {
+        return Node.Other(e)
+    }
+    switch (e.kind) {
+        case ExprKind.Float(v):
+            return Node.Const(if (t is Ty.Float) { v } else { viaF32(v) })
+        case ExprKind.Int(v):
+            return Node.Const(if (t is Ty.Float) { number(v) } else { number(f32(v)) })
+        case ExprKind.Unary(op, x):
+            if (op == UnOp.Neg && x.kind is ExprKind.Float(v) && sameTy(g.ty(x), t)) {
+                return Node.Const(-v)
+            }
+            return Node.Other(e)
+        case ExprKind.Ident(n):
+            // Inside a function put in place: only its parameters
+            if (env != null) {
+                const found = env!.get(n)
+                return found ?? Node.Other(e)
+            }
+            const fv = fxVar(g, e)
+            if (fv != null) {
+                const (p, ty) = fv!
+                if (sameTy(ty, t)) { return Node.Var(p) }
+            }
+            return Node.Other(e)
+        case ExprKind.Field(obj, f):
+            // Inside a function put in place the names are its parameters: not here
+            if (env == null) {
+                const fb = fxField(g, e, obj, f.name, t)
+                if (fb != null) { return fb! }
+            }
+            return Node.Other(e)
+        case ExprKind.Call(_, args):
+            // An `integer` variable where a `number` is wanted: the checker's `float(i)`
+            const ck = g.info.calls.get(e.id)
+            let isFloat = false
+            if (ck != null && ck! is CallKind.Builtin(b) && b == "float") { isFloat = true }
+            // `Math.sqrt(x)` of a `number`, the model: in the register
+            let isSqrt = false
+            if (ck != null && ck! is CallKind.Builtin(b2) && b2 == "sqrt") { isSqrt = true }
+            if (isSqrt && m64.on() && t is Ty.Float && args.length == 1 && args[0].name == null && sameTy(g.ty(args[0].value), t)) {
+                return Node.Sqrt(fxTreeIn(g, args[0].value, t, env, depth))
+            }
+            if (env == null && t is Ty.Float && args.length == 1 && isFloat) {
+                const fv = fxVar(g, args[0].value)
+                if (fv != null) {
+                    const (p, ty) = fv!
+                    if (ty is Ty.Int && g.ty(args[0].value) is Ty.Int) { return Node.IntVar(p) }
+                }
+                return Node.Other(e)
+            }
+            if (ck != null && ck! is CallKind.Fn(name) && depth < 3) {
+                return fxInline(g, name, args, t, env, depth) ?? Node.Other(e)
+            }
+            return Node.Other(e)
+        case ExprKind.Binary(op, a, b):
+            if ((op == BinOp.Add || op == BinOp.Sub || op == BinOp.Mul || op == BinOp.Div) && sameTy(g.ty(a), t) && sameTy(g.ty(b), t)) {
+                const na = fxTreeIn(g, a, t, env, depth)
+                const nb = fxTreeIn(g, b, t, env, depth)
+                return Node.Bin(op, na, nb)
+            }
+            return Node.Other(e)
+        default:
+            return Node.Other(e)
+    }
+}
+
+// A call of a small function put in place inside a tree, when its parameters and result are all of the tree's
+// type and its body is a tree that runs nothing.
+function fxInline(g: Gen, name: string, args: Arg[], t: Ty, env: Map<string, Node> || null, depth: integer): Node || null {
+    const il = opt.inlineFn(g, name, args, depth)
+    if (il == null) { return null }
+    const f = il!.f
+    const tail = il!.tail
+    const sig = g.info.fns.get(name)
+    if (sig == null) { return null }
+    if (!sameTy(sig!.ret, t) || sig!.params.some((p) => !sameTy(p.1, t)) || args.some((a) => !sameTy(g.ty(a.value), t))) {
+        return null
+    }
+    const inner: Map<string, Node> = new Map()
+    const lets: (Place, Node)[] = []
+    const n0 = if (f.params.length < args.length) { f.params.length } else { args.length }
+    for (let k = 0; k < n0; k++) {
+        const p = f.params[k]
+        const a = args[k]
+        let n = fxTreeIn(g, a.value, t, env, depth)
+        let laterQuiet = true
+        for (let j = k + 1; j < args.length; j++) {
+            if (!opt.noBlocks(args[j].value)) { laterQuiet = false }
+        }
+        // A later argument cannot change a constant, nor a variable of the frame unless it holds statements:
+        // `{ x = 5.0; 1.0 }`
+        let keep = false
+        if (n is Node.Const) { keep = true }
+        if (n is Node.Var(vp) && vp is Place.Frame && laterQuiet) { keep = true }
+        if (!keep) {
+            const w = g.words(t, a.value.span)
+            const slot = g.alloc(w)
+            lets.push((slot, n))
+            n = Node.Var(slot)
+        }
+        inner.set(p.name.name, n)
+    }
+    const body = fxTreeIn(g, tail, t, inner, depth + 1)
+    if (!body.quiet() || body.size() > 24) {
+        return null
+    }
+    let rest = body
+    for (let i = lets.length - 1; i >= 0; i--) {
+        const (slot, value) = lets[i]
+        rest = Node.Let(slot, value, rest)
+    }
+    return rest
+}
+
+// The place and declared type of the variable `e` names, when it is a plain one in memory (not boxed, not a
+// `ref`, not read some other way here).
+function fxVar(g: Gen, e: Expr): (Place, Ty) || null {
+    if (e.kind is ExprKind.Ident(n)) {
+        const ro = g.recvOverride
+        if (g.info.refIdents.has(e.id) || g.info.casts.has(e.id) || (ro != null && ro!.id == e.id)) {
+            return null
+        }
+        const v = g.lookup(n)
+        if (v == null) { return null }
+        if (v!.place is Place.Frame || v!.place is Place.Global) {
+            return (v!.place, v!.ty)
+        }
+        return null
+    }
+    return null
+}
+
+// The place of the variable `obj` names when it holds an object of a class and is a plain one (`fxVar`): the
+// real 64-bit model only, where a field is one word at its offset.
+function fxBase(g: Gen, obj: Expr): (Place, string) || null {
+    if (!m64.on()) { return null }
+    const fv = fxVar(g, obj)
+    if (fv == null) { return null }
+    const cls = g.classOf(obj)
+    if (cls == null) { return null }
+    const s = cls!
+    if (g.info.rawTypes.has(s) || g.info.valueTypes.has(s)) { return null }
+    // The variable holds the object's address as it is: declared as the class, or `C | null`
+    const (p, dt) = fv!
+    const ct = g.ty(obj)
+    let held = sameTy(dt, ct)
+    if (dt is Ty.Nullable(inner) && sameTy(inner, ct)) { held = true }
+    if (!held) { return null }
+    return (p, s)
+}
+
+// The offset of field `name` of class `s` when it is a `number` of one word.
+function fxFieldAt(g: Gen, s: string, name: string, span: Span): integer || null {
+    const (fields, _) = g.classFields(s, span)
+    for (const (n, ft, at, w) of fields) {
+        if (n == name) {
+            if (ft is Ty.Float && w == 1) { return at }
+            return null
+        }
+    }
+    return null
+}
+
+// `obj.name` (of the tree's type `t`, a `number`) as a `Field`, when `obj` is a plain variable holding a
+// class object (`fxBase`); null otherwise.
+function fxField(g: Gen, e: Expr, obj: Expr, name: string, t: Ty): Node || null {
+    if (!(t is Ty.Float) || g.info.variants.has(e.id) || g.fixedField(obj, name)) { return null }
+    const b = fxBase(g, obj)
+    if (b == null) { return null }
+    const (p, s) = b!
+    const at = fxFieldAt(g, s, name, e.span)
+    if (at == null) { return null }
+    return Node.Field(p, at!)
+}
+
+// `obj.name = value` / `obj.name op= value` for a `number` field of a class object in a plain variable
+// (`fxBase`), the model: the value worked out as a tree in %xmm0.
+export function fxFieldAssign(g: Gen, op: BinOp || null, obj: Expr, name: string, ft: Ty, value: Expr, span: Span): boolean {
+    if (!on() || !m64.on() || !(ft is Ty.Float) || !sameTy(g.ty(value), ft) || g.fixedField(obj, name)) {
+        return false
+    }
+    if (op != null && !(op! == BinOp.Add || op! == BinOp.Sub || op! == BinOp.Mul || op! == BinOp.Div)) {
+        return false
+    }
+    const b = fxBase(g, obj)
+    if (b == null) { return false }
+    const (p, s) = b!
+    const at0 = fxFieldAt(g, s, name, span)
+    if (at0 == null || !g.later(obj, value)) { return false }
+    const at = at0!
+    const vt = fxTree(g, value, ft)
+    if (vt is Node.Other) { return false }
+    fxGen(g, vt, 0, true)
+    g.emit(`movl ${p.at(0)}, %eax`)
+    if (op == null) {
+        g.emit(`${m64.WORD}i32 movsd %xmm0, ${at}(%eax)`)
+        return true
+    }
+    let name2 = "div"
+    if (op! == BinOp.Add) { name2 = "add" } else if (op! == BinOp.Sub) { name2 = "sub" } else if (op! == BinOp.Mul) { name2 = "mul" }
+    g.emit(`${m64.WORD}i32 movsd ${at}(%eax), %xmm1`)
+    g.emit(`m64 ${name2}sd %xmm0, %xmm1`)
+    g.emit(`${m64.WORD}i32 movsd %xmm1, ${at}(%eax)`)
+    return true
+}
+
+// `e` worked out in %xmm0 when it is an operator of numbers with a fraction; null (and nothing written)
+// otherwise.
+function fxRoot(g: Gen, e: Expr): boolean || null {
+    if (!on()) {
+        return null
+    }
+    const t = g.ty(e)
+    const double = fraction(t)
+    if (double == null) { return null }
+    const tree = fxTree(g, e, t)
+    if (!(tree is Node.Bin)) {
+        return null
+    }
+    fxGen(g, tree, 0, double!)
+    return double!
+}
+
+// `expr` for an operator of numbers with a fraction: the value ends in the registers as `expr` leaves it.
+// False when `e` is not such an operator.
+export function fxExpr(g: Gen, e: Expr): boolean {
+    const double = fxRoot(g, e)
+    if (double == null) { return false }
+    fxToRegs(g, 0, double!)
+    return true
+}
+
+// `name = value` / `name op= value` for a variable of a fraction type in memory: true when done here.
+export function fxAssign(g: Gen, op: BinOp || null, v: Var, value: Expr): boolean {
+    if (!on() || v.place is Place.Boxed || !sameTy(g.ty(value), v.ty)) {
+        return false
+    }
+    const double = fraction(v.ty)
+    if (double == null) { return false }
+    const t = v.ty
+    let tree = Node.Other(value)
+    if (op == null) {
+        tree = fxTree(g, value, t)
+    } else if (op! == BinOp.Add || op! == BinOp.Sub || op! == BinOp.Mul || op! == BinOp.Div) {
+        // `x op= value` reads `x` after the value is worked out: only when nothing in the value can change
+        // `x` is it read first here
+        const vt = fxTree(g, value, t)
+        if (!vt.quiet()) {
+            return false
+        }
+        tree = Node.Bin(op!, Node.Var(v.place), vt)
+    } else {
+        return false
+    }
+    // A plain copy `x = y` or `x = 1.5` too: through %xmm0, whole, never as two halves
+    if (tree is Node.Other) {
+        return false
+    }
+    fxGen(g, tree, 0, double!)
+    fxStore(g, v.place, double!)
+    return true
+}
+
+// `let name = value` of a fraction type: the value in %xmm0 (true), to be stored with `fxStore` once the
+// variable has its place.
+export function fxLetValue(g: Gen, value: Expr, ty: Ty): boolean || null {
+    if (!on() || !sameTy(g.ty(value), ty)) {
+        return null
+    }
+    const double = fraction(ty)
+    if (double == null) { return null }
+    // An operator, or a plain variable or constant: never as two halves
+    const tree = fxTree(g, value, ty)
+    if (tree is Node.Other) {
+        return null
+    }
+    fxGen(g, tree, 0, double!)
+    return double!
+}
+
+// Stores %xmm0 into the variable at `p` (not boxed).
+export function fxStore(g: Gen, p: Place, double: boolean) {
+    fxStoreReg(g, p, 0, double)
+}
+
+// Stores %xmm<r> into the variable at `p` (not boxed).
+function fxStoreReg(g: Gen, p: Place, r: integer, double: boolean) {
+    if (m64.on()) {
+        if (double) {
+            g.emit(`i32 movsd %xmm${r}, ${p.at(0)}`)
+        } else {
+            // An `f32` is kept zero-extended in its word
+            g.emit(`m64 movd %xmm${r}, %eax`)
+            g.emit(`movl %eax, ${p.at(0)}`)
+        }
+    } else {
+        g.emit(`${if (double) { "movsd" } else { "movss" }} %xmm${r}, ${p.at(0)}`)
+    }
+}
+
+// `a op b` as a jump to `label` when it is `when`, with the meaning of `fractionCompare`. False when the
+// sides are not of one fraction type.
+export function fxCond(g: Gen, op: BinOp, a: Expr, b: Expr, label: string, when: boolean): boolean {
+    const t = g.ty(a)
+    const double0 = fraction(t)
+    if (double0 == null) { return false }
+    const double = double0!
+    if (!on() || !sameTy(g.ty(b), t) || !(op == BinOp.Eq || op == BinOp.Ne || op == BinOp.Lt || op == BinOp.Le || op == BinOp.Gt || op == BinOp.Ge)) {
+        return false
+    }
+    const ta = fxTree(g, a, t)
+    const tb = fxTree(g, b, t)
+    fxGen(g, ta, 0, double)
+    const cmp = if (double) { "ucomisd" } else { "ucomiss" }
+    // `a < b` is asked as `b > a`: "above" is false when one side is not a number
+    const turned = op == BinOp.Lt || op == BinOp.Le
+    if (turned) {
+        fxGen(g, tb, 1, double)
+        g.emit(`${fxMark()}${cmp} %xmm0, %xmm1`)
+    } else {
+        const src = fxOperand(g, tb, double)
+        if (src != null) {
+            g.emit(`${fxMemMark(tb)}${cmp} ${src!}, %xmm0`)
+        } else {
+            fxGen(g, tb, 1, double)
+            g.emit(`${fxMark()}${cmp} %xmm1, %xmm0`)
+        }
+    }
+    if ((op == BinOp.Lt || op == BinOp.Gt) && when) {
+        g.emit(`ja ${label}`)
+    } else if ((op == BinOp.Lt || op == BinOp.Gt) && !when) {
+        g.emit(`jbe ${label}`)
+    } else if ((op == BinOp.Le || op == BinOp.Ge) && when) {
+        g.emit(`jae ${label}`)
+    } else if ((op == BinOp.Le || op == BinOp.Ge) && !when) {
+        g.emit(`jb ${label}`)
+    } else if ((op == BinOp.Eq && when) || (op == BinOp.Ne && !when)) {
+        // equal: ZF set and PF clear (PF set = not a number)
+        const skip = g.label()
+        g.emit(`jp ${skip}`)
+        g.emit(`je ${label}`)
+        g.placeLabel(skip)
+    } else {
+        g.emit(`jp ${label}`)
+        g.emit(`jne ${label}`)
+    }
+    return true
+}
+
+// The marker of a line that names only SSE registers.
+function fxMark(): string {
+    return if (m64.on()) { "m64 " } else { "" }
+}
+
+// The marker of a line with a memory operand (a variable, or a constant's label).
+function fxMemMark(n: Node): string {
+    return if (m64.on()) { "i32 " } else { "" }
+}
+
+// `n` as a memory operand, when it is one (a variable, a constant).
+function fxOperand(g: Gen, n: Node, double: boolean): string || null {
+    switch (n) {
+        case Node.Var(p): return p.at(0)
+        case Node.Const(v): return fxConst(g, v, double)
+        default: return null
+    }
+}
+
+// The label of a constant in .rodata (8 bytes for a `number`, 4 for an `f32`).
+function fxConst(g: Gen, v: number, double: boolean): string {
+    const b = if (double) { f64Bits(v) } else { f32Bits(v) }
+    const label = `fk_${if (double) { "d" } else { "s" }}${hex64(b)}`
+    // The model makes a `.long` a `.quad`: one word of 8 bytes; `i32 .long` stays 4
+    let data = ""
+    if (double && m64.on()) {
+        data = `.long ${b}`
+    } else if (double) {
+        data = `.long ${i32(b)}, ${i32(b >>> 32)}`
+    } else if (m64.on()) {
+        data = `i32 .long ${i32(b)}`
+    } else {
+        data = `.long ${i32(b)}`
+    }
+    const line = `${label}:\n    ${data}`
+    g.rodataOnce(line, 8)
+    return label
+}
+
+// Works out `n` into %xmm<r>; %xmm0..%xmm<r-1> hold values still needed.
+function fxGen(g: Gen, n: Node, r: integer, double: boolean) {
+    const s = if (double) { "sd" } else { "ss" }
+    const mv = if (double) { "movsd" } else { "movss" }
+    switch (n) {
+        case Node.Const(_):
+            const src = fxOperand(g, n, double)!
+            g.emit(`${fxMemMark(n)}${mv} ${src}, %xmm${r}`)
+            break
+        case Node.Var(_):
+            const src = fxOperand(g, n, double)!
+            g.emit(`${fxMemMark(n)}${mv} ${src}, %xmm${r}`)
+            break
+        case Node.IntVar(p):
+            if (m64.on()) {
+                g.emit(`movl ${p.at(0)}, %eax`)
+                // Cleared first: `cvtsi2sd` keeps the rest of the register
+                g.emit(`m64 xorps %xmm${r}, %xmm${r}`)
+                g.emit(`m64 cvtsi2sdq %rax, %xmm${r}`)
+            } else if (double && r + 1 < REGS) {
+                fxPairToDouble(g, p.at(0), p.at(4), r)
+            } else {
+                // The 64-bit whole number is loaded as it is and rounded once, as `toFraction`
+                g.emit("subl $8, %esp")
+                g.emit(`fildll ${p.at(0)}`)
+                g.emit("fstpl (%esp)")
+                g.emit(`movsd (%esp), %xmm${r}`)
+                g.emit("addl $8, %esp")
+            }
+            break
+        case Node.Field(base, off):
+            g.emit(`movl ${base.at(0)}, %eax`)
+            g.emit(`${m64.WORD}i32 movsd ${off}(%eax), %xmm${r}`)
+            break
+        case Node.Sqrt(a):
+            fxGen(g, a, r, double)
+            g.emit(`m64 sqrtsd %xmm${r}, %xmm${r}`)
+            break
+        case Node.Bin(op, a, b):
+            let name = "div"
+            if (op == BinOp.Add) { name = "add" } else if (op == BinOp.Sub) { name = "sub" } else if (op == BinOp.Mul) { name = "mul" }
+            fxGen(g, a, r, double)
+            const src = fxOperand(g, b, double)
+            if (b is Node.Field(fbase, foff)) {
+                // A field on the right: read from where it is, no register for it
+                g.emit(`movl ${fbase.at(0)}, %eax`)
+                g.emit(`${m64.WORD}i32 ${name}${s} ${foff}(%eax), %xmm${r}`)
+            } else if (src != null) {
+                g.emit(`${fxMemMark(b)}${name}${s} ${src!}, %xmm${r}`)
+            } else if (r + 1 < REGS) {
+                fxGen(g, b, r + 1, double)
+                g.emit(`${fxMark()}${name}${s} %xmm${r + 1}, %xmm${r}`)
+            } else {
+                // No register left for the right side: %xmm0..%xmm<r> go on the stack, the right side is
+                // worked out from %xmm0 and put on top of them
+                fxSpill(g, r + 1, true)
+                fxGen(g, b, 0, double)
+                const vslot = if (m64.on()) { 4 } else { 8 }
+                g.emit(`subl $${vslot}, %esp`)
+                g.emit(`${fxMark()}movsd %xmm0, ${fxSp(0)}`)
+                for (let k = 0; k <= r; k++) {
+                    g.emit(`${fxMark()}movsd ${fxSp(8 * (k + 1))}, %xmm${k}`)
+                }
+                g.emit(`${fxMark()}${name}${s} ${fxSp(0)}, %xmm${r}`)
+                g.emit(`addl $${vslot * (r + 2)}, %esp`)
+            }
+            break
+        case Node.Let(slot, value, rest):
+            fxGen(g, value, r, double)
+            fxStoreReg(g, slot, r, double)
+            fxGen(g, rest, r, double)
+            break
+        case Node.Other(e):
+            fxOther(g, e, r, double)
+            break
+    }
+}
+
+// The stack `bytes` (real bytes) above the stack pointer, as an operand of an SSE line.
+function fxSp(bytes: integer): string {
+    const sp = if (m64.on()) { "%rsp" } else { "%esp" }
+    return if (bytes == 0) { `(${sp})` } else { `${bytes}(${sp})` }
+}
+
+// `e` worked out by `expr` into %xmm<r>; the registers in use are put on the stack around it (it may call
+// anything).
+function fxOther(g: Gen, e: Expr, r: integer, double: boolean) {
+    fxSpill(g, r, true)
+    g.expr(e)
+    fxFromRegs(g, r, double)
+    fxSpill(g, r, false)
+}
+
+// Puts %xmm0..%xmm<n-1> on the stack (`out`), or takes them back.
+function fxSpill(g: Gen, n: integer, out: boolean) {
+    if (n == 0) {
+        return
+    }
+    // The model counts the stack in virtual 4-byte words: each register takes one 8-byte slot
+    const vslot = if (m64.on()) { 4 } else { 8 }
+    const slot = 8
+    if (out) {
+        g.emit(`subl $${vslot * n}, %esp`)
+    }
+    for (let k = 0; k < n; k++) {
+        const at0 = if (k == 0) { "(%esp)" } else { `${slot * k}(%esp)` }
+        const at = if (m64.on()) { at0.replaceAll("%esp", "%rsp") } else { at0 }
+        if (out) {
+            g.emit(`${fxMark()}movsd %xmm${k}, ${at}`)
+        } else {
+            g.emit(`${fxMark()}movsd ${at}, %xmm${k}`)
+        }
+    }
+    if (!out) {
+        g.emit(`addl $${vslot * n}, %esp`)
+    }
+}
+
+// The value `expr` left in the registers into %xmm<r>.
+function fxFromRegs(g: Gen, r: integer, double: boolean) {
+    if (m64.on() && double) {
+        g.emit(`m64 movq %rax, %xmm${r}`)
+    } else if (m64.on()) {
+        g.emit(`m64 movd %eax, %xmm${r}`)
+    } else if (double) {
+        g.emit("pushl %edx")
+        g.emit("pushl %eax")
+        g.emit(`movsd (%esp), %xmm${r}`)
+        g.emit("addl $8, %esp")
+    } else {
+        g.emit(`movd %eax, %xmm${r}`)
+    }
+}
+
+// %xmm<r> into the registers, as `expr` leaves a value.
+function fxToRegs(g: Gen, r: integer, double: boolean) {
+    if (m64.on() && double) {
+        g.emit(`m64 movq %xmm${r}, %rax`)
+    } else if (m64.on()) {
+        g.emit(`m64 movd %xmm${r}, %eax`)
+    } else if (double) {
+        g.emit("subl $8, %esp")
+        g.emit(`movsd %xmm${r}, (%esp)`)
+        g.emit("popl %eax")
+        g.emit("popl %edx")
+    } else {
+        g.emit(`movd %xmm${r}, %eax`)
+    }
+}
+
+// 32-bit code: the whole number of 64 bits whose halves are `lo` and `hi` into %xmm<r> as a `number`, rounded
+// once, as `fildll` does; %xmm<r+1> and %eax are used.
+export function fxPairToDouble(g: Gen, lo: string, hi: string, r: integer) {
+    const two31 = fxConst(g, 2147483648.0, true)
+    const two32 = fxConst(g, 4294967296.0, true)
+    const t = r + 1
+    if (lo != "%eax") {
+        g.emit(`movl ${lo}, %eax`)
+    }
+    g.emit("xorl $-2147483648, %eax")
+    g.emit(`xorps %xmm${r}, %xmm${r}`)
+    g.emit(`cvtsi2sd %eax, %xmm${r}`)
+    g.emit(`addsd ${two31}, %xmm${r}`)
+    g.emit(`movl ${hi}, %eax`)
+    g.emit(`xorps %xmm${t}, %xmm${t}`)
+    g.emit(`cvtsi2sd %eax, %xmm${t}`)
+    g.emit(`mulsd ${two32}, %xmm${t}`)
+    g.emit(`addsd %xmm${t}, %xmm${r}`)
+}
+
+// `toFraction` of an `integer` in %edx:%eax, 32-bit code: the `number` in %edx:%eax, or the `f32` in %eax.
+export function fxIntToFraction(g: Gen, double: boolean): boolean {
+    if (!on() || m64.on()) {
+        return false
+    }
+    fxPairToDouble(g, "%eax", "%edx", 0)
+    if (double) {
+        fxToRegs(g, 0, true)
+    } else {
+        g.emit("cvtsd2ss %xmm0, %xmm0")
+        g.emit("movd %xmm0, %eax")
+    }
+    return true
+}

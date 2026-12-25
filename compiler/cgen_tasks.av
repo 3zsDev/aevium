@@ -1,0 +1,539 @@
+// Tasks and channels in native code (`docs/reference/concurrency.md`, `runtime/aevium_tasks.h`).
+
+import { SPAWN, Expr, Arg, Ident, CHANNEL_TYPE, TASK_TYPE } from "./ast.av"
+import { SELECT, SELECTED, TASK_BUILTINS, CANCELLED, CANCELLED_MESSAGE, taskOf, hasCancelledClass } from "./check_tasks.av"
+import { Gen, Dispatch, boxedKind } from "./cgen.av"
+import { Ty, heldAlike, pairKey } from "./check.av"
+import { fieldName } from "./cgen_names.av"
+import { jsonStr } from "./diag.av"
+
+export function isTaskBuiltin(b: string): boolean => b == SPAWN || b == SELECT || TASK_BUILTINS.includes(b)
+
+// Does a value of this type hold anything that has to be copied for another task (a plain number does not)?
+function sendNeeded(g: Gen, t: Ty): boolean {
+    const s = g.sub(t)
+    return !(s is Ty.Int || s is Ty.Float || s is Ty.Bool || s is Ty.Num || s is Ty.Null || s is Ty.Void || s is Ty.Never)
+}
+
+// The C expression for a copy of `c` (a value of type `t`) for another task.
+export function send(g: Gen, t: Ty, c: string): string {
+    if (!sendNeeded(g, t)) {
+        return c
+    }
+    const f = sendFn(g, t)
+    return `${f}(${c})`
+}
+
+function noSend(what: string): string => `(void)v; av_panic("${what} cannot be sent to another task"); return v;`
+
+// The C function that copies a value of type `t`, with everything it reaches, for another task.
+export function sendFn(g: Gen, t0: Ty): string {
+    const t = g.sub(t0)
+    const key = `send:${t.show()}`
+    const known = g.fmtNames.get(key)
+    if (known != null) { return known! }
+    const name = `av_send_${g.fmtNames.size}`
+    g.fmtNames.set(key, name)
+    const ct = g.cty(t)
+    g.fmtProtos.push(`static ${ct} ${name}(${ct} v)`)
+    let named: string || null = null
+    if (t is Ty.Struct(s)) { named = s }
+    if (t is Ty.Enum(s)) { named = s }
+    if (t is Ty.App(s, _)) { named = s }
+    let isClass = false
+    let isEnum = false
+    if (named != null) {
+        const si = g.info.structs.get(named!)
+        if (si != null) {
+            isClass = si!.variants == null && !(t is Ty.Enum)
+            isEnum = si!.variants != null && !(t is Ty.Struct)
+        }
+    }
+    let body = ""
+    if (t is Ty.Str) {
+        body = "return av_copy(v.p, v.len);"
+    } else if (t is Ty.Dyn) {
+        body = "return av_send_any(v);"
+    } else if (t is Ty.Array(inner)) {
+        const ict = g.cty(inner)
+        let each = ""
+        if (sendNeeded(g, inner)) {
+            const f = sendFn(g, inner)
+            each = ` for (int64_t i = 0; i < v->len; i++) ((${ict}*)c->data)[i] = ${f}(((${ict}*)v->data)[i]);`
+        }
+        body = `if (!v) return NULL; AvArr* c = av_memo_get(v); if (c) return c; c = av_arr_lit(v->esz, v->len, v->data); av_memo_put(v, c);${each} return c;`
+    } else if (t is Ty.App(n, _) && n == CHANNEL_TYPE) {
+        body = "return av_chan_share(v);"
+    } else if (t is Ty.App(n, _) && n == TASK_TYPE) {
+        body = noSend("a `Task`")
+    } else if (t is Ty.App(n, xs) && (n == "Map" || n == "Set")) {
+        const kt = g.cty(xs[0])
+        const k = send(g, xs[0], `((${kt}*)v->keys->data)[i]`)
+        let set = ""
+        if (n == "Map") {
+            const vt = g.cty(xs[1])
+            const x = send(g, xs[1], `((${vt}*)v->vals->data)[i]`)
+            set = `${kt} k = ${k}; ${vt} x = ${x}; av_map_set(c, &k, &x);`
+        } else {
+            set = `${kt} k = ${k}; av_map_set(c, &k, NULL);`
+        }
+        body = `if (!v) return NULL; AvMap* c = av_memo_get(v); if (c) return c; av_map_dense(v); c = av_map_new(v->kind, v->keys->esz, v->vals ? v->vals->esz : 0); av_memo_put(v, c); for (int64_t i = 0; i < v->len; i++) { ${set} } return c;`
+    } else if (isClass) {
+        const s = named!
+        if (g.info.rawTypes.has(s) && !g.info.valueTypes.has(s)) {
+            body = noSend("a low-level object")
+        } else {
+            const fields = g.fieldsOf(t)
+            let copies = ""
+            for (const (f, ft) of fields) {
+                // A fixed-size array field of numbers is inside the struct: copied with it
+                if (sendNeeded(g, ft) && !g.info.fixedFields.has(pairKey(s, f))) {
+                    const fname = fieldName(f)
+                    const x = send(g, ft, `v->${fname}`)
+                    copies += ` c->${fname} = ${x};`
+                }
+            }
+            if (g.isValue(t)) {
+                // The value itself arrives and is given back
+                g.fmtDefs.push(`static ${ct} ${name}(${ct} av_v) { ${ct}* v = &av_v; ${ct}* c = v;${copies} return av_v; }`)
+                return name
+            }
+            // An object of a child class is copied as what it is: instances of generic children met later
+            // too, so then written again at the end
+            const def = sendClassDef(g, t, name, copies)
+            const at = g.fmtDefs.length
+            if (g.descendants(s).some((d) => g.genericType(d))) {
+                g.lateDispatch.push((at, Dispatch.Send(t, name, copies)))
+            }
+            g.fmtDefs.push(def)
+            return name
+        }
+    } else if (isEnum) {
+        const variants = g.variantsOf(t)
+        let cases = ""
+        for (let i = 0; i < variants.length; i++) {
+            const (vn, fields) = variants[i]
+            let copies = ""
+            for (const (f, ft) of fields) {
+                if (sendNeeded(g, ft)) {
+                    const x = send(g, ft, `v->${vn}_${f}`)
+                    copies += ` c->${vn}_${f} = ${x};`
+                }
+            }
+            if (copies.length > 0) {
+                cases += ` case ${i}:${copies} break;`
+            }
+        }
+        // A `T || E` held without a box, `Gen.orFlat`: an `Ok` is the value, copied as a `T`
+        let flatOk = ""
+        if (g.orFlat(t)) {
+            const okTy = variants[0].1[0].1
+            flatOk = ` if (!av_or_block(v)) return (${ct})${send(g, okTy, `((${g.cty(okTy)})v)`)};`
+        }
+        body = `if (!v) return NULL;${flatOk} ${ct} c = av_memo_get(v); if (c) return c; c = av_alloc(sizeof *c); memcpy(c, v, sizeof *c); av_memo_put(v, c); switch (v->tag) {${cases} default: break; } return c;`
+    } else if (t is Ty.Nullable(inner)) {
+        if (boxedKind(inner)) {
+            const ict = g.cty(inner)
+            const x = send(g, inner, "*v")
+            body = `if (!v) return NULL; ${ict} x = ${x}; return av_dup(&x, sizeof x);`
+        } else {
+            const x = send(g, inner, "v")
+            body = `return ${x};`
+        }
+    } else if (sendIfaceOf(t) != null) {
+        const i = sendIfaceOf(t)!
+        let s = "if (!v) return NULL; switch (*(int64_t*)v) {"
+        for (const (tname, tid) of g.fitting(i)) {
+            if (g.genericType(tname)) {
+                continue
+            }
+            const ty = if (g.info.structs.get(tname)!.variants != null) { Ty.Enum(tname) } else { Ty.Struct(tname) }
+            const f = sendFn(g, ty)
+            s += ` case ${tid}: return ${f}((struct S_${tname}*)v);`
+        }
+        s += " } av_panic(\"this object cannot be sent to another task\"); return v;"
+        body = s
+    } else if (t is Ty.Fn) {
+        // A function that uses nothing of the task it was made in: its C function, and no environment
+        body = "if (!v) return NULL; if (v->nosend) av_panic(v->nosend); if (v->env && !v->copy) av_panic(\"this function cannot be sent to another task: it uses variables of the code around it\"); if (!v->env && av_fn_named(v->fn)) return v; AvFn* c = av_memo_get(v); if (c) return c; c = av_fn_new(v->fn, NULL); av_memo_put(v, c); if (v->env) { c->env = v->copy(v->env); c->copy = v->copy; } return c;"
+    } else {
+        body = "return v;"
+    }
+    g.fmtDefs.push(`static ${ct} ${name}(${ct} v) { ${body} }`)
+    return name
+}
+
+function sendIfaceOf(t: Ty): string || null {
+    if (t is Ty.Interface(i)) { return i }
+    if (t is Ty.Param(_, b)) { return b }
+    return null
+}
+
+// The C function `void av_take_N(void* p)` that copies the value of type `t` at `p`, which came in a message,
+// into the heap of the task that runs, in place.
+export function takeFn(g: Gen, t0: Ty): string {
+    const t = g.sub(t0)
+    if (!sendNeeded(g, t)) {
+        return "NULL"
+    }
+    const key = `take:${t.show()}`
+    const known = g.fmtNames.get(key)
+    if (known != null) { return known! }
+    const name = `av_take_${g.fmtNames.size}`
+    g.fmtNames.set(key, name)
+    const ct = g.cty(t)
+    const x = send(g, t, `*(${ct}*)p`)
+    g.fmtProtos.push(`static void ${name}(void* p)`)
+    g.fmtDefs.push(`static void ${name}(void* p) { *(${ct}*)p = ${x}; }`)
+    return name
+}
+
+// The definition of `av_send_N` (`name`) for objects of class (or instance) `t`: an object of a class below
+// is copied by that class's function, else this class's fields (`copies`).
+export function sendClassDef(g: Gen, t: Ty, name: string, copies: string): string {
+    const ct = g.cty(t)
+    let s = ""
+    if (t is Ty.Struct(x)) {
+        s = x
+    } else if (t is Ty.App(x, _)) {
+        s = x
+    } else {
+        return ""
+    }
+    const isApp = t is Ty.App
+    let kinds = ""
+    for (const d of g.descendants(s)) {
+        if (!g.genericType(d)) {
+            const dt = Ty.Struct(d)
+            if (isApp && !viewHeldAlike(g, s, dt, t)) {
+                continue
+            }
+            const f = sendFn(g, dt)
+            const tid = g.tids.get(d) ?? 0
+            kinds += ` if (AV_TID(v->av_tid) == ${tid}) return (${ct})${f}((struct S_${d}*)v);`
+            continue
+        }
+        const insts = g.instancesOf(d)
+        insts.sort((a, b) => if (a.0 == b.0) { 0 } else if (a.0 < b.0) { -1 } else { 1 })
+        for (const (c, ys) of insts) {
+            const dt = Ty.App(d, ys)
+            if (isApp && !viewHeldAlike(g, s, dt, t)) {
+                continue
+            }
+            const f = sendFn(g, dt)
+            const itid = g.instanceTid(c, d)
+            kinds += ` if (v->av_tid == ${itid}) return (${ct})${f}((struct S_${c}*)v);`
+        }
+    }
+    return `static ${ct} ${name}(${ct} v) { if (!v) return NULL;${kinds} ${ct} c = av_memo_get(v); if (c) return c; c = av_alloc(sizeof *c); memcpy(c, v, sizeof *c); av_memo_put(v, c);${copies} return c; }`
+}
+
+function viewHeldAlike(g: Gen, s: string, dt: Ty, t: Ty): boolean {
+    const v = g.info.ancestorView(s, dt)
+    return v != null && heldAlike(t, v!)
+}
+
+// `void* av_send_object(void* p)`: a copy of an error object, whatever its class is (the runtime uses it to
+// hand an error to the task that waits for the one that failed).
+export function sendObjectFn(g: Gen): string {
+    let cases = ""
+    const classes: (string, integer)[] = []
+    for (const (n, id) of g.tids) {
+        if (g.info.isErrorClass(n) && !g.genericType(n)) { classes.push((n, id)) }
+    }
+    classes.sort((a, b) => a.1 - b.1)
+    for (const (n, tid) of classes) {
+        const unsendable = g.fieldsOf(Ty.Struct(n)).some((x) => x.1 is Ty.Fn || taskOf(x.1) != null)
+        if (unsendable) {
+            continue
+        }
+        // The class itself, not its child classes: the type id says exactly what it is
+        const fields = g.fieldsOf(Ty.Struct(n))
+        let copies = ""
+        for (const (f, ft) of fields) {
+            if (sendNeeded(g, ft)) {
+                const fname = fieldName(f)
+                const x = send(g, ft, `v->${fname}`)
+                copies += ` c->${fname} = ${x};`
+            }
+        }
+        cases += ` case ${tid}: { struct S_${n}* v = p; struct S_${n}* c = av_alloc(sizeof *c); memcpy(c, v, sizeof *c);${copies} return c; }`
+    }
+    const sendText = `static void* av_send_object(void* p) { if (!p) return NULL; switch (*(int64_t*)p) {${cases} default: return NULL; } }\n`
+    return `${sendText}${cancelRaiseFn(g)}`
+}
+
+// `void av_cancel_raise(void)`: throws the `Cancelled` error of `task.cancel()` in the task that runs
+// (`check_tasks.av`), or a plain error with its message when the program has no such class.
+function cancelRaiseFn(g: Gen): string {
+    const msg = jsonStr(CANCELLED_MESSAGE)
+    if (!hasCancelledClass(g.info)) {
+        return `static void av_cancel_raise(void) { av_cancel_obj = NULL; av_panic(${msg}); }\n`
+    }
+    const n = CANCELLED
+    const obj = g.toDyn(Ty.Struct(n), `av_ctor_${n}(AV_S(${msg}), NULL)`)
+    return `static void av_cancel_raise(void) { AvJ* e = ${obj}; av_cancel_obj = e; av_throw(e, av_any_uncaught(e)); }\n`
+}
+
+// An operand of a task operation, computed now and kept in a C variable (the operation writes statements of
+// its own after it).
+function taskOperand(g: Gen, e: Expr, to: Ty || null): string {
+    let c = ""
+    let t: Ty = Ty.Err
+    if (to != null) {
+        c = g.exprAs(e, to!)
+        t = to!
+    } else {
+        c = g.expr(e)
+        t = g.ty(e)
+    }
+    const v = g.fresh("k")
+    const ct = g.cty(t)
+    g.line(`${ct} ${v} = ${c};`)
+    return v
+}
+
+// The C type of a pointer to a lambda's function: `R (*)(void*, params...)`.
+function taskFnType(g: Gen, pts: Ty[], ret: Ty): string {
+    const sig: string[] = ["void*"]
+    for (const t of pts) { sig.push(g.cty(t)) }
+    return `${g.cty(ret)} (*)(${sig.join(", ")})`
+}
+
+// `__spawn(lambda, captured...)`, `Channel<T>(capacity?)`, `parallel(xs, f, captured...)`, `sleep(ms)`.
+export function taskBuiltin(g: Gen, e: Expr, b: string, args: Arg[]): string {
+    const at = g.at(e.span)
+    if (b == "Channel") {
+        const et = g.ty(e)
+        const elem = if (et is Ty.App(_, xs) && xs.length == 1) { xs[0] } else { Ty.Int }
+        const ect = g.cty(elem)
+        const take = takeFn(g, elem)
+        if (args.length > 0) {
+            const cap = g.exprAs(args[0].value, Ty.Int)
+            return `(${at}, av_chan_new(${cap}, 1, sizeof(${ect}), ${take}))`
+        }
+        return `av_chan_new(0, 0, sizeof(${ect}), ${take})`
+    }
+    if (b == "sleep") {
+        const ms = g.exprAs(args[0].value, Ty.Int)
+        return `(${at}, av_task_sleep(${ms}))`
+    }
+    if (b == "cancelled") {
+        return "av_task_cancelled()"
+    }
+    if (b == SELECT) {
+        // `select { ... }` (`check_tasks.av` SELECT): the time, which arms, the channels
+        const ms = taskOperand(g, args[0].value, Ty.Int)
+        const which = g.exprAs(args[1].value, Ty.Int)
+        const chans: string[] = []
+        for (let i = 2; i < args.length; i++) { chans.push(g.expr(args[i].value)) }
+        const hs = g.fresh("sel")
+        g.line(`AvHandle* ${hs}[] = { ${chans.join(", ")} };`)
+        return `(${at}, av_chan_select(${hs}, ${chans.length}, ${ms}, ${which}))`
+    }
+    if (b == "parallel") {
+        return taskParallel(g, args, at)
+    }
+    return taskSpawn(g, args, at)
+}
+
+function taskParallel(g: Gen, args: Arg[], at: string): string {
+    const t0 = g.ty(args[0].value)
+    if (!(t0 is Ty.Array)) { return "0" }
+    const t1 = g.ty(args[1].value)
+    if (!(t1 is Ty.Fn)) { return "0" }
+    let elem: Ty = Ty.Err
+    if (t0 is Ty.Array(x)) { elem = x }
+    let pts: Ty[] = []
+    let ret: Ty = Ty.Err
+    if (t1 is Ty.Fn(ps, r)) {
+        pts = ps
+        ret = r
+    }
+    const xs = taskOperand(g, args[0].value, null)
+    const f = taskOperand(g, args[1].value, null)
+    const caps: string[] = []
+    for (let i = 2; i < args.length && i - 1 < pts.length; i++) {
+        caps.push(taskOperand(g, args[i].value, pts[i - 1]))
+    }
+    const k = g.fmtNames.size
+    g.fmtNames.set(`task-site:${k}`, "")
+    const isVoid = ret is Ty.Void || ret is Ty.Never
+    const ect = g.cty(elem)
+    const rct = g.cty(ret)
+    const fnt = taskFnType(g, pts, ret)
+    // The item function: runs on a worker, with copies of the item and of the captured values.
+    let fields = ""
+    let copies = ""
+    let callArgs = ""
+    for (let i = 0; i + 1 < pts.length; i++) {
+        const pt = pts[i + 1]
+        const ct = g.cty(pt)
+        fields += ` ${ct} a${i};`
+        const x = send(g, pt, `c->a${i}`)
+        copies += ` ${ct} a${i} = ${x};`
+        callArgs += `, a${i}`
+    }
+    const first = if (pts.length > 0) { pts[0] } else { elem }
+    const item = g.convert(elem, first, `((${ect}*)p->xs->data)[i]`)
+    const x = send(g, first, item)
+    const fct = g.cty(first)
+    let after = ""
+    if (isVoid) {
+        after = `((${fnt})p->fn)(NULL, x${callArgs});`
+    } else {
+        const rc = send(g, ret, "r")
+        after = `${rct} r = ((${fnt})p->fn)(NULL, x${callArgs}); av_msg_begin(); ${rct} rc = ${rc}; p->msgs[i] = av_msg_end(); memcpy(p->results + (size_t)i * p->rsz, &rc, sizeof rc);`
+    }
+    const capsStruct = if (caps.length == 0) { "" } else { `struct av_pc${k} {${fields} };\n` }
+    const takeCaps = if (caps.length == 0) { "" } else { ` struct av_pc${k}* c = p->caps;` }
+    const proto = `${capsStruct}static void av_par${k}_item(AvPar* p, int64_t i)`
+    const body = `static void av_par${k}_item(AvPar* p, int64_t i) {${takeCaps} av_memo_begin(); ${fct} x = ${x};${copies} av_memo_end(); ${after} }\n`
+    g.lifted.push((proto, body))
+    let capsArg = "NULL"
+    if (caps.length > 0) {
+        const tc = g.fresh("caps")
+        g.line(`struct av_pc${k} ${tc} = { ${caps.join(", ")} };`)
+        capsArg = `&${tc}`
+    }
+    const size = if (isVoid) { "0" } else { `sizeof(${rct})` }
+    const take = if (isVoid) { "NULL" } else { takeFn(g, ret) }
+    return `(${at}, av_parallel(${xs}, ${f}->fn, ${capsArg}, av_par${k}_item, ${size}, ${take}))`
+}
+
+function taskSpawn(g: Gen, args: Arg[], at: string): string {
+    const t0 = g.ty(args[0].value)
+    if (!(t0 is Ty.Fn)) { return "0" }
+    let pts: Ty[] = []
+    let ret: Ty = Ty.Err
+    if (t0 is Ty.Fn(ps, r)) {
+        pts = ps
+        ret = r
+    }
+    const f = taskOperand(g, args[0].value, null)
+    const caps: string[] = []
+    for (let i = 1; i < args.length && i - 1 < pts.length; i++) {
+        caps.push(taskOperand(g, args[i].value, pts[i - 1]))
+    }
+    const k = g.fmtNames.size
+    g.fmtNames.set(`task-site:${k}`, "")
+    const isVoid = ret is Ty.Void || ret is Ty.Never
+    const rct = g.cty(ret)
+    const fnt = taskFnType(g, pts, ret)
+    let fields = ""
+    let callArgs = ""
+    // The new task copies its arguments into its own heap first: one message, so what two of them share stays
+    // shared
+    let takes = ""
+    for (let i = 0; i < pts.length; i++) {
+        const pt = pts[i]
+        fields += ` ${g.cty(pt)} a${i};`
+        callArgs += `, a->a${i}`
+        if (sendNeeded(g, pt)) {
+            const x = send(g, pt, `a->a${i}`)
+            takes += ` a->a${i} = ${x};`
+        }
+    }
+    let after = ""
+    if (isVoid) {
+        after = `((${fnt})a->fn)(NULL${callArgs}); av_task_result(t, NULL, 0, (AvMsg){ NULL, 0, 0 });`
+    } else {
+        const rc = send(g, ret, "r")
+        after = `${rct} r = ((${fnt})a->fn)(NULL${callArgs}); av_msg_begin(); ${rct} rc = ${rc}; AvMsg m = av_msg_end(); av_task_result(t, &rc, sizeof rc, m);`
+    }
+    let take = "NULL"
+    let takeDef = ""
+    if (takes.length > 0) {
+        take = `av_sp${k}_take`
+        takeDef = `static void av_sp${k}_take(void* p) { struct av_sp${k}* a = p;${takes} }\n`
+    }
+    const takeProto = if (takes.length == 0) { "" } else { `static void av_sp${k}_take(void* p);\n` }
+    const proto = `struct av_sp${k} { void* fn;${fields} };\n${takeProto}static void av_sp${k}_run(AvTask* t, void* p)`
+    const body = `${takeDef}static void av_sp${k}_run(AvTask* t, void* p) { struct av_sp${k}* a = p; ${after} }\n`
+    g.lifted.push((proto, body))
+    // The task's arguments: copies in blocks that the new task's heap takes over.
+    const ta = g.fresh("task")
+    g.line("av_msg_begin();")
+    g.line(`struct av_sp${k}* ${ta} = malloc(sizeof *${ta}); if (!${ta}) av_gc_oom(); memset(${ta}, 0, sizeof *${ta}); ${ta}->fn = ${f}->fn;`)
+    for (let i = 0; i < caps.length && i < pts.length; i++) {
+        const x = send(g, pts[i], caps[i])
+        g.line(`${ta}->a${i} = ${x};`)
+    }
+    const tm = g.fresh("msg")
+    g.line(`AvMsg ${tm} = av_msg_end();`)
+    return `(${at}, av_task_start(av_sp${k}_run, ${ta}, sizeof *${ta}, ${tm}, ${take}))`
+}
+
+// A method of a `Channel<T>` or a `Task<T>`.
+export function taskMethod(g: Gen, e: Expr, recv: Expr, method: Ident, args: Arg[]): string {
+    const at = g.at(method.span)
+    const m = method.name
+    const rty = g.ty(recv)
+    const inner = if (rty is Ty.App(_, xs) && xs.length == 1) { xs[0] } else { Ty.Int }
+    const ct = g.cty(inner)
+    const r = taskOperand(g, recv, null)
+    const isTask = taskOf(rty) != null
+    if (isTask && m == "cancel") {
+        return `(${at}, av_task_cancel(${r}))`
+    }
+    if (isTask && m == "waitWithin") {
+        // The result, or null when the time ran out (a `Task<void>`: whether it ended).
+        const ms = g.exprAs(args[0].value, Ty.Int)
+        const p = g.fresh("res")
+        g.line(`void* ${p} = (${at}, av_task_wait_within(${r}, ${ms}));`)
+        if (inner is Ty.Void || inner is Ty.Never) {
+            return `(${p} != NULL)`
+        }
+        const v = g.fresh("val")
+        const x = send(g, inner, `*(${ct}*)${p}`)
+        g.line(`${ct} ${v}; memset(&${v}, 0, sizeof ${v}); if (${p}) { av_memo_begin(); ${v} = ${x}; av_memo_end(); }`)
+        return if (boxedKind(inner)) { `(${p} ? (${ct}*)av_dup(&${v}, sizeof ${v}) : NULL)` } else { `(${p} ? ${v} : NULL)` }
+    }
+    if (isTask) {
+        // `task.wait()`: the result is kept by the task; this task gets a copy of its own.
+        const p = g.fresh("res")
+        g.line(`void* ${p} = (${at}, av_task_wait(${r}));`)
+        if (inner is Ty.Void || inner is Ty.Never) {
+            return `((void)${p})`
+        }
+        const v = g.fresh("val")
+        const x = send(g, inner, `*(${ct}*)${p}`)
+        g.line(`av_memo_begin(); ${ct} ${v} = ${x}; av_memo_end();`)
+        return v
+    }
+    if (m == "send") {
+        const v = taskOperand(g, args[0].value, inner)
+        const c = g.fresh("copy")
+        const tm = g.fresh("msg")
+        const x = send(g, inner, v)
+        g.line(`av_msg_begin(); ${ct} ${c} = ${x}; AvMsg ${tm} = av_msg_end();`)
+        return `(${at}, av_chan_send(${r}, &${c}, ${tm}))`
+    }
+    if (m == "receive") {
+        const v = g.fresh("got")
+        g.line(`${ct} ${v}; ${at}; av_chan_receive(${r}, &${v});`)
+        return v
+    }
+    if (m == "close") {
+        return `av_chan_close(${r})`
+    }
+    if (m == SELECTED) {
+        // A case of `select`: the value `av_chan_select` took
+        const v = g.fresh("got")
+        g.line(`${ct} ${v}; av_chan_selected(${r}, &${v});`)
+        return v
+    }
+    // `tryReceive()` / `receiveWithin(ms)`: the value, or null.
+    let wait = "-1"
+    if (args.length > 0) {
+        const ms = g.exprAs(args[0].value, Ty.Int)
+        wait = `av_imax(0, ${ms})`
+    }
+    const v = g.fresh("got")
+    const ok = g.fresh("ok")
+    g.line(`${ct} ${v}; memset(&${v}, 0, sizeof ${v}); int ${ok} = av_chan_take(${r}, &${v}, ${wait}) == 1;`)
+    if (boxedKind(inner)) {
+        return `(${ok} ? (${ct}*)av_dup(&${v}, sizeof ${v}) : NULL)`
+    }
+    return `(${ok} ? ${v} : NULL)`
+}

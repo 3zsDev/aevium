@@ -1,0 +1,2618 @@
+// What lives on the heap of the arm64 target: strings, arrays, objects of classes, `T | null`, `any`,
+// function values and errors. The layouts are riscv/heap.av's in 64-bit words.
+
+import { toBytes } from internal.text
+import { Gen, Options, RtUnit, Place, Var, LValue, Loc, Piece, Arm64Fail, aapcs, sym, norm, wide, signed, sizeAlign, layout, trailingZeros } from "../arm64.av"
+import { Program, Item, Expr, ExprKind, Stmt, StmtKind, Block, InterpPart, Pattern, Ident, Arm, Arg, FnDecl, BinOp, UnOp, NodeId, Param, refPlace, CHANNEL_TYPE, TASK_TYPE } from "../ast.av"
+import { Info, Ty, NumKind, FnSig, IdentRes, TO_NUMBER, pairKey, spanKey, sameTy } from "../check.av"
+import { isHiddenField } from "../check_genops.av"
+import { isTuple } from "../modules.av"
+import { anyOrNull } from "../wasi/anys.av"
+import { visitExprs, visitStmt, Visit, VisitFn } from "../cgen.av"
+import { lambdaKey } from "../check_tasks.av"
+import { Diagnostic } from "../diag.av"
+import { Sources, Span, demangle } from "../source.av"
+import { Request } from "./enums.av"
+import * as enums from "./enums.av"
+import * as generics from "./generics.av"
+import * as float from "./float.av"
+import * as maps from "./maps.av"
+import * as lang from "./lang.av"
+import * as anys from "./anys.av"
+import * as opt from "./opt.av"
+import * as tasks from "./tasks.av"
+import * as dbg from "./dbg.av"
+import * as gcinc from "./gcinc.av"
+import * as libs from "./libs.av"
+
+export class State {
+    declare {
+        // The classes whose records are used, in order (a class's number is its place here).
+        records: string[] = []
+        // Whether the text of an object is made somewhere (then every class gets its routine).
+        classText: boolean = false
+        // Text routines made so far: type -> label.
+        textFns: Map<string, string> = new Map()
+        // Classes whose text routine is made.
+        classTextDone: Set<string> = new Set()
+        // Method dispatch routines made so far.
+        dispatch: Set<string> = new Set()
+        // The `vd_` routines asked for, made at the end (`vdRoutines`), when every instance of a generic
+        // subclass is known.
+        vdCalls: (string, string, string)[] = []
+        // The `vdg_` routines asked for (generics.av `genericOverrideTarget`), made at the end.
+        vdgCalls: (string, string, string, string, Ty[])[] = []
+        // The task copy descriptors of classes, written again at the end (tasks.av `taskFinish`).
+        taskClassDescs: (string, string)[] = []
+        // What sending a function value needs, by the label of its code (tasks.av `fnSendInfo`).
+        fnSends: (string, string)[] = []
+        // The (interface, method) pairs called through a value of an interface type.
+        ifaceCalls: (string, string)[] = []
+        // Where the variables are declared that lambdas share (`capturedVariables`: span keys).
+        captured: Set<string> = new Set()
+        // The `try` statements around the code being compiled (in this function), innermost last.
+        tries: TryCtx[] = []
+        // For each loop being compiled: how many `try` statements were around it.
+        loopTries: integer[] = []
+        // The frame slots of what the `catch` blocks around the code caught.
+        catchVars: integer[] = []
+        // In a lambda's code: the frame slot of its record (stored from x11 at the start).
+        env: integer || null = null
+        lambdas: integer = 0
+        // The program throws or catches (it has `av_thrown` and the `Error` record).
+        errors: boolean = false
+        // Generic functions: the versions asked for and still to compile, all asked for so far, and (inside
+        // one) what its type parameters stand for.
+        requests: Request[] = []
+        requested: string[] = []
+        subst: Map<string, Ty> = new Map()
+        // `x?.m()` on a `T | null` (not a class): while the call is compiled, the receiver expression is the
+        // value kept at that frame slot.
+        recvOverride: (NodeId, integer, Ty) || null = null
+        retOverride: (NodeId, Ty) || null = null
+    }
+}
+
+// Is a value of this type two words (a string, or a string that may be `null`)?
+export function two(t: Ty): boolean {
+    switch (t) {
+        case Ty.Str: return true
+        case Ty.Nullable(inner): return inner is Ty.Str
+        default: return false
+    }
+}
+
+// The bytes a value of this type takes in memory (an element of an array, a field).
+export function elemSize(t: Ty): integer {
+    if (t is Ty.Num(k) && (k == NumKind.U8 || k == NumKind.I8)) { return 1 }
+    if (t is Ty.Bool) { return 1 }
+    if (t is Ty.Num(k) && (k == NumKind.U16 || k == NumKind.I16)) { return 2 }
+    if (t is Ty.Num(k) && (k == NumKind.U32 || k == NumKind.I32 || k == NumKind.F32)) { return 4 }
+    if (two(t)) { return 16 }
+    // Whole numbers of 64 bits, `number`, and every address
+    return 8
+}
+
+// May a value of this type be (or hold) the address of a block?
+export function holdsAddresses(t: Ty): boolean {
+    return !(t is Ty.Int || t is Ty.Num || t is Ty.Bool || t is Ty.Float || t is Ty.Void || t is Ty.Never || t is Ty.FnPtr)
+}
+
+// `T | null` of this `T` is the address of a block holding the value.
+export function boxed(t: Ty): boolean => t is Ty.Int || t is Ty.Num || t is Ty.Bool || t is Ty.Float
+
+// Calls `label` with values kept in the frame: (slot, words) each, placed as AAPCS64 wants.
+export function callSlots(g: Gen, label: string, values: (integer, integer)[]) {
+    const stack = g.placeArgs(values)
+    g.emit(`bl ${label}`)
+    if (stack > 0) {
+        g.emit(`add sp, sp, #${stack}`)
+    }
+}
+
+// The value in x0 (:x1) into a new frame slot.
+export function keep(g: Gen, words: integer): integer {
+    const w = if (words > 1) { words } else { 1 }
+    const at = g.alloc(w)
+    g.store(Place.Frame(at), w)
+    return at
+}
+
+// An expression's value (as type `to`) into a new frame slot.
+export function keepExpr(g: Gen, e: Expr, to: Ty): (integer, integer) {
+    g.expr(e)
+    g.convert(g.ty(e), to)
+    const w0 = g.words(to, e.span)
+    const w = if (w0 > 1) { w0 } else { 1 }
+    return (keep(g, w), w)
+}
+
+// The value at slot(x29) (`words` of it) into x2 (:x3).
+export function loadSecond(g: Gen, slot: integer, words: integer) {
+    g.frameOp("ldr", "x2", slot)
+    if (words == 2) {
+        g.frameOp("ldr", "x3", slot + 8)
+    }
+}
+
+// A block of `bytes` from the heap (flags 4: it holds no addresses), its address in x0.
+export function heapBlock(g: Gen, bytes: integer, plain: boolean) {
+    g.loadImm("x0", bytes)
+    g.loadImm("x1", if (plain) { 4 } else { 0 })
+    g.emit("bl av_alloc")
+}
+
+// The address of element x0 of the array whose elements' block is at x2, into x2.
+export function elemAddr(g: Gen, size: integer) {
+    if (size > 1) {
+        g.emit(`add x2, x2, x0, lsl #${trailingZeros(size)}`)
+    } else {
+        g.emit("add x2, x2, x0")
+    }
+}
+
+// The loop head over an array kept at arr(x29) with the counter at i(x29): leaves for `done` when the counter
+// reached the length; else x2 = the element's address.
+export function arrayStep(g: Gen, arr: integer, i: integer, done: string, size: integer) {
+    g.frameOp("ldr", "x2", arr)
+    g.emit("ldr x3, [x2]")
+    g.frameOp("ldr", "x0", i)
+    g.emit("cmp x0, x3")
+    g.emit(`b.hs ${done}`)
+    g.emit("ldr x2, [x2, #16]")
+    elemAddr(g, size)
+}
+
+// The counter at i(x29) one up.
+export function countUp(g: Gen, i: integer) {
+    g.frameOp("ldr", "x0", i)
+    g.emit("add x0, x0, #1")
+    g.store(Place.Frame(i), 1)
+}
+
+// The string at s(x29) and the text `text` joined, into s(x29).
+export function concatText(g: Gen, s: integer, text: string) {
+    g.load(Place.Frame(s), 2)
+    g.loadText(2, text)
+    g.emit("bl rt_concat")
+    g.store(Place.Frame(s), 2)
+}
+
+// The string at s(x29) and the one in x0:x1 joined, into s(x29).
+export function concatValue(g: Gen, s: integer) {
+    g.emit("mov x2, x0")
+    g.emit("mov x3, x1")
+    g.load(Place.Frame(s), 2)
+    g.emit("bl rt_concat")
+    g.store(Place.Frame(s), 2)
+}
+
+// Is this the name of an ordinary class (not `raw`, not an enum, not generic)?
+export function isClass(g: Gen, s: string): boolean {
+    // An instance of a generic class: generics.av
+    if (generics.instance(s) != null) {
+        return true
+    }
+    const si = g.info.structs.get(s)
+    return si != null && si!.variants == null && si!.tparams.length == 0 && !g.info.rawTypes.has(s)
+}
+
+// The fields of a class: (name, type, offset, words), and the size of an object.
+export function classFields(g: Gen, s: string, span: Span): ((string, Ty, integer, integer)[], integer) {
+    const i = generics.instance(s)
+    let base = s
+    let map: Map<string, Ty> = new Map()
+    if (i != null) {
+        base = i!.0
+        const m = generics.instanceMap(s)
+        if (m != null) { map = m! }
+    }
+    const si = g.info.structs.get(base)
+    let at = 8
+    const out: (string, Ty, integer, integer)[] = []
+    if (si != null) {
+        for (const (n, t0) of si!.fields.copy()) {
+            const t = norm(enums.subst(t0, map))
+            const w0 = g.words(t, span)
+            const w = if (w0 > 1) { w0 } else { 1 }
+            out.push((n, t, at, w))
+            at += w * 8
+        }
+    }
+    return (out, at)
+}
+
+// The label of a class's record (made at the end, see `classRecordData`).
+export function classRecord(g: Gen, s: string): string {
+    if (!g.h.records.includes(s)) {
+        g.h.records.push(s)
+        const p = parentOf(g, s)
+        if (p != null) {
+            classRecord(g, p!)
+        }
+    }
+    return `cls_${sym(s)}`
+}
+
+// The class `s` extends; a generic parent as the instance of it that `s` is.
+export function parentOf(g: Gen, s: string): string || null {
+    const i = generics.instance(s)
+    let base = s
+    let me = Ty.Struct(s)
+    if (i != null) {
+        base = i!.0
+        me = Ty.App(i!.0, i!.1)
+    }
+    const p0 = g.info.parents.get(base)
+    if (p0 == null) { return null }
+    const p = p0!
+    const psi = g.info.structs.get(p)
+    if (psi != null && psi!.tparams.length > 0) {
+        const view = g.info.ancestorView(p, me)
+        if (view != null && view! is Ty.App(n, xs)) {
+            if (generics.inst(n, xs) is Ty.Struct(k)) {
+                return k
+            }
+        }
+    }
+    return p
+}
+
+// Does the chain of parents of `c` (`parentOf`) reach `s`?
+function reaches(g: Gen, c: string, s: string): boolean {
+    let cur = c
+    for (let k = 0; k < 64; k++) {
+        const p = parentOf(g, cur)
+        if (p == null) { return false }
+        if (p! == s) { return true }
+        cur = p!
+    }
+    return false
+}
+
+export function classId(g: Gen, s: string): integer {
+    classRecord(g, s)
+    return g.h.records.indexOf(s)
+}
+
+// Makes the text routines of every class with a record (when objects are turned into text somewhere), then
+// the records themselves.
+export function classRecordData(g: Gen): string {
+    while (true) {
+        if (!g.h.classText) {
+            break
+        }
+        const todo: string[] = []
+        for (const r of g.h.records) {
+            if (!g.h.classTextDone.has(r)) { todo.push(r) }
+        }
+        if (todo.length == 0) {
+            break
+        }
+        for (const c of todo) {
+            g.h.classTextDone.add(c)
+            // An enum value held as an interface value: lang.av `enumToIface`
+            if (c.startsWith("ienum$")) {
+                lang.ienumText(g, c)
+                continue
+            }
+            classTextRoutine(g, c)
+        }
+    }
+    // Routines made just now
+    const s: string[] = []
+    for (const (_, body) of g.takeExtra()) {
+        s.push(body)
+    }
+    const data: string[] = []
+    if (s.length > 0) {
+        data.push(".text\n")
+        data.push(s.join(""))
+        data.push(".section .rodata, \"a\", %progbits\n")
+    }
+    const records = g.h.records.copy()
+    for (let k = 0; k < records.length; k++) {
+        const c = records[k]
+        const p = parentOf(g, c)
+        const parent = if (p != null) { `cls_${sym(p!)}` } else { "0" }
+        const text = if (g.h.classTextDone.has(c)) { `tx_cls_${sym(c)}` } else { "0" }
+        const i = generics.instance(c)
+        const baseName = if (i != null) { i!.0 } else { c }
+        const name = demangle(baseName)
+        const l = g.string(name)
+        // Then "a Point" and "`Point`", for messages about `any` values: anys.av
+        const more = anys.classRecordMore(g, name, isTuple(baseName))
+        data.push(`.p2align 3\ncls_${sym(c)}:\n    .quad ${parent}, ${k}, ${text}, ${l}, ${toBytes(name).length}${more}\n`)
+    }
+    // Strings the routines or records made
+    const rest = g.rodata
+    const fresh: string[] = []
+    g.rodata = fresh
+    for (const r of rest) {
+        data.push(r)
+        data.push("\n")
+    }
+    return data.join("")
+}
+
+// `new C(args)`: an object with every field empty (0, false, "", an empty array), then the constructor.
+export function newObject(g: Gen, e: Expr, name: string, args: Arg[]) {
+    // A `raw class` / `union class` with a constructor: a raw block, then the constructor on it
+    if (!isClass(g, name) && g.info.rawTypes.has(name) && layout(g.info, name) != null) {
+        const saved = g.frame
+        lang.rawBlock(g, name)
+        const object = keep(g, 1)
+        const found = findMethod(g, name, "constructor")
+        if (found != null) {
+            const (label, sig) = found!
+            const params: (string, Ty)[] = []
+            for (const (n, t) of sig.params) { params.push((n, norm(t))) }
+            callWithObj(g, label, object, args, params, sig.defaults, e.span)
+        } else if (args.length > 0) {
+            g.unsupported(e.span, "`new` with arguments of a type without a constructor")
+        }
+        g.frameOp("ldr", "x0", object)
+        g.frame = saved
+        return
+    }
+    if (!isClass(g, name)) {
+        g.unsupported(e.span, `\`new ${demangle(name)}\``)
+        return
+    }
+    const saved = g.frame
+    const (fields, size) = classFields(g, name, e.span)
+    const record = classRecord(g, name)
+    heapBlock(g, size, false)
+    g.addressOf("x1", record)
+    g.emit("str x1, [x0]")
+    const object = keep(g, 1)
+    for (const (_, ft, at, _) of fields) {
+        if (ft is Ty.Array(et0)) {
+            const et = norm(et0)
+            newArray(g, 0, et)
+            g.frameOp("ldr", "x2", object)
+            g.storeAt("x2", at, Ty.Num(NumKind.U64))
+        }
+    }
+    const found = findMethod(g, name, "constructor")
+    if (found != null) {
+        const (label, sig) = found!
+        const params: (string, Ty)[] = []
+        for (const (n, t) of sig.params) { params.push((n, norm(t))) }
+        callWithObj(g, label, object, args, params, sig.defaults, e.span)
+    } else {
+        if (args.length > 0) {
+            g.unsupported(e.span, "`new` with arguments of a class without a constructor")
+        }
+    }
+    g.frameOp("ldr", "x0", object)
+    g.frame = saved
+}
+
+// `Point { x: 1, y: 2 }`: a new object, its fields set in the order written.
+export function objectLiteral(g: Gen, e: Expr, name: string, values: (Ident, Expr)[]) {
+    const saved = g.frame
+    if (g.info.rawTypes.has(name)) {
+        // A `raw` object on the heap: plain data, unless a field holds an address
+        if (layout(g.info, name) == null) {
+            return
+        }
+        lang.rawBlock(g, name)
+        const object = keep(g, 1)
+        for (const (f, v) of values) {
+            const rf = g.rawField(name, f.name, v.span)
+            if (rf == null) { continue }
+            const (off, ft) = rf!
+            const n0 = g.info.fixedFields.get(pairKey(name, f.name))
+            if (n0 != null) {
+                const n = n0!
+                let items: Expr[] || null = null
+                let et0: Ty || null = null
+                if (v.kind is ExprKind.Array(xs) && ft is Ty.Array(t1)) {
+                    items = xs
+                    et0 = t1
+                }
+                if (items == null) {
+                    lang.fixedValueIn(g, v, ft, n, off, (s: Gen) => { s.frameOp("ldr", "x0", object) })
+                    continue
+                }
+                const et = norm(et0!)
+                const size = sizeAlign(g.info, et).0
+                const its = items!
+                for (let i = 0; i < its.length; i++) {
+                    const item = its[i]
+                    g.expr(item)
+                    g.convert(g.ty(item), et)
+                    g.frameOp("ldr", "x2", object)
+                    lang.fieldStore(g, "x2", off + i * size, et)
+                }
+                continue
+            }
+            g.expr(v)
+            g.convert(g.ty(v), ft)
+            g.frameOp("ldr", "x2", object)
+            lang.fieldStore(g, "x2", off, ft)
+        }
+        g.frameOp("ldr", "x0", object)
+        g.frame = saved
+        return
+    }
+    if (!isClass(g, name)) {
+        g.unsupported(e.span, "objects of this kind of type")
+        return
+    }
+    const (fields, size) = classFields(g, name, e.span)
+    const record = classRecord(g, name)
+    heapBlock(g, size, false)
+    g.addressOf("x1", record)
+    g.emit("str x1, [x0]")
+    const object = keep(g, 1)
+    for (const (f, v) of values) {
+        let found: (string, Ty, integer, integer) || null = null
+        for (const x of fields) {
+            if (x.0 == f.name) {
+                found = x
+                break
+            }
+        }
+        if (found == null) { continue }
+        const (_, ft, at, _) = found!
+        g.expr(v)
+        g.convert(g.ty(v), ft)
+        g.frameOp("ldr", "x2", object)
+        g.storeAt("x2", at, ft)
+    }
+    // Array fields not given: empty arrays
+    for (const (n, ft, at, _) of fields) {
+        if (ft is Ty.Array(et0)) {
+            if (!values.some((x) => x.0.name == n)) {
+                const et = norm(et0)
+                newArray(g, 0, et)
+                g.frameOp("ldr", "x2", object)
+                g.storeAt("x2", at, Ty.Num(NumKind.U64))
+            }
+        }
+    }
+    g.frameOp("ldr", "x0", object)
+    g.frame = saved
+}
+
+// A field of an object of a class: (offset, type).
+export function classField(g: Gen, s: string, f: string, span: Span): (integer, Ty) || null {
+    const (fields, _) = classFields(g, s, span)
+    for (const (n, t, at, _) of fields) {
+        if (n == f) {
+            return (at, t)
+        }
+    }
+    g.unsupported(span, `the field \`${f}\` here`)
+    return null
+}
+
+// The method `m` of class `s` (written in it or in a class it extends): its label and signature.
+export function findMethod(g: Gen, s: string, m: string): (string, FnSig) || null {
+    if (generics.instance(s) != null) {
+        // A method the generic class has from the class it extends: that class's
+        const found = generics.instanceMethod(g, s, m)
+        if (found != null) {
+            return found
+        }
+        const p = parentOf(g, s)
+        if (p == null) { return null }
+        return findMethod(g, p!, m)
+    }
+    let cur = s
+    while (true) {
+        const l = g.methods.get(pairKey(cur, m))
+        if (l != null) {
+            const si = g.info.structs.get(cur)
+            if (si == null) { return null }
+            const sm = si!.methods.get(m)
+            if (sm == null) { return null }
+            return (l!, sm!.0)
+        }
+        const p = g.info.parents.get(cur)
+        if (p == null) { return null }
+        cur = p!
+    }
+    return null
+}
+
+// The classes that extend `s`, directly or not.
+export function descendants(g: Gen, s: string): string[] {
+    // A generic class that extends `s`: its instances, generics.av
+    const i = generics.instance(s)
+    const base = if (i != null) { i!.0 } else { s }
+    const out0: string[] = []
+    for (const (c, si) of g.info.structs) {
+        if (g.info.extends(base, c) && si.tparams.length == 0) {
+            out0.push(c)
+        }
+    }
+    for (const k of generics.instances()) {
+        const ik = generics.instance(k)
+        if (ik != null && ik!.0 != base && g.info.extends(base, ik!.0)) {
+            out0.push(k)
+        }
+    }
+    const out: string[] = []
+    for (const c of out0) {
+        if (reaches(g, c, s)) { out.push(c) }
+    }
+    out.sort()
+    return out
+}
+
+// Does any class (a generic one too) extend `s` (for an instance: its generic class)?
+function hasDescendants(g: Gen, s: string): boolean {
+    const i = generics.instance(s)
+    const base = if (i != null) { i!.0 } else { s }
+    for (const c of g.info.structs.keys()) {
+        if (c != base && g.info.extends(base, c)) {
+            return true
+        }
+    }
+    return false
+}
+
+// The `vd_` routines asked for (see `methodTarget`), made now that the classes are known.
+export function vdRoutines(g: Gen): string {
+    let text = ""
+    for (const (s, m, label) of g.h.vdCalls.copy()) {
+        const name = `vd_${sym(s)}_${sym(m)}`
+        let t = `.p2align 2\n.type ${name}, %function\n${name}:\n    ldr x9, [x0]\n    ldr x9, [x9, #8]\n`
+        for (const d of descendants(g, s)) {
+            const f = findMethod(g, d, m)
+            if (f != null) {
+                const l = f!.0
+                if (l != label) {
+                    const id = classId(g, d)
+                    // `b` reaches 128 MiB, b.eq only 1 MiB: these routines come after all the methods
+                    t += `    cmp x9, #${id}\n    b.ne 1f\n    b ${l}\n1:\n`
+                }
+            }
+        }
+        t += `    b ${label}\n`
+        text += t
+    }
+    return text
+}
+
+// The routine a call of method `m` on an object of class `s` goes to: the method itself, or a routine that
+// picks it by the object's class.
+export function methodTarget(g: Gen, s: string, m: string): (string, FnSig) || null {
+    const found = findMethod(g, s, m)
+    if (found == null) { return null }
+    const (label, sig) = found!
+    if (m == "constructor" || m.startsWith("__super_")) {
+        return (label, sig)
+    }
+    // A class nothing extends: the method itself
+    const ssi = g.info.structs.get(s)
+    const generic = ssi != null && ssi!.tparams.length > 0
+    if (generic || !hasDescendants(g, s)) {
+        return (label, sig)
+    }
+    const name = `vd_${sym(s)}_${sym(m)}`
+    if (!g.h.dispatch.has(name)) {
+        g.h.dispatch.add(name)
+        g.h.vdCalls.push((s, m, label))
+    }
+    return (name, sig)
+}
+
+// The routine `name` of an interface call (x0 is `this`): compares the class number with each case's and
+// branches to that class's method (the last without a test).
+export function ifaceDispatch(g: Gen, name: string, cases: (integer, string)[]): string {
+    // x9: free at a call; the arguments stay as they are
+    let t = `.p2align 2\n.type ${name}, %function\n${name}:\n    ldr x9, [x0]\n    ldr x9, [x9, #8]\n`
+    const n = cases.length
+    for (let k = 0; k < n; k++) {
+        const (id, l) = cases[k]
+        if (k + 1 == n) {
+            t += `    b ${l}\n`
+        } else {
+            // `b` reaches 128 MiB, b.eq only 1 MiB: these routines come after all the methods
+            t += `    cmp x9, #${id}\n    b.ne 1f\n    b ${l}\n1:\n`
+        }
+    }
+    if (n == 0) {
+        t += "    brk #1\n"
+    }
+    return t
+}
+
+// Calls a method with the object kept at object(x29) as `this`.
+export function callWithObj(g: Gen, label: string, object: integer, args: Arg[], params: (string, Ty)[], defaults: (Expr || null)[], span: Span) {
+    const saved = g.frame
+    const values: (integer, integer)[] = [(object, 1)]
+    const more = argValues(g, args, params, defaults, span)
+    if (more == null) { return }
+    for (const v of more!) { values.push(v) }
+    callSlots(g, label, values)
+    g.frame = saved
+}
+
+// Works out the arguments of a call (in written order) into frame slots.
+export function argValues(g: Gen, args: Arg[], params: (string, Ty)[], defaults: (Expr || null)[], span: Span): (integer, integer)[] || null {
+    const slots: (Expr || null)[] = []
+    for (const _ of params) { slots.push(null) }
+    let pos = 0
+    for (const a of args) {
+        if (a.name != null) {
+            const n = a.name!
+            for (let k = 0; k < params.length; k++) {
+                if (params[k].0 == n.name) {
+                    slots[k] = a.value
+                    break
+                }
+            }
+        } else {
+            if (pos < slots.length) {
+                slots[pos] = a.value
+            }
+            pos += 1
+        }
+    }
+    const values: (integer, integer)[] = []
+    for (let k = 0; k < params.length; k++) {
+        const pt = params[k].1
+        let e: Expr || null = slots[k]
+        if (e == null && k < defaults.length) {
+            e = defaults[k]
+        }
+        if (e == null) {
+            g.unsupported(span, "this call (an argument is missing)")
+            return null
+        }
+        const p = refPlace(e!)
+        if (p != null) {
+            const r = g.refArg(p!)
+            if (r == null) { return null }
+            values.push(r!)
+            continue
+        }
+        values.push(keepExpr(g, e!, pt))
+    }
+    return values
+}
+
+// `object.method(args)` on an object of a class.
+export function classMethodCall(g: Gen, e: Expr, s: string, recv: Expr || null, method: Ident, args: Arg[]) {
+    if (generics.hasOwnTparams(g, s, method.name)) {
+        generics.genericMethodCall(g, e, s, recv, method, args)
+        return
+    }
+    const target = if (recv != null) { methodTarget(g, s, method.name) } else { findMethod(g, s, method.name) }
+    if (target == null) {
+        g.unsupported(e.span, `the method \`${method.name}\` here`)
+        return
+    }
+    const (label, sig) = target!
+    const params: (string, Ty)[] = []
+    for (const (n, t) of sig.params) { params.push((n, norm(t))) }
+    const saved = g.frame
+    if (recv != null) {
+        g.expr(recv!)
+        const object = keep(g, 1)
+        callWithObj(g, label, object, args, params, sig.defaults, e.span)
+    } else {
+        const values = argValues(g, args, params, sig.defaults, e.span)
+        if (values != null) {
+            callSlots(g, label, values!)
+        }
+    }
+    g.frame = saved
+}
+
+// `value is C` for an object (in x0): 1 when its class is C or extends it.
+export function isClassTest(g: Gen, s: string) {
+    const record = classRecord(g, s)
+    g.addressOf("x1", record)
+    g.emit("bl av_is_class")
+}
+
+// `a + b` on strings.
+export function concat(g: Gen, a: Expr, b: Expr) {
+    g.expr(a)
+    g.push()
+    g.expr(b)
+    g.emit("mov x2, x0")
+    g.emit("mov x3, x1")
+    g.pop("x0", "x1")
+    g.emit("bl rt_concat")
+}
+
+// A template outside `print`: each part as text, joined.
+export function interp(g: Gen, parts: InterpPart[]) {
+    const saved = g.frame
+    let acc: integer || null = null
+    for (const p of parts) {
+        if (p is InterpPart.Lit(s0) && s0 == "") {
+            continue
+        }
+        switch (p) {
+            case InterpPart.Lit(s):
+                g.loadText(0, s)
+                break
+            case InterpPart.Expr(x):
+                g.expr(x)
+                const t = g.ty(x)
+                toText(g, t, x.span, false)
+                break
+        }
+        if (acc == null) {
+            acc = keep(g, 2)
+        } else {
+            concatValue(g, acc!)
+        }
+    }
+    if (acc != null) {
+        g.load(Place.Frame(acc!), 2)
+    } else {
+        g.emit("mov x0, #0")
+        g.emit("mov x1, #0")
+    }
+    g.frame = saved
+}
+
+// The value in x0 (:x1) of type `t` as text, in x0:x1 (`quoted`: a string inside an array or object, written
+// as the program would write it).
+export function toText(g: Gen, t: Ty, span: Span, quoted: boolean) {
+    if (t is Ty.Str) {
+        if (quoted) { g.emit("bl rt_quote") }
+    } else if (t is Ty.Bool) {
+        const yes = g.label()
+        const done = g.label()
+        g.emit(`cbnz w0, ${yes}`)
+        g.loadText(0, "false")
+        g.emit(`b ${done}`)
+        g.placeLabel(yes)
+        g.loadText(0, "true")
+        g.placeLabel(done)
+    } else if (t is Ty.Int) {
+        g.emit("bl rt_str_i64")
+    } else if (t is Ty.Float || isF32(t)) {
+        float.floatText(g, t)
+    } else if (t is Ty.Num(k) && !k.isFloat()) {
+        if (k.signed()) {
+            g.convert(t, Ty.Int)
+            g.emit("bl rt_str_i64")
+        } else {
+            g.convert(t, Ty.Num(NumKind.U64))
+            g.emit("bl rt_str_u64")
+        }
+    } else if (t is Ty.Dyn) {
+        // An `any`: by its record, anys.av; an interface value is the object itself
+        g.emit(if (quoted) { "bl av_any_text_q" } else { "bl av_any_text" })
+    } else if (t is Ty.Interface) {
+        g.h.classText = true
+        g.emit("bl av_iface_text")
+    } else if (t is Ty.Null) {
+        g.loadText(0, "null")
+    } else if (t is Ty.App(n, _) && n == CHANNEL_TYPE) {
+        g.loadText(0, "<channel>")
+    } else if (t is Ty.Fn || t is Ty.FnPtr) {
+        g.loadText(0, "<fn>")
+    } else if (t is Ty.App(n, _) && n == TASK_TYPE) {
+        g.loadText(0, "<task>")
+    } else if (t is Ty.Enum(en)) {
+        const label = enums.enumTextRoutine(g, en)
+        g.emit(`bl ${label}`)
+    } else if (t is Ty.Array || t is Ty.Nullable || t is Ty.Struct || t is Ty.App) {
+        const r = textRoutine(g, t, span, quoted)
+        if (r == null) { return }
+        g.emit(`bl ${r!}`)
+    } else {
+        const what = `turning a \`${demangle(t.show())}\` into text`
+        g.unsupported(span, what)
+    }
+}
+
+// The routine that turns a value of type `t` (an array, `T | null`, an object) into text.
+function textRoutine(g: Gen, t: Ty, span: Span, quoted: boolean): string || null {
+    if (t is Ty.Struct(s)) {
+        if (isClass(g, s)) {
+            // By the object's own class: its record has the routine
+            g.h.classText = true
+            classRecord(g, s)
+            return "av_text_object"
+        }
+        if (enums.isEnum(g, s)) {
+            return enums.enumTextRoutine(g, s)
+        }
+        if (g.info.rawTypes.has(s)) {
+            return rawTextRoutine(g, s)
+        }
+        g.unsupported(span, `turning a \`${demangle(s)}\` into text`)
+        return null
+    }
+    const key = `${t.show()}${if (quoted) { "\"" } else { "" }}`
+    const have = g.h.textFns.get(key)
+    if (have != null) {
+        return have!
+    }
+    const label = `${if (g.rt) { "r" } else { "" }}tx_${g.h.textFns.size}`
+    g.h.textFns.set(key, label)
+    const w0 = g.words(t, span)
+    const w = if (w0 > 1) { w0 } else { 1 }
+    const tt = t
+    makeFunction(g, label, [w], (g: Gen, params: integer[]) => {
+        const v = params[0]
+        if (tt is Ty.Nullable(inner0)) {
+            const inner = norm(inner0)
+            const some = g.label()
+            const done = g.label()
+            g.frameOp("ldr", "x0", v)
+            g.emit(`cbnz x0, ${some}`)
+            toText(g, Ty.Null, span, false)
+            g.emit(`b ${done}`)
+            g.placeLabel(some)
+            if (boxed(inner)) {
+                g.frameOp("ldr", "x2", v)
+                g.loadAt("x2", 0, inner)
+            } else {
+                const iw = g.words(inner, span)
+                g.load(Place.Frame(v), iw)
+            }
+            toText(g, inner, span, quoted)
+            g.placeLabel(done)
+        } else if (maps.isCollection(tt)) {
+            maps.mapTextBody(g, tt, v, span)
+        } else if (tt is Ty.Array(et0)) {
+            const et = norm(et0)
+            const size = elemSize(et)
+            // s = "[", then each element (", " between), then "]"
+            const s = g.alloc(2)
+            const i = g.alloc(1)
+            g.loadText(0, "[")
+            g.store(Place.Frame(s), 2)
+            g.emit("mov x0, #0")
+            g.store(Place.Frame(i), 1)
+            const top = g.label()
+            const done = g.label()
+            const first = g.label()
+            g.placeLabel(top)
+            g.frameOp("ldr", "x2", v)
+            g.emit("ldr x3, [x2]")
+            g.frameOp("ldr", "x0", i)
+            g.emit("cmp x0, x3")
+            g.emit(`b.hs ${done}`)
+            g.emit(`cbz x0, ${first}`)
+            concatText(g, s, ", ")
+            g.placeLabel(first)
+            g.frameOp("ldr", "x2", v)
+            g.emit("ldr x2, [x2, #16]")
+            g.frameOp("ldr", "x0", i)
+            elemAddr(g, size)
+            g.loadAt("x2", 0, et)
+            toText(g, et, span, true)
+            concatValue(g, s)
+            countUp(g, i)
+            g.emit(`b ${top}`)
+            g.placeLabel(done)
+            concatText(g, s, "]")
+            g.load(Place.Frame(s), 2)
+        }
+    })
+    return label
+}
+
+// The text routine of a class (`Name { field: value, ... }`), in its record.
+function classTextRoutine(g: Gen, c: string) {
+    const label = `tx_cls_${sym(c)}`
+    const (fields0, _) = classFields(g, c, Span { file: 0, lo: 0, hi: 0 })
+    // The operators of a class's type parameters are never shown: check_genops.av
+    const fields: (string, Ty, integer, integer)[] = []
+    for (const f of fields0) {
+        if (!isHiddenField(f.0)) { fields.push(f) }
+    }
+    const i = generics.instance(c)
+    const name = demangle(if (i != null) { i!.0 } else { c })
+    const isError = c == "Error" || g.info.extends("Error", c)
+    // A tuple: `(1, "a")`
+    const tuple = isTuple(name)
+    makeFunction(g, label, [1], (g: Gen, params: integer[]) => {
+        const v = params[0]
+        const s = g.alloc(2)
+        const shown = fields
+        const head = if (tuple) { "(" } else if (shown.length == 0) { `${name} {}` } else { `${name} { ` }
+        g.loadText(0, head)
+        g.store(Place.Frame(s), 2)
+        for (let k = 0; k < shown.length; k++) {
+            const (n, t, at, _) = shown[k]
+            // The cause of an error is shown only when there is one, as the interpreter does
+            let skip: string || null = null
+            if (isError && n == "cause") {
+                const sl = g.label()
+                g.frameOp("ldr", "x2", v)
+                g.loadAt("x2", at, t)
+                g.emit(`cbz x0, ${sl}`)
+                skip = sl
+            }
+            const piece = if (tuple) { if (k == 0) { "" } else { ", " } } else if (k == 0) { `${n}: ` } else { `, ${n}: ` }
+            concatText(g, s, piece)
+            g.frameOp("ldr", "x2", v)
+            g.loadAt("x2", at, t)
+            toText(g, t, Span { file: 0, lo: 0, hi: 0 }, true)
+            concatValue(g, s)
+            if (skip != null) {
+                g.placeLabel(skip!)
+            }
+        }
+        if (shown.length > 0) {
+            concatText(g, s, if (tuple) { ")" } else { " }" })
+        }
+        g.load(Place.Frame(s), 2)
+    })
+}
+
+// A function of the backend's own (its parameters' sizes in words), its body made by `body` (given the frame
+// slots of the parameters); the result is left in x0 (:x1).
+export function makeFunction(g: Gen, label: string, params: integer[], body: (Gen, integer[]) => void) {
+    const savedOut = g.out
+    const freshOut: string[] = []
+    g.out = freshOut
+    const savedScopes = g.scopes
+    const freshScopes: Map<string, Var>[] = [new Map()]
+    g.scopes = freshScopes
+    const savedFrame = g.frame
+    const savedMax = g.maxFrame
+    const savedParams = g.params
+    const freshParams: (Loc, integer, integer)[] = []
+    g.params = freshParams
+    const savedRetLabel = g.retLabel
+    const savedRetTy = g.retTy
+    const savedLoops = g.loops
+    const freshLoops: (string, string)[] = []
+    g.loops = freshLoops
+    // Made while a lambda's code is compiled: that lambda's record is not this one's
+    const savedEnv = g.h.env
+    g.h.env = null
+    const savedOpt = opt.optEnter(g)
+    g.frame = 0
+    g.maxFrame = 0
+    g.retLabel = g.label()
+    const (locs, _) = aapcs(params)
+    const slots: integer[] = []
+    for (let k = 0; k < params.length; k++) {
+        const w = params[k]
+        const slot = g.alloc(w)
+        g.params.push((locs[k], slot, w))
+        slots.push(slot)
+    }
+    body(g, slots)
+    const retLabel = g.retLabel
+    g.placeLabel(retLabel)
+    const code = g.out
+    g.out = savedOut
+    const text = g.finish(label, code)
+    g.extra.push((label, text))
+    g.scopes = savedScopes
+    g.frame = savedFrame
+    g.maxFrame = savedMax
+    g.params = savedParams
+    g.retLabel = savedRetLabel
+    g.retTy = savedRetTy
+    g.loops = savedLoops
+    g.h.env = savedEnv
+    opt.optLeave(g, savedOpt)
+}
+
+export function strMethod(g: Gen, e: Expr, recv: Expr, m: string, args: Arg[]) {
+    const saved = g.frame
+    switch (m) {
+        case "len":
+            g.expr(recv)
+            g.emit("bl rt_str_len")
+            break
+        case "isEmpty":
+            g.expr(recv)
+            g.emit("cmp x1, #0")
+            g.emit("cset w0, eq")
+            break
+        case "contains": case "startsWith": case "endsWith": case "indexOf": case "slice": case "upper":
+        case "lower": case "trim": case "repeat": case "replace": case "split": case "codeAt": case "lastIndexOf":
+        case "trimStart": case "trimEnd": case "padStart": case "padEnd": case "chars": case "lines":
+            const (s, _) = keepExpr(g, recv, Ty.Str)
+            const values: (integer, integer)[] = [(s, 2)]
+            const defaults: integer[] = if (m == "slice") { [0, 0x7FFFFFFFFFFFFFFF] } else { noInts() }
+            for (const a of args) {
+                const t = g.ty(a.value)
+                const to = if (t is Ty.Str) { Ty.Str } else if (t.isInteger()) { Ty.Int } else { t }
+                values.push(keepExpr(g, a.value, to))
+            }
+            // An end left out: the end of the string
+            for (let k = args.length; k < defaults.length; k++) {
+                g.loadConst(defaults[k], Ty.Int, false)
+                values.push((keep(g, 1), 1))
+            }
+            if ((m == "padStart" || m == "padEnd") && args.length == 1) {
+                g.loadText(0, " ")
+                values.push((keep(g, 2), 2))
+            }
+            callSlots(g, `rt_str_${m}`, values)
+            if (g.ty(e) is Ty.Bool) {
+                g.emit("and w0, w0, #0xff")
+            } else if (g.ty(e) is Ty.Num && !wide(g.ty(e))) {
+                g.emit("mov w0, w0")
+            }
+            break
+        default:
+            g.unsupported(e.span, `the string method \`${m}\``)
+            break
+    }
+    g.frame = saved
+}
+
+function noInts(): integer[] {
+    const fresh: integer[] = []
+    return fresh
+}
+
+// `s[i]`: the character at a place (as a string).
+export function strIndex(g: Gen, s: Expr, i: Expr) {
+    const saved = g.frame
+    const (a, _) = keepExpr(g, s, Ty.Str)
+    const (b, _) = keepExpr(g, i, Ty.Int)
+    const pos = g.position(i.span)
+    g.addressOf("x0", pos)
+    const p = keep(g, 1)
+    callSlots(g, "rt_str_at", [(a, 2), (b, 1), (p, 1)])
+    g.frame = saved
+}
+
+// A new array of `n` elements of type `et` (zeroed), its address in x0.
+export function newArray(g: Gen, n: integer, et: Ty) {
+    g.loadImm("x0", n)
+    g.loadImm("x1", elemSize(et))
+    g.loadImm("x2", if (holdsAddresses(et)) { 0 } else { 4 })
+    g.emit("bl rt_arr_new")
+}
+
+// One more element at the end of the array in x0 (elements of type `et`): its address in x2.
+function arrayAdd(g: Gen, et: Ty) {
+    // Room left: no call, opt.av
+    const done = if (opt.on()) { opt.arrayAddFast(g, elemSize(et)) } else { null }
+    g.loadImm("x1", elemSize(et))
+    g.loadImm("x2", if (holdsAddresses(et)) { 0 } else { 4 })
+    g.emit("bl rt_arr_add")
+    g.emit("mov x2, x0")
+    if (done != null) {
+        g.placeLabel(done!)
+    }
+}
+
+// `[a, b, c]`.
+export function arrayLiteral(g: Gen, e: Expr, items: Expr[]) {
+    const at = g.ty(e)
+    if (!(at is Ty.Array)) { return }
+    const et = if (at is Ty.Array(x)) { norm(x) } else { Ty.Err }
+    const saved = g.frame
+    newArray(g, items.length, et)
+    const arr = keep(g, 1)
+    const size = elemSize(et)
+    for (let k = 0; k < items.length; k++) {
+        const item = items[k]
+        g.expr(item)
+        g.convert(g.ty(item), et)
+        g.frameOp("ldr", "x2", arr)
+        g.emit("ldr x2, [x2, #16]")
+        g.storeAt("x2", k * size, et)
+    }
+    g.frameOp("ldr", "x0", arr)
+    g.frame = saved
+}
+
+// The address of element x0 of the array in x2 (checked against its length) into x2; `span` is where the
+// index is written.
+export function elementAt(g: Gen, et: Ty, span: Span) {
+    const ok = g.label()
+    g.emit("ldr x3, [x2]")
+    // A negative index is a very large one here
+    g.emit("cmp x0, x3")
+    g.emit(`b.lo ${ok}`)
+    const pos = g.position(span)
+    g.emit("mov x1, x3")
+    g.addressOf("x2", pos)
+    g.emit("bl av_panic_index")
+    g.placeLabel(ok)
+    g.emit("ldr x2, [x2, #16]")
+    elemAddr(g, elemSize(et))
+}
+
+// `a[i]` of an array.
+export function indexGet(g: Gen, base: Expr, idx: Expr, et: Ty) {
+    if (opt.on() && opt.indexTree(g, base, idx, et)) {
+        return
+    }
+    g.expr(base)
+    const v = g.constInt(idx)
+    if (v != null) {
+        g.emit("mov x2, x0")
+        g.loadConst(v!, Ty.Int, false)
+    } else {
+        g.push()
+        g.expr(idx)
+        g.convert(g.ty(idx), Ty.Int)
+        g.pop("x2", "x3")
+    }
+    elementAt(g, et, base.span)
+    g.loadAt("x2", 0, et)
+}
+
+export function arrayMethod(g: Gen, e: Expr, recv: Expr, m: string, args: Arg[]) {
+    const rty = g.ty(recv)
+    if (!(rty is Ty.Array)) { return }
+    const et = if (rty is Ty.Array(x)) { norm(x) } else { Ty.Err }
+    const size = elemSize(et)
+    const saved = g.frame
+    const search = m == "contains" || m == "indexOf"
+    if (m == "len") {
+        g.expr(recv)
+        g.emit("ldr x0, [x0]")
+    } else if (m == "isEmpty") {
+        g.expr(recv)
+        g.emit("ldr x0, [x0]")
+        g.emit("cmp x0, #0")
+        g.emit("cset w0, eq")
+    } else if (m == "clear" && holdsAddresses(et)) {
+        // The elements zero: the collector scans an array's block whole; core.av `lang_arr_clear`
+        g.expr(recv)
+        const arr = keep(g, 1)
+        g.loadImm("x0", size)
+        const s = keep(g, 1)
+        callSlots(g, "rt_lang_arr_clear", [(arr, 1), (s, 1)])
+    } else if (m == "clear") {
+        g.expr(recv)
+        g.emit("str xzr, [x0]")
+    } else if (m == "concat" && args.length > 0) {
+        // runtime/arm64/std.av
+        g.expr(recv)
+        const a = keep(g, 1)
+        g.expr(args[0].value)
+        // An `any` argument: read as the receiver's array type, checked, as on x86
+        const other = g.ty(args[0].value)
+        g.convert(other, Ty.Array(et))
+        g.emit("mov x1, x0")
+        g.frameOp("ldr", "x0", a)
+        g.loadImm("x2", size)
+        g.loadImm("x3", if (holdsAddresses(et)) { 0 } else { 4 })
+        g.emit("bl rt_std_arr_concat")
+    } else if (m == "push") {
+        g.expr(recv)
+        const arr = keep(g, 1)
+        for (const a of args) {
+            const (v, w) = keepExpr(g, a.value, et)
+            g.frameOp("ldr", "x0", arr)
+            arrayAdd(g, et)
+            g.load(Place.Frame(v), w)
+            g.storeAt("x2", 0, et)
+        }
+    } else if (m == "pop") {
+        g.expr(recv)
+        const ok = g.label()
+        g.emit("ldr x1, [x0]")
+        g.emit(`cbnz x1, ${ok}`)
+        const pos = g.position(e.span)
+        g.addressOf("x2", pos)
+        g.addressOf("x0", "av_msg_pop")
+        g.emit("mov x1, #av_msg_pop_len")
+        g.emit("bl av_panic")
+        g.placeLabel(ok)
+        g.emit("sub x1, x1, #1")
+        g.emit("str x1, [x0]")
+        g.emit("ldr x2, [x0, #16]")
+        g.emit("mov x0, x1")
+        elemAddr(g, size)
+        g.loadAt("x2", 0, et)
+        // The slot left behind zero: the collector scans an array's block whole
+        if (holdsAddresses(et)) {
+            g.emit("str xzr, [x2]")
+            if (size == 16) {
+                g.emit("str xzr, [x2, #8]")
+            }
+        }
+    } else if (search && !two(et) && !(et is Ty.Nullable || et is Ty.Enum || et is Ty.Dyn) && !isValueType(g, et) && !lang.byAnyRule(g, et)) {
+        // `T | null`, enums, values: lang.av, `==` on each element
+        g.expr(recv)
+        const arr = keep(g, 1)
+        const (v, w) = keepExpr(g, args[0].value, et)
+        // A loop over the elements, comparing each (lang.av `searchElements`)
+        const et2 = et
+        lang.searchElements(g, m, arr, size, et, (g: Gen, found: string) => {
+            loadSecond(g, v, w)
+            if (float.fkind(et2) != null) {
+                float.floatCompareBranch(g, BinOp.Eq, et2, found, true)
+            } else {
+                g.compareBranch(BinOp.Eq, et2, found)
+            }
+        })
+    } else if (search && et is Ty.Str) {
+        const (a, _) = keepExpr(g, recv, Ty.Array(Ty.Str))
+        const (v, _) = keepExpr(g, args[0].value, Ty.Str)
+        callSlots(g, "rt_arr_str_index", [(a, 1), (v, 2)])
+        foundIndex(g, m)
+    } else if (m == "join" && et is Ty.Str) {
+        const (a, _) = keepExpr(g, recv, Ty.Array(Ty.Str))
+        let sep = 0
+        if (args.length > 0) {
+            sep = keepExpr(g, args[0].value, Ty.Str).0
+        } else {
+            g.loadText(0, ",")
+            sep = keep(g, 2)
+        }
+        callSlots(g, "rt_arr_join", [(a, 1), (sep, 2)])
+    } else if (m == "reverse") {
+        const (a, _) = keepExpr(g, recv, Ty.Array(et))
+        g.loadImm("x0", size)
+        const s = keep(g, 1)
+        callSlots(g, "rt_arr_reverse", [(a, 1), (s, 1)])
+    } else if (m == "slice" || m == "copy") {
+        const (a, _) = keepExpr(g, recv, Ty.Array(et))
+        const values: (integer, integer)[] = [(a, 1)]
+        for (const x of args) {
+            values.push(keepExpr(g, x.value, Ty.Int))
+        }
+        const ends: integer[] = [0, 0x7FFFFFFFFFFFFFFF]
+        for (let k = args.length; k < ends.length; k++) {
+            g.loadConst(ends[k], Ty.Int, false)
+            values.push((keep(g, 1), 1))
+        }
+        g.loadImm("x0", size | (if (holdsAddresses(et)) { 0 } else { 0x100 }))
+        values.push((keep(g, 1), 1))
+        callSlots(g, "rt_arr_slice", values)
+    } else if (m == "sum" && (et is Ty.Int || et is Ty.Num) && !isF32(et)) {
+        g.expr(recv)
+        const arr = keep(g, 1)
+        const acc = g.alloc(1)
+        const i = g.alloc(1)
+        g.emit("mov x0, #0")
+        g.store(Place.Frame(acc), 1)
+        g.store(Place.Frame(i), 1)
+        const top = g.label()
+        const done = g.label()
+        g.placeLabel(top)
+        arrayStep(g, arr, i, done, size)
+        g.loadAt("x2", 0, et)
+        const rt = g.ty(e)
+        g.convert(et, rt)
+        g.emit("mov x2, x0")
+        g.load(Place.Frame(acc), 1)
+        g.binop(BinOp.Add, rt, e.span)
+        g.store(Place.Frame(acc), 1)
+        countUp(g, i)
+        g.emit(`b ${top}`)
+        g.placeLabel(done)
+        g.load(Place.Frame(acc), 1)
+    } else if (["map", "filter", "each", "find", "findIndex", "any", "all", "count", "reduce"].includes(m)) {
+        g.frame = saved
+        arrayCallback(g, e, recv, m, args)
+    } else if (m == "sort" && (args.length > 0 || float.fkind(et) != null)) {
+        arraySortInline(g, recv, args, et)
+    } else if (m == "sort" && args.length == 0 && ((et is Ty.Int || et is Ty.Num || et is Ty.Str) && !isF32(et))) {
+        const (a, _) = keepExpr(g, recv, Ty.Array(et))
+        // How elements compare: 1 signed, 2 unsigned, 3 strings; + the size << 8
+        const kind = if (et is Ty.Str) { 3 } else if (signed(et)) { 1 } else { 2 }
+        g.loadImm("x0", kind | (size << 8))
+        const k = keep(g, 1)
+        callSlots(g, "rt_arr_sort", [(a, 1), (k, 1)])
+    } else {
+        // lang.av
+        lang.arrayMore(g, e, recv, m, args, et)
+    }
+    g.frame = saved
+}
+
+// `xs.sort(compare)`, and `xs.sort()` of numbers with a fraction: the interpreter's merge sort, so the same
+// calls of `compare` in the same order.
+function arraySortInline(g: Gen, recv: Expr, args: Arg[], et: Ty) {
+    const size = elemSize(et)
+    const (arr, _) = keepExpr(g, recv, Ty.Array(et))
+    let f: integer || null = null
+    let fret = Ty.Void
+    if (args.length > 0) {
+        const at = g.ty(args[0].value)
+        if (!(at is Ty.Fn)) { return }
+        const r = if (at is Ty.Fn(_, r0)) { r0 } else { Ty.Err }
+        g.expr(args[0].value)
+        f = keep(g, 1)
+        fret = norm(r)
+    }
+    const ew = if (et is Ty.Str) { 2 } else { 1 }
+    const done = g.label()
+    g.frameOp("ldr", "x0", arr)
+    g.emit("ldr x0, [x0]")
+    const n = keep(g, 1)
+    g.emit("cmp x0, #1")
+    g.emit(`b.ls ${done}`)
+    const w = sortCopy(g, arr, size, et)
+    const t = sortCopy(g, arr, size, et)
+    const lo = g.alloc(1)
+    const hi = g.alloc(1)
+    const plo = g.alloc(1)
+    const pmid = g.alloc(1)
+    const phi = g.alloc(1)
+    const i = g.alloc(1)
+    const j = g.alloc(1)
+    const k = g.alloc(1)
+    const a = g.alloc(ew)
+    const b = g.alloc(ew)
+    const descend = g.label()
+    const up = g.label()
+    const find = g.label()
+    const findLoop = g.label()
+    const notLeft = g.label()
+    const notRight = g.label()
+    const goRight = g.label()
+    const merge = g.label()
+    const mergeLoop = g.label()
+    const takeB = g.label()
+    const next = g.label()
+    const restA = g.label()
+    const restB = g.label()
+    const back = g.label()
+    const merged = g.label()
+    const finish = g.label()
+    const finishLoop = g.label()
+    // (lo, hi) = the whole array, then down its left side to a part of one element
+    g.emit("mov x0, #0")
+    g.store(Place.Frame(lo), 1)
+    g.frameOp("ldr", "x0", n)
+    g.store(Place.Frame(hi), 1)
+    g.placeLabel(descend)
+    g.frameOp("ldr", "x0", lo)
+    g.frameOp("ldr", "x1", hi)
+    g.emit("sub x2, x1, x0")
+    g.emit("cmp x2, #1")
+    g.emit(`b.ls ${up}`)
+    g.emit("add x1, x0, x2, lsr #1")
+    g.frameOp("str", "x1", hi)
+    g.emit(`b ${descend}`)
+    // (lo, hi) is sorted: the whole array ends the walk; else its parent (plo, pmid, phi), found from the top
+    g.placeLabel(up)
+    g.frameOp("ldr", "x0", lo)
+    g.emit(`cbnz x0, ${find}`)
+    g.frameOp("ldr", "x1", hi)
+    g.frameOp("ldr", "x2", n)
+    g.emit("cmp x1, x2")
+    g.emit(`b.eq ${finish}`)
+    g.placeLabel(find)
+    g.emit("mov x0, #0")
+    g.store(Place.Frame(plo), 1)
+    g.frameOp("ldr", "x0", n)
+    g.store(Place.Frame(phi), 1)
+    g.placeLabel(findLoop)
+    g.frameOp("ldr", "x3", plo)
+    g.frameOp("ldr", "x5", phi)
+    g.emit("sub x4, x5, x3")
+    g.emit("add x4, x3, x4, lsr #1")
+    g.frameOp("str", "x4", pmid)
+    g.frameOp("ldr", "x0", lo)
+    g.frameOp("ldr", "x1", hi)
+    g.emit("cmp x0, x3")
+    g.emit(`b.ne ${notLeft}`)
+    g.emit("cmp x1, x4")
+    g.emit(`b.ne ${notLeft}`)
+    // The left half: the right one is next
+    g.frameOp("str", "x4", lo)
+    g.frameOp("str", "x5", hi)
+    g.emit(`b ${descend}`)
+    g.placeLabel(notLeft)
+    g.emit("cmp x0, x4")
+    g.emit(`b.ne ${notRight}`)
+    g.emit("cmp x1, x5")
+    g.emit(`b.eq ${merge}`)
+    g.placeLabel(notRight)
+    g.emit("cmp x1, x4")
+    g.emit(`b.hi ${goRight}`)
+    g.frameOp("str", "x4", phi)
+    g.emit(`b ${findLoop}`)
+    g.placeLabel(goRight)
+    g.frameOp("str", "x4", plo)
+    g.emit(`b ${findLoop}`)
+    // The right half: both are sorted, merged into t, then back into w
+    g.placeLabel(merge)
+    g.frameOp("ldr", "x0", plo)
+    g.store(Place.Frame(i), 1)
+    g.store(Place.Frame(k), 1)
+    g.frameOp("ldr", "x0", pmid)
+    g.store(Place.Frame(j), 1)
+    g.placeLabel(mergeLoop)
+    g.frameOp("ldr", "x0", i)
+    g.frameOp("ldr", "x1", pmid)
+    g.emit("cmp x0, x1")
+    g.emit(`b.hs ${restA}`)
+    g.frameOp("ldr", "x0", j)
+    g.frameOp("ldr", "x1", phi)
+    g.emit("cmp x0, x1")
+    g.emit(`b.hs ${restA}`)
+    sortLoad(g, w, i, a, et, size, ew)
+    sortLoad(g, w, j, b, et, size, ew)
+    if (f != null) {
+        callValueSlots(g, f!, [(a, ew), (b, ew)])
+        const fk = float.fkind(fret)
+        if (fk != null) {
+            float.toFp(g, fk! == true, false)
+            g.emit(if (fk! == true) { "fmov d1, xzr" } else { "fmov s1, wzr" })
+            g.emit(if (fk! == true) { "fcmp d0, d1" } else { "fcmp s0, s1" })
+            g.emit(`b.gt ${takeB}`)
+        } else {
+            // A narrower whole number comes zero-extended: its sign first
+            if (fret is Ty.Num) { g.convert(fret, Ty.Int) }
+            g.emit("cmp x0, #0")
+            g.emit(`b.gt ${takeB}`)
+        }
+    } else {
+        g.load(Place.Frame(a), ew)
+        loadSecond(g, b, ew)
+        float.floatCompareBranch(g, BinOp.Gt, et, takeB, true)
+    }
+    sortStore(g, t, k, a, et, size, ew)
+    countUp(g, i)
+    g.emit(`b ${next}`)
+    g.placeLabel(takeB)
+    sortStore(g, t, k, b, et, size, ew)
+    countUp(g, j)
+    g.placeLabel(next)
+    countUp(g, k)
+    g.emit(`b ${mergeLoop}`)
+    // What is left of either half
+    g.placeLabel(restA)
+    g.frameOp("ldr", "x0", i)
+    g.frameOp("ldr", "x1", pmid)
+    g.emit("cmp x0, x1")
+    g.emit(`b.hs ${restB}`)
+    sortLoad(g, w, i, a, et, size, ew)
+    sortStore(g, t, k, a, et, size, ew)
+    countUp(g, i)
+    countUp(g, k)
+    g.emit(`b ${restA}`)
+    g.placeLabel(restB)
+    g.frameOp("ldr", "x0", j)
+    g.frameOp("ldr", "x1", phi)
+    g.emit("cmp x0, x1")
+    g.emit(`b.hs ${back}`)
+    sortLoad(g, w, j, a, et, size, ew)
+    sortStore(g, t, k, a, et, size, ew)
+    countUp(g, j)
+    countUp(g, k)
+    g.emit(`b ${restB}`)
+    g.placeLabel(back)
+    g.frameOp("ldr", "x0", plo)
+    g.store(Place.Frame(k), 1)
+    const backLoop = g.label()
+    g.placeLabel(backLoop)
+    g.frameOp("ldr", "x0", k)
+    g.frameOp("ldr", "x1", phi)
+    g.emit("cmp x0, x1")
+    g.emit(`b.hs ${merged}`)
+    sortLoad(g, t, k, a, et, size, ew)
+    sortStore(g, w, k, a, et, size, ew)
+    countUp(g, k)
+    g.emit(`b ${backLoop}`)
+    g.placeLabel(merged)
+    g.frameOp("ldr", "x0", plo)
+    g.store(Place.Frame(lo), 1)
+    g.frameOp("ldr", "x0", phi)
+    g.store(Place.Frame(hi), 1)
+    g.emit(`b ${up}`)
+    // sorted: into the array, as far as it reaches now
+    g.placeLabel(finish)
+    g.emit("mov x0, #0")
+    g.store(Place.Frame(i), 1)
+    g.placeLabel(finishLoop)
+    g.frameOp("ldr", "x0", i)
+    g.frameOp("ldr", "x1", n)
+    g.emit("cmp x0, x1")
+    g.emit(`b.hs ${done}`)
+    sortLoad(g, w, i, a, et, size, ew)
+    arrayStep(g, arr, i, done, size)
+    g.load(Place.Frame(a), ew)
+    g.storeAt("x2", 0, et)
+    countUp(g, i)
+    g.emit(`b ${finishLoop}`)
+    g.placeLabel(done)
+}
+
+// A copy of the array kept at arr(x29) (rt_arr_slice of all of it), kept in a new frame slot.
+function sortCopy(g: Gen, arr: integer, size: integer, et: Ty): integer {
+    g.emit("mov x0, #0")
+    const from = keep(g, 1)
+    g.loadConst(0x7FFFFFFFFFFFFFFF, Ty.Int, false)
+    const to = keep(g, 1)
+    g.loadImm("x0", size | (if (holdsAddresses(et)) { 0 } else { 0x100 }))
+    const how = keep(g, 1)
+    callSlots(g, "rt_arr_slice", [(arr, 1), (from, 1), (to, 1), (how, 1)])
+    return keep(g, 1)
+}
+
+// Element idx(x29) of the array kept at from(x29) into slot(x29).
+function sortLoad(g: Gen, from: integer, idx: integer, slot: integer, et: Ty, size: integer, ew: integer) {
+    g.frameOp("ldr", "x2", from)
+    g.emit("ldr x2, [x2, #16]")
+    g.frameOp("ldr", "x0", idx)
+    elemAddr(g, size)
+    g.loadAt("x2", 0, et)
+    g.store(Place.Frame(slot), ew)
+}
+
+// The value at slot(x29) into element idx(x29) of the array kept at to(x29).
+function sortStore(g: Gen, to: integer, idx: integer, slot: integer, et: Ty, size: integer, ew: integer) {
+    g.frameOp("ldr", "x2", to)
+    g.emit("ldr x2, [x2, #16]")
+    g.frameOp("ldr", "x0", idx)
+    elemAddr(g, size)
+    g.load(Place.Frame(slot), ew)
+    g.storeAt("x2", 0, et)
+}
+
+// After a search that gives the index or -1 (an `i32` in w0): `contains` as a boolean, `indexOf` as an
+// `integer`.
+function foundIndex(g: Gen, m: string) {
+    if (m == "contains") {
+        g.emit("cmn w0, #1")
+        g.emit("cset w0, ne")
+    } else {
+        g.emit("sxtw x0, w0")
+    }
+}
+
+// `for (const x of array)`: the length is read again before each step.
+export function forOf(g: Gen, id: NodeId, variable: Ident, iter: Expr, body: Block) {
+    if (g.ty(iter) is Ty.Str) {
+        forOfString(g, id, variable, iter, body)
+        return
+    }
+    // An `any`: anys.av
+    if (g.ty(iter) is Ty.Dyn) {
+        anys.anyForOf(g, id, variable, iter, body)
+        return
+    }
+    const it = g.ty(iter)
+    if (!(it is Ty.Array)) {
+        g.unsupported(iter.span, "`for` over this")
+        return
+    }
+    const et = if (it is Ty.Array(x)) { norm(x) } else { Ty.Err }
+    g.scopes.push(new Map())
+    const saved = g.frame
+    g.expr(iter)
+    const arr = keep(g, 1)
+    const i = g.alloc(1)
+    g.emit("mov x0, #0")
+    g.store(Place.Frame(i), 1)
+    const top = g.label()
+    const cont = g.label()
+    const brk = g.label()
+    g.placeLabel(top)
+    arrayStep(g, arr, i, brk, elemSize(et))
+    g.loadAt("x2", 0, et)
+    // `for (let p of points)` of values: each a copy
+    if (g.info.copyLoops.has(iter.id)) {
+        if (et is Ty.Struct(s)) {
+            if (g.info.valueTypes.has(s)) {
+                copyValue(g, s)
+            }
+        }
+    }
+    const vt = g.localTy(id) ?? et
+    g.convert(et, vt)
+    g.scopes.push(new Map())
+    const v = g.declare(variable.name, vt, variable.span)
+    const w = g.words(v.ty, variable.span)
+    g.store(v.place, w)
+    g.h.loopTries.push(g.h.tries.length)
+    g.loops.push((brk, cont))
+    g.block(body)
+    g.loops.pop()
+    g.h.loopTries.pop()
+    g.scopes.pop()
+    g.placeLabel(cont)
+    countUp(g, i)
+    g.emit(`b ${top}`)
+    g.placeLabel(brk)
+    g.frame = saved
+    g.scopes.pop()
+}
+
+// A value of type `inner` (in x0 (:x1)) as a `inner | null`.
+export function toNullable(g: Gen, inner: Ty) {
+    if (boxed(inner)) {
+        g.push()
+        heapBlock(g, 8, true)
+        g.pop("x2", "x3")
+        g.emit("str x2, [x0]")
+    }
+}
+
+// A `inner | null` (not null) in x0 (:x1) as the value.
+export function fromNullable(g: Gen, inner: Ty) {
+    if (boxed(inner)) {
+        g.emit("mov x2, x0")
+        g.loadAt("x2", 0, inner)
+    }
+}
+
+// Is this a fixed-size array field of a `raw` object (`regs.bytes`)?
+export function isFixed(g: Gen, base: Expr): boolean {
+    if (base.kind is ExprKind.Field(obj, f)) {
+        const t = g.ty(obj)
+        if (t is Ty.Struct(s)) { return g.info.fixedFields.has(pairKey(s, f.name)) }
+    }
+    return false
+}
+
+export class TryCtx {
+    declare {
+        record: integer
+        finallyBlock: Block || null
+    }
+}
+
+// The words of a `try`'s record (see rtlib.av ERRORS_ASM).
+const TRY_WORDS: integer = 16
+
+// Where the local variables are declared that a lambda uses from outside itself.
+export function capturedVariables(prog: Program, info: Info): Set<string> {
+    const out: Set<string> = new Set()
+    const onExpr = VisitFn {
+        f: (e: Expr) => {
+            if (e.kind is ExprKind.Lambda) {
+                visitExprs(e, VisitFn {
+                    f: (x: Expr) => {
+                        if (x.kind is ExprKind.Ident) {
+                            const decl = info.defs.get(x.id)
+                            if (decl != null) {
+                                const d = decl!
+                                const inside = d.file == e.span.file && d.lo >= e.span.lo && d.hi <= e.span.hi
+                                const res = info.idents.get(x.id)
+                                if (!inside && res != null && res! is IdentRes.Local) {
+                                    out.add(spanKey(d))
+                                }
+                            }
+                        }
+                    }
+                })
+            }
+        }
+    }
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Fn(f):
+                capturedBody(f.body, onExpr)
+                break
+            case Item.Impl(im):
+                for (const m of im.methods) {
+                    capturedBody(m.body, onExpr)
+                }
+                break
+            case Item.Stmt(s):
+                visitStmt(s, onExpr)
+                break
+            default:
+                break
+        }
+    }
+    return out
+}
+
+function capturedBody(b: Block, on: Visit) {
+    for (const s of b.stmts) {
+        visitStmt(s, on)
+    }
+    if (b.tail != null) {
+        visitExprs(b.tail!, on)
+    }
+}
+
+// Calls the function value kept at slot(x29) (the address of its record: [code, ...]; the code gets the
+// record in x11) with values kept in the frame.
+export function callValueSlots(g: Gen, slot: integer, values: (integer, integer)[]) {
+    const stack = g.placeArgs(values)
+    g.frameOp("ldr", "x11", slot)
+    g.emit("ldr x9, [x11]")
+    g.emit("blr x9")
+    if (stack > 0) {
+        g.emit(`add sp, sp, #${stack}`)
+    }
+}
+
+// A variable that a lambda shares: its box (16 bytes on the heap: a string fits) is made now; the value in x0
+// (:x1) is kept.
+export function newBox(g: Gen, slot: integer, t: Ty) {
+    g.push()
+    heapBlock(g, 16, !holdsAddresses(t))
+    g.frameOp("str", "x0", slot)
+    g.pop("x0", "x1")
+}
+
+// The parameters of the function being compiled that a lambda shares: into boxes.
+export function boxParams(g: Gen, spans: (string, Span)[]) {
+    for (const (name, span) of spans) {
+        if (!g.h.captured.has(spanKey(span))) {
+            continue
+        }
+        const v = g.scopes[0].get(name)
+        if (v == null) { continue }
+        if (v!.place is Place.Frame(off)) {
+            const w = g.words(v!.ty, span)
+            g.load(Place.Frame(off), w)
+            const slot = g.alloc(1)
+            newBox(g, slot, v!.ty)
+            const nv = Var { place: Place.Boxed(slot), ty: v!.ty }
+            g.store(nv.place, w)
+            g.scopes[0].set(name, nv)
+        }
+    }
+}
+
+// A top-level function as a value: the address of its constant record.
+export function functionValue(g: Gen, name: string) {
+    const label = if (g.info.externs.has(name)) { demangle(name) } else { g.flabel(name) }
+    const rec = `fv_${label}`
+    const line = `.p2align 3\n${rec}:\n    .quad ${label}`
+    if (!g.rodata.includes(line)) {
+        g.rodata.push(line)
+        // One that cannot go to another task carries why: check_tasks.av rule 4
+        const why = g.info.fnNosend.get(name)
+        if (tasks.on() && why != null) {
+            tasks.fnSendInfo(g, label, why!, noCaps())
+        } else if (tasks.on()) {
+            tasks.fnSendSame(g, label, rec)
+        }
+    }
+    g.addressOf("x0", rec)
+}
+
+function noCaps(): (string, Ty)[] {
+    const fresh: (string, Ty)[] = []
+    return fresh
+}
+
+// `(x) => ...`: its code becomes a function of its own; the value is a record of that code's address and, for
+// each variable around it that the lambda uses, its box.
+export function lambda(g: Gen, e: Expr, params: Param[], body: Expr) {
+    const lt = g.ty(e)
+    if (!(lt is Ty.Fn)) { return }
+    const pts0 = if (lt is Ty.Fn(ps, _)) { ps } else { noTys() }
+    const ret = norm(if (lt is Ty.Fn(_, r)) { r } else { Ty.Err })
+    // The variables of the code around it that it uses
+    const names: string[] = []
+    visitExprs(body, VisitFn {
+        f: (x: Expr) => {
+            if (x.kind is ExprKind.Ident(n)) {
+                const decl = g.info.defs.get(x.id)
+                let outside = false
+                if (decl != null) {
+                    const d = decl!
+                    outside = !(d.file == e.span.file && d.lo >= e.span.lo && d.hi <= e.span.hi)
+                } else {
+                    outside = n == "this"
+                }
+                if (outside && !names.includes(n)) {
+                    names.push(n)
+                }
+            }
+        }
+    })
+    const caps: (string, Var)[] = []
+    for (const n of names) {
+        const v = g.lookup(n)
+        if (v != null && !(v!.place is Place.Global)) {
+            caps.push((n, v!))
+        }
+    }
+    // The record: [code, box, box, ...]
+    g.h.lambdas += 1
+    const label = `${if (g.rt) { "r" } else { "" }}lam_${g.h.lambdas}`
+    // What a copy of it for another task needs: check_tasks.av rule 4, tasks.av `fnSendInfo`
+    if (tasks.on() && !g.rt) {
+        const key = lambdaKey(body.id)
+        const why = g.info.fnNosend.get(key)
+        if (why != null) {
+            tasks.fnSendInfo(g, label, why!, noCaps())
+        } else if (caps.some((c) => c.0 == "this")) {
+            tasks.fnSendInfo(g, label, "it uses `this` of the code around it", noCaps())
+        } else if (caps.length > 0) {
+            const tys: (string, Ty)[] = []
+            for (const (n, v) of caps) { tys.push((n, v.ty)) }
+            tasks.fnSendInfo(g, label, null, tys)
+        }
+    }
+    const saved = g.frame
+    heapBlock(g, 8 + 8 * caps.length, false)
+    const rec = keep(g, 1)
+    g.addressOf("x1", label)
+    g.emit("str x1, [x0]")
+    for (let k = 0; k < caps.length; k++) {
+        const v = caps[k].1
+        if (v.place is Place.Boxed(off)) {
+            g.frameOp("ldr", "x0", off)
+        } else if (v.place is Place.Frame || v.place is Place.Reg) {
+            // Not shared: a box with a copy of its value
+            const w = g.words(v.ty, e.span)
+            g.load(v.place, w)
+            const b = g.alloc(1)
+            newBox(g, b, v.ty)
+            g.store(Place.Boxed(b), w)
+            g.frameOp("ldr", "x0", b)
+        } else {
+            continue
+        }
+        g.frameOp("ldr", "x2", rec)
+        g.storeAt("x2", 8 + 8 * k, Ty.Num(NumKind.U64))
+        // A box made before the record: gcinc.av
+        gcinc.wbWord(g, "x0")
+    }
+    g.frameOp("ldr", "x0", rec)
+    g.frame = saved
+
+    const savedOut = g.out
+    const freshOut: string[] = []
+    g.out = freshOut
+    const savedScopes = g.scopes
+    const freshScopes: Map<string, Var>[] = [new Map()]
+    g.scopes = freshScopes
+    const savedFrame = g.frame
+    const savedMax = g.maxFrame
+    const savedParams = g.params
+    const freshParams: (Loc, integer, integer)[] = []
+    g.params = freshParams
+    const savedRetLabel = g.retLabel
+    const savedRetTy = g.retTy
+    const savedLoops = g.loops
+    const freshLoops: (string, string)[] = []
+    g.loops = freshLoops
+    const savedTries = g.h.tries
+    const freshTries: TryCtx[] = []
+    g.h.tries = freshTries
+    const savedCatch = g.h.catchVars
+    const freshCatch: integer[] = []
+    g.h.catchVars = freshCatch
+    const savedEnv = g.h.env
+    g.h.env = null
+    const savedOpt = opt.optEnter(g)
+    // Debug information: a frame of its own, dbg.av
+    dbg.dbgLambda(g, e, body, label, params, caps, savedScopes)
+    g.frame = 0
+    g.maxFrame = 0
+    g.retLabel = g.label()
+    g.retTy = ret
+    const env = g.alloc(1)
+    g.h.env = env
+    const pts: Ty[] = []
+    for (const t of pts0) { pts.push(norm(t)) }
+    const words: integer[] = []
+    for (const t of pts) {
+        const w0 = g.words(t, e.span)
+        words.push(if (w0 > 1) { w0 } else { 1 })
+    }
+    const (locs, _) = aapcs(words)
+    const spans: (string, Span)[] = []
+    for (let k = 0; k < params.length; k++) {
+        const p = params[k]
+        const t = if (k < pts.length) { pts[k] } else { Ty.Err }
+        const w = if (k < words.length) { words[k] } else { 1 }
+        const slot = g.alloc(w)
+        if (k < locs.length) {
+            g.params.push((locs[k], slot, w))
+        }
+        g.scopes[0].set(p.name.name, Var { place: Place.Frame(slot), ty: t })
+        spans.push((p.name.name, p.name.span))
+    }
+    for (let k = 0; k < caps.length; k++) {
+        const (n, v) = caps[k]
+        const slot = g.alloc(1)
+        g.frameOp("ldr", "x0", env)
+        g.emit(`ldr x0, [x0, #${8 + 8 * k}]`)
+        g.frameOp("str", "x0", slot)
+        const variable = Var { place: Place.Boxed(slot), ty: v.ty }
+        g.scopes[0].set(n, variable)
+    }
+    boxParams(g, spans)
+    g.expr(body)
+    const bt = g.ty(body)
+    g.convert(bt, ret)
+    const retLabel = g.retLabel
+    g.placeLabel(retLabel)
+    const code = g.out
+    g.out = savedOut
+    const text = g.finish(label, code)
+    dbg.dbgFnEnd(g)
+    g.extra.push((label, text))
+    g.scopes = savedScopes
+    g.frame = savedFrame
+    g.maxFrame = savedMax
+    g.params = savedParams
+    g.retLabel = savedRetLabel
+    g.retTy = savedRetTy
+    g.loops = savedLoops
+    g.h.tries = savedTries
+    g.h.catchVars = savedCatch
+    g.h.env = savedEnv
+    opt.optLeave(g, savedOpt)
+}
+
+function noTys(): Ty[] {
+    const fresh: Ty[] = []
+    return fresh
+}
+
+// A call of a function value (`f(x)` where `f` holds a lambda or a function).
+export function callValue(g: Gen, e: Expr, callee: Expr, args: Arg[]) {
+    const ct = g.ty(callee)
+    if (!(ct is Ty.Fn)) { return }
+    const pts = if (ct is Ty.Fn(ps, _)) { ps } else { noTys() }
+    const saved = g.frame
+    g.expr(callee)
+    const f = keep(g, 1)
+    const params: (string, Ty)[] = []
+    for (let i = 0; i < pts.length; i++) { params.push((`a${i}`, norm(pts[i]))) }
+    const values = argValues(g, args, params, noDefaults(), e.span)
+    if (values != null) {
+        callValueSlots(g, f, values!)
+    }
+    g.frame = saved
+}
+
+function noDefaults(): (Expr || null)[] {
+    const fresh: (Expr || null)[] = []
+    return fresh
+}
+
+// Methods of arrays that call a function for each element: map, filter, each, find, findIndex, any, all,
+// count, reduce.
+export function arrayCallback(g: Gen, e: Expr, recv: Expr, m: string, args: Arg[]) {
+    const rty = g.ty(recv)
+    if (!(rty is Ty.Array)) { return }
+    const et = if (rty is Ty.Array(x)) { norm(x) } else { Ty.Err }
+    const size = elemSize(et)
+    const rt = g.ty(e)
+    const saved = g.frame
+    g.expr(recv)
+    const arr = keep(g, 1)
+    const ft = g.ty(args[0].value)
+    if (!(ft is Ty.Fn)) { return }
+    const fpts = if (ft is Ty.Fn(ps, _)) { ps } else { noTys() }
+    const fret = norm(if (ft is Ty.Fn(_, r)) { r } else { Ty.Err })
+    g.expr(args[0].value)
+    const f = keep(g, 1)
+    // The result so far
+    const acc = g.alloc(2)
+    const outEt = if (rt is Ty.Array(t)) { norm(t) } else { et }
+    if (m == "map" || m == "filter") {
+        newArray(g, 0, outEt)
+        g.store(Place.Frame(acc), 1)
+    } else if (m == "reduce") {
+        const at = norm(fpts[0])
+        g.expr(args[1].value)
+        g.convert(g.ty(args[1].value), at)
+        const w = g.words(at, e.span)
+        g.store(Place.Frame(acc), w)
+    } else {
+        g.emit("mov x0, #0")
+        g.emit("mov x1, #0")
+        g.store(Place.Frame(acc), 2)
+    }
+    const i = g.alloc(1)
+    const item = g.alloc(2)
+    g.emit("mov x0, #0")
+    g.store(Place.Frame(i), 1)
+    const top = g.label()
+    const next = g.label()
+    const done = g.label()
+    const out = g.label()
+    g.placeLabel(top)
+    arrayStep(g, arr, i, done, size)
+    g.loadAt("x2", 0, et)
+    const ew = g.words(et, e.span)
+    g.store(Place.Frame(item), ew)
+    // The call (the element as the parameter's type)
+    const pt = norm(if (fpts.length > 0) { fpts[fpts.length - 1] } else { et })
+    const values: (integer, integer)[] = []
+    if (m == "reduce") {
+        const at = norm(fpts[0])
+        const aw = g.words(at, e.span)
+        values.push((acc, if (aw > 1) { aw } else { 1 }))
+    }
+    if (!sameTy(pt, et)) {
+        g.load(Place.Frame(item), ew)
+        g.convert(et, pt)
+        const pw = g.words(pt, e.span)
+        values.push((keep(g, pw), if (pw > 1) { pw } else { 1 }))
+    } else {
+        values.push((item, if (ew > 1) { ew } else { 1 }))
+    }
+    callValueSlots(g, f, values)
+    switch (m) {
+        case "map":
+            g.convert(fret, outEt)
+            const w = g.words(outEt, e.span)
+            const r = keep(g, w)
+            g.frameOp("ldr", "x0", acc)
+            arrayAdd(g, outEt)
+            g.load(Place.Frame(r), w)
+            g.storeAt("x2", 0, outEt)
+            break
+        case "filter":
+            g.emit(`cbz w0, ${next}`)
+            g.frameOp("ldr", "x0", acc)
+            arrayAdd(g, et)
+            g.load(Place.Frame(item), ew)
+            g.storeAt("x2", 0, et)
+            break
+        case "reduce":
+            const at = norm(fpts[0])
+            g.convert(fret, at)
+            const aw = g.words(at, e.span)
+            g.store(Place.Frame(acc), aw)
+            break
+        case "find": case "findIndex": case "any":
+            g.emit(`cbnz w0, ${out}`)
+            break
+        case "all":
+            g.emit(`cbz w0, ${out}`)
+            break
+        case "count":
+            g.emit(`cbz w0, ${next}`)
+            g.load(Place.Frame(acc), 1)
+            g.emit("add x0, x0, #1")
+            g.store(Place.Frame(acc), 1)
+            break
+        default:
+            break
+    }
+    g.placeLabel(next)
+    countUp(g, i)
+    g.emit(`b ${top}`)
+    // The end: every element went through
+    g.placeLabel(done)
+    const end = g.label()
+    switch (m) {
+        case "map": case "filter":
+            g.frameOp("ldr", "x0", acc)
+            break
+        case "reduce":
+            const rw = g.words(rt, e.span)
+            g.load(Place.Frame(acc), rw)
+            break
+        case "find": case "any":
+            g.emit("mov x0, #0")
+            g.emit("mov x1, #0")
+            break
+        case "findIndex":
+            g.emit("mov x0, #-1")
+            break
+        case "all":
+            g.emit("mov w0, #1")
+            break
+        case "count":
+            g.load(Place.Frame(acc), 1)
+            break
+        default:
+            break
+    }
+    g.emit(`b ${end}`)
+    // The end: one element decided it
+    g.placeLabel(out)
+    switch (m) {
+        case "find":
+            g.load(Place.Frame(item), ew)
+            g.convert(et, rt)
+            break
+        case "findIndex":
+            g.frameOp("ldr", "x0", i)
+            break
+        case "any":
+            g.emit("mov w0, #1")
+            break
+        case "all":
+            g.emit("mov w0, #0")
+            break
+        default:
+            break
+    }
+    g.placeLabel(end)
+    g.frame = saved
+}
+
+// `throw value`: the value into av_thrown, the place into av_thrown_at, then to the innermost `try` (or the
+// report of an uncaught error).
+export function throwValue(g: Gen, value: Expr, unused: Span) {
+    const t = g.ty(value)
+    usesErrors(g)
+    g.expr(value)
+    // Anything else is thrown as an `any`, as on x86: what `catch (e)` gets
+    g.h.classText = true
+    g.convert(t, Ty.Dyn)
+    const pos = g.position(value.span)
+    g.addressOf("x2", pos)
+    g.emit("bl av_throw")
+}
+
+// The program throws or catches: it gets the variables and the `Error` record.
+export function usesErrors(g: Gen) {
+    if (!g.h.errors) {
+        g.h.errors = true
+        g.h.classText = true
+        classRecord(g, "Error")
+        g.globalsBss.push(".p2align 3\nav_thrown:\n    .space 8\nav_thrown_at:\n    .space 8")
+    }
+}
+
+// Takes the `try` statements from number `depth` on off the list of handlers (innermost first), running their
+// `finally` blocks: on the way out with `return`, `break`, `continue`.
+export function leaveTries(g: Gen, depth: integer) {
+    if (depth >= g.h.tries.length) {
+        return
+    }
+    const tries = g.h.tries.slice(depth)
+    const saved = g.frame
+    const kept = keep(g, 2)
+    for (let k = tries.length - 1; k >= 0; k--) {
+        const t = tries[k]
+        untry(g, t.record)
+        if (t.finallyBlock != null) {
+            // A `return` in the finally block leaves through the tries around it only
+            const cut = depth + k
+            const inner = g.h.tries.slice(cut)
+            while (g.h.tries.length > cut) { g.h.tries.pop() }
+            g.block(t.finallyBlock!)
+            for (const x of inner) { g.h.tries.push(x) }
+        }
+    }
+    g.load(Place.Frame(kept), 2)
+    g.frame = saved
+}
+
+// The address of the `try` record at record(x29) into x0, then av_try (x0 = 0 now, 1 when a throw comes
+// back); branches to `caught` on 1.
+function enterTry(g: Gen, record: integer, caught: string) {
+    if (record > 4095) {
+        g.loadImm("x0", record)
+        g.emit("add x0, x29, x0")
+    } else {
+        g.emit(`add x0, x29, #${record}`)
+    }
+    g.emit("bl av_try")
+    g.emit(`cbnz x0, ${caught}`)
+}
+
+// `try { body } catch (e) { ... } finally { ... }`.
+export function tryStmt(g: Gen, body: Block, handler: (Ident || null, Block) || null, finallyBlock: Block || null) {
+    usesErrors(g)
+    const saved = g.frame
+    const caught = g.label()
+    const end = g.label()
+    const record = g.alloc(opt.tryWords(TRY_WORDS))
+    enterTry(g, record, caught)
+    g.h.tries.push(TryCtx { record: record, finallyBlock: finallyBlock })
+    g.block(body)
+    g.h.tries.pop()
+    untry(g, record)
+    if (finallyBlock != null) {
+        g.block(finallyBlock!)
+    }
+    g.emit(`b ${end}`)
+    g.placeLabel(caught)
+    if (handler != null) {
+        const (name, cbody) = handler!
+        const threw = g.label()
+        let record2: integer || null = null
+        if (finallyBlock != null) {
+            const r2 = g.alloc(opt.tryWords(TRY_WORDS))
+            enterTry(g, r2, threw)
+            g.h.tries.push(TryCtx { record: r2, finallyBlock: finallyBlock })
+            record2 = r2
+        }
+        // What was caught, and where it was thrown (for `__rethrow`)
+        g.scopes.push(new Map())
+        g.addressOf("x2", "av_thrown")
+        g.emit("ldr x0, [x2]")
+        const held = g.alloc(2)
+        g.store(Place.Frame(held), 1)
+        if (name != null) {
+            const n = name!
+            let t = Ty.Struct("Error")
+            const d = g.info.decls.get(spanKey(n.span))
+            if (d != null) {
+                t = norm(d!.0)
+            }
+            const v = Var { place: Place.Frame(held), ty: t }
+            g.scopes[g.scopes.length - 1].set(n.name, v)
+        }
+        g.addressOf("x2", "av_thrown_at")
+        g.emit("ldr x0, [x2]")
+        g.frameOp("str", "x0", held + 8)
+        g.h.catchVars.push(held)
+        g.block(cbody)
+        g.h.catchVars.pop()
+        g.scopes.pop()
+        if (record2 != null) {
+            g.h.tries.pop()
+            untry(g, record2!)
+        }
+        if (finallyBlock != null) {
+            g.block(finallyBlock!)
+        }
+        g.emit(`b ${end}`)
+        if (record2 != null) {
+            g.placeLabel(threw)
+            if (finallyBlock != null) {
+                g.block(finallyBlock!)
+            }
+            g.emit("bl av_rethrow")
+        }
+    } else {
+        if (finallyBlock != null) {
+            g.block(finallyBlock!)
+        }
+        g.emit("bl av_rethrow")
+    }
+    g.placeLabel(end)
+    g.frame = saved
+}
+
+// The `try` whose record is at record(x29) is over: its handler off the list (the one before it first again).
+function untry(g: Gen, record: integer) {
+    g.frameOp("ldr", "x0", record)
+    g.addressOf("x9", "av_handler")
+    g.emit("str x0, [x9]")
+}
+
+// `__rethrow()`: what the `catch` around caught goes on, as it was.
+export function rethrow(g: Gen, span: Span) {
+    if (g.h.catchVars.length == 0) {
+        g.unsupported(span, "`__rethrow` outside a `catch` block")
+        return
+    }
+    const held = g.h.catchVars[g.h.catchVars.length - 1]
+    g.frameOp("ldr", "x0", held)
+    g.frameOp("ldr", "x1", held + 8)
+    g.addressOf("x2", "av_thrown")
+    g.emit("str x0, [x2]")
+    g.addressOf("x2", "av_thrown_at")
+    g.emit("str x1, [x2]")
+    g.emit("bl av_rethrow")
+}
+
+// `object?.field`: null when the object is null.
+export function optField(g: Gen, e: Expr, obj: Expr, f: Ident) {
+    const t = g.ty(e)
+    if (anyOrNull(g.ty(obj))) {
+        anys.optAnyField(g, obj, f.name)
+        g.convert(Ty.Dyn, t)
+        return
+    }
+    const fo = fieldOfType(g, g.ty(obj), f.name, e.span)
+    if (fo == null) { return }
+    const (off, ft) = fo!
+    const none = g.label()
+    const done = g.label()
+    g.expr(obj)
+    g.emit(`cbz x0, ${none}`)
+    g.emit("mov x2, x0")
+    let raw = false
+    const ot = g.ty(obj)
+    if (ot is Ty.Nullable(inner)) {
+        const ni = norm(inner)
+        if (ni is Ty.Struct(s)) {
+            raw = g.info.rawTypes.has(s)
+        }
+    } else if (ot is Ty.Struct(s)) {
+        raw = g.info.rawTypes.has(s)
+    }
+    if (raw) {
+        lang.fieldLoad(g, "x2", off, ft)
+    } else {
+        g.loadAt("x2", off, ft)
+    }
+    g.convert(ft, t)
+    g.emit(`b ${done}`)
+    g.placeLabel(none)
+    g.emit("mov x0, #0")
+    g.emit("mov x1, #0")
+    g.placeLabel(done)
+}
+
+// The field of an object of type `t` (or `t | null`).
+function fieldOfType(g: Gen, t: Ty, f: string, span: Span): (integer, Ty) || null {
+    if (t is Ty.Nullable(inner)) {
+        return fieldOfType(g, norm(inner), f, span)
+    }
+    if (t is Ty.Struct(s) && g.info.rawTypes.has(s)) {
+        return g.rawField(s, f, span)
+    }
+    if (t is Ty.Struct(s) && isClass(g, s)) {
+        return classField(g, s, f, span)
+    }
+    g.unsupported(span, "`?.` on this")
+    return null
+}
+
+// `object?.method(args)`: null when the object is null.
+export function optMethod(g: Gen, e: Expr, recv: Expr, method: Ident, args: Arg[]) {
+    const t = g.ty(e)
+    const rty = g.ty(recv)
+    const cls = if (rty is Ty.Nullable(inner)) { norm(inner) } else { rty }
+    let label = ""
+    let params: (string, Ty)[] = []
+    let defaults: (Expr || null)[] = []
+    let rt = Ty.Void
+    if (cls is Ty.Interface(i)) {
+        // An interface value: the dispatch routine, as for `value.m()`
+        const target = generics.ifaceTarget(g, e.span, i, method.name)
+        if (target == null) { return }
+        const (l, ps, ds, r) = target!
+        label = l
+        params = ps
+        defaults = ds
+        rt = r
+    } else if (cls is Ty.Struct(s) && isClass(g, s)) {
+        const mt = methodTarget(g, s, method.name)
+        if (mt == null) {
+            g.unsupported(e.span, `the method \`${method.name}\` here`)
+            return
+        }
+        const (l, sig) = mt!
+        const ps: (string, Ty)[] = []
+        for (const (n, pt) of sig.params) { ps.push((n, norm(pt))) }
+        label = l
+        params = ps
+        defaults = sig.defaults.copy()
+        rt = norm(sig.ret)
+    } else if ((rty is Ty.Nullable || cls is Ty.Dyn) && !boxed(cls) && g.info.methods.has(e.id)) {
+        // Any other method of a `T | null`: the value, known not to be `null` then, stands in for the
+        // receiver while the call is compiled
+        const inner = cls
+        const ret = norm(enums.subst(g.info.optRet.get(e.id) ?? Ty.Void, g.h.subst))
+        const none = g.label()
+        const done = g.label()
+        const saved = g.frame
+        const rw0 = g.words(inner, e.span)
+        const rw = if (rw0 > 1) { rw0 } else { 1 }
+        g.expr(recv)
+        const object = keep(g, rw)
+        g.emit(`cbz x0, ${none}`)
+        const old = g.h.recvOverride
+        g.h.recvOverride = (recv.id, object, inner)
+        const oldRet = g.h.retOverride
+        g.h.retOverride = (e.id, ret)
+        g.method(e, recv, method, args)
+        g.h.recvOverride = old
+        g.h.retOverride = oldRet
+        if (ret is Ty.Void) {
+            g.emit("mov x0, #0")
+            g.emit("mov x1, #0")
+        } else {
+            g.convert(ret, t)
+        }
+        g.emit(`b ${done}`)
+        g.placeLabel(none)
+        g.emit("mov x0, #0")
+        g.emit("mov x1, #0")
+        g.placeLabel(done)
+        g.frame = saved
+        return
+    } else {
+        g.unsupported(e.span, "`?.` on this")
+        return
+    }
+    const none = g.label()
+    const done = g.label()
+    const saved = g.frame
+    g.expr(recv)
+    const object = keep(g, 1)
+    g.emit(`cbz x0, ${none}`)
+    callWithObj(g, label, object, args, params, defaults, e.span)
+    g.convert(rt, t)
+    g.emit(`b ${done}`)
+    g.placeLabel(none)
+    g.emit("mov x0, #0")
+    g.emit("mov x1, #0")
+    g.placeLabel(done)
+    g.frame = saved
+}
+
+// `value is Type` (`negated`: `is not`), for objects of classes; on an `any` by the record of what it holds
+// (anys.av).
+export function isExpr(g: Gen, e: Expr, value: Expr, negated: boolean) {
+    const t0 = g.info.isTests.get(e.id)
+    const tested: Ty || null = if (t0 != null) { norm(t0!) } else { null }
+    // `x is Named`: anys.av `ifaceIs`
+    if (tested != null && tested! is Ty.Interface(i)) {
+        anys.ifaceIs(g, value, i, negated)
+        return
+    }
+    if (tested != null) {
+        if (g.ty(value) is Ty.Dyn) {
+            if (!anys.anyIs(g, value, tested!, negated)) {
+                g.unsupported(e.span, "`is` with this type")
+            }
+            return
+        }
+    }
+    if (tested != null && tested! is Ty.Struct(c) && isClass(g, c)) {
+        g.expr(value)
+        isClassTest(g, c)
+        if (negated) {
+            g.emit("eor w0, w0, #1")
+        }
+        return
+    }
+    if (tested != null && tested! is Ty.Null) {
+        g.expr(value)
+        g.emit("cmp x0, #0")
+        g.emit(if (negated) { "cset w0, ne" } else { "cset w0, eq" })
+        return
+    }
+    // A value of another type: looked at as an `any` would be, anys.av
+    if (tested != null && anys.isByValue(g, value, tested!, negated)) {
+        return
+    }
+    g.unsupported(e.span, "`is` with this type")
+}
+
+// A value of type `from` (in x0 (:x1)) as an `any` (a block [record, value, second word], anys.av).
+export function toDyn(g: Gen, from: Ty) {
+    anys.boxAny(g, from)
+}
+
+// An `any` (in x0) as a value of type `to` (checked, anys.av).
+export function fromDyn(g: Gen, to: Ty) {
+    anys.unboxAny(g, to)
+}
+
+// `for (const ch of text)`: each character as a string (one of ASCII is a constant one, no allocation); the
+// text is worked out once.
+export function forOfString(g: Gen, id: NodeId, variable: Ident, iter: Expr, body: Block) {
+    g.scopes.push(new Map())
+    const saved = g.frame
+    g.expr(iter)
+    const s = keep(g, 2)
+    const i = g.alloc(1)
+    g.emit("mov x0, #0")
+    g.store(Place.Frame(i), 1)
+    const top = g.label()
+    const cont = g.label()
+    const brk = g.label()
+    const ch = g.alloc(2)
+    g.placeLabel(top)
+    g.frameOp("ldr", "x0", i)
+    g.frameOp("ldr", "x1", s + 8)
+    g.emit("cmp x0, x1")
+    g.emit(`b.hs ${brk}`)
+    g.frameOp("ldr", "x2", i)
+    g.load(Place.Frame(s), 2)
+    g.emit("bl rt_str_char_at_byte")
+    g.store(Place.Frame(ch), 2)
+    const vt = g.localTy(id) ?? Ty.Str
+    g.scopes.push(new Map())
+    const v = g.declare(variable.name, vt, variable.span)
+    g.load(Place.Frame(ch), 2)
+    g.store(v.place, 2)
+    g.h.loopTries.push(g.h.tries.length)
+    g.loops.push((brk, cont))
+    g.block(body)
+    g.loops.pop()
+    g.h.loopTries.pop()
+    g.scopes.pop()
+    g.placeLabel(cont)
+    g.frameOp("ldr", "x0", i)
+    g.frameOp("ldr", "x1", ch + 8)
+    g.emit("add x0, x0, x1")
+    g.store(Place.Frame(i), 1)
+    g.emit(`b ${top}`)
+    g.placeLabel(brk)
+    g.frame = saved
+    g.scopes.pop()
+}
+
+// The text routine of a `raw` or value type (`Vec2 { x: 1, y: 2 }`), by its layout.
+export function rawTextRoutine(g: Gen, s: string): string {
+    const label = `tx_raw_${sym(s)}`
+    if (g.h.textFns.has(label)) {
+        return label
+    }
+    g.h.textFns.set(label, label)
+    const names: string[] = []
+    const si = g.info.structs.get(s)
+    if (si != null) {
+        for (const (n, _) of si!.fields) { names.push(n) }
+    }
+    const fields: (string, Ty, integer, integer || null)[] = []
+    for (const n of names) {
+        // A fixed-size array: its elements as an array's, lang.av `fixedToArray`
+        const count = g.info.fixedFields.get(pairKey(s, n))
+        const rf = g.rawField(s, n, Span { file: 0, lo: 0, hi: 0 })
+        if (rf != null) {
+            const (off, t) = rf!
+            fields.push((n, t, off, count))
+        }
+    }
+    const name = demangle(s)
+    makeFunction(g, label, [1], (g: Gen, params: integer[]) => {
+        const v = params[0]
+        const acc = g.alloc(2)
+        const head = if (fields.length == 0) { `${name} {}` } else { `${name} { ` }
+        g.loadText(0, head)
+        g.store(Place.Frame(acc), 2)
+        for (let k = 0; k < fields.length; k++) {
+            const (n, t, at, count) = fields[k]
+            const piece = if (k == 0) { `${n}: ` } else { `, ${n}: ` }
+            concatText(g, acc, piece)
+            g.frameOp("ldr", "x2", v)
+            if (count != null && t is Ty.Array(et)) {
+                g.loadImm("x16", at)
+                g.emit("add x0, x2, x16")
+                lang.fixedToArray(g, norm(et), count!)
+            } else {
+                lang.fieldLoad(g, "x2", at, t)
+            }
+            toText(g, t, Span { file: 0, lo: 0, hi: 0 }, true)
+            concatValue(g, acc)
+        }
+        if (fields.length > 0) {
+            concatText(g, acc, " }")
+        }
+        g.load(Place.Frame(acc), 2)
+    })
+    return label
+}
+
+// A value of a value type (`value define`) in x0 copied into a new block (where the checker says a copy is
+// made: assigned, passed, returned, stored).
+export function copyValue(g: Gen, s: string) {
+    const l0 = layout(g.info, s)
+    if (l0 == null) { return }
+    const l = l0!
+    g.push()
+    lang.rawBlock(g, s)
+    g.pop("x1", "x2")
+    g.push()
+    g.loadImm("x2", l.size)
+    g.emit("bl av_memmove")
+    g.pop("x0", "x1")
+}
+
+// `a == b` of two values of a value type (x0, x2): the same bytes.
+export function valueCompareBranch(g: Gen, s: string, op: BinOp, label: string, when: boolean) {
+    // Fields that hold strings, other values, numbers with a fraction: field by field, lang.av
+    let plain = false
+    const si = g.info.structs.get(s)
+    if (si != null) {
+        plain = true
+        for (const (_, t0) of si!.fields) {
+            const t = norm(t0)
+            if (!((t is Ty.Int || t is Ty.Bool || t is Ty.Num) && !isF32(t))) {
+                plain = false
+                break
+            }
+        }
+    }
+    if (!plain) {
+        const l = lang.valueEqRoutine(g, s)
+        g.emit("mov x1, x2")
+        g.emit(`bl ${l}`)
+        const eq = (op == BinOp.Eq) == when
+        g.emit(`${if (eq) { "cbnz" } else { "cbz" }} w0, ${label}`)
+        return
+    }
+    const l0 = layout(g.info, s)
+    const size = if (l0 != null) { l0!.size } else { 0 }
+    g.loadImm("x3", size)
+    g.emit("bl av_mem_eq")
+    const eq = (op == BinOp.Eq) == when
+    g.emit(`${if (eq) { "cbnz" } else { "cbz" }} w0, ${label}`)
+}
+
+function isF32(t: Ty): boolean {
+    if (t is Ty.Num(k)) { return k == NumKind.F32 }
+    return false
+}
+
+function isValueType(g: Gen, t: Ty): boolean {
+    if (t is Ty.Struct(s)) { return g.info.valueTypes.has(s) }
+    return false
+}

@@ -1,0 +1,3015 @@
+// The Aevium linker: joins x86 object files (32-bit, or 64-bit ones for x86-64) into one image that runs at a
+// fixed address, such as an operating-system kernel or a boot sector.
+import * as fs from internal.fs
+import * as process from internal.process
+import * as text from internal.text
+import {
+    ObjectFile, InSection, readObject, getI32, getU32, getU16, getU8, putU32, putU16, alignUp, hex, Writer, StrTab,
+    SectionHeader, newSection, writeHeader, writeSectionHeader,
+    ELF_EXEC, SHT_PROGBITS, SHT_NOBITS, SHT_STRTAB, SHT_SYMTAB, SHF_ALLOC, SHF_WRITE, SHF_EXEC,
+    SHN_UNDEF, SHN_ABS, SHN_COMMON, STB_LOCAL, STB_GLOBAL, STB_WEAK, STT_SECTION, writeHeader64, writeSectionHeader64,
+    writeHeaderFor, MACHINE_ARM, ARM_EABI_FLAGS, writeHeader64For, MACHINE_RISCV, getU64, MACHINE_AARCH64,
+} from "./elf.av"
+import { writeMacho, importNames } from "./macho.av"
+
+const PAGE = 4096
+const HEADERS = 4096    // the image's bytes start at this file offset (room for the headers)
+
+class Options {
+    declare {
+        output: string
+        inputs: string[]
+        base: integer
+        entry: string
+        first: string[]
+        format: string // "elf", "elf32", "elf64", "pe" or "binary"
+        quiet: boolean // `-q`: no summary line
+        strip: boolean // `-s`: no symbol table
+        dlls: Map<string, string> // imported function -> its DLL
+        layout: string // `--layout`: the layout file, or ""
+        baseGiven: boolean
+        entryGiven: boolean
+        formatGiven: boolean
+        subsystem: integer // `--subsystem`: 3 a console program, 2 a window program (Windows)
+        stack: integer // `--stack`: bytes of stack reserved (Windows)
+        aslr: boolean // `--aslr`: a 64-bit Windows program Windows may load anywhere
+        arm64: boolean // the object files are AArch64 ones (a PE file then has machine 0xAA64)
+        neededLibs: string[] // `--needed lib:names`: the shared libraries a Linux program needs (in order)
+        neededSyms: string[] // and the names it takes from them (`__imp_<name>` is the address of the name's GOT slot)
+        floatAbi: string // `--float-abi soft|single|double`: refuse objects built for another one
+        exports: string[] // `--export a,b`: the functions a shared library (`--format dll` or `so`) offers
+        tlsSlot: string // `--tls-slot name`: a 32-bit `.so`'s word the dynamic linker fills with its thread-local word's offset
+        tlsAddr: integer // (that word's address, found while linking; -1: none)
+        product: string // `--product`: the name in a Windows program's version block ("": "Aevium program")
+        productVersion: string // `--product-version`: its version ("": 0.0.0.0)
+    }
+}
+
+const FORMATS = ["elf", "elf32", "elf64", "binary", "pe", "pe64", "efi", "dll", "so", "macho"]
+const MACHO_BASE = 0x1_0000_4000     // a macOS program: __TEXT at 4 GiB, its first 16 KiB page holds the headers
+const MACHO_PAGE = 0x4000
+const MACHO_BASE_X86 = 0x1_0000_1000 // a macOS x86-64 program: its first 4 KiB page holds the headers
+const EFI_BASE = 0x1_4000_0000       // where a UEFI program says it would like to be loaded
+const IMAGE_BASE = 0x400000         // where Windows loads a program
+
+function parseNumber(s: string): integer {
+    const t = s.trim().replaceAll("_", "")
+    if (t.startsWith("0x") || t.startsWith("0X")) {
+        let v = 0
+        for (const c of t.slice(2).toLowerCase()) {
+            const d = "0123456789abcdef".indexOf(c)
+            if (d < 0) { throw new Error(`not a number: ${s}`) }
+            v = v * 16 + d
+        }
+        return v
+    }
+    for (const c of t) {
+        if ("0123456789".indexOf(c) < 0) { throw new Error(`not a number: ${s}`) }
+    }
+    if (t == "") { throw new Error("a number is missing") }
+    return integer(t)
+}
+
+const USAGE = "usage: av link -o image.elf file.o ... [--base 0x100000] [--entry _start] [--first .multiboot] [--format elf|elf32|elf64|binary|pe|pe64|efi] [--layout link.avc] [-s] [--import dll:Name,...] [--subsystem console|windows] [--stack bytes] [--aslr] [--product name] [--product-version 1.2.3] [--needed lib.so.N:Name,...]"
+
+function parseArgs(args: string[]): Options {
+    if (args.includes("-h") || args.includes("--help")) {
+        print(USAGE)
+        process.exit(0)
+    }
+    const o = Options { output: "a.elf", inputs: [], base: 0x100000, entry: "_start", first: [".multiboot"], format: "elf", dlls: new Map(), quiet: false, strip: false, layout: "", baseGiven: false, entryGiven: false, formatGiven: false, subsystem: 3, stack: 0x1000000, aslr: false, arm64: false, neededLibs: [], neededSyms: [], floatAbi: "", exports: [], tlsSlot: "", tlsAddr: -1, product: "", productVersion: "" }
+    let i = 0
+    while (i < args.length) {
+        const a = args[i]
+        if (a == "-o" || a == "--base" || a == "--entry" || a == "--first" || a == "--format" || a == "--import" || a == "--layout" || a == "--subsystem" || a == "--stack" || a == "--needed" || a == "--export" || a == "--float-abi" || a == "--tls-slot" || a == "--product" || a == "--product-version") {
+            if (i + 1 >= args.length) { throw new Error(`\`${a}\` needs a value`) }
+            const v = args[i + 1]
+            if (a == "-o") { o.output = v }
+            if (a == "--tls-slot") { o.tlsSlot = v }
+            if (a == "--product") { o.product = v }
+            if (a == "--product-version") { o.productVersion = v }
+            if (a == "--base") {
+                o.base = parseNumber(v)
+                o.baseGiven = true
+            }
+            if (a == "--entry") {
+                o.entry = v
+                o.entryGiven = true
+            }
+            if (a == "--first") { o.first = v.split(",") }
+            if (a == "--format") {
+                if (!FORMATS.includes(v)) { throw new Error(`unknown format \`${v}\` (one of: ${FORMATS.join(", ")})`) }
+                o.format = v
+                o.formatGiven = true
+            }
+            if (a == "--layout") { o.layout = v }
+            if (a == "--float-abi") {
+                if (v != "soft" && v != "single" && v != "double") { throw new Error("`--float-abi` is `soft`, `single` or `double`") }
+                o.floatAbi = v
+            }
+            if (a == "--subsystem") {
+                if (v != "console" && v != "windows") { throw new Error(`\`--subsystem\` is \`console\` or \`windows\`, not \`${v}\``) }
+                o.subsystem = if (v == "console") { 3 } else { 2 }
+            }
+            if (a == "--stack") { o.stack = parseNumber(v) }
+            if (a == "--export") {
+                for (const name of v.split(",")) {
+                    if (name.trim() != "") { o.exports.push(name.trim()) }
+                }
+            }
+            if (a == "--needed") {
+                const colon = v.indexOf(":")
+                const lib = if (colon < 0) { v } else { v.slice(0, colon) }
+                if (lib == "") { throw new Error("`--needed` takes `library.so.N:name,name`") }
+                if (!o.neededLibs.includes(lib)) { o.neededLibs.push(lib) }
+                if (colon >= 0) {
+                    for (const name of v.slice(colon + 1).split(",")) {
+                        if (name.trim() != "" && !o.neededSyms.includes(name.trim())) { o.neededSyms.push(name.trim()) }
+                    }
+                }
+            }
+            if (a == "--import") {
+                const colon = v.indexOf(":")
+                if (colon < 0) { throw new Error("`--import` takes `dll:Function,Function`") }
+                for (const name of v.slice(colon + 1).split(",")) {
+                    o.dlls.set(name.trim(), v.slice(0, colon))
+                }
+            }
+            i += 2
+        } else if (a == "-q") {
+            o.quiet = true
+            i += 1
+        } else if (a == "-s") {
+            o.strip = true
+            i += 1
+        } else if (a == "--aslr") {
+            o.aslr = true
+            i += 1
+        } else {
+            o.inputs.push(a)
+            i += 1
+        }
+    }
+    if (o.inputs.isEmpty()) {
+        throw new Error(USAGE)
+    }
+    return o
+}
+
+// The defaults that depend on the format (after the layout file has been read).
+function finishOptions(o: Options) {
+    if ((o.format == "pe" || o.format == "pe64") && !o.baseGiven) {
+        o.base = IMAGE_BASE + PAGE     // (the first page holds the headers)
+    }
+    if (o.format == "macho" && !o.baseGiven) { o.base = MACHO_BASE }
+    if (o.format == "efi") {
+        if (!o.baseGiven) { o.base = EFI_BASE + PAGE }
+        if (!o.entryGiven) { o.entry = "efi_main" }
+    }
+    if (o.format == "binary" && !o.baseGiven) {
+        o.base = 0
+    }
+}
+
+// Which part of the image a section goes in by its kind: 1 text, 2 rodata, 3 data, 4 bss, or -1 (left out).
+function partOf(s: InSection): integer {
+    if ((s.flags & SHF_ALLOC) == 0 || s.kind == 0) { return -1 }
+    const n = s.name
+    if (n == ".eh_frame" || n.startsWith(".note") || n == ".comment" || n.startsWith(".ARM.ex") || n.startsWith(".riscv.")) { return -1 }
+    if (n == ".text" || n.startsWith(".text.")) { return 1 }
+    if (n == ".rodata" || n.startsWith(".rodata.")) { return 2 }
+    if (n == ".data" || n.startsWith(".data.")) { return 3 }
+    if (n == ".bss" || n.startsWith(".bss.") || s.kind == SHT_NOBITS) { return 4 }
+    // Anything else goes by what it needs.
+    if ((s.flags & SHF_EXEC) != 0) { return 1 }
+    if ((s.flags & SHF_WRITE) != 0) { return 3 }
+    return 2
+}
+
+// One section of the image (an output section): what it takes, and where it went.
+class OutSection {
+    declare {
+        name: string
+        groups: string[][] // name patterns; the sections of one group are placed in file order
+        kinds: integer[] // then the sections no group names, of these kinds (`partOf`)
+        commons: boolean // the common symbols go here
+        align: integer // its start is a multiple of this
+        at: integer // a fixed start address, or -1
+        reserve: integer // zeroed bytes after what it takes
+        flags: integer // SHF_* (-1: from what it takes)
+        stored: integer // 1 its bytes are in the file, 0 not (zeroed memory), -1: from what it takes
+        headerAlign: integer // the alignment its section header says (-1: `align`)
+        load: integer // `load`: where its bytes are stored, when not where it runs (-2: "after", right after
+        // The bytes stored before it; -1: where it runs)
+        start: integer
+        end: integer
+        lma: integer // where its bytes are (= `start` unless `load` says otherwise)
+        got: integer // bytes of the GOT (64-bit addresses that GOTPCREL code reads) placed here, or 0
+        gotAt: integer // where the GOT went
+    }
+}
+
+function outSection(name: string, align: integer): OutSection =>
+    OutSection { name: name, groups: [], kinds: [], commons: false, align: align, at: -1, reserve: 0, flags: -1, stored: -1, headerAlign: -1, load: -1, start: 0, end: 0, lma: 0, got: 0, gotAt: 0 }
+
+// The fixed layout (no `--layout`): text (the `--first` sections first), rodata, data, bss.
+function defaultLayout(o: Options): OutSection[] {
+    // A flat binary is packed: no page boundaries, so a boot sector stays within 512 bytes
+    const page = if (o.format == "binary") { 1 } else if (o.format == "macho") { MACHO_PAGE } else { PAGE }
+    // A macOS program's code starts at `--base`, the page after the header: 16 KiB on arm64, 4 KiB on x86-64
+    const t = outSection(".text", if (o.format == "macho") { PAGE } else { page })
+    t.groups.push(o.first)
+    t.kinds.push(1)
+    t.flags = SHF_ALLOC | SHF_EXEC
+    t.stored = 1
+    const r = outSection(".rodata", page)
+    r.kinds.push(2)
+    r.flags = SHF_ALLOC
+    r.stored = 1
+    const d = outSection(".data", page)
+    d.kinds.push(3)
+    d.flags = SHF_ALLOC | SHF_WRITE
+    d.stored = 1
+    const b = outSection(".bss", if (o.format == "efi") { 1 } else { page })
+    b.kinds.push(4)
+    b.commons = true
+    b.flags = SHF_ALLOC | SHF_WRITE
+    b.stored = 0
+    for (const s of [t, r, d, b]) { s.headerAlign = 16 }
+    // A Windows program: room at the end of the read-only data for the debug directory
+    if (o.format == "pe" || o.format == "pe64") {
+        r.reserve = DEBUG_DIR
+        r.groups.push([".pdata"])
+    }
+    // (a macOS program has no read-only data of its own: the loader may not change the addresses in it, so it goes with the data)
+    if (o.format == "macho") {
+        r.kinds = []
+        d.kinds = [2, 3]
+    }
+    return [t, r, d, b]
+}
+
+// A value of the layout file: text in quotes, a number (also 0x...), or a list of texts.
+function layoutText(v: string, where: string): string {
+    const t = v.trim()
+    if (t.length < 2 || !t.startsWith("\"") || !t.endsWith("\"")) { throw new Error(`${where}: expected text in quotes, found \`${t}\``) }
+    return t.slice(1, t.length - 1)
+}
+
+function layoutList(v: string, where: string): string[] {
+    const t = v.trim()
+    if (!t.startsWith("[") || !t.endsWith("]")) { throw new Error(`${where}: expected a list such as [".text", ".text.*"], found \`${t}\``) }
+    const out: string[] = []
+    for (const part of t.slice(1, t.length - 1).split(",")) {
+        if (part.trim() != "") { out.push(layoutText(part, where)) }
+    }
+    return out
+}
+
+function layoutNumber(v: string, where: string): integer {
+    try {
+        return parseNumber(v)
+    } catch (e) {
+        throw new Error(`${where}: expected a number (such as 4096 or 0x100000), found \`${v.trim()}\``)
+    }
+}
+
+// The part of a line before a `//` or `#` that is not inside quotes.
+function stripComment(line: string): string {
+    let quoted = false
+    const cs = line.chars()
+    for (const i of 0..cs.length) {
+        const c = cs[i]
+        if (c == "\"") { quoted = !quoted }
+        if (!quoted && (c == "#" || (c == "/" && i + 1 < cs.length && cs[i + 1] == "/"))) {
+            return cs.slice(0, i).join("")
+        }
+    }
+    return line
+}
+
+// Reads a layout file: its output sections (in order), and sets what `[image]` says unless the command line
+// said it.
+function readLayout(o: Options, symbols: Map<string, integer>): OutSection[] {
+    const outs: OutSection[] = []
+    let section = ""
+    let current = outSection("", 0)
+    let lineNo = 0
+    // A list may go on over several lines: joined until its `]`
+    let pending = ""
+    for (const raw of fs.readFile(o.layout).split("\n")) {
+        lineNo += 1
+        let line = stripComment(raw).trim()
+        if (pending != "") {
+            pending += " " + line
+            if (!line.endsWith("]")) { continue }
+            line = pending
+            pending = ""
+        }
+        if (line == "") { continue }
+        const where = `${o.layout}:${lineNo}`
+        if (line.startsWith("[") && line.endsWith("]") && line.indexOf("=") < 0) {
+            section = line.slice(1, line.length - 1).trim()
+            if (section.startsWith("section.")) {
+                current = outSection("." + section.slice(8), 0)
+                if (current.name == ".") { throw new Error(`${where}: a section needs a name: [section.text]`) }
+                if (outs.some(s => s.name == current.name)) { throw new Error(`${where}: the section ${current.name} is there twice`) }
+                outs.push(current)
+            } else if (section != "image" && section != "symbols") {
+                throw new Error(`${where}: unknown part \`[${section}]\` (the layout has [image], [section.NAME] and [symbols])`)
+            }
+            continue
+        }
+        const eq = line.indexOf("=")
+        if (eq < 0) { throw new Error(`${where}: expected \`name = value\``) }
+        const key = line.slice(0, eq).trim()
+        const value = line.slice(eq + 1).trim()
+        if (value.startsWith("[") && !value.endsWith("]")) {
+            pending = line
+            continue
+        }
+        if (section == "image") {
+            if (key == "format") {
+                const f = layoutText(value, where)
+                if (!FORMATS.includes(f)) { throw new Error(`${where}: unknown format \`${f}\` (one of: ${FORMATS.join(", ")})`) }
+                if (!o.formatGiven) { o.format = f }
+            } else if (key == "base") {
+                const b = layoutNumber(value, where)
+                if (!o.baseGiven) {
+                    o.base = b
+                    o.baseGiven = true
+                }
+            } else if (key == "entry") {
+                const e = layoutText(value, where)
+                if (!o.entryGiven) {
+                    o.entry = e
+                    o.entryGiven = true
+                }
+            } else {
+                throw new Error(`${where}: unknown setting \`${key}\` in [image] (format, base, entry)`)
+            }
+        } else if (section == "symbols") {
+            symbols.set(key, layoutNumber(value, where))
+        } else if (section.startsWith("section.")) {
+            if (key == "take") {
+                for (const g of layoutList(value, where)) {
+                    const names: string[] = []
+                    for (const n of g.split(" ")) {
+                        if (n == "COMMON") {
+                            current.commons = true
+                        } else if (n != "") {
+                            names.push(n)
+                        }
+                    }
+                    if (!names.isEmpty()) { current.groups.push(names) }
+                }
+            } else if (key == "align") {
+                const a = layoutNumber(value, where)
+                if (a <= 0 || (a & (a - 1)) != 0) { throw new Error(`${where}: \`align\` must be a power of two`) }
+                current.align = a
+            } else if (key == "at") {
+                current.at = layoutNumber(value, where)
+            } else if (key == "reserve") {
+                current.reserve = layoutNumber(value, where)
+            } else if (key == "load") {
+                // firmware: `.data` runs in RAM, its first values are kept in flash
+                current.load = if (value.trim() == "\"after\"") { -2 } else { layoutNumber(value, where) }
+            } else if (key == "flags") {
+                let f = SHF_ALLOC
+                for (const c of layoutText(value, where)) {
+                    if (c == "w") {
+                        f = f | SHF_WRITE
+                    } else if (c == "x") {
+                        f = f | SHF_EXEC
+                    } else if (c != "r") {
+                        throw new Error(`${where}: \`flags\` is made of r, w and x`)
+                    }
+                }
+                current.flags = f
+            } else {
+                throw new Error(`${where}: unknown setting \`${key}\` for a section (take, align, at, reserve, flags, load)`)
+            }
+        } else {
+            throw new Error(`${where}: a setting outside of [image], [section.NAME] or [symbols]`)
+        }
+    }
+    if (pending != "") { throw new Error(`${o.layout}: a list is never closed (a \`]\` is missing)`) }
+    if (outs.isEmpty()) { throw new Error(`${o.layout}: the layout has no sections ([section.text] and so on)`) }
+    // Sections that no `take` names go by their kind into .text, .rodata, .data or .bss.
+    const byKind = [".text", ".rodata", ".data", ".bss"]
+    for (const s of outs) {
+        const k = byKind.indexOf(s.name)
+        if (k >= 0) { s.kinds.push(k + 1) }
+    }
+    if (!outs.some(s => s.commons)) {
+        for (const s of outs) {
+            if (s.name == ".bss") { s.commons = true }
+        }
+    }
+    return outs
+}
+
+function matches(pattern: string, name: string): boolean {
+    if (pattern.endsWith("*")) { return name.startsWith(pattern.slice(0, pattern.length - 1)) }
+    return pattern == name
+}
+
+// The symbol name of an output section's bounds: `.text.boot` -> `text_boot`.
+function boundName(section: string): string {
+    const n = if (section.startsWith(".")) { section.slice(1) } else { section }
+    return n.replaceAll(".", "_").replaceAll("-", "_")
+}
+
+// Where a global name is defined: (file, symbol index).
+class Global {
+    declare {
+        file: integer
+        symbol: integer
+    }
+}
+
+class Linker {
+    declare {
+        files: ObjectFile[]
+        globals: Map<string, Global>
+        commons: Map<string, integer> // common symbol -> its address
+        imports: Map<string, integer> // `__imp_Name` -> address of its import table slot
+        provided: Map<string, integer> // the layout's symbols (section bounds, [symbols])
+        undefined: string[]
+    }
+
+    // Address of symbol `si` of file `fi`, or null (reported) if it is defined nowhere.
+    function address(fi: integer, si: integer): integer || null {
+        const f = this.files[fi]
+        const sym = f.symbols[si]
+        if (sym.bind != STB_LOCAL && sym.name != "") {
+            const g = this.globals.get(sym.name)
+            if (g == null) {
+                const slot = this.imports.get(sym.name)
+                if (slot != null) { return slot }
+                const p = this.provided.get(sym.name)
+                if (p != null) { return p }
+                if (sym.bind == STB_WEAK) { return 0 }
+                if (!this.undefined.includes(sym.name)) { this.undefined.push(sym.name) }
+                return null
+            }
+            const def = this.files[g.file].symbols[g.symbol]
+            if (def.shndx == SHN_COMMON) { return this.commons.get(def.name) }
+            return this.definedAddress(g.file, g.symbol)
+        }
+        if (si == 0) { return 0 }
+        return this.definedAddress(fi, si)
+    }
+
+    function definedAddress(fi: integer, si: integer): integer || null {
+        const f = this.files[fi]
+        const sym = f.symbols[si]
+        if (sym.shndx == SHN_ABS) { return sym.value }
+        if (sym.shndx == SHN_UNDEF || sym.shndx >= f.sections.length) { return null }
+        const sec = f.sections[sym.shndx]
+        if (sec.outAddr < 0) {
+            throw new Error(`${f.path}: \`${sym.name}\` is in section ${sec.name}, which is left out of the image`)
+        }
+        return sec.outAddr + sym.value
+    }
+}
+
+// The `.debug_*` sections of x86 objects are kept in an ELF program, after its other parts: one section per
+// name, the pieces of the files one after the other, their addresses filled in.
+class DebugSection {
+    declare {
+        name: string
+        data: u8[]
+    }
+}
+
+function debugSections(files: ObjectFile[], l: Linker): DebugSection[] {
+    const out: DebugSection[] = []
+    const none: DebugSection[] = []
+    // Where each input section went: output index * 2^32 + offset, or -1
+    const at: integer[][] = []
+    for (const f of files) {
+        const row: integer[] = []
+        for (const s of f.sections) {
+            if (!s.name.startsWith(".debug_") || s.kind != SHT_PROGBITS || (s.flags & SHF_ALLOC) != 0) {
+                row.push(-1)
+                continue
+            }
+            let oi = -1
+            for (const k of 0..out.length) {
+                if (out[k].name == s.name) { oi = k }
+            }
+            if (oi < 0) {
+                out.push(DebugSection { name: s.name, data: [] })
+                oi = out.length - 1
+            }
+            const d = out[oi].data
+            row.push(oi * 0x1_0000_0000 + d.length)
+            for (const k of 0..s.size) { d.push(f.data[s.offset + k]) }
+        }
+        at.push(row)
+    }
+    if (out.isEmpty()) { return none }
+    for (const fi of 0..files.length) {
+        const f = files[fi]
+        for (const r of f.relocs) {
+            const place = at[fi][r.section]
+            if (place < 0) { continue }
+            const d = out[place / 0x1_0000_0000].data
+            const off = place % 0x1_0000_0000 + r.offset
+            const n = if (f.is64 && r.kind == 1) { 8 } else if ((f.is64 && (r.kind == 10 || r.kind == 11)) || (!f.is64 && r.kind == 1)) { 4 } else { 0 }
+            if (n == 0 || f.arm || f.riscv) { return none }
+            const sym = f.symbols[r.symbol]
+            let target = 0
+            if (sym.shndx > 0 && sym.shndx < f.sections.length && at[fi][sym.shndx] >= 0) {
+                target = at[fi][sym.shndx] % 0x1_0000_0000 + sym.value
+            } else {
+                try {
+                    const t = l.address(fi, r.symbol)
+                    if (t == null) { return none }
+                    target = t
+                } catch (e) {
+                    return none
+                }
+            }
+            const value = target + (if (r.rela) { r.addend } else { getI32(d, off) })
+            putU32(d, off, value)
+            if (n == 8) { putU32(d, off + 4, value >> 32) }
+        }
+    }
+    return out
+}
+
+function collectGlobals(files: ObjectFile[]): Map<string, Global> {
+    const globals: Map<string, Global> = new Map()
+    for (const fi of 0..files.length) {
+        const f = files[fi]
+        for (const si of 0..f.symbols.length) {
+            const sym = f.symbols[si]
+            if (sym.bind == STB_LOCAL || sym.shndx == SHN_UNDEF || sym.name == "") { continue }
+            const known = globals.get(sym.name)
+            if (known == null) {
+                globals.set(sym.name, Global { file: fi, symbol: si })
+                continue
+            }
+            const old = files[known.file].symbols[known.symbol]
+            const oldWeak = old.bind == STB_WEAK || old.shndx == SHN_COMMON
+            const newWeak = sym.bind == STB_WEAK || sym.shndx == SHN_COMMON
+            if (oldWeak && !newWeak) {
+                globals.set(sym.name, Global { file: fi, symbol: si })    // a full definition wins
+            } else if (old.shndx == SHN_COMMON && sym.shndx == SHN_COMMON && sym.size > old.size) {
+                globals.set(sym.name, Global { file: fi, symbol: si })    // the larger common one
+            } else if (!oldWeak && !newWeak) {
+                throw new Error(`\`${sym.name}\` is defined twice: in ${files[known.file].path} and in ${f.path}`)
+            }
+        }
+    }
+    return globals
+}
+
+// Which output section and group each input section goes in: `where[file][section]` is
+// `output * 1000 + group` (groups first, then the kinds), or -1 (left out).
+function assign(files: ObjectFile[], outs: OutSection[]): integer[][] {
+    const where: integer[][] = []
+    const orphans: string[] = []
+    for (const f of files) {
+        const row: integer[] = []
+        for (const s of f.sections) {
+            let at = -1
+            if ((s.flags & SHF_ALLOC) != 0 && s.kind != 0) {
+                for (const oi of 0..outs.length) {
+                    const out = outs[oi]
+                    for (const gi of 0..out.groups.length) {
+                        if (at < 0 && out.groups[gi].some(p => matches(p, s.name))) { at = oi * 1000 + gi }
+                    }
+                }
+                if (at < 0) {
+                    const k = partOf(s)
+                    if (k > 0) {
+                        for (const oi of 0..outs.length) {
+                            const ki = outs[oi].kinds.indexOf(k)
+                            if (at < 0 && ki >= 0) { at = oi * 1000 + outs[oi].groups.length + ki }
+                        }
+                        if (at < 0 && !orphans.includes(s.name)) { orphans.push(s.name) }
+                    }
+                }
+            }
+            row.push(at)
+        }
+        where.push(row)
+    }
+    if (!orphans.isEmpty()) {
+        throw new Error(`the layout places no section ${orphans.join(", ")}: add ${if (orphans.length == 1) { "it" } else { "them" }} to a \`take\` list (or give the layout a .text, .rodata, .data or .bss section, which takes what is not named elsewhere)`)
+    }
+    return where
+}
+
+// Fills in one relocation of a 32-bit ARM object at `memory[at]`.
+function armReloc(f: ObjectFile, sec: string, kind: integer, name: string, memory: u8[], at: integer, place: integer, target: integer): boolean {
+    const what = if (name != "") { `\`${name}\`` } else { "a label" }
+    const sext = (v: integer, bits: integer): integer => if ((v >> (bits - 1) & 1) == 1) { v - (1 << bits) } else { v }
+    switch (kind) {
+        case 0: case 40:
+            return false     // R_ARM_NONE, R_ARM_V4BX
+        case 102:// R_ARM_THM_JUMP11 (b, Thumb-1): S + A - P, 12 bits (C code for a Cortex-M0)
+            const h = getU16(memory, at)
+            const d = (target & ~1) + sext((h & 0x7FF) << 1, 12) - place
+            if (d < -2048 || d > 2046) {
+                throw new Error(`${f.path}: ${what} is too far from the \`b\` in ${sec} that jumps to it (${d} bytes; a Thumb-1 \`b\` reaches 2 KiB)`)
+            }
+            putU16(memory, at, (h & 0xF800) | (d >> 1 & 0x7FF))
+            break
+        case 103:// R_ARM_THM_JUMP8 (b<cond>, Thumb-1): S + A - P, 9 bits
+            const h = getU16(memory, at)
+            const d = (target & ~1) + sext((h & 0xFF) << 1, 9) - place
+            if (d < -256 || d > 254) {
+                throw new Error(`${f.path}: ${what} is too far from the \`b<cond>\` in ${sec} that jumps to it (${d} bytes; it reaches 256)`)
+            }
+            putU16(memory, at, (h & 0xFF00) | (d >> 1 & 0xFF))
+            break
+        case 2: case 38:// R_ARM_ABS32 (R_ARM_TARGET1 is the same here): S + A (a function's Thumb bit included)
+            putU32(memory, at, target + getI32(memory, at))
+            break
+        case 3:// R_ARM_REL32: S + A - P
+            putU32(memory, at, target + getI32(memory, at) - place)
+            break
+        case 10: case 30:// R_ARM_THM_CALL (bl), R_ARM_THM_JUMP24 (b.w): S + A - P
+            const hw1 = getU16(memory, at)
+            const hw2 = getU16(memory, at + 2)
+            const s = hw1 >> 10 & 1
+            const i1 = 1 - ((hw2 >> 13 & 1) ^ s)
+            const i2 = 1 - ((hw2 >> 11 & 1) ^ s)
+            const addend = sext(s << 24 | i1 << 23 | i2 << 22 | (hw1 & 0x3FF) << 12 | (hw2 & 0x7FF) << 1, 25)
+            const d = (target & ~1) + addend - place
+            if (d < -16777216 || d > 16777214) {
+                throw new Error(`${f.path}: ${what} is too far from the code in ${sec} that calls or jumps to it (${d} bytes; \`bl\` and \`b.w\` reach 16 MiB)`)
+            }
+            if ((target & 1) == 0 && target != 0) {
+                throw new Error(`${f.path}: ${what} is not Thumb code (its address is even): a Cortex-M processor runs Thumb code only (mark the label with \`.thumb_func\` or \`.type ${name}, %function\`)`)
+            }
+            const v = d >> 1
+            const ns = if (d < 0) { 1 } else { 0 }
+            const j1 = (1 - ((v >> 22 & 1) ^ ns)) & 1
+            const j2 = (1 - ((v >> 21 & 1) ^ ns)) & 1
+            putU16(memory, at, (hw1 & 0xF800) | ns << 10 | (v >> 11 & 0x3FF))
+            putU16(memory, at + 2, (hw2 & 0xD000) | j1 << 13 | j2 << 11 | (v & 0x7FF))
+            break
+        case 51:// R_ARM_THM_JUMP19 (b<cond>.w): S + A - P
+            const hw1 = getU16(memory, at)
+            const hw2 = getU16(memory, at + 2)
+            const addend = sext((hw1 >> 10 & 1) << 20 | (hw2 >> 11 & 1) << 19 | (hw2 >> 13 & 1) << 18 | (hw1 & 0x3F) << 12 | (hw2 & 0x7FF) << 1, 21)
+            const d = (target & ~1) + addend - place
+            if (d < -1048576 || d > 1048574) {
+                throw new Error(`${f.path}: ${what} is too far from the code in ${sec} that jumps to it (${d} bytes; a conditional \`b<cond>.w\` reaches 1 MiB)`)
+            }
+            const v = d >> 1
+            putU16(memory, at, (hw1 & 0xFBC0) | (if (d < 0) { 1 } else { 0 }) << 10 | (v >> 11 & 0x3F))
+            putU16(memory, at + 2, (hw2 & 0xD000) | (v >> 17 & 1) << 13 | (v >> 18 & 1) << 11 | (v & 0x7FF))
+            break
+        case 47: case 48:// R_ARM_THM_MOVW_ABS_NC / R_ARM_THM_MOVT_ABS: (S + A), low / high half
+            const hw1 = getU16(memory, at)
+            const hw2 = getU16(memory, at + 2)
+            const addend = sext((hw1 & 15) << 12 | (hw1 >> 10 & 1) << 11 | (hw2 >> 12 & 7) << 8 | (hw2 & 0xFF), 16)
+            const full = target + addend
+            const v = if (kind == 47) { full & 0xFFFF } else { full >> 16 & 0xFFFF }
+            putU16(memory, at, (hw1 & 0xFBF0) | (v >> 11 & 1) << 10 | v >> 12)
+            putU16(memory, at + 2, (hw2 & 0x8F00) | (v >> 8 & 7) << 12 | (v & 0xFF))
+            break
+        default:
+            throw new Error(`${f.path}: ARM relocation kind ${kind} in ${sec} is not supported (absolute, REL32, bl / b.w / b<cond>.w and movw / movt ones are)`)
+    }
+    return true
+}
+
+// An AArch64 object (EM_AARCH64, asm_arm64.av or any AArch64 assembler or compiler).
+function isArm64(f: ObjectFile): boolean => f.is64 && getU16(f.data, 18) == MACHINE_AARCH64
+
+// Fills in one relocation of an AArch64 object at `memory[at]` (the place's address is `place`, `value` = S +
+// A; RELA).
+function arm64Reloc(f: ObjectFile, sec: string, kind: integer, name: string, memory: u8[], at: integer, place: integer, value: integer): boolean {
+    const what = if (name != "") { `\`${name}\`` } else { "a label" }
+    const word = getU32(memory, at)
+    const reach = (d: integer, bits: integer, kindName: string) => {
+        if (d < -(1 << (bits - 1)) || d >= 1 << (bits - 1)) {
+            throw new Error(`${f.path}: ${what} is too far from the ${kindName} in ${sec} that goes to it (${d})`)
+        }
+    }
+    // A pc-relative field of `bits` bits at `shift`, counted in instructions
+    const branch = (bits: integer, shift: integer, kindName: string) => {
+        const d = value - place
+        if ((d & 3) != 0) { throw new Error(`${f.path}: ${what}, the target of a ${kindName} in ${sec}, is not at a multiple of 4`) }
+        reach(d >> 2, bits, kindName)
+        const mask = (1 << bits) - 1
+        putU32(memory, at, (word & ~(mask << shift)) | ((d >> 2) & mask) << shift)
+    }
+    // The low 12 bits of the address, scaled by the access size, into an add / ldr / str
+    const lo12 = (scale: integer) => {
+        const v = value & 0xFFF
+        if ((v & ((1 << scale) - 1)) != 0) { throw new Error(`${f.path}: ${what} is not aligned for the access in ${sec} that reads it (${hex(value)})`) }
+        putU32(memory, at, (word & ~(0xFFF << 10)) | (v >> scale) << 10)
+    }
+    switch (kind) {
+        case 0:
+            return false                                       // R_AARCH64_NONE
+        case 257:// R_AARCH64_ABS64
+            putU32(memory, at, value)
+            putU32(memory, at + 4, value >> 32)
+            break
+        case 258:// R_AARCH64_ABS32
+            if (value < -0x80000000 || value > 0xFFFFFFFF) { throw new Error(`${f.path}: the address of ${what} does not fit in 32 bits (in ${sec})`) }
+            putU32(memory, at, value)
+            break
+        case 259:
+            putU16(memory, at, value)
+            break                       // R_AARCH64_ABS16
+        case 260:// R_AARCH64_PREL64
+            putU32(memory, at, value - place)
+            putU32(memory, at + 4, (value - place) >> 32)
+            break
+        case 261:
+            putU32(memory, at, value - place)
+            break               // R_AARCH64_PREL32
+        case 263: case 264: case 265: case 266: case 267: case 268: case 269:// R_AARCH64_MOVW_UABS_G0 .. G3 (movz / movk)
+            const g = (kind - 263 + 1) / 2
+            putU32(memory, at, (word & ~(0xFFFF << 5)) | ((value >> (16 * g)) & 0xFFFF) << 5)
+            break
+        case 273:
+            branch(19, 5, "ldr (literal)")
+            break                   // R_AARCH64_LD_PREL_LO19
+        case 274: case 275: case 276:// ADR_PREL_LO21, ADR_PREL_PG_HI21(_NC): adr / adrp
+            const d = if (kind == 274) { value - place } else { (value >> 12) - (place >> 12) }
+            if (kind != 276) { reach(d, 21, if (kind == 274) { "adr" } else { "adrp" }) }
+            putU32(memory, at, (word & 0x9F00001F) | (d & 3) << 29 | ((d >> 2) & 0x7FFFF) << 5)
+            break
+        case 277: case 278:
+            lo12(0)
+            break                                    // ADD_ABS_LO12_NC, LDST8_ABS_LO12_NC
+        case 284:
+            lo12(1)
+            break                                          // LDST16_ABS_LO12_NC
+        case 285:
+            lo12(2)
+            break                                          // LDST32_ABS_LO12_NC
+        case 286:
+            lo12(3)
+            break                                          // LDST64_ABS_LO12_NC
+        case 299:
+            lo12(4)
+            break                                          // LDST128_ABS_LO12_NC
+        case 279:
+            branch(14, 5, "tbz / tbnz")
+            break                      // R_AARCH64_TSTBR14
+        case 280:
+            branch(19, 5, "conditional branch")
+            break              // R_AARCH64_CONDBR19
+        case 282: case 283:
+            branch(26, 0, if (kind == 282) { "b" } else { "bl" })
+            break   // JUMP26, CALL26
+        default:
+            throw new Error(`${f.path}: AArch64 relocation kind ${kind} in ${sec} is not supported (ABS16/32/64, PREL32/64, MOVW_UABS, ADR, ADRP, LO12, branches and calls are)`)
+    }
+    return true
+}
+
+// Fills in one relocation of a RISC-V object at `memory[at]` (the place's address is `place`, `value` = S +
+// A, the symbol's address plus the addend; RELA).
+function riscvReloc(f: ObjectFile, sec: string, kind: integer, name: string, memory: u8[], at: integer, place: integer, value: integer, hi20: Map<integer, integer>): boolean {
+    const what = if (name != "") { `\`${name}\`` } else { "a label" }
+    const sext = (v: integer, bits: integer): integer => if ((v >> (bits - 1) & 1) == 1) { (v & ((1 << bits) - 1)) - (1 << bits) } else { v & ((1 << bits) - 1) }
+    const reach = (d: integer, bits: integer, kindName: string) => {
+        if (d < -(1 << (bits - 1)) || d >= 1 << (bits - 1) || (d & 1) != 0) {
+            throw new Error(`${f.path}: ${what} is too far from the ${kindName} in ${sec} that goes to it (${d} bytes; it reaches ${1 << (bits - 1)})`)
+        }
+    }
+    const word = getU32(memory, at)
+    const setI = (lo: integer) => putU32(memory, at, (word & 0xFFFFF) | (lo & 0xFFF) << 20)
+    const setS = (lo: integer) => putU32(memory, at, (word & 0x01FFF07F) | (lo >> 5 & 0x7F) << 25 | (lo & 31) << 7)
+    const setU = (hi: integer) => putU32(memory, at, (word & 0xFFF) | (hi & 0xFFFFF) << 12)
+    const hiOf = (v: integer): integer => ((v + 0x800) >> 12) & 0xFFFFF
+    switch (kind) {
+        case 0: case 51:
+            return false     // R_RISCV_NONE, R_RISCV_RELAX (relaxation is not done)
+        case 1:
+            putU32(memory, at, value)
+            break                 // R_RISCV_32
+        case 2:// R_RISCV_64
+            putU32(memory, at, value)
+            putU32(memory, at + 4, value >> 32)
+            break
+        case 57:
+            putU32(memory, at, value - place)
+            break        // R_RISCV_32_PCREL
+        case 16:// R_RISCV_BRANCH (beq ...)
+            const d = value - place
+            reach(d, 13, "branch")
+            putU32(memory, at, (word & 0x01FFF07F) | (d >> 12 & 1) << 31 | (d >> 5 & 0x3F) << 25 | (d >> 1 & 0xF) << 8 | (d >> 11 & 1) << 7)
+            break
+        case 17:// R_RISCV_JAL
+            const d = value - place
+            reach(d, 21, "jump")
+            putU32(memory, at, (word & 0xFFF) | (d >> 20 & 1) << 31 | (d >> 1 & 0x3FF) << 21 | (d >> 11 & 1) << 20 | (d >> 12 & 0xFF) << 12)
+            break
+        case 18: case 19:// R_RISCV_CALL, R_RISCV_CALL_PLT: auipc + jalr
+            const d = value - place
+            if (d < -0x8000_0000 - 0x800 || d >= 0x8000_0000 - 0x800) { throw new Error(`${f.path}: ${what} is too far from the call in ${sec} (more than 2 GiB)`) }
+            setU(hiOf(d))
+            const second = getU32(memory, at + 4)
+            putU32(memory, at + 4, (second & 0xFFFFF) | (sext(d, 12) & 0xFFF) << 20)
+            break
+        case 23:
+            setU(hiOf(value - place))
+            break               // R_RISCV_PCREL_HI20
+        case 24: case 25:// R_RISCV_PCREL_LO12_I / _S: names the label of its auipc
+            const d = hi20.get(value)
+            if (d == null) { throw new Error(`${f.path}: a %pcrel_lo in ${sec} names ${what}, which is not an auipc with a %pcrel_hi`) }
+            if (kind == 24) { setI(sext(d, 12)) } else { setS(sext(d, 12)) }
+            break
+        case 26:// R_RISCV_HI20
+            if (if (f.is64) { value < -0x8000_0000 - 0x800 || value >= 0x8000_0000 - 0x800 } else { value < -0x8000_0000 || value > 0xFFFF_FFFF }) { throw new Error(`${f.path}: the address of ${what} (${hex(value)}) does not fit in the 32 bits %hi / %lo reach`) }
+            setU(hiOf(value))
+            break
+        case 27:
+            setI(sext(value, 12))
+            break                    // R_RISCV_LO12_I
+        case 28:
+            setS(sext(value, 12))
+            break                    // R_RISCV_LO12_S
+        case 44:// R_RISCV_RVC_BRANCH (c.beqz / c.bnez)
+            const d = value - place
+            reach(d, 9, "branch")
+            const h = getU16(memory, at)
+            putU16(memory, at, (h & 0xE383) | (d >> 8 & 1) << 12 | (d >> 3 & 3) << 10 | (d >> 6 & 3) << 5 | (d >> 1 & 3) << 3 | (d >> 5 & 1) << 2)
+            break
+        case 45:// R_RISCV_RVC_JUMP (c.j / c.jal)
+            const d = value - place
+            reach(d, 12, "jump")
+            const h = getU16(memory, at)
+            putU16(memory, at, (h & 0xE003) | (d >> 11 & 1) << 12 | (d >> 4 & 1) << 11 | (d >> 8 & 3) << 9 | (d >> 10 & 1) << 8 |
+                (d >> 6 & 1) << 7 | (d >> 7 & 1) << 6 | (d >> 1 & 7) << 3 | (d >> 5 & 1) << 2)
+            break
+        case 35: case 39:// R_RISCV_ADD32 / R_RISCV_SUB32 (label differences)
+            putU32(memory, at, getU32(memory, at) + (if (kind == 35) { value } else { -value }))
+            break
+        case 36: case 40:// R_RISCV_ADD64 / R_RISCV_SUB64
+            const v = getU64(memory, at) + (if (kind == 36) { value } else { -value })
+            putU32(memory, at, v)
+            putU32(memory, at + 4, v >> 32)
+            break
+        case 43:
+            return false      // R_RISCV_ALIGN: padding the assembler already wrote (no relaxation is done, so it stays)
+        default:
+            throw new Error(`${f.path}: RISC-V relocation kind ${kind} in ${sec} is not supported (absolute, %hi / %lo, %pcrel_hi / %pcrel_lo, branch, jal, call and the compressed jumps are)`)
+    }
+    return true
+}
+
+function isArchive(data: u8[]): boolean {
+    const magic = [33, 60, 97, 114, 99, 104, 62, 10]     // "!<arch>" and a newline
+    if (data.length < 8) { return false }
+    for (const i of 0..8) {
+        if (integer(data[i]) != magic[i]) { return false }
+    }
+    return true
+}
+
+// The members of an archive (the common GNU/System V form: `name/`, long names in `//`), each read as an
+// object file. The symbol tables (`/`) are not used: `take_members` looks at the members.
+function archiveMembers(path: string, data: u8[]): ObjectFile[] {
+    const out: ObjectFile[] = []
+    let longNames: u8[] = []
+    let at = 8
+    while (at + 60 <= data.length) {
+        let name = text.fromBytes(data.slice(at, at + 16)).trim()
+        const size = parseNumber(text.fromBytes(data.slice(at + 48, at + 58)))
+        const body = at + 60
+        if (body + size > data.length) { throw new Error(`${path}: the archive is cut short`) }
+        if (name == "//") {
+            longNames = data.slice(body, body + size)
+        } else if (name == "/" || name == "/SYM64/" || name == "") {
+        } else {
+            if (name.startsWith("/")) {
+                // `/123`: the name is at that place in the long names, ending at a newline
+                let from = parseNumber(name.slice(1))
+                let to = from
+                while (to < longNames.length && longNames[to] != 10) { to += 1 }
+                name = text.fromBytes(longNames.slice(from, to))
+            }
+            if (name.endsWith("/")) { name = name.slice(0, name.length - 1) }
+            out.push(readObject(`${path}(${name})`, data.slice(body, body + size)))
+        }
+        at = body + size + (size & 1)
+    }
+    return out
+}
+
+// The input files: object files as they are.
+function loadInputs(paths: string[], floatAbi: string): ObjectFile[] {
+    const files = loadInputsUnchecked(paths)
+    for (const f of files) { checkFloatAbi(f, floatAbi) }
+    return files
+}
+
+// `--float-abi soft|single|double`: the calling convention for numbers the firmware uses.
+function checkFloatAbi(f: ObjectFile, want: string) {
+    if (want == "") { return }
+    if (f.arm) {
+        if (want == "soft" && ((f.flags & 0x400) != 0 || armVfpArgs(f) == 1)) {
+            throw new Error(`${f.path}: built for the hard-float ABI (EF_ARM_ABI_FLOAT_HARD, -mfloat-abi=hard), but the firmware passes floats in integer registers (the soft ABI): build the library with -mfloat-abi=soft or softfp`)
+        }
+        return
+    }
+    if (!f.riscv) { return }
+    const names = ["soft", "single", "double", "quad"]
+    const have = names[(f.flags >> 1) & 3]
+    const marked = (f.flags & 6) != 0 || f.sections.some(s => s.name == ".riscv.attributes")
+    if (!marked || have == want) { return }
+    const abi = (w: string): string => if (w == "soft") { if (f.is64) { "lp64" } else { "ilp32" } } else if (w == "single") { "ilp32f" } else if (w == "double") { if (f.is64) { "lp64d" } else { "ilp32d" } } else { "quad" }
+    throw new Error(`${f.path}: built for the ${have}-float ABI (${abi(have)}), but this firmware uses the ${want}-float one (${abi(want)}): build the library with -mabi=${abi(want)} (and -march with the matching letters)`)
+}
+
+// Tag_ABI_VFP_args (28) of an ARM object's `.ARM.attributes`: 1 when floats go in VFP registers (the
+// hard-float ABI), 0 for the base one, -1 if the object does not say.
+function armVfpArgs(f: ObjectFile): integer {
+    for (const s of f.sections) {
+        if (s.name != ".ARM.attributes" || s.size < 10) { continue }
+        const d = f.data
+        const end = s.offset + s.size
+        const uleb = (at: integer): (integer, integer) => {
+            let v = 0
+            let shift = 0
+            let p = at
+            while (p < end) {
+                const b = integer(d[p])
+                v = v | (b & 127) << shift
+                shift += 7
+                p += 1
+                if ((b & 128) == 0) { break }
+            }
+            return (v, p)
+        }
+        let at = s.offset + 1
+        while (at + 4 < end) {
+            const len = getU32(d, at)
+            const secEnd = at + len
+            let p = at + 4
+            while (p < secEnd && d[p] != 0) { p += 1 }
+            const nameOk = p - (at + 4) == 5 && d[at + 4] == 97     // "aeabi"
+            p += 1
+            if (nameOk) {
+                while (p + 5 <= secEnd) {
+                    const subEnd = p + getU32(d, p + 1)
+                    p += 5
+                    if (d[p - 5] != 1) { p = subEnd; continue }
+                    while (p < subEnd) {
+                        const (tag, q) = uleb(p)
+                        p = q
+                        if (tag == 4 || tag == 5 || tag == 65 || tag == 67 || tag == 32) {
+                            if (tag == 32) {
+                                const (flag, q3) = uleb(p)
+                                p = q3
+                            }
+                            while (p < subEnd && d[p] != 0) { p += 1 }
+                            p += 1
+                        } else {
+                            const (v, q2) = uleb(p)
+                            p = q2
+                            if (tag == 28) { return v }
+                        }
+                    }
+                }
+            }
+            at = secEnd
+        }
+    }
+    return -1
+}
+
+function loadInputsUnchecked(paths: string[]): ObjectFile[] {
+    const files: ObjectFile[] = []
+    const pool: ObjectFile[] = []
+    for (const path of paths) {
+        const data = fs.readBytes(path)
+        if (isArchive(data)) {
+            for (const m of archiveMembers(path, data)) { pool.push(m) }
+        } else {
+            files.push(readObject(path, data))
+        }
+    }
+    if (pool.isEmpty()) { return files }
+    const taken: boolean[] = []
+    for (const m of pool) { taken.push(false) }
+    const defined: Map<string, boolean> = new Map()
+    const needed: Map<string, boolean> = new Map()
+    const note = (f: ObjectFile) => {
+        for (const sym of f.symbols) {
+            if (sym.bind == STB_LOCAL || sym.name == "") { continue }
+            if (sym.shndx == SHN_UNDEF) {
+                if (sym.bind != STB_WEAK) { needed.set(sym.name, true) }
+            } else {
+                defined.set(sym.name, true)
+            }
+        }
+    }
+    for (const f of files) { note(f) }
+    let more = true
+    while (more) {
+        more = false
+        for (const k of 0..pool.length) {
+            if (taken[k]) { continue }
+            const wanted = pool[k].symbols.some(s => s.bind != STB_LOCAL && s.shndx != SHN_UNDEF && s.name != "" && needed.get(s.name) != null && defined.get(s.name) == null)
+            if (wanted) {
+                taken[k] = true
+                files.push(pool[k])
+                note(pool[k])
+                more = true
+            }
+        }
+    }
+    return files
+}
+
+function link(o: Options) {
+    // A shared library: the Windows DLL is a `pe` image with an export table and `.reloc`, the Linux one an
+    // `elf` image written as ET_DYN
+    const sharedKind = o.format
+    if (sharedKind == "dll" || sharedKind == "so") { startShared(o) }
+    const provided: Map<string, integer> = new Map()
+    const custom = o.layout != ""
+    let outs: OutSection[] = []
+    if (custom) {
+        outs = readLayout(o, provided)
+    }
+    finishOptions(o)
+    if (!custom) {
+        outs = defaultLayout(o)
+    } else if (o.format == "pe" || o.format == "pe64" || o.format == "efi") {
+        throw new Error("`--layout` works with the formats elf, elf32, elf64 and binary (a Windows or UEFI program has the fixed layout)")
+    }
+    const files: ObjectFile[] = loadInputs(o.inputs, o.floatAbi)
+    const l = Linker { files: files, globals: collectGlobals(files), commons: new Map(), imports: new Map(), provided: provided, undefined: [] }
+    // 32-bit and 64-bit objects cannot be mixed: their code calls functions in different ways.
+    const wide = files[0].is64
+    o.arm64 = isArm64(files[0])
+    if (o.format == "macho" && !o.arm64 && !wide) { throw new Error("`--format macho` makes a macOS program for arm64 or x86-64: the object files must be AArch64 or x86-64 ones (`av build x.av -t arm64 --os macos`, `av build x.av -t x86 --arch x86_64 --os macos`)") }
+    // x86-64: 4 KiB pages, the header page at 4 GiB as Apple's linker puts it
+    if (o.format == "macho" && !o.arm64 && !o.baseGiven) { o.base = MACHO_BASE_X86 }
+    for (const f of files) {
+        if (f.is64 != wide) {
+            throw new Error(`${f.path} is a ${if (f.is64) { "64" } else { "32" }}-bit object file and ${files[0].path} a ${if (wide) { "64" } else { "32" }}-bit one: they cannot be linked together (64-bit boot code with a 32-bit part goes in one file that has \`.code64\` in it)`)
+        }
+    }
+    if (sharedKind == "dll" && wide) { o.aslr = true }
+    // `--format pe` makes a Windows program of the object files' kind
+    if (o.format == "pe" && wide) { o.format = "pe64" }
+    if (o.format == "pe64" && !wide) { throw new Error("`--format pe64` makes a 64-bit Windows program: the object files must be 64-bit ones (`.code64`)") }
+    if (o.aslr && o.format != "pe64") { throw new Error("`--aslr` is for 64-bit Windows programs (`--format pe64`)") }
+    if (o.format == "pe64" && (o.base - PAGE) % 0x10000 != 0) { throw new Error(`a Windows program's headers are at \`--base\` - 4096, which must be a multiple of 64 KiB (${hex(o.base - PAGE)} is not)`) }
+    // An x86-64 Windows program or DLL: room for the load configuration before the debug directory
+    if (o.format == "pe64" && !o.arm64) { outs[1].reserve += LOAD_CONFIG + 8 }
+    if (o.format == "elf64" && !wide) { throw new Error("`--format elf64` needs 64-bit object files") }
+    if (o.format == "efi" && !wide) { throw new Error("`--format efi` makes a 64-bit UEFI program: the object files must be 64-bit ones (`.code64`)") }
+    // A 64-bit ELF image, or a 32-bit one (also for 64-bit code when `--format elf32` asks).
+    const elf64 = wide && o.format != "elf32"
+
+    // 1. Place every kept section, output section by output section.
+    const where = assign(files, outs)
+    // The GOT: x86-64 code that reads an address with `name@GOTPCREL(%rip)` reads it from a list of 64-bit
+    // addresses, one per name, that the linker makes.
+    const gotSlot: Map<string, integer> = new Map()
+    const gotOf: (integer, integer)[] = []
+    const gotKey = (fi: integer, si: integer): string => {
+        const sym = files[fi].symbols[si]
+        return if (sym.bind != STB_LOCAL && sym.name != "") { `g:${sym.name}` } else { `l:${fi}:${si}` }
+    }
+    for (const fi of 0..files.length) {
+        const f = files[fi]
+        if (!f.is64 || f.arm || f.riscv || isArm64(f)) { continue }
+        for (const r of f.relocs) {
+            if ((r.kind == 9 || r.kind == 41 || r.kind == 42) && where[fi][r.section] >= 0) {
+                const k = gotKey(fi, r.symbol)
+                if (gotSlot.get(k) == null) {
+                    gotSlot.set(k, gotOf.length)
+                    gotOf.push((fi, r.symbol))
+                }
+            }
+        }
+    }
+    let gotOut = -1
+    if (!gotOf.isEmpty()) {
+        for (const kind of [2, 3]) {
+            for (const oi of 0..outs.length) {
+                if (gotOut < 0 && outs[oi].kinds.includes(kind)) { gotOut = oi }
+            }
+        }
+        if (gotOut < 0) { throw new Error("the code reads addresses through the GOT (@GOTPCREL), which goes in the section .rodata or .data: the layout has neither") }
+        outs[gotOut].got = gotOf.length * 8
+    }
+    let addr = o.base
+    let loadEnd = o.base       // the end of the bytes stored so far (where they are stored)
+    for (const oi of 0..outs.length) {
+        const out = outs[oi]
+        if (out.at >= 0) {
+            if (out.at < addr) {
+                throw new Error(`the section ${out.name} is to start at ${hex(out.at)}, but what comes before it ends at ${hex(addr)}`)
+            }
+            addr = out.at
+        }
+        if (out.align > 1) { addr = alignUp(addr, out.align) }
+        out.start = addr
+        let flags = SHF_ALLOC
+        let anyBytes = false
+        const ngroups = out.groups.length + out.kinds.length
+        for (const gi of 0..ngroups) {
+            for (const fi of 0..files.length) {
+                const f = files[fi]
+                for (const si of 0..f.sections.length) {
+                    if (where[fi][si] == oi * 1000 + gi) {
+                        const s = f.sections[si]
+                        addr = alignUp(addr, s.align)
+                        s.outAddr = addr
+                        addr += s.size
+                        flags = flags | (s.flags & (SHF_WRITE | SHF_EXEC))
+                        if (s.kind != SHT_NOBITS) { anyBytes = true }
+                    }
+                }
+            }
+        }
+        if (out.got > 0) {
+            addr = alignUp(addr, 8)
+            out.gotAt = addr
+            addr += out.got
+            anyBytes = true
+        }
+        if (out.commons) {
+            for (const name of l.globals.keys()) {
+                const g = l.globals.get(name) ?? Global { file: 0, symbol: 0 }
+                const sym = files[g.file].symbols[g.symbol]
+                if (sym.shndx == SHN_COMMON) {
+                    addr = alignUp(addr, sym.value)     // (a common symbol's value is its alignment)
+                    l.commons.set(name, addr)
+                    addr += sym.size
+                    flags = flags | SHF_WRITE
+                }
+            }
+        }
+        if (out.reserve > 0) {
+            addr += out.reserve
+            flags = flags | SHF_WRITE
+        }
+        out.end = addr
+        if (out.flags < 0) { out.flags = flags }
+        if (out.stored < 0) { out.stored = if (anyBytes) { 1 } else { 0 } }
+        if (out.headerAlign < 0) { out.headerAlign = if (out.align > 1) { out.align } else { 16 } }
+        // Where its bytes are stored: where it runs, or (`load`) elsewhere: after what is stored before it,
+        // or at a given address.
+        out.lma = out.start
+        if (out.load == -2) {
+            out.lma = alignUp(loadEnd, if (out.align > 4) { out.align } else { 4 })
+        } else if (out.load >= 0) {
+            out.lma = out.load
+        }
+        if (out.lma != out.start) {
+            for (const fi of 0..files.length) {
+                for (const si of 0..files[fi].sections.length) {
+                    if (where[fi][si] >= 0 && where[fi][si] / 1000 == oi) { files[fi].sections[si].loadShift = out.lma - out.start }
+                }
+            }
+        }
+        if (out.stored == 1) { loadEnd = out.lma + out.end - out.start }
+        const b = boundName(out.name)
+        if (l.globals.get(`__start_${b}`) == null) { provided.set(`__start_${b}`, out.start) }
+        if (l.globals.get(`__stop_${b}`) == null) { provided.set(`__stop_${b}`, out.end) }
+        if (out.load != -1 && l.globals.get(`__load_${b}`) == null) { provided.set(`__load_${b}`, out.lma) }
+    }
+    // Everything below `imageEnd` is stored in the file.
+    let imageEnd = o.base
+    for (const out of outs) {
+        if (out.stored == 1) { imageEnd = out.lma + out.end - out.start }
+    }
+    if (imageEnd < outs[0].start) { imageEnd = outs[0].start }
+    const lastEnd = outs[outs.length - 1].end
+    if (gotOut >= 0 && l.globals.get("_GLOBAL_OFFSET_TABLE_") == null) { provided.set("_GLOBAL_OFFSET_TABLE_", outs[gotOut].gotAt) }
+    if (l.globals.get("__image_start") == null) { provided.set("__image_start", outs[0].start) }
+    if (l.globals.get("__image_end") == null) { provided.set("__image_end", lastEnd) }
+    // The fixed layout as the five parts the Windows and UEFI writers know: first+text, text, rodata, data,
+    // bss
+    const starts: integer[] = []
+    const ends: integer[] = []
+    if (!custom) {
+        starts.push(outs[0].start)
+        ends.push(outs[0].end)
+        for (const out of outs) {
+            starts.push(out.start)
+            ends.push(out.end)
+        }
+    }
+
+    // 1b. A Windows program: the import table (after everything else).
+    const idata = new Writer()
+    const idataStart = alignUp(lastEnd, if (o.format == "macho") { 16 } else { PAGE })
+    let iat = (0, 0)       // (offset in the import section, size) of the address lists
+    let machoNames: string[] = []
+    const machoLibs: string[] = []      // the dylib each name comes from (`--import /usr/lib/libz.dylib:name`; else libSystem)
+    const machoWeak: boolean[] = []     // a name `--import` gives is the program's own C function: a weak import (0 when missing)
+    if (o.format == "macho") {
+        // (a macOS program: one 8-byte slot after the data for each function of libSystem; `__imp_name` is its address)
+        const wanted: string[] = []
+        for (const f of files) {
+            for (const sym of f.symbols) {
+                if (sym.shndx == SHN_UNDEF && sym.name.startsWith("__imp_") && l.globals.get(sym.name) == null) { wanted.push(sym.name) }
+            }
+        }
+        machoNames = importNames(wanted)
+        for (const k of 0..machoNames.length) {
+            l.imports.set(`__imp_${machoNames[k]}`, idataStart + 8 * k)
+            machoLibs.push(o.dlls.get(machoNames[k]) ?? "/usr/lib/libSystem.B.dylib")
+            machoWeak.push(o.dlls.get(machoNames[k]) != null)
+        }
+    } else if (o.format == "pe") {
+        iat = buildImports(o, files, l, idata, idataStart, 4, o.base - PAGE)
+    } else if (o.format == "pe64") {
+        iat = buildImports(o, files, l, idata, idataStart, 8, o.base - PAGE)
+    }
+
+    // 1c. A dynamic Linux program (`--needed`): what the dynamic linker of the system reads.
+    const dynamic = o.neededLibs.length > 0 && sharedKind != "so"
+    if (dynamic) {
+        if (!(o.format == "elf" || o.format == "elf64" || (o.format == "elf32" && !wide)) || custom || files[0].arm || files[0].riscv) {
+            throw new Error("`--needed` makes a dynamic Linux program: x86 code, the formats elf, elf32 (32-bit code) or elf64, and the fixed layout (no `--layout`)")
+        }
+        if (o.base < PAGE) { throw new Error("`--needed` needs `--base` of 4096 or more (the program's headers are loaded just below it)") }
+    }
+    const dynw = new Writer()
+    const dynStart = alignUp(lastEnd, PAGE)
+    const ws = if (elf64) { 8 } else { 4 }
+    let dynamicAt = 0
+    if (dynamic) {
+        const nneed = o.neededSyms.length
+        const nsyms = nneed + 1
+        const dstr = new StrTab()
+        const libOff: integer[] = []
+        for (const lib of o.neededLibs) { libOff.push(dstr.add(lib)) }
+        const symOff: integer[] = []
+        for (const name of o.neededSyms) { symOff.push(dstr.add(name)) }
+        const symSize = if (elf64) { 24 } else { 16 }
+        const relSize = if (elf64) { 24 } else { 8 }
+        let at = 0
+        const hashAt = at
+        at = alignUp(at + (3 + nsyms) * 4, 8)
+        const symtabAt = at
+        at = alignUp(at + nsyms * symSize, 8)
+        const strAt = at
+        at = alignUp(at + dstr.bytes.len(), 8)
+        const relAt = at
+        at = alignUp(at + nneed * relSize, 8)
+        dynamicAt = at
+        at = alignUp(at + (o.neededLibs.length + 11) * 2 * ws, 8)
+        const gotAt = at
+        // The hash table: one bucket, empty (nothing in the symbol table is defined here)
+        dynw.put32(1)
+        dynw.put32(nsyms)
+        dynw.put32(0)
+        dynw.zeros(nsyms * 4)
+        dynw.align(8, 0)
+        // The symbol table: the null symbol, then each name (weak, undefined)
+        dynw.zeros(symSize)
+        for (const k of 0..nneed) {
+            if (elf64) {
+                dynw.put32(symOff[k])
+                dynw.put8(0x20)
+                dynw.put8(0)
+                dynw.put16(0)
+                dynw.put64(0)
+                dynw.put64(0)
+            } else {
+                dynw.put32(symOff[k])
+                dynw.put32(0)
+                dynw.put32(0)
+                dynw.put8(0x20)
+                dynw.put8(0)
+                dynw.put16(0)
+            }
+        }
+        dynw.align(8, 0)
+        dynw.putBytes(dstr.bytes.data)
+        dynw.align(8, 0)
+        // The relocations: the address of name k+1 into GOT slot k (R_386_GLOB_DAT, R_X86_64_GLOB_DAT: 6)
+        for (const k of 0..nneed) {
+            const slot = dynStart + gotAt + k * ws
+            if (elf64) {
+                dynw.put64(slot)
+                dynw.put64(((k + 1) << 32) | (if (isArm64(files[0])) { 1025 } else { 6 }))   // (R_AARCH64_GLOB_DAT: 1025)
+                dynw.put64(0)
+            } else {
+                dynw.put32(slot)
+                dynw.put32(((k + 1) << 8) | 6)
+            }
+            l.imports.set(`__imp_${o.neededSyms[k]}`, dynStart + gotAt + k * ws)
+        }
+        dynw.align(8, 0)
+        const putDyn = (tag: integer, value: integer) => {
+            if (elf64) {
+                dynw.put64(tag)
+                dynw.put64(value)
+            } else {
+                dynw.put32(tag)
+                dynw.put32(value)
+            }
+        }
+        for (const off of libOff) { putDyn(1, off) }                  // DT_NEEDED
+        putDyn(4, dynStart + hashAt)                                 // DT_HASH
+        putDyn(5, dynStart + strAt)                                  // DT_STRTAB
+        putDyn(6, dynStart + symtabAt)                               // DT_SYMTAB
+        putDyn(10, dstr.bytes.len())                                   // DT_STRSZ
+        putDyn(11, symSize)                                           // DT_SYMENT
+        if (elf64) {
+            putDyn(7, dynStart + relAt)                              // DT_RELA
+            putDyn(8, nneed * relSize)                                // DT_RELASZ
+            putDyn(9, relSize)                                        // DT_RELAENT
+        } else {
+            putDyn(17, dynStart + relAt)                             // DT_REL
+            putDyn(18, nneed * relSize)                               // DT_RELSZ
+            putDyn(19, relSize)                                       // DT_RELENT
+        }
+        putDyn(30, 8)                                                  // DT_FLAGS: DF_BIND_NOW
+        putDyn(0x6ffffffb, 1)                                          // DT_FLAGS_1: DF_1_NOW
+        putDyn(0, 0)                                                   // DT_NULL
+        dynw.align(8, 0)
+        dynw.zeros(nneed * ws)
+        if (dynw.len() != gotAt + nneed * ws) { throw new Error("internal error: the dynamic part is not the size worked out") }
+    }
+
+    if (sharedKind == "so") {
+        for (const k of 0..o.neededSyms.length) { l.imports.set(`__imp_${o.neededSyms[k]}`, dynStart + k * ws) }
+    }
+
+    // 2. The image's bytes: each section copied to its place.
+    const memory: u8[] = []
+    for (const i of 0..imageEnd - o.base) {
+        memory.push(0)
+    }
+    // Gaps between pieces of code hold `int3` (0xCC), which stops the processor if it ever runs into one.
+    const arm = files[0].arm
+    const riscv = files[0].riscv
+    const arm64 = isArm64(files[0])
+    let riscvFlags = 0
+    for (const f of files) {
+        if (f.arm != arm || f.riscv != riscv || isArm64(f) != arm64) {
+            const kind = (g: ObjectFile): string => if (g.arm) { "ARM" } else if (g.riscv) { "RISC-V" } else if (isArm64(g)) { "AArch64" } else { "x86" }
+            throw new Error(`${f.path} and ${files[0].path} are for different processors (${kind(f)} and ${kind(files[0])})`)
+        }
+        riscvFlags = riscvFlags | f.flags
+    }
+    for (const out of outs) {
+        if ((out.flags & SHF_EXEC) != 0 && !arm && !riscv && !arm64) {
+            for (const a of out.start..(if (out.end < imageEnd) { out.end } else { imageEnd })) {
+                memory[a - o.base] = 0xCC
+            }
+        }
+    }
+    for (const f of files) {
+        for (const s of f.sections) {
+            if (s.outAddr >= 0 && s.kind != SHT_NOBITS) {
+                const at = s.outAddr + s.loadShift - o.base
+                for (const k of 0..s.size) {
+                    memory[at + k] = f.data[s.offset + k]
+                }
+            }
+        }
+    }
+
+    // 3. Fill in the addresses the compiler and assembler could not know.
+    let patched = 0
+    const absolutes: integer[] = []      // where 64-bit absolute addresses were filled in
+    let narrowAbsolutes = 0             // how many 32-bit ones
+    const narrowPlaces: integer[] = []  // where (a shared library lists them for the loader to adjust)
+    let smallAbsolutes = 0              // addresses held in 16 or 8 bits (a Windows program cannot list them)
+    if (gotOut >= 0) {
+        const g = outs[gotOut]
+        for (const k of 0..gotOf.length) {
+            const (fi, si) = gotOf[k]
+            const target = l.address(fi, si)
+            if (target == null) { continue }                 // reported below
+            const at = g.gotAt + k * 8 + g.lma - g.start - o.base
+            putU32(memory, at, target)
+            putU32(memory, at + 4, target >> 32)
+            absolutes.push(g.gotAt + k * 8)
+        }
+    }
+    // RISC-V: what each %pcrel_hi works out, by the address of its auipc, for the %pcrel_lo relocations that
+    // name that auipc
+    const hi20: Map<integer, integer> = new Map()
+    if (riscv) {
+        for (const fi of 0..files.length) {
+            const f = files[fi]
+            for (const r of f.relocs) {
+                const sec = f.sections[r.section]
+                if (r.kind != 23 || sec.outAddr < 0) { continue }
+                const target = l.address(fi, r.symbol)
+                if (target != null) { hi20.set(sec.outAddr + r.offset, target + r.addend - (sec.outAddr + r.offset)) }
+            }
+        }
+    }
+    for (const fi of 0..files.length) {
+        const f = files[fi]
+        for (const r of f.relocs) {
+            const sec = f.sections[r.section]
+            if (sec.outAddr < 0) { continue }    // in a section that was left out
+            if (sec.kind == SHT_NOBITS) {
+                throw new Error(`${f.path}: a relocation in ${sec.name}, which has no bytes`)
+            }
+            const place = sec.outAddr + r.offset
+            if (place + sec.loadShift >= imageEnd) {
+                throw new Error(`${f.path}: a relocation in ${sec.name}, which the layout puts in a section without bytes in the file`)
+            }
+            let target = l.address(fi, r.symbol)
+            if (target == null) { continue }                 // reported below
+            if (f.arm) {
+                if (armReloc(f, sec.name, r.kind, f.symbols[r.symbol].name, memory, place + sec.loadShift - o.base, place, target)) { patched += 1 }
+                continue
+            }
+            if (arm64) {
+                if (arm64Reloc(f, sec.name, r.kind, f.symbols[r.symbol].name, memory, place + sec.loadShift - o.base, place, target + r.addend)) { patched += 1 }
+                if (r.kind == 257) { absolutes.push(place) }     // (a 64-bit address: Windows and macOS adjust it when the program is loaded elsewhere)
+                continue
+            }
+            if (f.riscv) {
+                if (riscvReloc(f, sec.name, r.kind, f.symbols[r.symbol].name, memory, place + sec.loadShift - o.base, place, target + r.addend, hi20)) { patched += 1 }
+                continue
+            }
+            // What the relocation asks for: a field of `n` bytes holding the address, or (`pc`) the distance
+            // from the field to it.
+            let n = 4
+            let pc = false
+            let range = 0
+            if (f.is64) {
+                if (r.kind == 0) { continue }                // R_X86_64_NONE
+                // A 32-bit address in the exception table of a 64-bit Windows image: relative to the image
+                // (an RVA)
+                if (r.kind == 10 && o.format == "pe64" && sec.name == ".pdata") {
+                    const rva = target + r.addend - (o.base - PAGE)
+                    if (rva < 0 || rva >= 0x1_0000_0000) { throw new Error(`${f.path}: an address in .pdata (${hex(target + r.addend)}) is not inside the image`) }
+                    putU32(memory, place + sec.loadShift - o.base, rva)
+                    patched += 1
+                    continue
+                }
+                if (r.kind == 9 || r.kind == 41 || r.kind == 42) {
+                    // GOTPCREL, GOTPCRELX, REX_GOTPCRELX: the distance to the name's GOT slot
+                    const g = outs[gotOut]
+                    target = g.gotAt + (gotSlot.get(gotKey(fi, r.symbol)) ?? 0) * 8
+                }
+                switch (r.kind) {
+                    case 1:
+                        n = 8
+                        break
+                    case 2: case 4: case 9: case 41: case 42:
+                        pc = true; range = 2
+                        break
+                    case 10:
+                        range = 1
+                        break
+                    case 11:
+                        range = 2
+                        break
+                    case 12:
+                        n = 2; range = 3
+                        break
+                    case 13:
+                        n = 2; pc = true; range = 2
+                        break
+                    case 14:
+                        n = 1; range = 3
+                        break
+                    case 15:
+                        n = 1; pc = true; range = 2
+                        break
+                    case 24:
+                        n = 8; pc = true
+                        break
+                    default:
+                        const hint = if ([3, 25, 26, 27, 29, 30].includes(r.kind)) { ": the file was compiled as position-independent code; compile it with -fno-pic" } else if (r.kind >= 16 && r.kind <= 23) { ": thread-local variables are not supported" } else { "" }
+                        throw new Error(`${f.path}: relocation kind ${r.kind} in ${sec.name} is not supported${hint}`)
+                }
+            } else {
+                switch (r.kind) {
+                    case 1:
+                        break
+                    case 2: case 4:
+                        pc = true
+                        break
+                    case 20:
+                        n = 2; range = 3
+                        break
+                    case 21:
+                        n = 2; pc = true; range = 2
+                        break
+                    case 22:
+                        n = 1; range = 3
+                        break
+                    case 23:
+                        n = 1; pc = true; range = 2
+                        break
+                    default:
+                        throw new Error(`${f.path}: relocation kind ${r.kind} in ${sec.name} is not supported (only absolute and PC-relative ones are)`)
+                }
+            }
+            const at = place + sec.loadShift - o.base
+            // The number to add: in the relocation entry (64-bit objects), or stored in the place itself
+            // (32-bit ones).
+            let addend = r.addend
+            if (!r.rela) {
+                addend = if (n == 4) { getI32(memory, at) } else if (n == 2) { getU16(memory, at) } else { getU8(memory, at) }
+                if (n < 4 && addend >= 1 << (n * 8 - 1)) { addend -= 1 << (n * 8) }
+            }
+            let value = target + addend - (if (pc) { place } else { 0 })
+            if (n < 8 && range != 0) {
+                const bits = n * 8
+                const top = 1 << bits
+                // A 16-bit address stored as "symbol + 0xFFFE" may also mean "symbol - 2"
+                if (range == 3 && !r.rela && value < 0 && value + top >= 0) { value += top }
+                let fits: boolean
+                switch (range) {
+                    case 1:
+                        fits = value >= 0 && value < top
+                        break
+                    case 2:
+                        fits = value >= -(top / 2) && value < top / 2
+                        break
+                    default:
+                        fits = value >= -(top / 2) && value < top
+                }
+                if (!fits) {
+                    const name = f.symbols[r.symbol].name
+                    const what = if (name != "") { `\`${name}\`` } else { "a label" }
+                    if (pc) {
+                        throw new Error(`${f.path}: ${what} is too far from the code in ${sec.name} that jumps to it or reads it (${value} bytes; the instruction can reach ${top / 2})`)
+                    }
+                    throw new Error(`${f.path}: the address of ${what} (${hex(value)}) does not fit in the ${bits} bits that the code in ${sec.name} has for it${if (bits == 16) { " (16-bit code reaches addresses below 0x10000 only: is `--base` right?)" } else if (o.format == "efi") { " (a UEFI program reaches data with name(%rip) and stores addresses with .quad)" } else if (f.is64) { " (64-bit code built the usual way must be linked below 2 GiB)" } else { "" }}`)
+                }
+            }
+            if (n == 8) {
+                putU32(memory, at, value)
+                putU32(memory, at + 4, value >> 32)
+                absolutes.push(place)
+            } else if (n == 4) {
+                putU32(memory, at, value)
+                if (!pc) {
+                    narrowAbsolutes += 1
+                    if (f.symbols[r.symbol].shndx != SHN_ABS) { narrowPlaces.push(place) }
+                }
+            } else if (n == 2) {
+                putU16(memory, at, value)
+            } else {
+                memory[at] = u8(value)
+            }
+            if (n < 4 && !pc && f.symbols[r.symbol].shndx != SHN_ABS) { smallAbsolutes += 1 }
+            patched += 1
+        }
+    }
+    if (!l.undefined.isEmpty()) {
+        throw new Error(`undefined: ${l.undefined.join(", ")} (no input file defines ${if (l.undefined.length == 1) { "it" } else { "them" }})`)
+    }
+    if (o.format == "binary") {
+        // A flat binary: the bytes from the base address up, and nothing else.
+        writeOutput(o.output, memory)
+        if (!o.quiet) { print(`${o.output}: ${memory.length} bytes, to be loaded at ${hex(o.base)}; ${patched} addresses filled in`) }
+        return
+    }
+    if (sharedKind == "so") {
+        const listed = exportList(o, l)
+        if (elf64) {
+            if (!narrowPlaces.isEmpty()) {
+                throw new Error(`the code holds ${narrowPlaces.length} address(es) in 32 bits. A 64-bit shared library is loaded anywhere: reach data with name(%rip) and store addresses with .quad`)
+            }
+            writeSo64(o, memory, imageEnd, lastEnd, absolutes, listed)
+            if (!o.quiet) { print(`${o.output}: a 64-bit Linux shared library; ${listed.length} exported function(s), ${absolutes.length} address(es) listed for the loader to adjust; ${patched} addresses filled in`) }
+            return
+        }
+        if (o.tlsSlot != "") {
+            const g = l.globals.get(o.tlsSlot)
+            if (g == null) { throw new Error(`\`--tls-slot ${o.tlsSlot}\`: no input file defines it`) }
+            const at = l.definedAddress(g.file, g.symbol)
+            if (at == null) { throw new Error(`\`--tls-slot ${o.tlsSlot}\` is not defined in a section`) }
+            o.tlsAddr = at
+        }
+        writeSo(o, memory, imageEnd, lastEnd, narrowPlaces, listed)
+        if (!o.quiet) { print(`${o.output}: a 32-bit Linux shared library; ${listed.length} exported function(s), ${narrowPlaces.length} address(es) listed for the loader to adjust; ${patched} addresses filled in`) }
+        return
+    }
+    let entry = 0
+    const entryDef = l.globals.get(o.entry)
+    if (entryDef != null) {
+        entry = l.definedAddress(entryDef.file, entryDef.symbol) ?? 0
+    } else {
+        const p = provided.get(o.entry)
+        if (p == null) {
+            throw new Error(`the entry point \`${o.entry}\` is not defined (it must be a global symbol)`)
+        }
+        entry = p
+    }
+    if (o.format == "efi") {
+        if (narrowAbsolutes > 0) {
+            throw new Error(`the code holds ${narrowAbsolutes} address(es) in 32 bits. The firmware loads a UEFI program wherever it has room and can only adjust full 64-bit addresses: reach data with name(%rip) and store addresses with .quad`)
+        }
+        writeEfi(o, memory, starts, ends, absolutes, entry)
+        if (!o.quiet) { print(`${o.output}: a UEFI program; entry ${hex(entry)}, ${absolutes.length} address(es) listed for the firmware to adjust; ${patched} addresses filled in`) }
+        return
+    }
+    if (o.format == "macho") {
+        if (narrowAbsolutes > 0) {
+            throw new Error(`the code holds ${narrowAbsolutes} address(es) in 32 bits. macOS loads a program wherever it likes and can only adjust full 64-bit addresses: reach data with name(%rip) and store addresses with .quad`)
+        }
+        writeMacho(o.output, memory, o.base, ends[1], starts[3], ends[4], idataStart, machoNames, machoLibs, machoWeak, absolutes, entry, o.arm64)
+        if (!o.quiet) { print(`${o.output}: a macOS ${if (o.arm64) { "arm64" } else { "x86-64" }} program; entry ${hex(entry)}, ${machoNames.length} imported function(s) of libSystem and other dylibs, ${absolutes.length} address(es) listed for the loader to adjust; ${patched} addresses filled in`) }
+        return
+    }
+    if (o.format == "pe") {
+        if (sharedKind == "dll") {
+            const listed = exportList(o, l)
+            writeWindows(o, memory, starts, ends, idata, idataStart, iat, entry, true, true, narrowPlaces, listed, (0, 0))
+            if (!o.quiet) { print(`${o.output}: a 32-bit Windows DLL; ${listed.length} exported function(s), ${narrowPlaces.length} address(es) listed for the loader to adjust, ${l.imports.size} imported function(s); ${patched} addresses filled in`) }
+            return
+        }
+        // An address held in 16 or 8 bits cannot be listed: such a program stays at its address
+        const movable = smallAbsolutes == 0
+        const none: integer[] = []
+        const noExports: (string, integer)[] = []
+        writeWindows(o, memory, starts, ends, idata, idataStart, iat, entry, movable, false, if (movable) { narrowPlaces } else { none }, noExports, (0, 0))
+        if (!o.quiet) { print(`${o.output}: a 32-bit Windows program; entry ${hex(entry)}, ${l.imports.size} imported function(s), ${if (movable) { `${narrowPlaces.length} address(es) listed for Windows to adjust` } else { `loaded only at ${hex(o.base - PAGE)} (${smallAbsolutes} address(es) held in 16 or 8 bits)` }}; ${patched} addresses filled in`) }
+        return
+    }
+    if (o.format == "pe64") {
+        if (o.aslr && narrowAbsolutes > 0) {
+            throw new Error(`the code holds ${narrowAbsolutes} address(es) in 32 bits. With \`--aslr\` Windows may load the program above 4 GiB and can only adjust full 64-bit addresses: reach data with name(%rip) and store addresses with .quad (or leave out \`--aslr\`)`)
+        }
+        const isDll = sharedKind == "dll"
+        const dllExports = if (isDll) { exportList(o, l) } else { [] }
+        writeWindows(o, memory, starts, ends, idata, idataStart, iat, entry, o.aslr, isDll, absolutes, dllExports, exceptionTable(o, files, memory, starts, ends))
+        if (!o.quiet && isDll) { print(`${o.output}: a 64-bit Windows DLL; ${dllExports.length} exported function(s), ${absolutes.length} address(es) listed for Windows to adjust, ${l.imports.size} imported function(s); ${patched} addresses filled in`) }
+        if (!o.quiet && !isDll) { print(`${o.output}: a 64-bit Windows program; entry ${hex(entry)}, ${l.imports.size} imported function(s)${if (o.aslr) { `, ${absolutes.length} address(es) listed for Windows to adjust` } else { "" }}; ${patched} addresses filled in`) }
+        return
+    }
+
+    // 4. The file: headers, the image's bytes, then the symbol table and section headers.
+    const w = new Writer()
+    // Loadable segments: one for each run of output sections that may be used the same way.
+    const segments: (integer, integer, integer, integer, integer)[] = []
+    let segStart = -1
+    let segEnd = 0
+    let segFlags = 0
+    let segShift = 0
+    for (const oi of 0..outs.length + 1) {
+        let fl = -1
+        if (oi < outs.length) {
+            const out = outs[oi]
+            // The fixed layout always has its text segment, even when it is empty
+            if (out.end <= out.start && !(oi == 0 && !custom)) { continue }
+            fl = if ((out.flags & SHF_EXEC) != 0) { 5 } else if ((out.flags & SHF_WRITE) != 0) { 6 } else { 4 }
+            if (segStart >= 0 && fl == segFlags && segShift == 0 && out.lma == out.start) {
+                segEnd = out.end
+                continue
+            }
+        }
+        if (segStart >= 0) {
+            const storedEnd = if (segEnd + segShift < imageEnd) { segEnd + segShift } else { imageEnd }
+            segments.push((segStart, if (storedEnd > segStart + segShift) { storedEnd - segStart - segShift } else { 0 }, segEnd - segStart, segFlags, segShift))
+        }
+        if (oi < outs.length) {
+            segStart = outs[oi].start
+            segEnd = outs[oi].end
+            segFlags = fl
+            segShift = outs[oi].lma - outs[oi].start
+        }
+    }
+    // Where a segment's bytes are in the file; one with none points at the end of the image
+    const fileAt = (start: integer, filesz: integer, shift: integer): integer =>
+        if (filesz == 0 && start + shift > imageEnd) { HEADERS + imageEnd - o.base } else { HEADERS + start + shift - o.base }
+    const names = new StrTab()
+    const headers: SectionHeader[] = [newSection("", 0, 0)]
+    const headerOf: integer[] = []      // the section header index of each output section, or 0
+    for (const out of outs) {
+        if (out.end > out.start) {
+            const h = newSection(out.name, if (out.stored == 1 || out.end <= imageEnd) { SHT_PROGBITS } else { SHT_NOBITS }, out.flags)
+            h.addr = out.start
+            h.offset = fileAt(out.start, if (out.stored == 1 || out.end <= imageEnd) { 1 } else { 0 }, out.lma - out.start)
+            h.size = out.end - out.start
+            h.align = out.headerAlign
+            headerOf.push(headers.length)
+            headers.push(h)
+        } else {
+            headerOf.push(0)
+        }
+    }
+    // The symbol table: the named symbols of the input files, then the layout's own names.
+    const symtab = new Writer()
+    const symstr = new StrTab()
+    let firstGlobal = 0
+    if (!o.strip) {
+        const sectionIndex = (value: integer): integer => {
+            for (const oi of 0..outs.length) {
+                if (headerOf[oi] != 0 && value >= outs[oi].start && value < outs[oi].end) { return headerOf[oi] }
+            }
+            for (const oi of 0..outs.length) {
+                if (headerOf[oi] != 0 && value == outs[oi].end) { return headerOf[oi] }
+            }
+            return SHN_ABS
+        }
+        const putSymbol = (name: string, value: integer, size: integer, info: integer, shndx: integer) => {
+            if (elf64) {
+                symtab.put32(symstr.add(name))
+                symtab.put8(info)
+                symtab.put8(0)
+                symtab.put16(shndx)
+                symtab.put64(value)
+                symtab.put64(size)
+            } else {
+                symtab.put32(symstr.add(name))
+                symtab.put32(value)
+                symtab.put32(size)
+                symtab.put8(info)
+                symtab.put8(0)
+                symtab.put16(shndx)
+            }
+        }
+        putSymbol("", 0, 0, 0, 0)
+        for (const pass of 0..2) {
+            if (pass == 1) { firstGlobal = if (elf64) { symtab.len() / 24 } else { symtab.len() / 16 } }
+            for (const fi of 0..files.length) {
+                const f = files[fi]
+                for (const si of 0..f.symbols.length) {
+                    const sym = f.symbols[si]
+                    if (sym.name == "" || sym.name.startsWith(".L") || sym.kind == STT_SECTION || sym.kind == 4 || sym.shndx == SHN_UNDEF) { continue }
+                    const local = sym.bind == STB_LOCAL
+                    if (local != (pass == 0)) { continue }
+                    let value = 0
+                    if (sym.shndx == SHN_COMMON) {
+                        value = l.commons.get(sym.name) ?? 0
+                    } else if (sym.shndx == SHN_ABS) {
+                        value = sym.value
+                    } else {
+                        if (sym.shndx >= f.sections.length || f.sections[sym.shndx].outAddr < 0) { continue }
+                        value = f.sections[sym.shndx].outAddr + sym.value
+                    }
+                    if (!local) {
+                        // Only the definition that won
+                        const g = l.globals.get(sym.name)
+                        if (g == null || g.file != fi || g.symbol != si) { continue }
+                    }
+                    putSymbol(sym.name, value, sym.size, (sym.bind << 4) | sym.kind, if (sym.shndx == SHN_ABS) { SHN_ABS } else { sectionIndex(value) })
+                }
+            }
+        }
+        for (const name of provided.keys()) {
+            const value = provided.get(name) ?? 0
+            putSymbol(name, value, 0, STB_GLOBAL << 4, sectionIndex(value))
+        }
+    }
+    // A dynamic program: its part goes after the image's bytes, on a page boundary of the file
+    const dynFile = alignUp(HEADERS + imageEnd - o.base, PAGE)
+    // An arm64 dynamic program also has PT_TLS: see putDynamicHeaders
+    const nphdr = segments.length + (if (dynamic) { if (arm64 || !elf64) { 7 } else { 6 } } else { 0 })
+    let tail = HEADERS + imageEnd - o.base      // what comes after the image's bytes
+    if (dynamic) { tail = dynFile + dynw.len() }
+    // The debug sections: after the image's bytes, before the symbol table; see `debugSections`
+    const noDebug: DebugSection[] = []
+    const debug = if (custom || arm || riscv || arm64 || !elf64 && wide) { noDebug } else { debugSections(files, l) }
+    for (const d of debug) {
+        const h = newSection(d.name, SHT_PROGBITS, 0)
+        h.offset = tail
+        h.size = d.data.length
+        h.align = 1
+        headers.push(h)
+        tail += d.data.length
+    }
+    const symtabHeader = newSection(".symtab", SHT_SYMTAB, 0)
+    const strtabHeader = newSection(".strtab", SHT_STRTAB, 0)
+    if (!o.strip) {
+        tail = alignUp(tail, 8)
+        symtabHeader.offset = tail
+        symtabHeader.size = symtab.len()
+        symtabHeader.align = 8
+        symtabHeader.entsize = if (elf64) { 24 } else { 16 }
+        symtabHeader.link = headers.length + 1
+        symtabHeader.info = firstGlobal
+        headers.push(symtabHeader)
+        tail += symtab.len()
+        strtabHeader.offset = tail
+        strtabHeader.size = symstr.bytes.len()
+        headers.push(strtabHeader)
+        tail += symstr.bytes.len()
+    }
+    const strtab = newSection(".shstrtab", SHT_STRTAB, 0)
+    headers.push(strtab)
+    for (const h of headers) {
+        names.add(h.name)
+    }
+    const shstrAt = tail
+    strtab.offset = shstrAt
+    strtab.size = names.bytes.len()
+    const shoff = alignUp(shstrAt + strtab.size, if (elf64) { 8 } else { 4 })
+
+    if (elf64) {
+        if (riscv) {
+            writeHeader64For(w, MACHINE_RISCV, riscvFlags, ELF_EXEC, entry, 64, segments.length, shoff, headers.length, headers.length - 1)
+        } else if (arm64) {
+            writeHeader64For(w, MACHINE_AARCH64, 0, ELF_EXEC, entry, 64, nphdr, shoff, headers.length, headers.length - 1)
+        } else {
+            writeHeader64(w, ELF_EXEC, entry, 64, nphdr, shoff, headers.length, headers.length - 1)
+        }
+        if (dynamic) { putDynamicHeaders(w, true, false, o.base, dynFile, dynStart, dynw.len(), dynamicAt, nphdr, arm64) }
+        for (const (start, filesz, memsz, flags, shift) of segments) {
+            w.put32(1)                              // a loadable segment
+            w.put32(flags)
+            // RISC-V firmware: `load` as in 32-bit images; x86-64 programs: as always
+            w.put64(if (riscv) { fileAt(start, filesz, shift) } else { HEADERS + start - o.base })   // where it is in the file
+            w.put64(start)                          // its address
+            w.put64(if (riscv) { start + shift } else { start })    // where it is stored (physical address)
+            w.put64(filesz)
+            w.put64(memsz)
+            w.put64(PAGE)
+        }
+        if (dynamic) { putDynamicHeaders(w, true, true, o.base, dynFile, dynStart, dynw.len(), dynamicAt, nphdr, arm64) }
+    } else {
+        if (lastEnd > 0x1_0000_0000 || entry >= 0x1_0000_0000 || o.base < 0) {
+            throw new Error("a 32-bit ELF image cannot hold addresses of 4 GiB and above: use `--format elf64`, or a lower `--base`")
+        }
+        if (arm) {
+            writeHeaderFor(w, MACHINE_ARM, ARM_EABI_FLAGS, ELF_EXEC, entry, 52, segments.length, shoff, headers.length, headers.length - 1)
+        } else if (riscv) {
+            writeHeaderFor(w, MACHINE_RISCV, riscvFlags, ELF_EXEC, entry, 52, segments.length, shoff, headers.length, headers.length - 1)
+        } else {
+            writeHeader(w, ELF_EXEC, entry, 52, nphdr, shoff, headers.length, headers.length - 1)
+        }
+        if (dynamic) { putDynamicHeaders(w, false, false, o.base, dynFile, dynStart, dynw.len(), dynamicAt, nphdr, false) }
+        for (const (start, filesz, memsz, flags, shift) of segments) {
+            w.put32(1)                              // a loadable segment
+            w.put32(fileAt(start, filesz, shift))  // where it is in the file
+            w.put32(start)                          // its address
+            w.put32(start + shift)                  // where it is stored (physical address; = its address unless `load`)
+            w.put32(filesz)
+            w.put32(memsz)
+            w.put32(flags)
+            w.put32(PAGE)
+        }
+        if (dynamic) { putDynamicHeaders(w, false, true, o.base, dynFile, dynStart, dynw.len(), dynamicAt, nphdr, false) }
+    }
+    if (w.len() > INTERP_AT) {
+        throw new Error(`the layout makes ${segments.length} segments: too many for the room the headers have`)
+    }
+    if (dynamic) {
+        w.zeros(INTERP_AT - w.len())
+        w.putBytes(text.toBytes(interpreter(elf64, arm64)))
+        w.put8(0)
+    }
+    w.zeros(HEADERS - w.len())
+    w.putBytes(memory)
+    if (dynamic) {
+        w.zeros(dynFile - w.len())
+        w.putBytes(dynw.data)
+    }
+    for (const d of debug) { w.putBytes(d.data) }
+    if (!o.strip) {
+        w.zeros(symtabHeader.offset - w.len())
+        w.putBytes(symtab.data)
+        w.putBytes(symstr.bytes.data)
+    }
+    w.putBytes(names.bytes.data)
+    w.align(if (elf64) { 8 } else { 4 }, 0)
+    for (const h of headers) {
+        if (elf64) { writeSectionHeader64(w, h, names.add(h.name)) } else { writeSectionHeader(w, h, names.add(h.name)) }
+    }
+    writeOutput(o.output, w.data)
+    // A Multiboot boot loader looks for its header in the first 8 KiB of the file.
+    const hasMultiboot = files.some(f => f.sections.some(s => s.name == ".multiboot"))
+    if ((custom || o.first.includes(".multiboot")) && hasMultiboot) {
+        let found = -1
+        let at = 0
+        while (at + 12 <= 8192 && at + 12 <= w.len()) {
+            const magic = getU32(w.data, at)
+            if (magic == 0x1BADB002 && (magic + getU32(w.data, at + 4) + getU32(w.data, at + 8)) & 0xFFFF_FFFF == 0) {
+                found = at
+                break
+            }
+            at += 4
+        }
+        if (found < 0) {
+            throw new Error("no valid Multiboot header in the first 8 KiB: a boot loader will not start this image (is the boot code's `.multiboot` section there?)")
+        }
+        if (!o.quiet) { print(`  multiboot header at file offset ${found}: a Multiboot boot loader (GRUB, QEMU -kernel) will accept this image`) }
+    }
+    if (o.quiet) { return }
+    if (custom) {
+        print(`${o.output}: entry ${hex(entry)}; ${patched} addresses filled in`)
+        for (const out of outs) {
+            print(`  ${out.name.padEnd(12)} ${hex(out.start)} - ${hex(out.end)}  ${out.end - out.start} bytes${if (out.stored == 1) { "" } else { " (zeroed, not in the file)" }}`)
+        }
+    } else {
+        print(`${o.output}: entry ${hex(entry)}, text ${ends[1] - starts[0]} bytes at ${hex(starts[0])}, rodata ${ends[2] - starts[2]}, data ${ends[3] - starts[3]}, bss ${ends[4] - starts[4]}; ${patched} addresses filled in`)
+    }
+}
+
+const INTERP_AT = 0x300     // where the interpreter's name is in the first page (after the program headers)
+
+function interpreter(elf64: boolean, arm64: boolean): string => if (arm64) { "/lib/ld-linux-aarch64.so.1" } else if (elf64) { "/lib64/ld-linux-x86-64.so.2" } else { "/lib/ld-linux.so.2" }
+
+// The program headers a dynamic program has besides its loadable segments.
+function putDynamicHeaders(w: Writer, elf64: boolean, tail: boolean, base: integer, dynFile: integer, dynStart: integer, dynLen: integer, dynamicAt: integer, nphdr: integer, arm64: boolean) {
+    const hdr = if (elf64) { 64 } else { 52 }
+    const entsize = if (elf64) { 56 } else { 32 }
+    const ph = (kind: integer, flags: integer, off: integer, vaddr: integer, filesz: integer, memsz: integer, align: integer) => {
+        if (elf64) {
+            w.put32(kind)
+            w.put32(flags)
+            w.put64(off)
+            w.put64(vaddr)
+            w.put64(vaddr)
+            w.put64(filesz)
+            w.put64(memsz)
+            w.put64(align)
+        } else {
+            w.put32(kind)
+            w.put32(off)
+            w.put32(vaddr)
+            w.put32(vaddr)
+            w.put32(filesz)
+            w.put32(memsz)
+            w.put32(flags)
+            w.put32(align)
+        }
+    }
+    const low = base - PAGE
+    if (!tail) {
+        ph(1, 4, 0, low, PAGE, PAGE, PAGE)                                        // PT_LOAD: the first page, read only
+        ph(6, 4, hdr, low + hdr, nphdr * entsize, nphdr * entsize, if (elf64) { 8 } else { 4 })   // PT_PHDR
+        ph(3, 4, INTERP_AT, low + INTERP_AT, interpreter(elf64, arm64).length + 1, interpreter(elf64, arm64).length + 1, 1)   // PT_INTERP
+    } else {
+        ph(1, 6, dynFile, dynStart, dynLen, dynLen, PAGE)                     // PT_LOAD: the dynamic part
+        ph(2, 6, dynFile + dynamicAt, dynStart + dynamicAt, dynLen - dynamicAt, dynLen - dynamicAt, if (elf64) { 8 } else { 4 })   // PT_DYNAMIC
+        ph(0x6474e551, 6, 0, 0, 0, 0, 16)                                         // PT_GNU_STACK
+        if (arm64) { ph(7, 4, dynFile, dynStart, 0, 16, 16) }
+        if (!arm64 && !elf64) { ph(7, 4, dynFile, dynStart, 0, 4, 4) }
+    }
+}
+
+const FILE_ALIGN = 512              // section contents start at multiples of this in a PE file
+
+// The import table: for each DLL, a directory entry pointing at two lists of the functions wanted.
+function buildImports(o: Options, files: ObjectFile[], l: Linker, w: Writer, start: integer, slotSize: integer, imageBase: integer): (integer, integer) {
+    // The functions asked for, grouped by DLL (in the order first used).
+    const dlls: string[] = []
+    const wanted: Map<string, string[]> = new Map()
+    for (const f of files) {
+        for (const sym of f.symbols) {
+            if (sym.shndx == SHN_UNDEF && sym.name.startsWith("__imp_") && l.globals.get(sym.name) == null) {
+                const name = sym.name.slice(6)
+                const dll = o.dlls.get(name) ?? "kernel32.dll"
+                if (!dlls.includes(dll)) {
+                    dlls.push(dll)
+                    wanted.set(dll, [])
+                }
+                const list = wanted.get(dll) ?? []
+                if (!list.includes(name)) { list.push(name) }
+            }
+        }
+    }
+    if (dlls.isEmpty()) { return (0, 0) }
+    const rva = (at: integer): integer => start + at - imageBase
+    // Sizes first: directory, then per DLL a lookup list and an address list (each ending in 0).
+    const dirSize = (dlls.length + 1) * 20
+    let lists = 0
+    for (const d of dlls) { lists += ((wanted.get(d) ?? []).length + 1) * slotSize }
+    const lookupAt = alignUp(dirSize, slotSize)
+    const addressAt = lookupAt + lists
+    let namesAt = addressAt + lists
+    // Where each function's "hint and name" entry and each DLL's name go.
+    const entryAt: Map<string, integer> = new Map()
+    for (const d of dlls) {
+        for (const name of wanted.get(d) ?? []) {
+            entryAt.set(name, namesAt)
+            namesAt += alignUp(2 + name.length + 1, 2)
+        }
+    }
+    const dllNameAt: Map<string, integer> = new Map()
+    for (const d of dlls) {
+        dllNameAt.set(d, namesAt)
+        namesAt += alignUp(d.length + 1, 2)
+    }
+    // The directory.
+    let lk = lookupAt
+    let ad = addressAt
+    for (const d of dlls) {
+        w.put32(rva(lk))                       // the lookup list
+        w.put32(0)
+        w.put32(0)
+        w.put32(rva(dllNameAt.get(d) ?? 0))  // the DLL's name
+        w.put32(rva(ad))                       // the address list
+        const n = (wanted.get(d) ?? []).length + 1
+        lk += n * slotSize
+        ad += n * slotSize
+    }
+    w.zeros(20 + lookupAt - dirSize)
+    // The two lists (identical until Windows fills in the second).
+    for (const pass of 0..2) {
+        let slot = if (pass == 0) { lookupAt } else { addressAt }
+        for (const d of dlls) {
+            for (const name of wanted.get(d) ?? []) {
+                if (slotSize == 8) { w.put64(rva(entryAt.get(name) ?? 0)) } else { w.put32(rva(entryAt.get(name) ?? 0)) }
+                if (pass == 1) { l.imports.set(`__imp_${name}`, start + slot) }
+                slot += slotSize
+            }
+            if (slotSize == 8) { w.put64(0) } else { w.put32(0) }
+            slot += slotSize
+        }
+    }
+    for (const d of dlls) {
+        for (const name of wanted.get(d) ?? []) {
+            w.put16(0)                                        // hint: none
+            w.putBytes(text.toBytes(name))
+            w.put8(0)
+            w.align(2, 0)
+        }
+    }
+    for (const d of dlls) {
+        w.putBytes(text.toBytes(d))
+        w.put8(0)
+        w.align(2, 0)
+    }
+    return (addressAt, lists)
+}
+
+const LINKER_MAJOR = 0      // the linker version in the headers: the Aevium release it belongs to (aevium 0.1)
+const LINKER_MINOR = 1
+const PE_AT = 120           // where the PE headers start, after the DOS stub
+const DEBUG_DIR = 32        // bytes kept at the end of .rdata for the debug directory (one entry of 28 bytes)
+const LOAD_CONFIG = 0x148   // the load configuration of an x86-64 image (IMAGE_LOAD_CONFIG_DIRECTORY64 of the Windows 11 SDK, 10.0.26100)
+
+// The DOS header and its little program that says "This program cannot be run in DOS mode", then at offset 60
+// where the PE headers start.
+function putDosStub(w: Writer) {
+    w.putBytes([0x4D, 0x5A, 0x78, 0x00, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00])
+    w.zeros(14)
+    w.put8(0x40)
+    w.zeros(35)
+    w.put32(PE_AT)
+    w.putBytes([0x0E, 0x1F, 0xBA, 0x0E, 0x00, 0xB4, 0x09, 0xCD, 0x21, 0xB8, 0x01, 0x4C, 0xCD, 0x21])
+    w.putBytes(text.toBytes("This program cannot be run in DOS mode.$"))
+    w.zeros(2)
+}
+
+// Text as UTF-16 (what Windows' resources hold), ending in a 0.
+function putUtf16(w: Writer, s: string) {
+    const b = text.toBytes(s)
+    let i = 0
+    while (i < b.length) {
+        const c = integer(b[i])
+        let cp = c
+        let n = 1
+        if (c >= 0xF0 && i + 3 < b.length) {
+            cp = ((c & 7) << 18) | ((integer(b[i + 1]) & 63) << 12) | ((integer(b[i + 2]) & 63) << 6) | (integer(b[i + 3]) & 63)
+            n = 4
+        } else if (c >= 0xE0 && i + 2 < b.length) {
+            cp = ((c & 15) << 12) | ((integer(b[i + 1]) & 63) << 6) | (integer(b[i + 2]) & 63)
+            n = 3
+        } else if (c >= 0xC0 && i + 1 < b.length) {
+            cp = ((c & 31) << 6) | (integer(b[i + 1]) & 63)
+            n = 2
+        }
+        if (cp >= 0x10000) {
+            w.put16(0xD800 + ((cp - 0x10000) >> 10))
+            w.put16(0xDC00 + ((cp - 0x10000) & 0x3FF))
+        } else {
+            w.put16(cp)
+        }
+        i += n
+    }
+    w.put16(0)
+}
+
+// The numbers of a version: "1.2.3" -> [1, 2, 3, 0] (four of them, each 0 to 65535; the digits at the start
+// of each part count, so "1.2.0-beta" is 1.2.0.0).
+function versionParts(v: string): integer[] {
+    const out: integer[] = []
+    for (const part of v.split(".")) {
+        if (out.length < 4) {
+            let n = 0
+            let digits = true
+            for (const c of part) {
+                const d = "0123456789".indexOf(c)
+                if (d < 0) { digits = false }
+                if (digits) { n = if (n * 10 + d > 65535) { 65535 } else { n * 10 + d } }
+            }
+            out.push(n)
+        }
+    }
+    while (out.length < 4) { out.push(0) }
+    return out
+}
+
+// One block of a version resource: its size, the size of its value, its kind (0 bytes, 1 text), its key, the
+// value, then the blocks inside it.
+function versionBlock(key: string, value: Writer, valueLength: integer, kind: integer, children: Writer[]): Writer {
+    const w = new Writer()
+    w.put16(0)
+    w.put16(valueLength)
+    w.put16(kind)
+    putUtf16(w, key)
+    w.align(4, 0)
+    w.putBytes(value.data)
+    for (const c of children) {
+        w.align(4, 0)
+        w.putBytes(c.data)
+    }
+    putU16(w.data, 0, w.len())
+    return w
+}
+
+function versionString(key: string, value: string): Writer {
+    const v = new Writer()
+    putUtf16(v, value)
+    return versionBlock(key, v, v.len() / 2, 1, [])
+}
+
+// The version block (VS_VERSIONINFO) Windows shows under a file's Properties: the project's name and version,
+// the file's name; US English, UTF-16 text.
+function versionInfo(o: Options, dll: boolean): Writer {
+    const file = dllFileName(o.output)
+    const dot = file.lastIndexOf(".")
+    const stem = if (dot > 0) { file.slice(0, dot) } else { file }
+    const name = if (o.product != "") { o.product } else { "Aevium program" }
+    const version = if (o.productVersion != "") { o.productVersion } else { "0.0.0.0" }
+    const n = versionParts(version)
+    const fixed = new Writer()
+    fixed.put32(0xFEEF04BD)        // VS_FIXEDFILEINFO: its signature, structure version 1.0
+    fixed.put32(0x00010000)
+    fixed.put32((n[0] << 16) | n[1])   // the file's version, then the product's (the same)
+    fixed.put32((n[2] << 16) | n[3])
+    fixed.put32((n[0] << 16) | n[1])
+    fixed.put32((n[2] << 16) | n[3])
+    fixed.put32(0x3F)              // the flags that mean something here, and the flags: none (no debug, pre-release or patched build)
+    fixed.put32(0)
+    fixed.put32(0x00040004)        // for 32- or 64-bit Windows (VOS_NT_WINDOWS32)
+    fixed.put32(if (dll) { 2 } else { 1 })   // a DLL or a program
+    fixed.put32(0)                 // subtype, and the file's date (none)
+    fixed.put32(0)
+    fixed.put32(0)
+    const strings = versionBlock("040904B0", new Writer(), 0, 1, [
+        versionString("FileDescription", name),
+        versionString("FileVersion", version),
+        versionString("InternalName", stem),
+        versionString("OriginalFilename", file),
+        versionString("ProductName", name),
+        versionString("ProductVersion", version),
+    ])
+    const translation = new Writer()
+    translation.put16(0x0409)      // US English, UTF-16 (code page 1200)
+    translation.put16(1200)
+    return versionBlock("VS_VERSION_INFO", fixed, 52, 0, [
+        versionBlock("StringFileInfo", new Writer(), 0, 1, [strings]),
+        versionBlock("VarFileInfo", new Writer(), 0, 1, [versionBlock("Translation", translation, 4, 0, [])]),
+    ])
+}
+
+// The manifest of a program: it runs with the rights of whoever starts it (no "run as administrator" guess
+// from its name), and it was made for Windows 10 and 11.
+const MANIFEST = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n" +
+    "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\r\n" +
+    "  <trustInfo xmlns=\"urn:schemas-microsoft-com:asm.v3\">\r\n" +
+    "    <security>\r\n" +
+    "      <requestedPrivileges>\r\n" +
+    "        <requestedExecutionLevel level=\"asInvoker\" uiAccess=\"false\"/>\r\n" +
+    "      </requestedPrivileges>\r\n" +
+    "    </security>\r\n" +
+    "  </trustInfo>\r\n" +
+    "  <compatibility xmlns=\"urn:schemas-microsoft-com:compatibility.v1\">\r\n" +
+    "    <application>\r\n" +
+    "      <supportedOS Id=\"{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}\"/>\r\n" +
+    "    </application>\r\n" +
+    "  </compatibility>\r\n" +
+    "</assembly>\r\n"
+
+// A directory of the resource tree with `count` entries (that follow it), all named by number.
+function putResourceDirectory(w: Writer, count: integer) {
+    w.put32(0)                     // characteristics, time stamp, version
+    w.put32(0)
+    w.put32(0)
+    w.put16(0)                     // entries named by text
+    w.put16(count)                 // entries named by number
+}
+
+// The resources of a program or DLL: the version block (kind 16, RT_VERSION) and, in a program, the manifest
+// (kind 24, RT_MANIFEST), each named 1, in US English.
+function resourceSection(o: Options, start: integer, imageBase: integer, dll: boolean): Writer {
+    const kinds: integer[] = [16]
+    const blobs: u8[][] = [versionInfo(o, dll).data]
+    if (!dll) {
+        kinds.push(24)
+        blobs.push(text.toBytes(MANIFEST))
+    }
+    const n = kinds.length
+    const names = 16 + 8 * n          // per kind: a directory of one name,
+    const langs = names + 24 * n      // per name: a directory of one language,
+    const entries = langs + 24 * n    // per language: the data entry
+    let at = alignUp(entries + 16 * n, 8)
+    const dataAt: integer[] = []
+    for (const b of blobs) {
+        dataAt.push(at)
+        at = alignUp(at + b.length, 8)
+    }
+    const w = new Writer()
+    putResourceDirectory(w, n)
+    for (const k of 0..n) {
+        w.put32(kinds[k])
+        w.put32(0x8000_0000 | (names + 24 * k))   // (the top bit: a directory)
+    }
+    for (const k of 0..n) {
+        putResourceDirectory(w, 1)
+        w.put32(1)
+        w.put32(0x8000_0000 | (langs + 24 * k))
+    }
+    for (const k of 0..n) {
+        putResourceDirectory(w, 1)
+        w.put32(0x0409)
+        w.put32(entries + 16 * k)
+    }
+    for (const k of 0..n) {
+        w.put32(start + dataAt[k] - imageBase)
+        w.put32(blobs[k].length)
+        w.put32(0)                 // code page, reserved
+        w.put32(0)
+    }
+    for (const k of 0..n) {
+        w.zeros(dataAt[k] - w.len())
+        w.putBytes(blobs[k])
+    }
+    w.align(8, 0)
+    return w
+}
+
+// The last step for every Windows program and DLL: the time stamp is a number made from the file's bytes,
+// written at each of `stampAt`; then the checksum.
+function finishPe(data: u8[], stampAt: integer[]) {
+    let h = 0x811C9DC5
+    for (const b of data) {
+        h = ((h ^ integer(b)) * 0x01000193) & 0xFFFF_FFFF
+    }
+    for (const at of stampAt) { putU32(data, at, h) }
+    let sum = 0
+    let i = 0
+    while (i + 1 < data.length) {
+        sum += integer(data[i]) | (integer(data[i + 1]) << 8)
+        sum = (sum & 0xFFFF) + (sum >> 16)
+        i += 2
+    }
+    if (i < data.length) { sum += integer(data[i]) }
+    sum = (sum & 0xFFFF) + (sum >> 16)
+    sum = (sum & 0xFFFF) + (sum >> 16)
+    putU32(data, PE_AT + 24 + 64, (sum + data.length) & 0xFFFF_FFFF)
+}
+
+// The exception table of a 64-bit Windows image: the `.pdata` sections of the objects, RUNTIME_FUNCTION
+// entries of 12 bytes: a routine's first byte, the byte after it and its unwind information.
+function exceptionTable(o: Options, files: ObjectFile[], memory: u8[], starts: integer[], ends: integer[]): (integer, integer) {
+    let start = -1
+    let end = 0
+    let total = 0
+    for (const f of files) {
+        for (const s of f.sections) {
+            if (s.name == ".pdata" && s.outAddr >= 0 && s.size > 0) {
+                if (start < 0 || s.outAddr < start) { start = s.outAddr }
+                if (s.outAddr + s.size > end) { end = s.outAddr + s.size }
+                total += s.size
+            }
+        }
+    }
+    if (start < 0) { return (0, 0) }
+    if (end - start != total || total % 12 != 0) { throw new Error(".pdata: the exception tables of the object files are not one list of 12-byte entries") }
+    const imageBase = o.base - PAGE
+    const rows: (integer, integer, integer)[] = []
+    for (const k of 0..total / 12) {
+        const at = start + 12 * k - o.base
+        rows.push((getU32(memory, at), getU32(memory, at + 4), getU32(memory, at + 8)))
+    }
+    rows.sort((a, b) => a.0 - b.0)
+    for (const k of 0..rows.length) {
+        const (b, e, u) = rows[k]
+        if (b < starts[0] - imageBase || e > ends[1] - imageBase || e <= b) { throw new Error(`.pdata: the routine at ${hex(b + imageBase)}..${hex(e + imageBase)} is not inside the code`) }
+        if (k > 0 && rows[k - 1].1 > b) { throw new Error(`.pdata: the routines at ${hex(rows[k - 1].0 + imageBase)} and ${hex(b + imageBase)} overlap`) }
+        if (u % 4 != 0 || u < starts[2] - imageBase || u + 4 > ends[2] - imageBase) { throw new Error(`.pdata: the unwind information of the routine at ${hex(b + imageBase)} is not in the read-only data`) }
+        const at = start + 12 * k - o.base
+        putU32(memory, at, b)
+        putU32(memory, at + 4, e)
+        putU32(memory, at + 8, u)
+    }
+    return (start, total)
+}
+
+// Writes a Windows program or DLL, 32-bit (`wide` false: PE32) or 64-bit (PE32+): the DOS stub, the headers.
+function writeWindows(o: Options, memory: u8[], starts: integer[], ends: integer[], idata: Writer, idataStart: integer, iat: (integer, integer), entry: integer, movable: boolean, dll: boolean, places: integer[], exports: (string, integer)[], pdata: (integer, integer)) {
+    const wide = o.format == "pe64"
+    const imageBase = o.base - PAGE
+    const listed = movable || dll
+    const reloc = if (!listed) { new Writer() } else if (wide) { relocTable(places, imageBase) } else { relocTable32(places, imageBase) }
+    const dataEnd = if (ends[4] > starts[4]) { ends[4] } else { ends[3] }
+    const afterData = if (idata.len() > 0) { idataStart + idata.len() } else { dataEnd }
+    const edataStart = alignUp(afterData, PAGE)
+    const edata = if (dll) { exportTable(imageBase, edataStart, dllFileName(o.output), exports) } else { new Writer() }
+    const rsrcStart = alignUp(edataStart + edata.len(), PAGE)
+    const rsrc = resourceSection(o, rsrcStart, imageBase, dll)
+    const relocStart = alignUp(rsrcStart + rsrc.len(), PAGE)
+    // The debug directory: one entry, IMAGE_DEBUG_TYPE_REPRO, in the room kept at the end of .rdata
+    const debugAt = alignUp(ends[2] - DEBUG_DIR, 4)
+    putU32(memory, debugAt + 12 - o.base, 16)
+    // The load configuration, just before it in the room `link` keeps: its size, the rest 0
+    const loadConfig = wide && !o.arm64
+    const configAt = (debugAt - LOAD_CONFIG) / 8 * 8
+    if (loadConfig) { putU32(memory, configAt - o.base, LOAD_CONFIG) }
+    // Name, start, end in memory, end of the bytes stored in the file, characteristics
+    const secs: (string, integer, integer, integer, integer)[] = []
+    secs.push((".text", starts[0], ends[1], ends[1], 0x60000020))                 // code: run, read
+    secs.push((".rdata", starts[2], ends[2], ends[2], 0x40000040))                // read only
+    if (dataEnd > starts[3]) { secs.push((".data", starts[3], dataEnd, ends[3], 0xC0000040)) }     // read, write
+    if (idata.len() > 0) { secs.push((".idata", idataStart, afterData, afterData, 0xC0000040)) }
+    if (dll) { secs.push((".edata", edataStart, edataStart + edata.len(), edataStart + edata.len(), 0x40000040)) }
+    secs.push((".rsrc", rsrcStart, rsrcStart + rsrc.len(), rsrcStart + rsrc.len(), 0x40000040))
+    if (reloc.len() > 0) { secs.push((".reloc", relocStart, relocStart + reloc.len(), relocStart + reloc.len(), 0x42000040)) }  // read only, discardable
+    const headersSize = alignUp(PE_AT + 4 + 20 + (if (wide) { 240 } else { 224 }) + secs.length * 40, FILE_ALIGN)
+    let fileAt = headersSize
+    const rawAt: integer[] = []
+    let codeSize = 0
+    let dataSize = 0
+    let imageEnd = 0
+    let debugFile = 0
+    for (const (name, start, memEnd, fileEnd, flags) of secs) {
+        if (name == ".rdata") { debugFile = fileAt + debugAt - start }
+        rawAt.push(fileAt)
+        const raw = alignUp(fileEnd - start, FILE_ALIGN)
+        fileAt += raw
+        if (name == ".text") { codeSize += raw } else { dataSize += raw }
+        imageEnd = memEnd
+    }
+    const word = (out: Writer, v: integer) => {
+        if (wide) { out.put64(v) } else { out.put32(v) }
+    }
+    const version = versionParts(o.productVersion)
+
+    const w = new Writer()
+    putDosStub(w)
+    // "PE\0\0" and the file header.
+    w.putBytes(text.toBytes("PE"))
+    w.put16(0)
+    w.put16(if (!wide) { 0x14C } else if (o.arm64) { 0xAA64 } else { 0x8664 })   // for 32-bit x86, ARM64 or x86-64
+    w.put16(secs.length)
+    w.put32(0)                     // time stamp (`finishPe`)
+    w.put32(0)
+    w.put32(0)
+    w.put16(if (wide) { 240 } else { 224 })   // size of the optional header
+    // A program (or a DLL); 32-bit: "32-bit words"
+    w.put16((if (wide) { if (movable) { 0x0022 } else { 0x0003 } } else { if (listed) { 0x0102 } else { 0x0103 } }) | (if (dll) { 0x2000 } else { 0 }) | (if (!wide && !dll) { 0x0020 } else { 0 }))
+    // The "optional" header (required for programs).
+    w.put16(if (wide) { 0x20B } else { 0x10B })   // PE32+ or PE32
+    w.put8(LINKER_MAJOR)
+    w.put8(LINKER_MINOR)
+    w.put32(codeSize)
+    w.put32(dataSize)
+    w.put32(0)                     // (zeroed data is part of .data)
+    w.put32(entry - imageBase)
+    w.put32(starts[0] - imageBase)
+    if (!wide) { w.put32(secs[1].1 - imageBase) }   // (PE32: where the data starts)
+    word(w, imageBase)
+    w.put32(PAGE)                  // section alignment in memory
+    w.put32(FILE_ALIGN)            // ... and in the file
+    w.put16(6)
+    w.put16(0)                     // operating system version
+    w.put16(version[0])
+    w.put16(version[1])            // image version: the product's
+    w.put16(6)
+    w.put16(0)                     // subsystem version
+    w.put32(0)
+    w.put32(alignUp(imageEnd - imageBase, PAGE))
+    w.put32(headersSize)
+    w.put32(0)                     // checksum (`finishPe`)
+    w.put16(o.subsystem)           // 3 a console program, 2 a window program
+    // Data cannot be run (NX); movable: "dynamic base", 64-bit also "anywhere in 64 bits"
+    w.put16(0x0100 | (if (movable) { 0x0040 } else { 0 }) | (if (wide && movable) { 0x0020 } else { 0 }) | (if (wide) { 0 } else { 0x0400 }) | (if (dll) { 0 } else { 0x8000 }))
+    word(w, if (dll) { 0x100000 } else { o.stack })   // stack: 16 MiB reserved unless `--stack` (deep recursion)
+    word(w, 0x1000)
+    word(w, 0x100000)              // heap
+    word(w, 0x1000)
+    w.put32(0)
+    w.put32(16)                    // 16 data directories follow
+    for (const d of 0..16) {
+        if (d == 0 && dll) {
+            w.put32(edataStart - imageBase)      // the export directory
+            w.put32(edata.len())
+        } else if (d == 1 && idata.len() > 0) {
+            w.put32(idataStart - imageBase)      // the import directory
+            w.put32(idata.len())
+        } else if (d == 2) {
+            w.put32(rsrcStart - imageBase)       // the resources
+            w.put32(rsrc.len())
+        } else if (d == 3 && pdata.1 > 0) {
+            w.put32(pdata.0 - imageBase)         // the exception table (unwind data)
+            w.put32(pdata.1)
+        } else if (d == 5 && reloc.len() > 0) {
+            w.put32(relocStart - imageBase)      // the list of addresses to adjust
+            w.put32(reloc.len())
+        } else if (d == 6) {
+            w.put32(debugAt - imageBase)         // the debug directory
+            w.put32(28)
+        } else if (d == 10 && loadConfig) {
+            w.put32(configAt - imageBase)        // the load configuration
+            w.put32(LOAD_CONFIG)
+        } else if (d == 12 && iat.1 > 0) {
+            w.put32(idataStart + iat.0 - imageBase)  // the address lists Windows fills in
+            w.put32(iat.1)
+        } else {
+            w.put32(0)
+            w.put32(0)
+        }
+    }
+    // Section headers.
+    for (const k of 0..secs.length) {
+        const (name, start, memEnd, fileEnd, flags) = secs[k]
+        const nb = text.toBytes(name)
+        w.putBytes(nb)
+        w.zeros(8 - nb.length)
+        w.put32(memEnd - start)                   // size in memory
+        w.put32(start - imageBase)                // address (relative to the image)
+        w.put32(alignUp(fileEnd - start, FILE_ALIGN))
+        w.put32(if (fileEnd > start) { rawAt[k] } else { 0 })
+        w.zeros(12)
+        w.put32(flags)
+    }
+    w.zeros(headersSize - w.len())
+    // Section contents.
+    for (const k of 0..secs.length) {
+        const (name, start, memEnd, fileEnd, flags) = secs[k]
+        if (name == ".idata") {
+            w.putBytes(idata.data)
+        } else if (name == ".edata") {
+            w.putBytes(edata.data)
+        } else if (name == ".rsrc") {
+            w.putBytes(rsrc.data)
+        } else if (name == ".reloc") {
+            w.putBytes(reloc.data)
+        } else {
+            for (const a of start..fileEnd) {
+                w.put8(integer(memory[a - o.base]))
+            }
+        }
+        w.align(FILE_ALIGN, if (name == ".text") { 0xCC } else { 0 })
+    }
+    finishPe(w.data, [PE_AT + 8, debugFile + 4])
+    writeOutput(o.output, w.data)
+}
+
+// The `.reloc` section of a 64-bit PE file: the places that hold a 64-bit address, one block per 4 KiB page
+// that has any.
+function relocTable(absolutes: integer[], imageBase: integer): Writer {
+    const reloc = new Writer()
+    const places = absolutes
+    places.sort((a, b) => a - b)
+    let i = 0
+    while (i < places.length) {
+        const page = (places[i] - imageBase) / PAGE * PAGE
+        let n = 0
+        while (i + n < places.length && (places[i + n] - imageBase) / PAGE * PAGE == page) { n += 1 }
+        reloc.put32(page)
+        reloc.put32(alignUp(8 + n * 2, 4))
+        for (const k of 0..n) { reloc.put16(0xA000 | (places[i + k] - imageBase - page)) }
+        reloc.align(4, 0)
+        i += n
+    }
+    return reloc
+}
+
+// Writes a 64-bit UEFI program: the DOS stub header, the PE headers, then the sections .text, .rdata, .data
+// and .reloc.
+function writeEfi(o: Options, memory: u8[], starts: integer[], ends: integer[], absolutes: integer[], entry: integer) {
+    const imageBase = o.base - PAGE
+    const reloc = relocTable(absolutes, imageBase)
+    // Zeroed data, if there is any, is the end of .data in memory
+    const dataEnd = if (ends[4] > starts[4]) { ends[4] } else { ends[3] }
+    const relocStart = alignUp(dataEnd, PAGE)
+
+    // Name, start, end in memory, end of the bytes stored in the file, characteristics
+    const secs: (string, integer, integer, integer, integer)[] = []
+    secs.push((".text", starts[0], ends[1], ends[1], 0x60000020))                 // code: run, read
+    if (ends[2] > starts[2]) { secs.push((".rdata", starts[2], ends[2], ends[2], 0x40000040)) }
+    if (dataEnd > starts[3]) { secs.push((".data", starts[3], dataEnd, ends[3], 0xC0000040)) }
+    if (reloc.len() > 0) { secs.push((".reloc", relocStart, relocStart + reloc.len(), relocStart + reloc.len(), 0x42000040)) }
+    const headersSize = alignUp(120 + 4 + 20 + 240 + secs.length * 40, FILE_ALIGN)
+    let fileAt = headersSize
+    const rawAt: integer[] = []
+    let codeSize = 0
+    let dataSize = 0
+    let imageEnd = 0
+    for (const (name, start, memEnd, fileEnd, flags) of secs) {
+        rawAt.push(fileAt)
+        const raw = alignUp(fileEnd - start, FILE_ALIGN)
+        fileAt += raw
+        if (name == ".text") { codeSize += raw } else { dataSize += raw }
+        imageEnd = memEnd
+    }
+
+    const w = new Writer()
+    // The DOS header and its little program that says "This program cannot be run in DOS mode".
+    w.putBytes([0x4D, 0x5A, 0x78, 0x00, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00])
+    w.zeros(14)
+    w.put8(0x40)
+    w.zeros(35)
+    w.put32(120)                   // where the PE headers start
+    w.putBytes([0x0E, 0x1F, 0xBA, 0x0E, 0x00, 0xB4, 0x09, 0xCD, 0x21, 0xB8, 0x01, 0x4C, 0xCD, 0x21])
+    w.putBytes(text.toBytes("This program cannot be run in DOS mode.$"))
+    w.zeros(2)
+    // "PE\0\0" and the file header.
+    w.putBytes(text.toBytes("PE"))
+    w.put16(0)
+    w.put16(0x8664)                // for x86-64
+    w.put16(secs.length)
+    w.put32(0)                     // time stamp
+    w.put32(0)
+    w.put32(0)
+    w.put16(240)                   // size of the optional header
+    w.put16(0x0022)                // a program; may be loaded above 2 GiB
+    // The "optional" header (required for programs), in its 64-bit form.
+    w.put16(0x20B)                 // PE32+
+    w.put8(14)
+    w.put8(0)                      // linker version
+    w.put32(codeSize)
+    w.put32(dataSize)
+    w.put32(0)                     // (zeroed data is part of .data)
+    w.put32(entry - imageBase)
+    w.put32(starts[0] - imageBase)
+    w.put64(imageBase)
+    w.put32(PAGE)                  // section alignment in memory
+    w.put32(FILE_ALIGN)            // ... and in the file
+    w.put16(6)
+    w.put16(0)                     // operating system version
+    w.put16(0)
+    w.put16(0)                     // image version
+    w.put16(6)
+    w.put16(0)                     // subsystem version
+    w.put32(0)
+    w.put32(alignUp(imageEnd - imageBase, PAGE))
+    w.put32(headersSize)
+    w.put32(0)                     // checksum
+    w.put16(10)                    // subsystem: a UEFI application
+    w.put16(0x8160)                // can be moved; data cannot be run
+    w.put64(0x100000)              // stack and heap sizes (the firmware ignores them)
+    w.put64(0x1000)
+    w.put64(0x100000)
+    w.put64(0x1000)
+    w.put32(0)
+    w.put32(16)                    // 16 data directories follow
+    for (const d of 0..16) {
+        if (d == 5 && reloc.len() > 0) {
+            w.put32(relocStart - imageBase)      // the list of addresses to adjust
+            w.put32(reloc.len())
+        } else {
+            w.put32(0)
+            w.put32(0)
+        }
+    }
+    // Section headers.
+    for (const k of 0..secs.length) {
+        const (name, start, memEnd, fileEnd, flags) = secs[k]
+        const nb = text.toBytes(name)
+        w.putBytes(nb)
+        w.zeros(8 - nb.length)
+        w.put32(memEnd - start)                   // size in memory
+        w.put32(start - imageBase)                // address (relative to the image)
+        w.put32(alignUp(fileEnd - start, FILE_ALIGN))
+        w.put32(if (fileEnd > start) { rawAt[k] } else { 0 })
+        w.zeros(12)
+        w.put32(flags)
+    }
+    w.zeros(headersSize - w.len())
+    // Section contents.
+    for (const k of 0..secs.length) {
+        const (name, start, memEnd, fileEnd, flags) = secs[k]
+        if (name == ".reloc") {
+            w.putBytes(reloc.data)
+        } else {
+            for (const a of start..fileEnd) {
+                w.put8(integer(memory[a - o.base]))
+            }
+        }
+        w.align(FILE_ALIGN, if (name == ".text") { 0xCC } else { 0 })
+    }
+    writeOutput(o.output, w.data)
+}
+
+// `--format dll --export a,b`: a Windows DLL.
+
+const DLL_BASE = 0x1000_0000
+
+function startShared(o: Options) {
+    if (o.layout != "") { throw new Error("`--layout` does not go with `--format dll` or `so` (a shared library has the fixed layout)") }
+    if (o.exports.isEmpty()) { throw new Error("a shared library needs `--export name,name` (the functions it offers)") }
+    if (o.format == "dll") {
+        o.format = "pe"
+        if (!o.baseGiven) {
+            o.base = DLL_BASE + PAGE
+            o.baseGiven = true
+        }
+        if (!o.entryGiven) { throw new Error("a DLL needs `--entry` (its DllMain)") }
+    } else {
+        o.format = "elf"
+        if (!o.baseGiven) {
+            o.base = PAGE
+            o.baseGiven = true
+        }
+        if (o.base < PAGE) { throw new Error("`--format so` needs `--base` of 4096 or more (the headers are loaded below it)") }
+    }
+}
+
+function nameLess(a: string, b: string): boolean {
+    const x = text.toBytes(a)
+    const y = text.toBytes(b)
+    let k = 0
+    while (k < x.length && k < y.length) {
+        if (x[k] != y[k]) { return x[k] < y[k] }
+        k += 1
+    }
+    return x.length < y.length
+}
+
+// The exported names with their addresses, in the order of their bytes (Windows looks names up by binary
+// search).
+function exportList(o: Options, l: Linker): (string, integer)[] {
+    const out: (string, integer)[] = []
+    for (const name of o.exports) {
+        const g = l.globals.get(name)
+        if (g == null) { throw new Error(`\`--export ${name}\`: no input file defines it`) }
+        const at = l.definedAddress(g.file, g.symbol)
+        if (at == null) { throw new Error(`\`--export ${name}\` is not defined in a section`) }
+        let k = out.length
+        out.push((name, at))
+        while (k > 0 && nameLess(name, out[k - 1].0)) {
+            out[k] = out[k - 1]
+            out[k - 1] = (name, at)
+            k -= 1
+        }
+    }
+    return out
+}
+
+// The base relocations of a 32-bit image: blocks of one page, each entry a HIGHLOW (3).
+function relocTable32(places: integer[], imageBase: integer): Writer {
+    const reloc = new Writer()
+    places.sort((a, b) => a - b)
+    let i = 0
+    while (i < places.length) {
+        const page = (places[i] - imageBase) / PAGE * PAGE
+        let n = 0
+        while (i + n < places.length && (places[i + n] - imageBase) / PAGE * PAGE == page) { n += 1 }
+        reloc.put32(page)
+        reloc.put32(alignUp(8 + n * 2, 4))
+        for (const k of 0..n) { reloc.put16(0x3000 | (places[i + k] - imageBase - page)) }
+        reloc.align(4, 0)
+        i += n
+    }
+    return reloc
+}
+
+// The export directory (`.edata`) at address `start`.
+function exportTable(imageBase: integer, start: integer, dllName: string, exports: (string, integer)[]): Writer {
+    const n = exports.length
+    const rva = (at: integer): integer => start + at - imageBase
+    const funcsAt = 40
+    const namesAt = funcsAt + 4 * n
+    const ordsAt = namesAt + 4 * n
+    const dllAt = ordsAt + 2 * n
+    const nameAt: integer[] = []
+    let cur = dllAt + dllName.length + 1
+    for (const (name, addr) of exports) {
+        nameAt.push(cur)
+        cur += name.length + 1
+    }
+    const w = new Writer()
+    w.put32(0)                     // characteristics
+    w.put32(0)                     // time stamp
+    w.put16(0)                     // version
+    w.put16(0)
+    w.put32(rva(dllAt))           // the DLL's name
+    w.put32(1)                     // the first ordinal
+    w.put32(n)                     // functions
+    w.put32(n)                     // names
+    w.put32(rva(funcsAt))
+    w.put32(rva(namesAt))
+    w.put32(rva(ordsAt))
+    for (const (name, addr) of exports) { w.put32(addr - imageBase) }
+    for (const k of 0..n) { w.put32(rva(nameAt[k])) }
+    for (const k of 0..n) { w.put16(k) }
+    w.putBytes(text.toBytes(dllName))
+    w.put8(0)
+    for (const (name, addr) of exports) {
+        w.putBytes(text.toBytes(name))
+        w.put8(0)
+    }
+    w.align(4, 0)
+    return w
+}
+
+// The ELF hash of a name (DT_HASH).
+function elfHash(name: string): integer {
+    let h = 0
+    for (const b of text.toBytes(name)) {
+        h = ((h << 4) + integer(b)) & 0xFFFFFFFF
+        const top = h & 0xF0000000
+        if (top != 0) { h = h ^ (top >> 24) }
+        h = h & 0x0FFFFFFF
+    }
+    return h
+}
+
+// Writes a 32-bit Linux shared object (ET_DYN).
+function writeSo(o: Options, memory: u8[], imageEnd: integer, lastEnd: integer, places: integer[], exports: (string, integer)[]) {
+    const n = exports.length
+    const nsyms = n + 1
+    const strs = new StrTab()
+    const nameOff: integer[] = []
+    for (const (name, addr) of exports) { nameOff.push(strs.add(name)) }
+    // C libraries (`--needed`): DT_NEEDED for each, an undefined symbol and a GLOB_DAT relocation for each
+    // name
+    const imports = o.neededSyms.length
+    const libOff: integer[] = []
+    for (const lib of o.neededLibs) { libOff.push(strs.add(lib)) }
+    const impOff: integer[] = []
+    for (const name of o.neededSyms) { impOff.push(strs.add(name)) }
+    const total = nsyms + imports
+    const dStart = alignUp(lastEnd, PAGE)          // where the dynamic part is in memory
+    const dFile = alignUp(imageEnd, PAGE)          // ... and in the file
+    const hashAt = imports * 4
+    const symAt = alignUp(hashAt + (2 + nsyms + total) * 4, 4)
+    const strAt = symAt + total * 16
+    const relAt = alignUp(strAt + strs.bytes.len(), 4)
+    // `--tls-slot`: a thread-local word of the library, PT_TLS of 4 bytes, and its offset from the thread
+    // pointer
+    const tls = o.tlsAddr >= 0
+    const nrel = places.length + imports + (if (tls) { 1 } else { 0 })
+    const dynAt = alignUp(relAt + nrel * 8, 8)
+    const dynCount = (if (nrel == 0) { 7 } else { 10 }) + libOff.length + (if (tls) { 1 } else { 0 })
+    const partLen = dynAt + dynCount * 8
+    const w = new Writer()
+    // The ELF header and the program headers.
+    w.putBytes([0x7F, 0x45, 0x4C, 0x46, 1, 1, 1, 0])
+    w.zeros(8)
+    w.put16(3)                     // ET_DYN
+    w.put16(3)                     // x86
+    w.put32(1)
+    w.put32(0)                     // entry: none
+    w.put32(52)                    // program headers
+    w.put32(0)                     // section headers: none
+    w.put32(0)
+    w.put16(52)
+    w.put16(32)
+    w.put16(if (tls) { 5 } else { 4 })
+    w.put16(40)
+    w.put16(0)
+    w.put16(0)
+    const phdr = (kind: integer, off: integer, vaddr: integer, filesz: integer, memsz: integer, flags: integer, align: integer) => {
+        w.put32(kind)
+        w.put32(off)
+        w.put32(vaddr)
+        w.put32(vaddr)
+        w.put32(filesz)
+        w.put32(memsz)
+        w.put32(flags)
+        w.put32(align)
+    }
+    phdr(1, 0, 0, imageEnd, lastEnd, 7, PAGE)                                   // everything: read, write, run
+    phdr(1, dFile, dStart, partLen, partLen, 6, PAGE)                         // the dynamic part
+    phdr(2, dFile + dynAt, dStart + dynAt, dynCount * 8, dynCount * 8, 6, 4) // PT_DYNAMIC
+    phdr(0x6474E551, 0, 0, 0, 0, 6, 16)                                           // PT_GNU_STACK: no run
+    if (tls) { phdr(7, dFile, dStart, 0, 4, 4, 4) }                             // PT_TLS: one zeroed word per thread
+    w.zeros(o.base - w.len())
+    w.putBytes(memory)
+    w.zeros(dFile - w.len())
+    w.zeros(imports * 4)                                                           // the GOT
+    // The hash table.
+    const bucket: integer[] = []
+    const chain: integer[] = []
+    for (const k of 0..nsyms) { bucket.push(0) }
+    for (const k of 0..total) { chain.push(0) }
+    for (const k of 0..n) {
+        const h = elfHash(exports[k].0) % nsyms
+        chain[k + 1] = bucket[h]
+        bucket[h] = k + 1
+    }
+    w.put32(nsyms)
+    w.put32(total)
+    for (const b of bucket) { w.put32(b) }
+    for (const c of chain) { w.put32(c) }
+    w.align(4, 0)
+    // The symbol table: the null symbol, then each function.
+    w.zeros(16)
+    for (const k of 0..n) {
+        w.put32(nameOff[k])
+        w.put32(exports[k].1)
+        w.put32(0)
+        w.put8(0x12)
+        w.put8(0)
+        w.put16(1)
+    }
+    for (const k of 0..imports) {
+        w.put32(impOff[k])        // (weak, undefined: a name the libraries lack is 0 in its slot)
+        w.put32(0)
+        w.put32(0)
+        w.put8(0x20)
+        w.put8(0)
+        w.put16(0)
+    }
+    w.putBytes(strs.bytes.data)
+    w.align(4, 0)
+    for (const p of places) {
+        w.put32(p)
+        w.put32(8)                 // R_386_RELATIVE: add the load address to the word there
+    }
+    for (const k of 0..imports) {
+        w.put32(dStart + k * 4)
+        w.put32(((n + 1 + k) << 8) | 6)   // R_386_GLOB_DAT: the name's address into its slot
+    }
+    if (tls) {
+        w.put32(o.tlsAddr)
+        w.put32(14)                // R_386_TLS_TPOFF (no symbol): the word's (negative) offset from the thread pointer
+    }
+    w.align(8, 0)
+    const dyn = (tag: integer, value: integer) => {
+        w.put32(tag)
+        w.put32(value)
+    }
+    if (tls) { dyn(30, 0x10) }                      // DT_FLAGS: DF_STATIC_TLS
+    for (const off of libOff) { dyn(1, off) }      // DT_NEEDED
+    dyn(4, dStart + hashAt)                       // DT_HASH
+    dyn(5, dStart + strAt)                        // DT_STRTAB
+    dyn(6, dStart + symAt)                        // DT_SYMTAB
+    dyn(10, strs.bytes.len())                       // DT_STRSZ
+    dyn(11, 16)                                     // DT_SYMENT
+    if (nrel > 0) {
+        dyn(17, dStart + relAt)                   // DT_REL
+        dyn(18, nrel * 8)                           // DT_RELSZ
+        dyn(19, 8)                                  // DT_RELENT
+        dyn(22, 0)                                  // DT_TEXTREL: the code holds addresses too
+    }
+    dyn(0, 0)                                       // DT_NULL
+    if (nrel == 0) { dyn(0, 0) }
+    writeOutput(o.output, w.data)
+}
+
+// The file name in a path (a DLL's own name in its export directory).
+function dllFileName(path: string): string {
+    let name = path
+    for (const ch of ["/", "\\"]) {
+        const cut = name.lastIndexOf(ch)
+        if (cut >= 0) { name = name.slice(cut + 1) }
+    }
+    return name
+}
+
+// Writes a 64-bit Linux shared object (ET_DYN), laid out as `writeSo`: one read-write-run segment for the
+// image and one for the dynamic part.
+function writeSo64(o: Options, memory: u8[], imageEnd: integer, lastEnd: integer, places: integer[], exports: (string, integer)[]) {
+    const n = exports.length
+    const nsyms = n + 1
+    const strs = new StrTab()
+    const nameOff: integer[] = []
+    for (const (name, addr) of exports) { nameOff.push(strs.add(name)) }
+    // C libraries: as in `writeSo`, with 8-byte GOT slots
+    const imports = o.neededSyms.length
+    const libOff: integer[] = []
+    for (const lib of o.neededLibs) { libOff.push(strs.add(lib)) }
+    const impOff: integer[] = []
+    for (const name of o.neededSyms) { impOff.push(strs.add(name)) }
+    const total = nsyms + imports
+    const dStart = alignUp(lastEnd, PAGE)
+    const dFile = alignUp(imageEnd, PAGE)
+    const hashAt = imports * 8
+    const symAt = alignUp(hashAt + (2 + nsyms + total) * 4, 8)
+    const strAt = symAt + total * 24
+    const relAt = alignUp(strAt + strs.bytes.len(), 8)
+    const nrel = places.length + imports
+    const dynAt = alignUp(relAt + nrel * 24, 8)
+    const dynCount = (if (nrel == 0) { 6 } else { 9 }) + libOff.length
+    const partLen = dynAt + dynCount * 16
+    const w = new Writer()
+    w.putBytes([0x7F, 0x45, 0x4C, 0x46, 2, 1, 1, 0])
+    w.zeros(8)
+    w.put16(3)                     // ET_DYN
+    w.put16(62)                    // x86-64
+    w.put32(1)
+    w.put64(0)                     // entry: none
+    w.put64(64)                    // program headers
+    w.put64(0)                     // section headers: none
+    w.put32(0)
+    w.put16(64)
+    w.put16(56)
+    w.put16(4)
+    w.put16(64)
+    w.put16(0)
+    w.put16(0)
+    const phdr = (kind: integer, flags: integer, off: integer, vaddr: integer, filesz: integer, memsz: integer, align: integer) => {
+        w.put32(kind)
+        w.put32(flags)
+        w.put64(off)
+        w.put64(vaddr)
+        w.put64(vaddr)
+        w.put64(filesz)
+        w.put64(memsz)
+        w.put64(align)
+    }
+    phdr(1, 7, 0, 0, imageEnd, lastEnd, PAGE)                                    // everything: read, write, run
+    phdr(1, 6, dFile, dStart, partLen, partLen, PAGE)                          // the dynamic part
+    phdr(2, 6, dFile + dynAt, dStart + dynAt, dynCount * 16, dynCount * 16, 8) // PT_DYNAMIC
+    phdr(0x6474E551, 6, 0, 0, 0, 0, 16)                                            // PT_GNU_STACK: no run
+    w.zeros(o.base - w.len())
+    w.putBytes(memory)
+    w.zeros(dFile - w.len())
+    w.zeros(imports * 8)                                                            // the GOT
+    const bucket: integer[] = []
+    const chain: integer[] = []
+    for (const k of 0..nsyms) { bucket.push(0) }
+    for (const k of 0..total) { chain.push(0) }
+    for (const k of 0..n) {
+        const h = elfHash(exports[k].0) % nsyms
+        chain[k + 1] = bucket[h]
+        bucket[h] = k + 1
+    }
+    w.put32(nsyms)
+    w.put32(total)
+    for (const b of bucket) { w.put32(b) }
+    for (const c of chain) { w.put32(c) }
+    w.align(8, 0)
+    w.zeros(24)
+    for (const k of 0..n) {
+        w.put32(nameOff[k])
+        w.put8(0x12)               // global, FUNC
+        w.put8(0)
+        w.put16(1)
+        w.put64(exports[k].1)
+        w.put64(0)
+    }
+    for (const k of 0..imports) {
+        w.put32(impOff[k])        // (weak, undefined: a name the libraries lack is 0 in its slot)
+        w.put8(0x20)
+        w.put8(0)
+        w.put16(0)
+        w.put64(0)
+        w.put64(0)
+    }
+    w.putBytes(strs.bytes.data)
+    w.align(8, 0)
+    for (const p of places) {
+        const at = p - o.base
+        let value = 0
+        for (const k of 0..8) { value = value | (integer(memory[at + k]) << (8 * k)) }
+        w.put64(p)
+        w.put64(8)                 // R_X86_64_RELATIVE
+        w.put64(value)
+    }
+    for (const k of 0..imports) {
+        w.put64(dStart + k * 8)
+        w.put64(((n + 1 + k) << 32) | 6)   // R_X86_64_GLOB_DAT: the name's address into its slot
+        w.put64(0)
+    }
+    w.align(8, 0)
+    const dyn = (tag: integer, value: integer) => {
+        w.put64(tag)
+        w.put64(value)
+    }
+    for (const off of libOff) { dyn(1, off) }      // DT_NEEDED
+    dyn(4, dStart + hashAt)                       // DT_HASH
+    dyn(5, dStart + strAt)                        // DT_STRTAB
+    dyn(6, dStart + symAt)                        // DT_SYMTAB
+    dyn(10, strs.bytes.len())                       // DT_STRSZ
+    dyn(11, 24)                                     // DT_SYMENT
+    if (nrel > 0) {
+        dyn(7, dStart + relAt)                    // DT_RELA
+        dyn(8, nrel * 24)                           // DT_RELASZ
+        dyn(9, 24)                                  // DT_RELAENT
+    }
+    dyn(0, 0)                                       // DT_NULL
+    writeOutput(o.output, w.data)
+}
+
+// Writes the linked file.
+function writeOutput(path: string, bytes: u8[]) {
+    if (fs.isFile(path)) {
+        try {
+            fs.remove(path)
+        } catch (e) {
+            // Windows: a running program cannot be deleted; the write below says so
+        }
+    }
+    fs.writeBytes(path, bytes)
+}
+
+export function toolMain(args: string[]) {
+    try {
+        link(parseArgs(args))
+    } catch (e) {
+        print("link error:", e.message)
+        process.exit(1)
+    }
+}

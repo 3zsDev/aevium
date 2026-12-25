@@ -1,0 +1,2696 @@
+// Python backend: turns a checked program into one Python file. `-t circuitpython` writes `code.py` for a
+// board running CircuitPython; `-t python` writes `<name>.py` for CPython. The program is written in Aevium;
+// Python only runs it.
+
+import { Program, Item, Expr, ExprKind, Stmt, StmtKind, Block, InterpPart, Pattern, Ident, Arg, Arm, Param, FnDecl, StructDecl, EnumDecl, UseKind, BinOp, UnOp, TypeKind, TypeExpr, refPlace, REF, SPAWN, ANY_OP_EQ, NodeId, CHANNEL_TYPE, TASK_TYPE } from "./ast.av"
+import { CallKind, IdentRes, Info, MethodKind, NumKind, Ty, nonNull, TO_FNPTR, BYTES, pairKey, PY_SUPER, StructInfo } from "./check.av"
+import { Diagnostic } from "./diag.av"
+import { Sources, Span, demangle } from "./source.av"
+import { isTuple } from "./modules.av"
+import { prune, Roots } from "./check_reach.av"
+import { SELECT, SELECTED, TASK_BUILTINS, CANCELLED, MAIN_TASK, lambdaKey, hasCancelledClass } from "./check_tasks.av"
+import { Waits, analyze as analyzeWaits, problems as waitProblems } from "./task_waits.av"
+import { YIELD } from "./parse_generators.av"
+import { preludeOf, DYN_METHODS } from "./python_prelude.av"
+import { dynHint } from "./names07.av"
+import * as process from internal.process
+import { PyLib } from "./python_lib.av"
+import { jsonDesc, jsonTable } from "./python_json.av"
+import { layout, sizeAlign } from "./layout.av"
+
+// `-t circuitpython` (true: `code.py`, the board's subset) or `-t python` (false: `<name>.py`).
+let CIRCUIT = true
+export function setCircuit(on: boolean) {
+    CIRCUIT = on
+}
+export function circuit(): boolean => CIRCUIT
+
+export class PyOutput {
+    declare {
+        code: string
+        diags: Diagnostic[]
+    }
+}
+
+const PY_RESERVED: string[] = [
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del",
+    "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal",
+    "not", "or", "pass", "raise", "return", "try", "while", "with", "yield", "match", "case",
+    "print", "len", "str", "int", "float", "bool", "list", "dict", "set", "tuple", "range", "type", "isinstance",
+    "super", "object", "sys", "math", "time", "abs", "min", "max", "round", "map", "filter", "any", "all", "sorted",
+    "id", "iter", "next", "Exception", "input", "self", "chr", "ord", "hasattr", "getattr", "setattr", "repr",
+    "struct", "callable", "ValueError", "OverflowError", "AttributeError", "RuntimeError",
+]
+
+// One Python function being written (the module is frame 0).
+class Frame {
+    declare {
+        globals: string[] = []
+        nonlocals: string[] = []
+    }
+}
+
+enum Sink {
+    Discard
+    Return
+    Assign(v: string)
+}
+
+function pad(n: integer): string {
+    let s = ""
+    for (let i = 0; i < n; i++) { s = s + "    " }
+    return s
+}
+
+// A Python string literal (double quotes; non-ASCII stays as it is: Python source is UTF-8).
+export function pyStr(s: string): string {
+    const out: string[] = ["\""]
+    for (const c of s.chars()) {
+        switch (c) {
+            case "\\": out.push("\\\\"); break
+            case "\"": out.push("\\\""); break
+            case "\n": out.push("\\n"); break
+            case "\r": out.push("\\r"); break
+            case "\t": out.push("\\t"); break
+            default:
+                const code = c.codePointAt(0)
+                if (code < 32 || code == 127) {
+                    const hex = "0123456789abcdef"
+                    out.push(`\\x${hex.slice(div(code, 16), div(code, 16) + 1)}${hex.slice(code % 16, code % 16 + 1)}`)
+                } else {
+                    out.push(c)
+                }
+                break
+        }
+    }
+    out.push("\"")
+    return out.join("")
+}
+
+// A literal: never changed by code that runs after it.
+function isConst(e: Expr): boolean {
+    switch (e.kind) {
+        case ExprKind.Int(_): return true
+        case ExprKind.Float(_): return true
+        case ExprKind.Bool(_): return true
+        case ExprKind.Str(_): return true
+        case ExprKind.Null: return true
+        default: return false
+    }
+}
+
+// A sized whole-number kind (`u8` ... `u64`, `usize`), or null (`f32` is not one).
+function wholeKind(t: Ty): NumKind || null {
+    if (t is Ty.Num(k)) {
+        if (k == NumKind.F32) { return null }
+        return k
+    }
+    return null
+}
+
+function isF32(t: Ty): boolean {
+    if (t is Ty.Num(k)) { return k == NumKind.F32 }
+    return false
+}
+
+// A whole number of any width (`integer`, `u8`, ...), not null, not a union.
+function isWhole(t: Ty): boolean => t is Ty.Int || wholeKind(t) != null
+
+class Gen {
+    declare {
+        info: Info
+        sources: Sources
+        circuit: boolean
+        bufs: string[][] = []
+        indent: integer = 0
+        diags: Diagnostic[] = []
+        refused: Set<string> = new Set()
+        // Aevium name -> Python name, innermost scope last.
+        scopes: Map<string, string>[] = []
+        // Python name -> the frame (function depth) that binds it.
+        frameOf: Map<string, integer> = new Map()
+        frames: Frame[] = []
+        used: Set<string> = new Set()
+        // The pieces of python_prelude.av the code uses.
+        helpers: Set<string> = new Set()
+        // Aevium's library: the helpers its calls need (python_lib.av)
+        lib: PyLib = PyLib {}
+        tmp: integer = 0
+        // `integer` wraps at 64 bits (AEVIUM_PY_WRAP64=1: for tests of programs that print a wrapped number).
+        wrap64: boolean = false
+        // The class `Error` is written only when the code names it (a board has little RAM).
+        errorUses: integer = 0
+        inErrorDecl: boolean = false
+        // The Python names of the errors being handled (`except ... as _e`), innermost last: what
+        // `__rethrow()` of a `catch (e: Type)` sends on.
+        catches: string[] = []
+        // The loops being written: the frame each is in and the names bound inside it.
+        loops: (integer, Set<string>)[] = []
+        // Variables declared in a loop that a function made in the loop changes: each round's is a
+        // one-element list, `v[0]`
+        cells: Set<string> = new Set()
+        // Expressions written into: a fixed-size array field there is the field itself, not a copy.
+        places: Set<integer> = new Set()
+        // The names a `py.` import binds: their fields and methods are Python's own (`board.LED` as written).
+        pyNames: Set<string> = new Set()
+        // The program has a `py.` import: Python values at the boundary are Aevium's.
+        py: boolean = false
+        // The hidden variable of a static field of a class whose parent is a Python class -> the class and
+        // the field.
+        pyStatics: Map<string, (string, string)> = new Map()
+        cellFound: Set<string> = new Set()
+        declKey: Map<string, string> = new Map()
+        // The program has tasks (`spawn`, channels, `parallel`, `select`): functions that wait are generators.
+        tasks: boolean = false
+        // Some value is sent to another task that needs a copy: the program is written with `_av_tcopy`
+        tcopies: boolean = false
+        tcopyFound: boolean = false
+        // The lambdas that wait (task_waits.av), when `tasks`.
+        waits: Waits = Waits {}
+    }
+
+    // Does the function or method `key` (`f`, `Type.m`) wait, so that it is a generator here?
+    function waitsFn(key: string): boolean => self.tasks && self.info.asyncFns.has(key)
+
+    // `name`, a function of the piece `chunk` of python_prelude.av (the task runtime's pieces hold several).
+    function rt(chunk: string, name: string): string {
+        self.need(chunk)
+        return name
+    }
+
+    // A call of a function that waits: it runs inside the caller's task.
+    function yf(call: string): string {
+        self.need("tasks")
+        return `(yield from ${call})`
+    }
+
+    // The body of a function that must be a generator but has no `yield` written in it: a `yield` that never
+    // runs makes it one.
+    function asGenerator(body: string[]): string[] {
+        if (body.some((l) => l.includes("(yield from "))) { return body }
+        self.need("tasks")
+        const out: string[] = [`${pad(1)}if _AV_NEVER:`, `${pad(2)}yield`]
+        for (const l of body) { out.push(l) }
+        return out
+    }
+
+    function line(s: string) {
+        self.bufs[self.bufs.length - 1].push(pad(self.indent) + s)
+    }
+    function pushBuf() {
+        self.bufs.push([])
+    }
+    function popBuf(): string[] => self.bufs.pop()!
+    // Lines written one level less deep than where they go (statements a condition needed, put inside the
+    // `while True:` or `if` that keeps them in order).
+    function emitIndented(ls: string[]) {
+        const b = self.bufs[self.bufs.length - 1]
+        for (const l of ls) { b.push(pad(1) + l) }
+    }
+    // Lines written by `pushBuf` .
+    function emitAll(ls: string[]) {
+        const b = self.bufs[self.bufs.length - 1]
+        for (const l of ls) { b.push(l) }
+    }
+
+    // A helper of python_prelude.av, by its piece's name: its Python name.
+    function need(name: string): string {
+        self.helpers.add(name)
+        return `_av_${name}`
+    }
+
+    function refuse(span: Span, code: string, what: string, help: string): string {
+        const key = `${span.file}:${span.lo}:${code}`
+        if (!self.refused.has(key)) {
+            self.refused.add(key)
+            const target = if (self.circuit) { "CircuitPython" } else { "Python" }
+            self.diags.push(
+                Diagnostic.error(code, `${what} cannot be written as ${target}`)
+                    .primary(span, "used here")
+                    .help(help),
+            )
+        }
+        return "None"
+    }
+    function unsupported(span: Span, what: string): string {
+        return self.refuse(span, "E0985", what, "write this part another way, or build for another target (`-t js`, `-t native`)")
+    }
+
+    function ty(e: Expr): Ty => self.info.ty(e.id)
+
+    function pyName(name: string): string {
+        // An operator method, `__op_eq`: demangled it would be `operator ==`, and every operator the same
+        // Python name
+        let s = if (name.startsWith("__op_")) { name } else { demangle(name) }
+        const out: string[] = []
+        for (const c of s.chars()) {
+            const ok = (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || (c >= "0" && c <= "9") || c == "_"
+            out.push(if (ok) { c } else { "_" })
+        }
+        s = out.join("")
+        if (s.startsWith("__")) { s = `x${s}` }
+        if (s.length == 0 || (s.slice(0, 1) >= "0" && s.slice(0, 1) <= "9")) { s = `_${s}` }
+        if (PY_RESERVED.includes(s) || s.startsWith("_av") || s.startsWith("_AV")) { s = `${s}_` }
+        return s
+    }
+    function fresh(base: string): string {
+        let n = base
+        let k = 2
+        while (self.used.has(n)) {
+            n = `${base}_${k}`
+            k += 1
+        }
+        self.used.add(n)
+        return n
+    }
+    function bind(name: string): string {
+        const p = self.fresh(self.pyName(name))
+        self.scopes[self.scopes.length - 1].set(name, p)
+        self.frameOf.set(p, self.frames.length - 1)
+        for (const (fr, names) of self.loops) {
+            if (fr == self.frames.length - 1) { names.add(p) }
+        }
+        return p
+    }
+    function pushLoop() {
+        const names: Set<string> = new Set()
+        self.loops.push((self.frames.length - 1, names))
+    }
+    function popLoop() {
+        self.loops.pop()
+    }
+    function temp(): string {
+        self.tmp += 1
+        const p = self.fresh(`_t${self.tmp}`)
+        self.frameOf.set(p, self.frames.length - 1)
+        return p
+    }
+    function lookup(name: string): string || null {
+        for (let i = self.scopes.length - 1; i >= 0; i--) {
+            const p = self.scopes[i].get(name)
+            if (p != null) { return p }
+        }
+        return null
+    }
+    function nameOf(name: string): string {
+        if (name == "this") { return "self" }
+        if (name == "Error" && !self.inErrorDecl) { self.errorUses += 1 }
+        return self.lookup(name) ?? self.pyName(name)
+    }
+    // An assignment to `p` in the current frame: `nonlocal` when an outer frame binds it. The program's top
+    // level is the function `_av_program`, see `generate`: its names are `nonlocal` in the functions inside
+    // it too, never `global`.
+    function assigned(p: string) {
+        const d = self.frameOf.get(p)
+        const c = self.frames.length - 1
+        if (d == null || d >= c) { return }
+        const f = self.frames[c]
+        if (!f.nonlocals.includes(p)) { f.nonlocals.push(p) }
+    }
+    function pushScope() {
+        self.scopes.push(new Map())
+    }
+    function popScope() {
+        self.scopes.pop()
+    }
+
+    function module(prog: Program) {
+        // top-level names first: functions and classes are called by these names everywhere
+        self.frames.push(Frame {})
+        self.pushScope()
+        for (const it of prog.items) {
+            switch (it) {
+                case Item.Fn(f): self.bind(f.name.name); break
+                case Item.Struct(s): self.bind(s.name.name); break
+                case Item.Enum(e): self.bind(e.name.name); break
+                case Item.Stmt(st):
+                    if (st.kind is StmtKind.Let(_, _, ln, _, _, _) && self.lookup(ln.name) == null) { self.bind(ln.name) }
+                    break
+                case Item.Use(u):
+                    if (u.kind == UseKind.Py) {
+                        if (u.alias != null) { self.pyNames.add(self.bind(u.alias!.name)) }
+                        for (const (_, l) of u.names) { self.pyNames.add(self.bind(l.name)) }
+                    }
+                    break
+                default: break
+            }
+        }
+        self.py = self.pyNames.size > 0
+        for (const it of prog.items) {
+            if (it is Item.Struct(s)) {
+                if (self.info.pyClasses.has(s.name.name)) {
+                    for (const (f, _) of s.statics) { self.pyStatics.set(`${s.name.name}__${f.name}`, (s.name.name, f.name)) }
+                }
+            }
+        }
+        // A hidden global of the checker, e.g. a class's static field: bound before use
+        for (const g of self.info.globals.keys()) {
+            if (self.lookup(g) == null) { self.bind(g) }
+        }
+        for (const it of prog.items) {
+            if (it is Item.Use(u)) {
+                if (u.kind == UseKind.Js) {
+                    self.unsupported(u.span, "a JavaScript import")
+                } else if (u.kind == UseKind.Py) {
+                    if (u.alias != null) {
+                        self.line(`import ${u.module} as ${self.nameOf(u.alias!.name)}`)
+                    }
+                    for (const (imp, local) of u.names) {
+                        self.line(`from ${u.module} import ${imp.name} as ${self.nameOf(local.name)}`)
+                    }
+                }
+            }
+        }
+        const impls: Map<string, FnDecl[]> = new Map()
+        for (const it of prog.items) {
+            if (it is Item.Impl(im)) {
+                const list = impls.get(im.target.name) ?? []
+                for (const m of im.methods) { list.push(m) }
+                impls.set(im.target.name, list)
+            }
+        }
+        // Classes in an order where a parent comes before its children.
+        const structs: StructDecl[] = []
+        for (const it of prog.items) {
+            if (it is Item.Struct(s)) { structs.push(s) }
+        }
+        const classes: (string, string[])[] = []
+        const done: Set<string> = new Set()
+        let progress = true
+        while (progress) {
+            progress = false
+            for (const s of structs) {
+                if (done.has(s.name.name)) { continue }
+                const p = self.info.parents.get(s.name.name)
+                if (p != null && !done.has(p) && structs.some((x) => x.name.name == p)) { continue }
+                done.add(s.name.name)
+                progress = true
+                self.pushBuf()
+                self.classDecl(s, impls.get(s.name.name) ?? [])
+                classes.push((s.name.name, self.popBuf()))
+            }
+        }
+        // `Error` without a class of the program: the prelude's
+        if (self.info.structs.has("Error") && !structs.some((x) => x.name.name == "Error")) {
+            self.need("err")
+            self.pushBuf()
+            self.line(`${self.lookup("Error") ?? "Error"} = _AvError`)
+            classes.push(("Error", self.popBuf()))
+        }
+        for (const it of prog.items) {
+            if (it is Item.Enum(en)) {
+                self.pushBuf()
+                self.enumClass(en, impls.get(en.name.name) ?? [])
+                classes.push((en.name.name, self.popBuf()))
+            }
+        }
+        self.pushBuf()
+        for (const it of prog.items) {
+            if (it is Item.Fn(f)) { self.function(f, null) }
+        }
+        if (self.tasks) {
+            // A named function that cannot go to another task: why, for `_av_tcopy`; check_tasks rule 4
+            for (const it of prog.items) {
+                if (it is Item.Fn(f)) {
+                    const why = self.info.fnNosend.get(f.name.name)
+                    if (why != null && !f.external && self.tcopies) {
+                        self.line(`_AV_NOSEND[${self.nameOf(f.name.name)}] = ${pyStr(why!)}`)
+                    }
+                }
+            }
+            // The error a task gets at its next wait after `task.cancel()`: check_tasks.av
+            const cs = self.info.structs.get(CANCELLED)
+            if (hasCancelledClass(self.info) && cs != null) {
+                self.need("tasks")
+                const kw: string[] = []
+                for (const (fname, _) of cs.fields) {
+                    kw.push(`${self.pyName(fname)}=${if (fname == "message") { pyStr("the task was cancelled") } else { "None" }}`)
+                }
+                const cls = self.nameOf(CANCELLED)
+                self.line(`_AvS.ck = ${cls}`)
+                self.line(`_AvS.mk = lambda: ${cls}(${kw.join(", ")})`)
+            }
+        }
+        // `==` through `any` on classes with `operator ==`: the checker's dispatcher
+        const opEq = self.lookup(ANY_OP_EQ)
+        if (opEq != null) {
+            self.need("eq")
+            self.line(`_av_seteq(${opEq!})`)
+        }
+        for (const it of prog.items) {
+            if (it is Item.Stmt(s)) { self.stmt(s) }
+        }
+        if (self.info.fns.has("main")) {
+            const sig = self.info.fns.get("main")!
+            const call0 = if (sig.params.length == 1 && self.circuit) { "main([])" } else if (sig.params.length == 1) { "main(sys.argv[1:])" } else { "main()" }
+            const call = if (self.waitsFn("main")) { self.yf(call0) } else { call0 }
+            if (sig.params.length == 1 && !self.circuit) { self.need("sys") }
+            if (sig.ret is Ty.Int) {
+                self.need("sys")
+                self.line(`_av_code = ${call}`)
+                self.line("if _av_code != 0:")
+                self.line("    sys.exit(_av_code)")
+            } else {
+                self.line(call)
+            }
+        }
+        const rest = self.popBuf()
+        for (const (name, ls) of classes) {
+            if (name == "Error" && self.errorUses == 0 && !self.lib.jsonTab) { continue }
+            self.emitAll(ls)
+            // A panic makes an object of this class, so that `catch (e)` gets an `Error`
+            if (name == "Error" && structs.some((x) => x.name.name == "Error")) {
+                self.need("err")
+                self.line(`_av_seterr(${self.lookup("Error") ?? "Error"})`)
+            }
+        }
+        self.emitAll(rest)
+    }
+
+    // The `struct` format of a field of a union, or null: a number, a boolean (`?`, read as a byte), or an
+    // array of them.
+    function unionFormat(t: Ty): string || null {
+        switch (t) {
+            case Ty.Int: return "<q"
+            case Ty.Float: return "<d"
+            case Ty.Bool: return "?"
+            case Ty.Num(k):
+                switch (k) {
+                    case NumKind.I8: return "b"
+                    case NumKind.U8: return "B"
+                    case NumKind.I16: return "<h"
+                    case NumKind.U16: return "<H"
+                    case NumKind.I32: return "<i"
+                    case NumKind.U32: return "<I"
+                    case NumKind.F32: return "<f"
+                    default: return "<Q"
+                }
+            default: return null
+        }
+    }
+
+    // The fields of a union as properties over `_b`, and its `__init__`: the bytes zero, then the fields
+    // given. False when the union has a field this cannot do (refused).
+    function unionBody(s: StructDecl, fields: string[], ftys: Ty[]): boolean {
+        const name = s.name.name
+        const lay = layout(self.info, name)
+        const members = self.info.rawMembers.get(name)
+        if (lay == null || (members != null && members!.length > 0)) { return false }
+        const props: string[] = []
+        for (let k = 0; k < fields.length; k++) {
+            const f = fields[k]
+            const count = self.info.fixedFields.get(pairKey(name, f))
+            const elem = if (count != null && ftys[k] is Ty.Array(x)) { x } else { ftys[k] }
+            const fmt = self.unionFormat(elem)
+            if (fmt == null || self.info.inlineFields.has(pairKey(name, f))) { return false }
+            let at = 0
+            for (const (lf, off, _) of lay!.fields) {
+                if (lf == f) { at = off }
+            }
+            const pf = self.pyName(f)
+            if (count != null) {
+                const (w, _) = sizeAlign(elem)
+                props.push(`${pf} = property(lambda self: _AvUA(self._b, ${at}, ${pyStr(fmt!)}, ${w}, ${count!}), lambda self, v: _av_usa(self._b, ${at}, ${pyStr(fmt!)}, ${w}, v))`)
+            } else {
+                props.push(`${pf} = property(lambda self: _av_ug(self._b, ${at}, ${pyStr(fmt!)}), lambda self, v: _av_us(self._b, ${at}, ${pyStr(fmt!)}, v))`)
+            }
+        }
+        self.need("union")
+        const ps: string[] = ["self"]
+        if (fields.length > 0) { self.helpers.add("unset") }
+        for (const f of fields) { ps.push(`${self.pyName(f)}=_av_u`) }
+        self.line(`def __init__(${ps.join(", ")}):`)
+        self.line(`    self._b = bytearray(${lay!.size})`)
+        for (const f of fields) {
+            const pf = self.pyName(f)
+            self.line(`    if ${pf} is not _av_u:`)
+            self.line(`        self.${pf} = ${pf}`)
+        }
+        for (const l of props) { self.line(l) }
+        return true
+    }
+
+    // The value a field starts with when the object is made without it and it has no default (a `raw` /
+    // `packed` literal leaves numbers and booleans out): zero of its type.
+    function zeroOf(cls: string, f: string, t: Ty): string {
+        const n = self.info.fixedFields.get(pairKey(cls, f))
+        const elem = if (t is Ty.Array(x)) { x } else { t }
+        if (n == null) { return if (elem is Ty.Str || self.isValueTy(elem)) { "None" } else { self.zeroText(elem) } }
+        // Each element of a value class is an object of its own
+        return if (self.isValueTy(elem)) { `[${self.zeroText(elem)} for _ in range(${n})]` } else { `[${self.zeroText(elem)}] * ${n}` }
+    }
+
+    function isValueTy(t: Ty): boolean => if (t is Ty.Struct(n)) { self.info.valueTypes.has(n) } else { false }
+
+    // Zeroed memory read as a `t`: in a value class, every field zero whatever its default.
+    function zeroText(t: Ty): string {
+        if (self.isFloatTy(t)) { return "0.0" }
+        if (t is Ty.Struct(n) && self.info.valueTypes.has(n)) {
+            const fields: string[] = []
+            for (const (f, ft) of self.info.structs.get(n)!.fields) { fields.push(`${self.pyName(f)}=${if (self.info.fixedFields.has(pairKey(n, f))) { self.zeroOf(n, f, ft) } else { self.zeroText(ft) }}`) }
+            return `${self.nameOf(n)}(${fields.join(", ")})`
+        }
+        return if (t is Ty.Bool) { "False" } else if (t is Ty.Int || t is Ty.Num) { "0" } else if (t is Ty.Str) { "\"\"" } else { "None" }
+    }
+
+    function classDecl(s: StructDecl, methods: FnDecl[]) {
+        if (isTuple(s.name.name)) { return }
+        const isUnion = s.layout == 3
+        const isErr = s.name.name == "Error"
+        if (isErr) { self.inErrorDecl = true }
+        const name = self.nameOf(s.name.name)
+        const si = self.info.structs.get(s.name.name)
+        const parent = self.info.parents.get(s.name.name)
+        const pyBase = self.info.pyBases.get(s.name.name)
+        const head = if (pyBase != null) { `(${self.pyBaseName(pyBase!)})` } else if (parent != null) { `(${self.nameOf(parent!)})` } else { "" }
+        self.line(`class ${name}${head}:`)
+        self.indent += 1
+        if (self.info.pyClasses.has(s.name.name)) {
+            self.pyClassBody(s, methods, name, si)
+            self.indent -= 1
+            self.line("")
+            if (isErr) { self.inErrorDecl = false }
+            return
+        }
+        const fields: string[] = []
+        const ftys: Ty[] = []
+        if (si != null) {
+            for (const (f, t) of si.fields) {
+                fields.push(f)
+                ftys.push(t)
+            }
+        }
+        // `==` through `any` uses the class's `operator ==`: python_prelude.av `eq`
+        if (si != null && si.methods.has("__op_eq")) { self.line(`_av_op = ${pyStr(self.pyName("__op_eq"))}`) }
+        // A `value class`: copied where the checker says (`Info.copies`) by `_av_cp`, compared by its fields
+        if (self.info.valueTypes.has(s.name.name)) {
+            const kw: string[] = []
+            const eq: string[] = ["type(o) is type(self)"]
+            for (const f of fields) {
+                const pf = self.pyName(f)
+                const fixed = self.info.fixedFields.has(pairKey(s.name.name, f))
+                kw.push(if (fixed) { `${pf}=list(self.${pf})` } else { `${pf}=${self.need("copy")}(self.${pf})` })
+                eq.push(`self.${pf} == o.${pf}`)
+            }
+            self.line("def _av_cp(self):")
+            self.line(`    return type(self)(${kw.join(", ")})`)
+            self.line("def __eq__(self, o):")
+            self.line(`    return ${eq.join(" and ")}`)
+            self.line("def __ne__(self, o):")
+            self.line("    return not self.__eq__(o)")
+            self.line("def __hash__(self):")
+            self.line("    return 0")
+        }
+        if (isUnion) {
+            if (!self.unionBody(s, fields, ftys)) {
+                self.unsupported(s.name.span, "a `union` class with bitfields, big-endian or `inline` fields")
+            }
+        }
+        // fields: each with its default, `_av_u` when the object is made without it
+        const ps: string[] = ["self"]
+        if (fields.length > 0) { self.helpers.add("unset") }
+        for (const f of fields) { ps.push(`${self.pyName(f)}=_av_u`) }
+        if (!isUnion) { self.line(`def __init__(${ps.join(", ")}):`) }
+        self.indent += 1
+        self.frames.push(Frame {})
+        self.pushScope()
+        if (fields.length == 0 && !isUnion) { self.line("pass") }
+        const initFields: string[] = if (isUnion) { [] } else { fields }
+        for (const f of initFields) {
+            const pf = self.pyName(f)
+            let dflt: Expr || null = null
+            for (let k = 0; k < s.fields.length; k++) {
+                if (s.fields[k].0.name == f && k < s.extras.length) { dflt = s.extras[k].default }
+            }
+            // The default, computed for each object made without the field
+            self.line(`if ${pf} is _av_u:`)
+            self.indent += 1
+            if (dflt != null) {
+                const c = self.expr(dflt!)
+                self.line(`${pf} = ${c}`)
+            } else {
+                let ft: Ty = Ty.Dyn
+                for (let k = 0; k < fields.length; k++) {
+                    if (fields[k] == f) { ft = ftys[k] }
+                }
+                self.line(`${pf} = ${self.zeroOf(s.name.name, f, ft)}`)
+            }
+            self.indent -= 1
+            self.line(`self.${pf} = ${pf}`)
+        }
+        self.popScope()
+        self.frames.pop()
+        self.indent -= 1
+        // `print` / `string(x)`: `Name { field: value, ... }`
+        const isError = self.info.isErrorClass(s.name.name)
+        const parts: string[] = []
+        let first = true
+        for (let k = 0; k < fields.length; k++) {
+            if (fields[k].startsWith("__op_")) { continue }
+            const sep = if (first) { "" } else { ", " }
+            const txt = self.fmtOf(ftys[k], `self.${self.pyName(fields[k])}`, true)
+            if (isError && fields[k] == "cause" && !first) {
+                parts.push(`("" if self.cause is None else ${pyStr(`, cause: `)} + ${txt})`)
+            } else {
+                parts.push(`${pyStr(`${sep}${fields[k]}: `)} + ${txt}`)
+            }
+            first = false
+        }
+        const shown = demangle(s.name.name)
+        if (parts.length == 0) {
+            self.line(`def _av_fmt(self): return ${pyStr(`${shown} {}`)}`)
+        } else {
+            self.line(`def _av_fmt(self): return ${pyStr(`${shown} { `)} + ${parts.join(" + ")} + " }"`)
+        }
+        for (const m of methods) { self.function(m, s.name.name) }
+        // `new Name(...)` with a constructor: the object with its defaults, then the constructor
+        if (methods.some((m) => m.name.name == "constructor")) {
+            self.line("@staticmethod")
+            self.line("def _av_new(*a, **k):")
+            self.line(`    o = ${name}()`)
+            // A constructor that waits: `new` is a generator too
+            if (self.waitsFn(`${s.name.name}.constructor`)) {
+                self.line("    yield from o._av_ctor(*a, **k)")
+            } else {
+                self.line("    o._av_ctor(*a, **k)")
+            }
+            self.line("    return o")
+        }
+        // A copy for another task, python_prelude.av `tcopy`: the object is in the memo before its fields
+        if (self.tcopies && !isUnion) {
+            const kw: string[] = []
+            for (const f of fields) { kw.push(`${self.pyName(f)}=None`) }
+            self.line("def _av_tc(self, m):")
+            self.line(`    o = ${name}(${kw.join(", ")})`)
+            self.line("    m[_av_tid(self, m)] = o")
+            for (const f of fields) {
+                const pf = self.pyName(f)
+                self.line(`    o.${pf} = _av_tcopy(self.${pf}, m)`)
+            }
+            self.line("    return o")
+        }
+        self.indent -= 1
+        self.line("")
+        if (isErr) { self.inErrorDecl = false }
+    }
+
+    // `Group` / `displayio.Group`, a parent from a `py.` import, as Python names it here.
+    function pyBaseName(p: string): string {
+        const dot = p.indexOf(".")
+        if (dot < 0) { return self.nameOf(p) }
+        return `${self.nameOf(p.slice(0, dot))}${p.slice(dot)}`
+    }
+
+    // The body of a class whose parent is a Python class.
+    function pyClassBody(s: StructDecl, methods: FnDecl[], name: string, si: StructInfo || null) {
+        const fields: string[] = []
+        const ftys: Ty[] = []
+        if (si != null) {
+            for (const (f, t) of si.fields) {
+                fields.push(f)
+                ftys.push(t)
+            }
+        }
+        const ctor = methods.some((m) => m.name.name == "constructor")
+        if (fields.length > 0) { self.helpers.add("unset") }
+        self.line("def __init__(self, *_av_a, **_av_k):")
+        self.indent += 1
+        self.frames.push(Frame {})
+        self.pushScope()
+        if (!ctor) { self.line(`super(${name}, self).__init__()`) }
+        for (let i = 0; i < fields.length; i++) {
+            const f = fields[i]
+            const pf = self.pyName(f)
+            let dflt: Expr || null = null
+            for (let k = 0; k < s.fields.length; k++) {
+                if (s.fields[k].0.name == f && k < s.extras.length) { dflt = s.extras[k].default }
+            }
+            // With a constructor, `new` gives its arguments: each field starts at its default
+            if (!ctor) {
+                self.line(`${pf} = _av_k.pop(${pyStr(pf)}, _av_u)`)
+                self.line(`if ${pf} is _av_u:`)
+                self.indent += 1
+            }
+            if (dflt != null) {
+                const c = self.expr(dflt!)
+                self.line(`${pf} = ${c}`)
+            } else {
+                self.line(`${pf} = ${self.zeroOf(s.name.name, f, ftys[i])}`)
+            }
+            if (!ctor) { self.indent -= 1 }
+            self.line(`self.${pf} = ${pf}`)
+        }
+        if (ctor) { self.line("self._av_ctor(*_av_a, **_av_k)") }
+        self.popScope()
+        self.frames.pop()
+        self.indent -= 1
+        // `toString` is also Python's `str()`, so the library and Python's own `print` show it too
+        if (methods.some((m) => m.name.name == "toString")) {
+            self.line(`def _av_fmt(self): return self.${self.pyName("toString")}()`)
+            self.line(`def __str__(self): return self.${self.pyName("toString")}()`)
+        }
+        for (const m of methods) { self.function(m, s.name.name) }
+        if (ctor && self.waitsFn(`${s.name.name}.constructor`)) {
+            self.unsupported(s.name.span, "a constructor that waits, in a class whose parent is a Python class")
+        }
+        if (ctor) {
+            self.line("@staticmethod")
+            self.line("def _av_new(*a, **k):")
+            self.line(`    return ${name}(*a, **k)`)
+        }
+    }
+
+    function enumClass(en: EnumDecl, methods: FnDecl[]) {
+        const name = self.nameOf(en.name.name)
+        const esi = self.info.structs.get(en.name.name)
+        if (esi == null || esi.variants == null) { return }
+        const variants = esi.variants!
+        self.line(`class ${name}:`)
+        self.indent += 1
+        self.line("def __init__(self, tag, v):")
+        self.line("    self._tag = tag")
+        self.line("    self._v = v")
+        self.line("def __eq__(self, o):")
+        self.line(`    return isinstance(o, ${name}) and self._tag == o._tag and self._v == o._v`)
+        self.line("def __ne__(self, o):")
+        self.line("    return not self.__eq__(o)")
+        self.line("def __hash__(self):")
+        self.line("    return hash(self._tag)")
+        for (let i = 0; i < variants.length; i++) {
+            const (vname, fields) = variants[i]
+            if (fields.length > 0) {
+                const ps: string[] = []
+                for (let k = 0; k < fields.length; k++) { ps.push(`a${k}`) }
+                self.line("@staticmethod")
+                self.line(`def ${self.pyName(vname)}(${ps.join(", ")}):`)
+                self.line(`    return ${name}(${i}, [${ps.join(", ")}])`)
+            }
+        }
+        const cases: string[] = []
+        for (let i = 0; i < variants.length; i++) {
+            const (vname, fields) = variants[i]
+            const head = `${demangle(en.name.name)}.${vname}`
+            if (fields.length == 0) {
+                cases.push(`if self._tag == ${i}: return ${pyStr(head)}`)
+            } else {
+                const parts: string[] = []
+                for (let k = 0; k < fields.length; k++) {
+                    const sep = if (k == 0) { "" } else { ", " }
+                    parts.push(`${pyStr(`${sep}${fields[k].0}: `)} + ${self.fmtOf(fields[k].1, `self._v[${k}]`, true)}`)
+                }
+                cases.push(`if self._tag == ${i}: return ${pyStr(`${head}(`)} + ${parts.join(" + ")} + ")"`)
+            }
+        }
+        self.line("def _av_fmt(self):")
+        for (const c of cases) { self.line(`    ${c}`) }
+        self.line("    return \"?\"")
+        if (self.tcopies) {
+            self.line("def _av_tc(self, m):")
+            self.line(`    return ${name}(self._tag, [_av_tcopy(x, m) for x in self._v])`)
+        }
+        for (const m of methods) { self.function(m, en.name.name) }
+        self.indent -= 1
+        for (let i = 0; i < variants.length; i++) {
+            const (vname, fields) = variants[i]
+            if (fields.length == 0) {
+                self.line(`${name}.${self.pyName(vname)} = ${name}(${i}, [])`)
+            }
+        }
+        self.line("")
+    }
+
+    // A function or method: its body is written first (it may need `global` / `nonlocal` lines).
+    function function(f: FnDecl, owner: string || null) {
+        if (f.external) {
+            self.unsupported(f.name.span, "an `extern` function")
+            return
+        }
+        const isCtor = owner != null && f.name.name == "constructor"
+        const pname = if (isCtor) { "_av_ctor" } else if (owner != null) { self.pyName(f.name.name) } else { self.nameOf(f.name.name) }
+        if (owner != null && f.isStatic) { self.line("@staticmethod") }
+        self.frames.push(Frame {})
+        self.pushScope()
+        const ps: string[] = []
+        if (owner != null && !f.isStatic) { ps.push("self") }
+        const defaults: (string, Expr)[] = []
+        for (const p of f.params) {
+            const n = self.bind(p.name.name)
+            // A `ref` parameter holds the caller's place: the name stands for what is in it
+            if (p.isRef) { self.scopes[self.scopes.length - 1].set(p.name.name, `${n}.v`) }
+            if (p.default != null) {
+                ps.push(`${n}=_av_u`)
+                self.helpers.add("unset")
+                defaults.push((n, p.default!))
+            } else {
+                ps.push(n)
+            }
+        }
+        self.pushBuf()
+        const saved = self.indent
+        self.indent = 1
+        for (const (n, d) of defaults) {
+            self.line(`if ${n} is _av_u:`)
+            self.indent += 1
+            const c = self.expr(d)
+            self.line(`${n} = ${c}`)
+            self.indent -= 1
+        }
+        self.blockBody(f.body, Sink.Return)
+        let body = self.popBuf()
+        // A function that waits is a generator
+        if (self.waitsFn(if (owner != null) { `${owner!}.${f.name.name}` } else { f.name.name })) { body = self.asGenerator(body) }
+        self.indent = saved
+        const fr = self.frames.pop()!
+        self.popScope()
+        self.line(`def ${pname}(${ps.join(", ")}):`)
+        if (fr.globals.length > 0) { self.line(`    global ${fr.globals.join(", ")}`) }
+        if (fr.nonlocals.length > 0) { self.line(`    nonlocal ${fr.nonlocals.join(", ")}`) }
+        if (body.length == 0) { self.line("    pass") }
+        for (const l of body) { self.line(l) }
+        if (owner == null) { self.line("") }
+    }
+
+    function blockBody(b: Block, sink: Sink) {
+        self.pushScope()
+        for (const s of b.stmts) { self.stmt(s) }
+        if (b.tail != null) {
+            self.exprInto(b.tail!, sink)
+        }
+        self.popScope()
+    }
+
+    // A block as the body of `if` / `while` / ...: one level in, `pass` when it writes nothing.
+    function nested(b: Block, sink: Sink) {
+        self.indent += 1
+        self.pushBuf()
+        const base = self.indent
+        self.blockBody(b, sink)
+        const ls = self.popBuf()
+        if (ls.length == 0) { self.line("pass") }
+        self.emitAll(ls)
+        self.indent = base - 1
+    }
+
+    function stmt(s: Stmt) {
+        switch (s.kind) {
+            case StmtKind.Let(_, _, name, _, value, span):
+                // `ref a = xs[0]`: `a` holds the place; every use of the name goes through it
+                const place = refPlace(value)
+                if (place != null) {
+                    const rv = self.refExpr(place!)
+                    const rp = self.bind(name.name)
+                    self.line(`${rp} = ${rv}`)
+                    self.scopes[self.scopes.length - 1].set(name.name, `${rp}.v`)
+                    break
+                }
+                const v = self.expr(value)
+                // A top-level variable keeps the name `module` gave it: functions written before use it
+                const top = if (self.frames.length == 1 && self.scopes.length == 1) { self.lookup(name.name) } else { null }
+                const p = top ?? self.bind(name.name)
+                const key = `${name.span.file}:${name.span.lo}`
+                if (top == null && self.cells.has(key)) {
+                    self.line(`${p} = [${v}]`)
+                    self.scopes[self.scopes.length - 1].set(name.name, `${p}[0]`)
+                    break
+                }
+                if (top == null && self.loops.length > 0) { self.declKey.set(p, key) }
+                self.line(`${p} = ${v}`)
+                // A static field of a class whose parent is a Python class is its class attribute too, so
+                // that a descriptor such as `adafruit_register`'s works
+                const ps = if (top != null) { self.pyStatics.get(name.name) } else { null }
+                if (ps != null) { self.line(`${self.nameOf(ps!.0)}.${ps!.1} = ${p}`) }
+                break
+            case StmtKind.Assign(op, target, value, span):
+                self.assign(op, target, value, span)
+                break
+            case StmtKind.Expr(e):
+                self.exprInto(e, Sink.Discard)
+                break
+            case StmtKind.Return(v, _):
+                if (v != null) {
+                    self.exprInto(v!, Sink.Return)
+                } else {
+                    self.line("return")
+                }
+                break
+            case StmtKind.Break(_):
+                self.line("break")
+                break
+            case StmtKind.Continue(_):
+                self.line("continue")
+                break
+            case StmtKind.Throw(v, _):
+                const c = self.expr(v)
+                self.need("throw")
+                self.line(`raise _AvThrow(${c})`)
+                break
+            case StmtKind.Try(body, handler, finallyBlock, _):
+                // `using x = e` with `e: any`, a context manager's `__enter__` / `__exit__`
+                const ux = if (self.py && handler == null && finallyBlock != null) { usingOf(finallyBlock!) } else { null }
+                if (ux != null && nonNull(self.ty(ux!)) is Ty.Dyn) {
+                    const x = self.expr(ux!)
+                    const m = self.temp()
+                    const err = self.temp()
+                    self.line(`${m} = ${x}`)
+                    self.line(`${x} = ${self.rt("ctx", "_av_cmin")}(${m})`)
+                    self.line(`${err} = None`)
+                    self.line("try:")
+                    self.nested(body, Sink.Discard)
+                    const ev = self.fresh("_e")
+                    self.line(`except BaseException as ${ev}:`)
+                    self.line(`    ${err} = ${ev}`)
+                    self.line("    raise")
+                    self.line("finally:")
+                    self.line(`    _av_cmout(${m}, ${err})`)
+                    break
+                }
+                self.line("try:")
+                self.nested(body, Sink.Discard)
+                if (handler != null) {
+                    const (n, hb) = handler!
+                    const ev = self.fresh("_e")
+                    self.line(`except Exception as ${ev}:`)
+                    self.indent += 1
+                    self.pushScope()
+                    if (n != null) {
+                        const p = self.bind(n!.name)
+                        self.line(`${p} = ${self.need("caught")}(${ev})`)
+                    }
+                    self.indent -= 1
+                    self.catches.push(ev)
+                    self.nested(hb, Sink.Discard)
+                    self.catches.pop()
+                    self.popScope()
+                }
+                if (finallyBlock != null) {
+                    self.line("finally:")
+                    self.nested(finallyBlock!, Sink.Discard)
+                }
+                break
+            case StmtKind.While(cond, body, _):
+                self.pushLoop()
+                self.pushBuf()
+                const c = self.cond(cond)
+                const pre = self.popBuf()
+                if (pre.length == 0) {
+                    self.line(`while ${c}:`)
+                    self.nested(body, Sink.Discard)
+                } else {
+                    self.line("while True:")
+                    self.indent += 1
+                    self.emitIndented(pre)
+                    self.line(`if not (${c}):`)
+                    self.line("    break")
+                    self.indent -= 1
+                    self.nested(body, Sink.Discard)
+                }
+                self.popLoop()
+                break
+            case StmtKind.CFor(init, cond, update, body, _):
+                // `continue` must run the update: it runs at the top of every round but the first
+                self.pushLoop()
+                self.pushScope()
+                if (init != null) { self.stmt(init!) }
+                const first = self.temp()
+                self.line(`${first} = True`)
+                self.line("while True:")
+                self.indent += 1
+                if (update != null) {
+                    self.line(`if not ${first}:`)
+                    self.indent += 1
+                    self.pushBuf()
+                    self.stmt(update!)
+                    const ul = self.popBuf()
+                    if (ul.length == 0) { self.line("pass") }
+                    self.emitAll(ul)
+                    self.indent -= 1
+                }
+                self.line(`${first} = False`)
+                if (cond != null) {
+                    const cc = self.cond(cond!)
+                    self.line(`if not (${cc}):`)
+                    self.line("    break")
+                }
+                self.indent -= 1
+                self.nested(body, Sink.Discard)
+                self.popScope()
+                self.popLoop()
+                break
+            case StmtKind.For(_, _, variable, iter, body, span):
+                self.forStmt(variable, iter, body, span)
+                break
+        }
+    }
+
+    function forStmt(variable: Ident, iter: Expr, body: Block, span: Span) {
+        self.pushScope()
+        let src = ""
+        if (iter.kind is ExprKind.Range(lo, hi, inclusive)) {
+            const cs = self.exprs([lo, hi])
+            // MicroPython works out the end of `for .. in range(a, b)` before the start
+            let a = cs[0]
+            if (!isConst(lo) && !isConst(hi) && !(lo.kind is ExprKind.Ident && hi.kind is ExprKind.Ident)) {
+                a = self.temp()
+                self.line(`${a} = ${cs[0]}`)
+            }
+            src = if (inclusive) { `range(${a}, (${cs[1]}) + 1)` } else { `range(${a}, ${cs[1]})` }
+        } else {
+            const it = self.expr(iter)
+            const ity = nonNull(self.ty(iter))
+            switch (ity) {
+                // An array is read as it changes: what the body pushes is visited too, as in the interpreter
+                case Ty.Array(_): src = it; break
+                case Ty.Str: src = it; break
+                // A Map held in an `any` gives its pairs
+                case Ty.Dyn: src = `${self.need("dit")}(${it})`; break
+                case Ty.App(n, _):
+                    if (n == "Map") {
+                        src = `list(${it}.items())`
+                    } else if (n == "Set") {
+                        src = `list(${it}.d)`
+                    } else if (n.startsWith("Iterator")) {
+                        src = `${self.need("iter")}(${it})`
+                    } else {
+                        src = self.unsupported(span, `a \`for of\` over a \`${n}\``)
+                    }
+                    break
+                default:
+                    src = self.unsupported(span, "this kind of `for of` loop")
+                    break
+            }
+        }
+        self.pushLoop()
+        const p = self.bind(variable.name)
+        self.line(`for ${p} in ${src}:`)
+        // Values of a `value class`: the variable is a copy of each element
+        if (self.info.copyLoops.has(iter.id)) { self.line(`    ${p} = ${self.need("copy")}(${p})`) }
+        self.nested(body, Sink.Discard)
+        self.popLoop()
+        self.popScope()
+    }
+
+    // `v` in a temporary unless it is a literal or a name (it must run now, before what reads the place).
+    function settle(v: string, e: Expr): string {
+        if (isConst(e) || e.kind is ExprKind.Ident) { return v }
+        const t = self.temp()
+        self.line(`${t} = ${v}`)
+        return t
+    }
+
+    // Assignments, in the interpreter's order: the place's parts (object, index), then the value, then (for
+    // `op=`) the place is read and the result stored.
+    function assign(op: BinOp || null, target: Expr, value: Expr, span: Span) {
+        const tt = self.ty(target)
+        switch (target.kind) {
+            case ExprKind.Ident(n):
+                const place = self.nameOf(n)
+                self.assigned(place)
+                const v0 = self.expr(value)
+                if (op == null) {
+                    self.line(`${place} = ${v0}`)
+                    return
+                }
+                const v = self.settle(v0, value)
+                self.line(`${place} = ${self.binop(op!, tt, tt, self.ty(value), place, v, span)}`)
+                return
+            case ExprKind.Field(base, f):
+                const cs = self.exprs([base, value])
+                let b = cs[0]
+                let v = cs[1]
+                // A whole fixed-size array field: its elements copied in
+                const nf = self.fixedOf(base, f.name)
+                if (nf != null && op == null) { v = `${self.need("fixed")}(${v}, ${nf})` }
+                const dyn = nonNull(self.ty(base)) is Ty.Dyn
+                // Python works out the value before the object; Aevium the object first
+                if (op == null && v.includes("(")) {
+                    const tb = self.temp()
+                    self.line(`${tb} = ${b}`)
+                    b = tb
+                }
+                const place = `${b}.${self.member(base, f.name)}`
+                if (op == null) {
+                    if (dyn) {
+                        self.dynStore(base, b, self.member(base, f.name), v)
+                    } else {
+                        self.line(`${place} = ${v}`)
+                    }
+                    return
+                }
+                // The object once, the value before the field is read
+                if (!(base.kind is ExprKind.Ident) || cs[1].includes("(")) {
+                    const tb = self.temp()
+                    self.line(`${tb} = ${b}`)
+                    b = tb
+                }
+                v = self.settle(v, value)
+                const p2 = `${b}.${self.member(base, f.name)}`
+                const r = self.binop(op!, tt, tt, self.ty(value), p2, v, span)
+                if (dyn) {
+                    self.dynStore(base, b, self.member(base, f.name), r)
+                } else {
+                    self.line(`${p2} = ${r}`)
+                }
+                return
+            case ExprKind.Index(base, ix):
+                const bt = nonNull(self.ty(base))
+                const checked = bt is Ty.Array
+                self.places.add(base.id)
+                const cs = self.exprs([base, ix, value])
+                if (op == null) {
+                    if (checked) {
+                        self.line(`${self.need("setix")}(${cs[0]}, ${cs[1]}, ${cs[2]})`)
+                    } else if (bt is Ty.Dyn) {
+                        self.line(`${self.need("dsetix")}(${cs[0]}, ${cs[1]}, ${cs[2]})`)
+                    } else {
+                        // Python works out the value before the map and the key; Aevium after
+                        let m = cs[0]
+                        let k = cs[1]
+                        if (cs[2].includes("(")) {
+                            if (!(base.kind is ExprKind.Ident) || !isConst(value)) {
+                                m = self.temp()
+                                self.line(`${m} = ${cs[0]}`)
+                            }
+                            if (!isConst(ix) && !(ix.kind is ExprKind.Ident)) {
+                                k = self.temp()
+                                self.line(`${k} = ${cs[1]}`)
+                            }
+                        }
+                        self.line(`${m}[${k}] = ${cs[2]}`)
+                    }
+                    return
+                }
+                let b = cs[0]
+                let i = cs[1]
+                if (!(base.kind is ExprKind.Ident) || cs[2].includes("(")) {
+                    const tb = self.temp()
+                    self.line(`${tb} = ${b}`)
+                    b = tb
+                }
+                if (!isConst(ix) && !(ix.kind is ExprKind.Ident)) {
+                    const ti = self.temp()
+                    self.line(`${ti} = ${i}`)
+                    i = ti
+                }
+                const v = self.settle(cs[2], value)
+                const cur = if (checked) { `${self.need("ix")}(${b}, ${i})` } else { `${b}[${i}]` }
+                self.line(`${b}[${i}] = ${self.binop(op!, tt, tt, self.ty(value), cur, v, span)}`)
+                return
+            default:
+                self.unsupported(span, "this assignment")
+                return
+        }
+    }
+
+    // A field set on a value held in an `any`: a value that takes no fields (a number) is left as it was, as
+    // in the interpreter.
+    function dynStore(base: Expr, b: string, f: string, v: string) {
+        if (self.pyRooted(base)) {
+            self.line(`${b}.${f} = ${v}`)
+            return
+        }
+        self.line(`${self.need("dset")}(${b}, ${pyStr(f)}, ${v})`)
+    }
+
+    function sinkLine(c: string, sink: Sink) {
+        switch (sink) {
+            case Sink.Discard:
+                if (c != "None") { self.line(c) }
+                break
+            case Sink.Return:
+                self.line(`return ${c}`)
+                break
+            case Sink.Assign(v):
+                self.line(`${v} = ${c}`)
+                break
+        }
+    }
+
+    // An expression whose value goes to `sink`, written as statements where it has them.
+    function exprInto(e: Expr, sink: Sink) {
+        switch (e.kind) {
+            case ExprKind.Block(b):
+                self.blockBody(b, sink)
+                return
+            case ExprKind.If(cond, then, els):
+                const c = self.cond(cond)
+                self.line(`if ${c}:`)
+                self.nested(then, sink)
+                if (els != null) {
+                    self.line("else:")
+                    self.indent += 1
+                    self.pushBuf()
+                    self.exprInto(els!, sink)
+                    const ls = self.popBuf()
+                    if (ls.length == 0) { self.line("pass") }
+                    self.emitAll(ls)
+                    self.indent -= 1
+                } else if (sink is Sink.Assign(v)) {
+                    self.line("else:")
+                    self.line(`    ${v} = None`)
+                }
+                return
+            case ExprKind.Match(scrut, arms):
+                self.matchInto(scrut, arms, sink)
+                return
+            default:
+                const c = self.expr(e)
+                self.sinkLine(c, sink)
+                return
+        }
+    }
+
+    function matchInto(scrut: Expr, arms: Arm[], sink: Sink) {
+        const s0 = self.expr(scrut)
+        const sty = self.ty(scrut)
+        const m = self.temp()
+        self.line(`${m} = ${s0}`)
+        const done = self.temp()
+        self.line(`${done} = False`)
+        for (const a of arms) {
+            for (const p of a.pats) {
+                const cond = self.patCond(p, m, sty)
+                self.line(`if not ${done} and ${cond}:`)
+                self.indent += 1
+                self.pushScope()
+                self.patBinds(p, m)
+                if (a.guard != null) {
+                    const g = self.cond(a.guard!)
+                    self.line(`if ${g}:`)
+                    self.indent += 1
+                }
+                self.line(`${done} = True`)
+                self.pushBuf()
+                const base = self.indent
+                self.exprInto(a.body, sink)
+                const ls = self.popBuf()
+                self.indent = base
+                self.emitAll(ls)
+                if (a.guard != null) { self.indent -= 1 }
+                self.popScope()
+                self.indent -= 1
+            }
+        }
+    }
+
+    // The enum (its checker name) that has variant `variant`, and the variant's index.
+    function variantOf(enumName: string, variant: string): (string, integer) || null {
+        const si = self.info.structs.get(enumName)
+        if (si != null && si.variants != null) {
+            const vs = si.variants!
+            for (let i = 0; i < vs.length; i++) {
+                if (vs[i].0 == variant) { return (enumName, i) }
+            }
+        }
+        // A namespaced enum name: try every enum with that variant
+        for (const (n, si2) of self.info.structs) {
+            if (si2.variants != null && (n == enumName || demangle(n) == enumName || n.startsWith(`${enumName}$`))) {
+                const vs = si2.variants!
+                for (let i = 0; i < vs.length; i++) {
+                    if (vs[i].0 == variant) { return (n, i) }
+                }
+            }
+        }
+        return null
+    }
+
+    // The test of pattern `p` on the value in `m`, whose type is `mty`.
+    function patCond(p: Pattern, m: string, mty: Ty): string {
+        const plainInt = isWhole(nonNull(mty))
+        switch (p) {
+            case Pattern.Wild(_): return "True"
+            case Pattern.Bind(_): return "True"
+            case Pattern.Int(v, _):
+                if (plainInt) { return `${m} == ${v}` }
+                return `(type(${m}) is int and ${m} == ${v})`
+            case Pattern.Str(v, _): return `${m} == ${pyStr(v)}`
+            case Pattern.Bool(v, _): return `${m} is ${if (v) { "True" } else { "False" }}`
+            case Pattern.Null(_): return `${m} is None`
+            case Pattern.Range(lo, hi, inc, _):
+                const r = `${lo} <= ${m} ${if (inc) { "<=" } else { "<" }} ${hi}`
+                if (plainInt) { return `(${r})` }
+                return `(type(${m}) is int and ${r})`
+            case Pattern.Variant(en, v, binds, sp):
+                const found = self.variantOf(en.name, v.name)
+                if (found == null) { return self.unsupported(sp, "this pattern") }
+                const (ename, i) = found!
+                const parts: string[] = [`isinstance(${m}, ${self.nameOf(ename)})`, `${m}._tag == ${i}`]
+                const vs = self.info.structs.get(ename)!.variants!
+                for (let k = 0; k < binds.length; k++) {
+                    const fty = if (k < vs[i].1.length) { vs[i].1[k].1 } else { Ty.Dyn }
+                    const c = self.patCond(binds[k], `${m}._v[${k}]`, fty)
+                    if (c != "True") { parts.push(c) }
+                }
+                return `(${parts.join(" and ")})`
+        }
+    }
+
+    function patBinds(p: Pattern, m: string) {
+        switch (p) {
+            case Pattern.Bind(n):
+                const q = self.bind(n.name)
+                self.line(`${q} = ${m}`)
+                break
+            case Pattern.Variant(_, _, binds, _):
+                for (let k = 0; k < binds.length; k++) { self.patBinds(binds[k], `${m}._v[${k}]`) }
+                break
+            default:
+                break
+        }
+    }
+
+    // The code of `e` as one Python expression; statements it needs are written first.
+    function expr(e: Expr): string {
+        let c = self.expr0(e)
+        // A value of a `value class` read out of a place to be kept elsewhere: a copy, as on JS
+        if (self.info.valueTypes.size > 0) {
+            if (self.info.copies.has(e.id)) {
+                c = `${self.need("copy")}(${c})`
+            } else if (self.info.deepCopies.has(e.id)) {
+                c = `${self.need("copydeep")}(${c})`
+            }
+        }
+        const to = self.info.casts.get(e.id)
+        if (to == null) {
+            // An `any` read as an array type
+            if (self.py) {
+                const r = self.info.anyContainerReads.get(e.id)
+                if (r != null) { return self.castTo(r!, c) }
+            }
+            return c
+        }
+        return self.castTo(to!, c)
+    }
+
+    // A condition: an `any` counts as true only when it holds `true`, as in the interpreter.
+    function cond(e: Expr): string {
+        const c = self.expr(e)
+        if (nonNull(self.ty(e)) is Ty.Dyn) { return `(${c} is True)` }
+        return c
+    }
+
+    function castTo(to: Ty, c: string): string {
+        let t = to
+        let n = ""
+        if (to is Ty.Nullable(inner)) {
+            t = inner
+            n = ", True"
+        }
+        switch (t) {
+            case Ty.Int: return `${self.need("cast")}(${c}, int, "an integer"${n})`
+            case Ty.Float: return `${self.need("cast")}(${c}, float, "a number"${n})`
+            case Ty.Bool: return `${self.need("cast")}(${c}, bool, "a boolean"${n})`
+            case Ty.Str: return `${self.need("cast")}(${c}, str, "a string"${n})`
+            case Ty.Struct(s): return `${self.need("cast")}(${c}, ${self.nameOf(s)}, ${pyStr(article(demangle(s)))}${n})`
+            case Ty.Enum(s): return `${self.need("cast")}(${c}, ${self.nameOf(s)}, ${pyStr(article(demangle(s)))}${n})`
+            // A tuple, `bytes`, ... from a Python library becomes a new list, each element checked
+            case Ty.Array(x):
+                if (!self.py) { return c }
+                const (k, w) = elemCheck(nonNull(x))
+                return `${self.need("acast")}(${c}, ${k}, ${w})`
+            default: return c
+        }
+    }
+
+    function expr0(e: Expr): string {
+        if (e.kind is ExprKind.Block || e.kind is ExprKind.Match) {
+            const v = self.temp()
+            self.exprInto(e, Sink.Assign(v))
+            return v
+        }
+        switch (e.kind) {
+            case ExprKind.If(cond, then, els):
+                // `a if c else b` when neither arm needs statements
+                if (els != null && then.stmts.length == 0 && then.tail != null) {
+                    self.pushBuf()
+                    const c = self.cond(cond)
+                    const pc = self.popBuf()
+                    self.pushBuf()
+                    const a = self.expr(then.tail!)
+                    const pa = self.popBuf()
+                    self.pushBuf()
+                    const b = self.expr(els!)
+                    const pb = self.popBuf()
+                    if (pa.length == 0 && pb.length == 0) {
+                        self.emitAll(pc)
+                        return `(${a} if ${c} else ${b})`
+                    }
+                }
+                const v = self.temp()
+                self.exprInto(e, Sink.Assign(v))
+                return v
+            default:
+                return self.exprPlain(e)
+        }
+    }
+
+    // Several expressions, in order: when a later one needs statements, the earlier ones that are not
+    // literals are computed into temporaries first.
+    function exprs(es: Expr[]): string[] {
+        const codes: string[] = []
+        const pres: string[][] = []
+        for (const e of es) {
+            self.pushBuf()
+            codes.push(self.expr(e))
+            pres.push(self.popBuf())
+        }
+        let lastPre = -1
+        for (let i = 0; i < pres.length; i++) {
+            if (pres[i].length > 0) { lastPre = i }
+        }
+        for (let i = 0; i < es.length; i++) {
+            self.emitAll(pres[i])
+            if (i < lastPre && !isConst(es[i])) {
+                const tv = self.temp()
+                self.line(`${tv} = ${codes[i]}`)
+                codes[i] = tv
+            }
+        }
+        return codes
+    }
+
+    // `b` evaluated only when `c` (a Python condition) holds: inline when it needs no statements.
+    function lazy(cond: string, a: string, b: Expr, op: string): string {
+        self.pushBuf()
+        const cb = self.cond(b)
+        const pre = self.popBuf()
+        if (pre.length == 0) {
+            return `(${a} ${op} ${cb})`
+        }
+        const v = self.temp()
+        self.line(`${v} = ${a}`)
+        self.line(`if ${cond.replaceAll("$", v)}:`)
+        self.indent += 1
+        self.emitIndented(pre)
+        self.line(`${v} = ${cb}`)
+        self.indent -= 1
+        return v
+    }
+
+    function exprPlain(e: Expr): string {
+        switch (e.kind) {
+            case ExprKind.Int(v):
+                // `0xFFFFFFFFFFFFFFFF` as a `u64` is read as -1: brought into the type's range
+                if (v < 0 && wholeKind(self.ty(e)) != null) { return self.wrap(self.ty(e), `(${v})`) }
+                if (self.isFloatTy(self.ty(e))) { return self.round32(self.ty(e), `${v}.0`) }
+                return `${v}`
+            case ExprKind.Float(v):
+                const s = `${v}`
+                if (s == "nan" || s == "NaN" || s == "inf" || s == "Infinity" || s == "-inf" || s == "-Infinity") { self.need("inf") }
+                if (s == "nan" || s == "NaN") { return "_AV_NAN" }
+                if (s == "inf" || s == "Infinity") { return "_AV_INF" }
+                if (s == "-inf" || s == "-Infinity") { return "(-_AV_INF)" }
+                const lit = if (s.includes(".") || s.includes("e")) { s } else { `${s}.0` }
+                return self.round32(self.ty(e), lit)
+            case ExprKind.Bool(v): return if (v) { "True" } else { "False" }
+            case ExprKind.Str(v): return pyStr(v)
+            case ExprKind.Null: return "None"
+            case ExprKind.Interp(parts):
+                const xs: Expr[] = []
+                for (const p of parts) {
+                    if (p is InterpPart.Expr(x)) { xs.push(x) }
+                }
+                const cs = self.exprs(xs)
+                const out: string[] = []
+                let k = 0
+                for (const p of parts) {
+                    switch (p) {
+                        case InterpPart.Lit(s): out.push(pyStr(s)); break
+                        case InterpPart.Expr(x):
+                            out.push(self.display(self.ty(x), cs[k]))
+                            k += 1
+                            break
+                    }
+                }
+                if (out.length == 0) { return "\"\"" }
+                return `(${out.join(" + ")})`
+            case ExprKind.Ident(n):
+                return self.ident(e, n)
+            case ExprKind.Array(items):
+                return `[${self.exprs(items).join(", ")}]`
+            case ExprKind.Unary(op, x):
+                const c = self.expr(x)
+                if (op == UnOp.Not) {
+                    if (nonNull(self.ty(x)) is Ty.Dyn) { return `${self.need("not")}(${c})` }
+                    return `(not ${c})`
+                }
+                if (op == UnOp.BitNot) { return self.wrap(self.ty(e), `(~${c})`) }
+                return self.arith(self.ty(e), `(-${c})`)
+            case ExprKind.Binary(op, a, b):
+                if (op == BinOp.And || op == BinOp.Or || op == BinOp.Coalesce) {
+                    const ca = if (op == BinOp.Coalesce) { self.expr(a) } else { self.cond(a) }
+                    switch (op) {
+                        case BinOp.And: return self.lazy("$", ca, b, "and")
+                        case BinOp.Or: return self.lazy("not $", ca, b, "or")
+                        default:
+                            // `a ?? b`: `a` once, in a temporary unless it is a name
+                            let av = ca
+                            if (!(a.kind is ExprKind.Ident)) {
+                                av = self.temp()
+                                self.line(`${av} = ${ca}`)
+                            }
+                            self.pushBuf()
+                            const cb = self.expr(b)
+                            const pre = self.popBuf()
+                            if (pre.length == 0) { return `(${av} if ${av} is not None else ${cb})` }
+                            const v = self.temp()
+                            self.line(`${v} = ${av}`)
+                            self.line(`if ${v} is None:`)
+                            self.indent += 1
+                            self.emitIndented(pre)
+                            self.line(`${v} = ${cb}`)
+                            self.indent -= 1
+                            return v
+                    }
+                }
+                const cs = self.exprs([a, b])
+                // `x ** 2`: no check for a negative power
+                if (op == BinOp.Pow && isWhole(self.ty(a)) && b.kind is ExprKind.Int(n) && n >= 0) {
+                    return self.arith(self.ty(e), `(${cs[0]} ** ${cs[1]})`)
+                }
+                return self.binop(op, self.ty(e), self.ty(a), self.ty(b), cs[0], cs[1], e.span)
+            case ExprKind.Call(callee, args):
+                return self.call(e, callee, args)
+            case ExprKind.MethodCall(recv, m, args):
+                return self.methodCall(e, recv, m, args)
+            case ExprKind.OptMethodCall(recv, m, args):
+                const r = self.temp()
+                const rc = self.expr(recv)
+                self.line(`${r} = ${rc}`)
+                const call = self.methodOn(e, r, self.ty(recv), m, args, self.argCodes(args, self.exprs(argValues(args))))
+                return `(None if ${r} is None else ${call})`
+            case ExprKind.Index(x, i):
+                // An element of a fixed-size array field is read in place, not out of a copy of the array
+                self.places.add(x.id)
+                const cs = self.exprs([x, i])
+                const xt = nonNull(self.ty(x))
+                if (xt is Ty.Array) { return `${self.need("ix")}(${cs[0]}, ${cs[1]})` }
+                if (xt is Ty.Str) { return `${self.need("six")}(${cs[0]}, ${cs[1]})` }
+                if (xt is Ty.Dyn) { return `${self.need("dix")}(${cs[0]}, ${cs[1]})` }
+                return `${cs[0]}[${cs[1]}]`
+            case ExprKind.Field(x, f):
+                return self.field(e, x, f)
+            case ExprKind.OptField(x, f):
+                const r = self.temp()
+                const rc = self.expr(x)
+                self.line(`${r} = ${rc}`)
+                return `(None if ${r} is None else ${self.fieldOf(x, r, f)})`
+            case ExprKind.Lambda(params, _, body):
+                return self.lambda(e, params, body)
+            case ExprKind.StructLit(name, fields):
+                const vals: Expr[] = []
+                for (const (_, v) of fields) { vals.push(v) }
+                const cs = self.exprs(vals)
+                if (isTuple(name.name)) { return `(${cs.join(", ")}${if (cs.length == 1) { "," } else { "" }})` }
+                const kw: string[] = []
+                for (let k = 0; k < fields.length; k++) {
+                    const nf = self.info.fixedFields.get(pairKey(name.name, fields[k].0.name))
+                    const v = if (nf != null) { `${self.need("fixed")}(${cs[k]}, ${nf})` } else { cs[k] }
+                    kw.push(`${self.pyName(fields[k].0.name)}=${v}`)
+                }
+                return `${self.nameOf(name.name)}(${kw.join(", ")})`
+            case ExprKind.New(name, args):
+                if (name.name == "Map" || name.name == "Set") {
+                    const ma = self.args(args)
+                    if (name.name == "Set") {
+                        self.need("set")
+                        return `_AvSet(${ma})`
+                    }
+                    // A board's Map keeps its order in an `_AvMap`: python_prelude.av `BOARD_CHUNKS`
+                    if (self.circuit) {
+                        self.need("omap")
+                        return `_AvMap(${ma})`
+                    }
+                    return if (args.length == 0) { "{}" } else { `dict(${ma})` }
+                }
+                const si = self.info.structs.get(name.name)
+                const a = self.args(args)
+                if (si != null && si.methods.has("constructor")) {
+                    const made = `${self.nameOf(name.name)}._av_new(${a})`
+                    return if (self.waitsFn(`${name.name}.constructor`)) { self.yf(made) } else { made }
+                }
+                return `${self.nameOf(name.name)}(${a})`
+            // (`await x` is the value of `x`, as on the interpreter: a call in `x` that waits is waited for already)
+            case ExprKind.Await(x):
+                // A Python coroutine is not run by it: the program stops and says how
+                if (self.py && nonNull(self.ty(x)) is Ty.Dyn) { return `${self.need("await")}(${self.expr(x)})` }
+                return self.expr(x)
+            case ExprKind.Is(x, t, neg):
+                const c = self.expr(x)
+                const test = self.typeTest(c, t)
+                return if (neg) { `(not ${test})` } else { test }
+            case ExprKind.Range(_, _, _):
+                return self.unsupported(e.span, "a range outside a `for of` loop")
+            default:
+                return self.unsupported(e.span, "this expression")
+        }
+    }
+
+    function typeTest(c: string, t: TypeExpr): string {
+        if (t.kind is TypeKind.Named(i)) {
+            switch (i.name) {
+                case "integer": return `${self.need("isint")}(${c})`
+                case "number": return `(type(${c}) in (int, float))`
+                case "string": return `(type(${c}) is str)`
+                case "boolean": return `(type(${c}) is bool)`
+                case "null": return `(${c} is None)`
+                default:
+                    if (self.info.structs.has(i.name)) { return `isinstance(${c}, ${self.nameOf(i.name)})` }
+                    break
+            }
+            // `x is Enum.Variant`: the parser writes the name with a dot
+            const dot = i.name.lastIndexOf(".")
+            if (dot > 0) {
+                const found = self.variantOf(i.name.slice(0, dot), i.name.slice(dot + 1))
+                if (found != null) {
+                    const (en, k) = found!
+                    return `(isinstance(${c}, ${self.nameOf(en)}) and ${c}._tag == ${k})`
+                }
+            }
+            return self.unsupported(i.span, `the type test \`is ${demangle(i.name)}\``)
+        }
+        if (t.kind is TypeKind.Array(_, _)) { return `(type(${c}) is list)` }
+        return self.unsupported(t.span(), "this type test")
+    }
+
+    function ident(e: Expr, n: string): string {
+        if (self.info.idents.get(e.id) == IdentRes.Std) {
+            const c = self.lib.constant(n)
+            if (c != null) { return c! }
+            return self.unsupported(e.span, "a constant of Aevium's library (`internal.`)")
+        }
+        // An enum's plain variant used as a value is a `Field`; a function used as a value is its name
+        return self.nameOf(n)
+    }
+
+    // The Python name of a field or method (a mangled library name loses its `$file`).
+    function member(base: Expr, name: string): string {
+        const bt = nonNull(self.ty(base))
+        if (bt is Ty.Dyn) { return name }
+        // A member a class whose parent is a Python class does not declare is Python's
+        if (bt is Ty.Struct(sn) && self.info.pyClasses.has(sn)) {
+            const si = self.info.structs.get(sn)
+            if (si != null && !si.fields.some((f) => f.0 == name) && !si.methods.has(name)) { return name }
+        }
+        return self.pyName(name)
+    }
+
+    function field(e: Expr, x: Expr, f: Ident): string {
+        const vi = self.info.variants.get(e.id)
+        if (vi != null) {
+            const (en, k) = vi!
+            return `${self.nameOf(en)}.${self.pyName(f.name)}`
+        }
+        // `Type.staticField`: a hidden global of the checker, or the class attribute
+        const c = self.expr(x)
+        // A fixed-size array field read as a value: a copy of its elements; written into: itself
+        if (self.fixedOf(x, f.name) != null && !self.places.has(e.id)) {
+            const whole = `list(${self.fieldOf(x, c, f)})`
+            // Elements that are `value class` objects are copied too: the copy shares nothing with the field
+            if (self.ty(e) is Ty.Array(el) && nonNull(el) is Ty.Struct(vn) && self.info.valueTypes.has(vn)) {
+                return `${self.need("copydeep")}(${whole})`
+            }
+            return whole
+        }
+        return self.fieldOf(x, c, f)
+    }
+
+    // The number of elements of `f` when it is a fixed-size array field of `x`'s class, else null.
+    function fixedOf(x: Expr, f: string): integer || null {
+        if (self.info.fixedFields.size == 0) { return null }
+        const xt = nonNull(self.ty(x))
+        if (xt is Ty.Struct(n)) { return self.info.fixedFields.get(pairKey(n, f)) }
+        return null
+    }
+
+    // Field `f` of the value `c` (the code of `x`).
+    function fieldOf(x: Expr, c: string, f: Ident): string {
+        const xt = nonNull(self.ty(x))
+        if (xt is Ty.Struct(n) && isTuple(n) && f.name.startsWith("_")) { return `${c}[${f.name.slice(1)}]` }
+        if (xt is Ty.App(n, _) && isTuple(n) && f.name.startsWith("_")) { return `${c}[${f.name.slice(1)}]` }
+        // A value held in an `any`: its `length` / `size`, the object's field, or the interpreter's panic
+        if (xt is Ty.Dyn && !self.pyRooted(x)) {
+            // `t._0`: a tuple's part, python_prelude.av `dtup`
+            const fname = f.name
+            let part = fname.length > 1 && fname.startsWith("_")
+            for (let i = 1; i < fname.length && part; i++) {
+                if (!"0123456789".includes(fname.slice(i, i + 1))) { part = false }
+            }
+            if (part) { self.need("dtup") }
+            return `${self.need("df")}(${c}, ${pyStr(self.member(x, f.name))})`
+        }
+        return `${c}.${self.member(x, f.name)}`
+    }
+
+    // `ref place`: an object whose `v` reads and writes the place (python_prelude.av `ref`).
+    function refExpr(p: Expr): string {
+        self.need("ref")
+        switch (p.kind) {
+            case ExprKind.Ident(n):
+                const name = self.nameOf(n)
+                // Another `ref`: the same place
+                if (self.info.refIdents.has(p.id) && name.endsWith(".v")) { return name.slice(0, name.length - 2) }
+                // A variable: read and written by two small functions
+                const set = self.fresh("_f")
+                self.frameOf.set(set, self.frames.length - 1)
+                const d = self.frameOf.get(name)
+                self.line(`def ${set}(_x):`)
+                if (d != null) { self.line(`    nonlocal ${name}`) }
+                self.line(`    ${name} = _x`)
+                return `_AvRefV(lambda: ${name}, ${set})`
+            case ExprKind.Field(b, f):
+                const o = self.expr(b)
+                // A fixed-size array field: every use of the ref sees the field, so what changes the length
+                // changes nothing that lasts
+                const nf = self.fixedOf(b, f.name)
+                if (nf != null) { return `${self.rt("fxref", "_AvRefX")}(${o}, ${pyStr(self.member(b, f.name))}, ${nf})` }
+                return `_AvRefF(${o}, ${pyStr(self.member(b, f.name))})`
+            case ExprKind.Index(b, i):
+                self.places.add(b.id)
+                const cs = self.exprs([b, i])
+                if (nonNull(self.ty(b)) is Ty.Array) { return `_AvRefI(${cs[0]}, ${cs[1]})` }
+                return `_AvRefK(${cs[0]}, ${cs[1]})`
+            default:
+                return self.unsupported(p.span, "a `ref` to this place")
+        }
+    }
+
+    // A lambda: `lambda` for one expression, else a nested `def` written before the use.
+    function lambda(e: Expr, params: Param[], body: Expr): string {
+        self.frames.push(Frame {})
+        self.pushScope()
+        const ps: string[] = []
+        for (const p of params) { ps.push(self.bind(p.name.name)) }
+        self.pushBuf()
+        const saved = self.indent
+        self.indent = 1
+        let one: string || null = null
+        if (body.kind is ExprKind.Block) {
+            self.exprInto(body, Sink.Return)
+        } else {
+            one = self.expr(body)
+        }
+        const ls = self.popBuf()
+        self.indent = saved
+        const fr = self.frames.pop()!
+        self.popScope()
+        // Made inside a loop: the loop's variables it reads keep this round's values, as parameters with
+        // defaults
+        const outer = self.frames.length - 1
+        const code = ls.join(" ") + " " + (one ?? "")
+        for (const (lf, names) of self.loops) {
+            if (lf != outer) { continue }
+            for (const n of names.values()) {
+                if (!fr.nonlocals.includes(n) && !ps.includes(n) && !ps.includes(`${n}=${n}`) && mentions(code, n)) { ps.push(`${n}=${n}`) }
+                const key = self.declKey.get(n)
+                if (fr.nonlocals.includes(n) && key != null) { self.cellFound.add(key!) }
+            }
+        }
+        // A lambda that waits is a generator: always a `def`
+        const waits = self.tasks && self.waits.lambdas.has(e.id)
+        if (one != null && ls.length == 0 && fr.nonlocals.length == 0 && !waits) {
+            return self.sendable(body.id, `(lambda ${ps.join(", ")}: ${one!})`, [])
+        }
+        if (one != null) { ls.push(`${pad(1)}return ${one!}`) }
+        const name = self.fresh("_f")
+        self.frameOf.set(name, self.frames.length - 1)
+        const defs: string[] = [`def ${name}(${ps.join(", ")}):`]
+        if (fr.globals.length > 0) { defs.push(`    global ${fr.globals.join(", ")}`) }
+        if (fr.nonlocals.length > 0) { defs.push(`    nonlocal ${fr.nonlocals.join(", ")}`) }
+        if (ls.length == 0) { defs.push("    pass") }
+        for (const l of if (waits) { self.asGenerator(ls) } else { ls }) { defs.push(l) }
+        for (const l of defs) { self.line(l) }
+        return self.sendable(body.id, name, defs)
+    }
+
+    // A lambda of a program with tasks, as another task may get it: one that cannot go carries why.
+    function sendable(bodyId: NodeId, out: string, defs: string[]): string {
+        if (!self.tcopies) { return out }
+        const key = lambdaKey(bodyId)
+        const why = self.info.fnNosend.get(key)
+        if (why != null) {
+            self.need("tcopy")
+            return `_AvFn(${out}, None, None, ${pyStr(why!)})`
+        }
+        const caps = self.info.lambdaCaps.get(key)
+        if (caps == null) { return out }
+        self.need("tcopy")
+        const ns: string[] = []
+        for (const (n, _) of caps!) { ns.push(self.nameOf(n)) }
+        if (ns.some((n) => n.includes(".") || n.includes("["))) { return out }
+        const mk = self.fresh("_mk")
+        self.frameOf.set(mk, self.frames.length - 1)
+        self.line(`def ${mk}(${ns.join(", ")}):`)
+        for (const l of defs) { self.line(`    ${l}`) }
+        self.line(`    return ${out}`)
+        // One that calls itself through the variable it is kept in, which holds nothing yet: its values are
+        // taken when it is sent
+        const vals = if (self.info.selfLambdas.has(key)) { `lambda: [${ns.join(", ")}]` } else { `[${ns.join(", ")}]` }
+        return `_AvFn(${out}, ${mk}, ${vals}, None)`
+    }
+
+    function args(args: Arg[]): string => self.argList(args).join(", ")
+
+    // The arguments one by one (a named one as `name=value`, as Python writes it).
+    function argList(args: Arg[]): string[] => self.argCodes(args, self.exprs(argValues(args)))
+
+    function argCodes(args: Arg[], cs: string[]): string[] {
+        const out: string[] = []
+        for (let k = 0; k < args.length; k++) {
+            const n = args[k].name
+            out.push(if (n != null) { `${n!.name}=${cs[k]}` } else { cs[k] })
+        }
+        return out
+    }
+
+    // Does a value of type `t` print otherwise than `_av_s` shows it (an `f32` somewhere in it)?
+    function hasF32(t: Ty): boolean {
+        switch (t) {
+            case Ty.Num(k): return k == NumKind.F32
+            case Ty.Nullable(x): return self.hasF32(x)
+            case Ty.Array(x): return self.hasF32(x)
+            default: return false
+        }
+    }
+
+    // The text of value `c` of type `t` (`quoted`: a string inside a bigger value, in quotes).
+    function fmtOf(t: Ty, c: string, quoted: boolean): string {
+        if (!self.hasF32(t)) {
+            if (!quoted && t is Ty.Str) { return c }
+            // A tuple in an `any` prints as an array; one of a tuple type as a tuple
+            if (self.py && hasTupleTy(t)) { return `${self.need("s")}(${c}, ${self.pyBool(quoted)}, True)` }
+            if (quoted) { return `${self.need("s")}(${c}, True)` }
+            return `${self.need("s")}(${c})`
+        }
+        const u = nonNull(t)
+        if (u is Ty.Array(x)) {
+            const v = self.fresh("_x")
+            const inner = `("[" + ", ".join([${self.fmtOf(x, v, true)} for ${v} in ${c}]) + "]")`
+            if (t is Ty.Nullable) { return `("null" if ${c} is None else ${inner})` }
+            return inner
+        }
+        return `${self.need("f32s")}(${c})`
+    }
+
+    // `string(x)` / `${x}` / `print(x)`: strings as they are, the rest as `_av_s` shows them.
+    function display(ty: Ty, c: string): string => self.fmtOf(ty, c, false)
+
+    // A whole number of a sized type brought into its range.
+    function wrap(ty: Ty, c: string): string {
+        if (ty is Ty.Num(k)) {
+            switch (k) {
+                case NumKind.I8: return `${self.need("wrap")}(${c}, 8, True)`
+                case NumKind.I16: return `${self.need("wrap")}(${c}, 16, True)`
+                case NumKind.I32: return `${self.need("wrap")}(${c}, 32, True)`
+                case NumKind.U8: return `(${c} & 0xFF)`
+                case NumKind.U16: return `(${c} & 0xFFFF)`
+                // On a board, no literal past 2^30: a board without long integers cannot read one
+                case NumKind.U32: return if (self.circuit) { `${self.need("wrap")}(${c}, 32, False)` } else { `(${c} & 0xFFFFFFFF)` }
+                case NumKind.U64: return if (self.circuit) { `${self.need("wrap")}(${c}, 64, False)` } else { `(${c} & 0xFFFFFFFFFFFFFFFF)` }
+                case NumKind.USize: return if (self.circuit) { `${self.need("wrap")}(${c}, 64, False)` } else { `(${c} & 0xFFFFFFFFFFFFFFFF)` }
+                default: return c
+            }
+        }
+        if (ty is Ty.Int && self.wrap64) { return `${self.need("wrap")}(${c}, 64, True)` }
+        return c
+    }
+
+    // An `f32` result rounded to single precision.
+    function round32(ty: Ty, c: string): string {
+        if (isF32(ty)) { return `${self.need("r32")}(${c})` }
+        return c
+    }
+
+    // The result of `+ - * /` (and friends) of type `ty`: wrapped (sized types) or rounded (`f32`).
+    function arith(ty: Ty, c: string): string {
+        if (isF32(ty)) { return self.round32(ty, c) }
+        return self.wrap(ty, c)
+    }
+
+    function isFloatTy(t: Ty): boolean {
+        if (t is Ty.Float) { return true }
+        return isF32(t)
+    }
+
+    // `a op b`: `tr` is the type of the result (it says where a sized number wraps), `ta` / `tb` the
+    // operands' types.
+    function binop(op: BinOp, tr: Ty, ta0: Ty, tb0: Ty, a: string, b: string, span: Span): string {
+        const ta = nonNull(ta0)
+        const tb = nonNull(tb0)
+        const fl = self.isFloatTy(ta) || self.isFloatTy(tb)
+        const dyn = ta is Ty.Dyn || tb is Ty.Dyn
+        const whole = !fl && !dyn && isWhole(ta)
+        // shifts: the count uses the bits the width needs; `>>>` works on the type's own bits
+        const k = wholeKind(tr) ?? wholeKind(ta)
+        const bits = if (k != null) { k!.bits() } else { 64 }
+        switch (op) {
+            case BinOp.Add:
+                if (ta is Ty.Str && !(tb is Ty.Str)) { return `(${a} + ${self.display(tb, b)})` }
+                if (tb is Ty.Str && !(ta is Ty.Str)) { return `(${self.display(ta, a)} + ${b})` }
+                return self.arith(tr, `(${a} + ${b})`)
+            case BinOp.Sub: return self.arith(tr, `(${a} - ${b})`)
+            case BinOp.Mul:
+                // 16 bits on a board: the product in two halves, so it never passes 2^30
+                if (self.circuit && (k == NumKind.U16 || k == NumKind.I16)) { return self.wrap(tr, `${self.need("mul16")}(${a}, ${b})`) }
+                return self.arith(tr, `(${a} * ${b})`)
+            case BinOp.Div:
+                if (dyn) { return `${self.need("ddiv")}(${a}, ${b})` }
+                if (whole && tr is Ty.Int && self.wrap64) { return self.wrap(tr, `${self.need("div64")}(${a}, ${b})`) }
+                if (whole) { return self.wrap(tr, `${self.need("div")}(${a}, ${b})`) }
+                return self.round32(tr, `${self.need("fdiv")}(${a}, ${b})`)
+            case BinOp.Rem:
+                if (dyn) { return `${self.need("drem")}(${a}, ${b})` }
+                if (whole) { return self.wrap(tr, `${self.need("rem")}(${a}, ${b})`) }
+                return self.round32(tr, `${self.need("fmod")}(${a}, ${b})`)
+            case BinOp.Pow:
+                if (dyn) { return `${self.need("dpow")}(${a}, ${b})` }
+                if (whole) { return self.arith(tr, `${self.need("ipow")}(${a}, ${b})`) }
+                return self.round32(tr, `${self.need("pow")}(${a}, ${b})`)
+            case BinOp.Eq:
+                // Also in generic code: a type parameter compares as an `any` does
+                if (dyn || ta is Ty.Param || tb is Ty.Param) { return `${self.need("eq")}(${a}, ${b})` }
+                return `(${a} == ${b})`
+            case BinOp.Ne:
+                if (dyn || ta is Ty.Param || tb is Ty.Param) { return `(not ${self.need("eq")}(${a}, ${b}))` }
+                return `(${a} != ${b})`
+            case BinOp.Lt: return `(${a} < ${b})`
+            case BinOp.Le: return `(${a} <= ${b})`
+            case BinOp.Gt: return `(${a} > ${b})`
+            case BinOp.Ge: return `(${a} >= ${b})`
+            case BinOp.BitAnd: return `(${a} & ${b})`
+            case BinOp.BitOr: return `(${a} | ${b})`
+            case BinOp.BitXor: return `(${a} ^ ${b})`
+            case BinOp.Shl:
+                if (k == null) { return `${self.need("wrap")}(${a} << (${b} & 63), 64, True)` }
+                if (self.circuit && bits == 16) { return self.wrap(tr, `${self.need("shl16")}(${a}, ${b} & 15)`) }
+                return self.wrap(tr, `(${a} << (${b} & ${bits - 1}))`)
+            case BinOp.Shr:
+                return `(${a} >> (${b} & ${bits - 1}))`
+            case BinOp.UShr:
+                if (k == null) { return `${self.need("wrap")}(${self.need("ushr")}(${a}, ${b} & 63, 64), 64, True)` }
+                return self.wrap(tr, `${self.need("ushr")}(${a}, ${b} & ${bits - 1}, ${bits})`)
+            default:
+                return self.unsupported(span, `the operator \`${op.symbol()}\``)
+        }
+    }
+
+    function call(e: Expr, callee: Expr, args: Arg[]): string {
+        // `super(...)` in a class whose parent is a Python class: the parent's `__init__`
+        if (callee.kind is ExprKind.Ident(sn) && sn.startsWith(PY_SUPER)) {
+            return `super(${self.nameOf(sn.slice(PY_SUPER.length))}, self).__init__(${self.args(args)})`
+        }
+        const kind = self.info.calls.get(e.id)
+        if (kind == null) {
+            const f = self.expr(callee)
+            if (self.pyCallee(callee) && self.bufIx(args).length > 0) {
+                const cs = self.exprs(argValues(args))
+                return self.pyBufCall(f, args, cs)
+            }
+            const c = `${f}(${self.args(args)})`
+            return if (self.tasks && self.waits.callsWaiting(callee, self.info)) { self.yf(c) } else { c }
+        }
+        switch (kind!) {
+            case CallKind.Fn(name):
+                const c = `${self.nameOf(name)}(${self.args(args)})`
+                return if (self.waitsFn(name)) { self.yf(c) } else { c }
+            case CallKind.Value:
+                const f = self.expr(callee)
+                if (self.pyCallee(callee) && self.bufIx(args).length > 0) {
+                    const cs = self.exprs(argValues(args))
+                    return self.pyBufCall(f, args, cs)
+                }
+                const c = `${f}(${self.args(args)})`
+                return if (self.tasks && self.waits.callsWaiting(callee, self.info)) { self.yf(c) } else { c }
+            case CallKind.Dyn:
+                const f = self.expr(callee)
+                if (self.pyCallee(callee) && self.bufIx(args).length > 0) {
+                    const cs = self.exprs(argValues(args))
+                    return self.pyBufCall(f, args, cs)
+                }
+                return `${f}(${self.args(args)})`
+            case CallKind.Builtin(b):
+                return self.round32(self.ty(e), self.builtin(e, b, args))
+            case CallKind.Std(f):
+                // python_lib.av: the arguments' code, in the order written
+                const vals: Expr[] = []
+                const names: (string || null)[] = []
+                for (const a of args) {
+                    vals.push(a.value)
+                    names.push(if (a.name != null) { a.name!.name } else { null })
+                }
+                const cs = self.exprs(vals)
+                const jt = self.info.jsonTargets.get(e.id)
+                const r = self.lib.call(f.module, f.name, f.params, names, cs, if (jt != null) { jsonDesc(jt!) } else { null })
+                if (r.refused != null) { return self.refuse(e.span, "E0985", r.refused!, r.help) }
+                return r.code
+        }
+    }
+
+    function builtin(e: Expr, b: string, args: Arg[]): string {
+        if (b == "sleep") {
+            const cs = self.exprs([args[0].value])
+            // With tasks, the others run meanwhile; else only the program waits
+            if (self.tasks) { return self.yf(`${self.rt("tsleep", "_av_sleep")}(${cs[0]})`) }
+            self.need("time")
+            return `time.sleep(max(${cs[0]}, 0) / 1000)`
+        }
+        if (b == MAIN_TASK) {
+            if (!self.tasks) { return "True" }
+            self.need("tasks")
+            return "(_AvS.cur is _AvS.main)"
+        }
+        if (b == SPAWN || b == SELECT || TASK_BUILTINS.includes(b)) {
+            return self.taskBuiltin(e, b, args)
+        }
+        if (b == YIELD) {
+            return self.unsupported(e.span, "`yield`")
+        }
+        if (b == REF) {
+            return self.refExpr(args[0].value)
+        }
+        const vals: Expr[] = []
+        for (const a of args) { vals.push(a.value) }
+        const cs = self.exprs(vals)
+        const tys: Ty[] = []
+        for (const a of args) { tys.push(nonNull(self.ty(a.value))) }
+        // An argument as a float: `min(1, 2.5)` works on floats
+        const asFloat = (k: integer): string => if (self.isFloatTy(tys[k])) { cs[k] } else { `float(${cs[k]})` }
+        switch (b) {
+            case "print":
+                const parts: string[] = []
+                for (let k = 0; k < cs.length; k++) { parts.push(self.display(self.ty(args[k].value), cs[k])) }
+                // An array, map or object is shown as it is once every argument is worked out
+                let late = false
+                for (let k = 0; k < cs.length - 1; k++) {
+                    const t = tys[k]
+                    if (t is Ty.Int || t is Ty.Float || t is Ty.Str || t is Ty.Bool || t is Ty.Num || isConst(args[k].value)) { continue }
+                    for (let j = k + 1; j < cs.length; j++) {
+                        if (cs[j].includes("(")) { late = true }
+                    }
+                }
+                if (late) {
+                    const ps: string[] = []
+                    const shown: string[] = []
+                    for (let k = 0; k < cs.length; k++) {
+                        const p = self.fresh("_p")
+                        ps.push(p)
+                        shown.push(self.display(self.ty(args[k].value), p))
+                    }
+                    return `(lambda ${ps.join(", ")}: print(${shown.join(", ")}))(${cs.join(", ")})`
+                }
+                return `print(${parts.join(", ")})`
+            case "str": return self.display(self.ty(args[0].value), cs[0])
+            case "int":
+                if (tys[0] is Ty.Str) { return `${self.need("int")}(${cs[0]})` }
+                if (self.isFloatTy(tys[0])) { return `${self.need("ftoi")}(${cs[0]})` }
+                if (tys[0] is Ty.Bool) { return `(1 if ${cs[0]} else 0)` }
+                if (self.wrap64 && wholeKind(tys[0]) != null) { return self.wrap(Ty.Int, cs[0]) }
+                // A `u64` past the top of `i64` is negative, as on every target
+                if (tys[0] is Ty.Num(k) && (k == NumKind.U64 || k == NumKind.USize)) { return `${self.need("wrap")}(${cs[0]}, 64, True)` }
+                return cs[0]
+            case "float":
+                if (tys[0] is Ty.Str) { return `${self.need("float")}(${cs[0]})` }
+                return `float(${cs[0]})`
+            case "__to_number": return `float(${cs[0]})`
+            case "__exact_div": return `${self.need("xdiv")}(${cs[0]}, ${cs[1]})`
+            case "div": return `${self.need("div")}(${cs[0]}, ${cs[1]})`
+            case "i8": case "i16": case "i32": case "u8": case "u16": case "u32": case "u64": case "usize":
+                const kind = numKindOf(b)!
+                const whole = if (self.isFloatTy(tys[0])) { `${self.need("sat")}(${cs[0]})` } else if (tys[0] is Ty.Bool) { `(1 if ${cs[0]} else 0)` } else { cs[0] }
+                return self.wrap(Ty.Num(kind), whole)
+            case "f32": return `${self.need("r32")}(${asFloat(0)})`
+            case "sqrt": return `${self.need("sqrt")}(${asFloat(0)})`
+            case "floor": return `${self.need("floor")}(${asFloat(0)})`
+            case "ceil": return `${self.need("ceil")}(${asFloat(0)})`
+            case "round": return `${self.need("round")}(${asFloat(0)})`
+            case "abs": return self.wrap(tys[0], `abs(${cs[0]})`)
+            case "min": case "max": case "__fmin": case "__fmax":
+                const which = if (b == "min" || b == "__fmin") { "min" } else { "max" }
+                if (self.isFloatTy(tys[0]) || self.isFloatTy(tys[1]) || b.startsWith("__")) {
+                    return `${self.need(which)}(${asFloat(0)}, ${asFloat(1)})`
+                }
+                return `${self.need(which)}(${cs[0]}, ${cs[1]})`
+            case "pow": return `${self.need("pow")}(${asFloat(0)}, ${asFloat(1)})`
+            case "assert": return `${self.need("assert")}(${cs.join(", ")})`
+            case "panic": return `${self.need("panic")}(${self.display(self.ty(args[0].value), cs[0])})`
+            case "input": return `input(${cs.join(", ")})`
+            // No `catch (e: Type)` clause fits: the error goes on outward as it came
+            case "__rethrow":
+                if (self.catches.length == 0) { return `${self.need("panic")}("there is no caught error to pass on")` }
+                return `${self.need("reraise")}(${self.catches[self.catches.length - 1]})`
+            // `fnptr(f)`: the function itself
+            case TO_FNPTR: return cs[0]
+            // What `embed_bytes` became: one number per byte of the text
+            case BYTES: return `[ord(_c) for _c in ${cs[0]}]`
+            default:
+                return self.unsupported(e.span, `the built-in \`${demangle(b)}\``)
+        }
+    }
+
+    // `spawn`, `parallel`, `Channel`, `cancelled`, `select` (python_prelude.av `tasks`; `sleep` is in `builtin`).
+    function taskBuiltin(e: Expr, b: string, args: Arg[]): string {
+        // Not reached: `hasTasks` is true whenever one of these is called; kept as a guard
+        if (!self.tasks) {
+            return self.refuse(e.span, "E0986", "tasks and channels", "write this part another way, or build for another target")
+        }
+        self.need("tasks")
+        const vals = argValues(args)
+        const cs = self.exprs(vals)
+        const rest = cs.slice(if (b == SELECT || b == "parallel") { 2 } else { 1 }).join(", ")
+        switch (b) {
+            // `__spawn(f, captured...)`: the task calls `f` with copies of the captured values
+            case SPAWN:
+                self.sends(vals.slice(1))
+                return `${self.rt("tspawn", "_av_spawn")}(${cs[0]}, ${self.pyBool(self.waits.callsWaiting(vals[0], self.info))}, [${rest}])`
+            case "parallel":
+                self.tcopyFound = true
+                const f = vals[1]
+                let g = self.waits.callsWaiting(f, self.info)
+                if (f.kind is ExprKind.Ident(n) && self.info.idents.get(f.id) == IdentRes.Fn) { g = self.waitsFn(n) }
+                return self.yf(`${self.rt("tpar", "_av_par")}(${cs[0]}, ${cs[1]}, ${self.pyBool(g)}, [${rest}])`)
+            case "Channel":
+                self.need("chan")
+                return `_AvChan(${cs.join(", ")})`
+            case "cancelled": return `${self.rt("tcancel", "_av_cancelled")}()`
+            default:
+                // `__select(ms, which, channels...)`
+                return self.yf(`${self.rt("tselect", "_av_select")}(${cs[0]}, ${cs[1]}, [${rest}])`)
+        }
+    }
+
+    // Values `xs` go to another task: a copy is needed unless each is a number, a string, a boolean or `null`.
+    function sends(xs: Expr[]) {
+        for (const x of xs) {
+            if (!plainTy(self.ty(x))) { self.tcopyFound = true }
+        }
+    }
+
+    function pyBool(b: boolean): string => if (b) { "True" } else { "False" }
+
+    function methodCall(e: Expr, recv: Expr, m: Ident, args: Arg[]): string {
+        // `Shape.Circle(1.0)`: a variant with values
+        const vi = self.info.variants.get(e.id)
+        if (vi != null) {
+            const (en, _) = vi!
+            return `${self.nameOf(en)}.${self.pyName(m.name)}(${self.args(args)})`
+        }
+        // `super.m(...)` in a class whose parent is a Python class: the parent's method
+        if (recv.kind is ExprKind.Ident(sn) && sn.startsWith(PY_SUPER)) {
+            return `super(${self.nameOf(sn.slice(PY_SUPER.length))}, self).${m.name}(${self.args(args)})`
+        }
+        const kind = self.info.methods.get(e.id)
+        if (kind is MethodKind.Static(s)) {
+            const owner = if (recv.kind is ExprKind.Ident(n)) { self.nameOf(n) } else { self.expr(recv) }
+            const c = `${owner}.${self.pyName(m.name)}(${self.args(args)})`
+            return if (self.waitsFn(`${s}.${m.name}`)) { self.yf(c) } else { c }
+        }
+        // The receiver first, then the arguments, in Aevium's order
+        const all: Expr[] = [recv]
+        for (const a of args) { all.push(a.value) }
+        const cs = self.exprs(all)
+        return self.methodOn(e, cs[0], self.ty(recv), m, args, self.argCodes(args, cs.slice(1)))
+    }
+
+    // A method of the value `r` (its code, computed once by the caller where it matters); `vals` the
+    // arguments' code.
+    function methodOn(e: Expr, r: string, rty0: Ty, m: Ident, args: Arg[], vals: string[]): string {
+        const kind = self.info.methods.get(e.id)
+        const a = vals.join(", ")
+        const arg0 = if (vals.length > 0) { vals[0] } else { "None" }
+        const arg1 = if (vals.length > 1) { vals[1] } else { "None" }
+        const rty = nonNull(rty0)
+        // `u8[]` arguments of a Python method go as `bytearray`s
+        if ((kind == null || kind! is MethodKind.Dyn) && self.py && self.bufIx(args).length > 0) {
+            const cs = codesOf(args, vals)
+            if (e.kind is ExprKind.MethodCall(recv, _, _) && self.pyRooted(recv)) { return self.pyBufCall(`${r}.${m.name}`, args, cs) }
+            const g = if (DYN_METHODS.includes(m.name)) { `, ${self.need("dm")}` } else { "" }
+            const (pos, ix, kw) = self.bufParts(args, cs)
+            return `${self.need("pm")}(${r}, ${pyStr(m.name)}, [${pos}], (${ix},), {${kw}}${g})`
+        }
+        if (kind == null) { return self.dynMethod(r, m, a) }
+        switch (kind!) {
+            case MethodKind.Dyn:
+                if (e.kind is ExprKind.MethodCall(recv, _, _) && self.pyRooted(recv)) { return `${r}.${m.name}(${a})` }
+                return self.dynMethod(r, m, a)
+            case MethodKind.Struct(s):
+                const c = `${r}.${self.pyName(m.name)}(${a})`
+                return if (self.waitsFn(`${s}.${m.name}`)) { self.yf(c) } else { c }
+            case MethodKind.Iface(_): return `${r}.${self.pyName(m.name)}(${a})`
+            case MethodKind.Static(s):
+                const c = `${r}.${self.pyName(m.name)}(${a})`
+                return if (self.waitsFn(`${s}.${m.name}`)) { self.yf(c) } else { c }
+            case MethodKind.Array(n):
+                const elem = if (rty is Ty.Array(x)) { nonNull(x) } else { Ty.Dyn }
+                // (a `ref` to an array may be one to a fixed-size array field: the length-changing methods ask it)
+                if (self.info.fixedFields.size > 0 && r.endsWith(".v") && FXM_OPS.includes(n) && isName(r.slice(0, r.length - 2))) {
+                    return `${self.need("fxm")}(${r.slice(0, r.length - 2)}, ${pyStr(n)}, [${a}])`
+                }
+                switch (n) {
+                    case "len": return `len(${r})`
+                    case "push": return `${r}.append(${a})`
+                    case "pop": return `${self.need("pop")}(${r})`
+                    case "contains":
+                        if (elem is Ty.Int || elem is Ty.Str || elem is Ty.Bool) { return `(${arg0} in ${r})` }
+                        return `(${self.need("find")}(${r}, ${arg0}) >= 0)`
+                    case "indexOf": return `${self.need("find")}(${r}, ${arg0})`
+                    case "insert": return `${self.need("insert")}(${r}, ${a})`
+                    case "remove": return `${self.need("remove")}(${r}, ${arg0})`
+                    case "reverse": return `${r}.reverse()`
+                    case "copy": return `list(${r})`
+                    case "slice": return `${self.need("slice")}(${r}, ${arg0}, ${arg1})`
+                    case "concat": return `(${r} + ${arg0})`
+                    case "join":
+                        const v = self.fresh("_x")
+                        return `${self.display(Ty.Str, arg0)}.join([${self.display(elem, v)} for ${v} in ${r}])`
+                    case "map": return `list(map(${arg0}, ${r}))`
+                    case "filter": return `list(filter(${arg0}, ${r}))`
+                    case "each": return `${self.need("each")}(${r}, ${arg0})`
+                    case "any": return `any(map(${arg0}, ${r}))`
+                    case "all": return `all(map(${arg0}, ${r}))`
+                    case "find": return `${self.need("firstof")}(${r}, ${arg0})`
+                    case "findIndex": return `${self.need("findidx")}(${r}, ${arg0})`
+                    case "count": return `${self.need("count")}(${r}, ${arg0})`
+                    case "reduce": return `${self.need("reduce")}(${r}, ${arg0}, ${arg1})`
+                    case "sum":
+                        // An array of numbers sums from `0.0`, empty too; whole numbers as `integer`
+                        if (self.isFloatTy(elem)) { return `${self.need("sum")}(${r}, 0.0)` }
+                        return self.wrap(Ty.Int, `${self.need("sum")}(${r})`)
+                    case "min": return `${self.need("amin")}(${r}, "min")`
+                    case "max": return `${self.need("amin")}(${r}, "max")`
+                    case "first": return `${self.need("first")}(${r})`
+                    case "last": return `${self.need("last")}(${r})`
+                    case "clear": return `${self.need("clear")}(${r})`
+                    case "reserve": return `${self.need("reserve")}(${r}, ${arg0})`
+                    case "sort":
+                        // MicroPython's own sort is not stable: on a board, `-0.0` and `0.0` keep their order
+                        // through the interpreter's merge sort
+                        if (vals.length == 0 && self.circuit && self.isFloatTy(elem)) { return `${self.need("sort")}(${r}, None)` }
+                        if (vals.length == 0) { return `${r}.sort()` }
+                        return `${self.need("sort")}(${r}, ${arg0})`
+                    case "at": return `${self.need("at")}(${r}, ${arg0})`
+                    case "isEmpty": return `(len(${r}) == 0)`
+                    default: return self.unsupported(m.span, `the array method \`${m.name}\``)
+                }
+            case MethodKind.Str(n):
+                switch (n) {
+                    case "len": return `len(${r})`
+                    case "upper": return `${r}.upper()`
+                    case "lower": return `${r}.lower()`
+                    case "contains": return `(${arg0} in ${r})`
+                    case "startsWith": return `${r}.startswith(${a})`
+                    case "endsWith": return `${r}.endswith(${a})`
+                    case "indexOf": return `${r}.find(${arg0})`
+                    case "lastIndexOf": return `${r}.rfind(${arg0})`
+                    case "slice": return `${self.need("slice")}(${r}, ${arg0}, ${arg1})`
+                    case "trim": self.need("ws"); return `${r}.strip(_AV_WS)`
+                    case "trimStart": self.need("ws"); return `${r}.lstrip(_AV_WS)`
+                    case "trimEnd": self.need("ws"); return `${r}.rstrip(_AV_WS)`
+                    case "split":
+                        if (args.length > 0 && args[0].value.kind is ExprKind.Str(sep) && sep.length > 0) { return `${r}.split(${arg0})` }
+                        return `${self.need("split")}(${r}, ${arg0})`
+                    case "chars": return `list(${r})`
+                    case "replace":
+                        // An empty text to find changes nothing
+                        if (args.length > 0 && args[0].value.kind is ExprKind.Str(t) && t.length > 0) { return `${r}.replace(${a})` }
+                        return `${self.need("repall")}(${r}, ${a})`
+                    case "repeat": return `${self.need("rep")}(${r}, ${arg0})`
+                    case "padStart": return `${self.need("pad")}(${r}, ${arg0}, ${if (vals.length > 1) { arg1 } else { "\" \"" }}, True)`
+                    case "padEnd": return `${self.need("pad")}(${r}, ${arg0}, ${if (vals.length > 1) { arg1 } else { "\" \"" }}, False)`
+                    case "lines": return `${self.need("lines")}(${r})`
+                    case "codeAt": return `ord(${self.need("six")}(${r}, ${arg0}))`
+                    case "at": return `${self.need("at")}(${r}, ${arg0})`
+                    case "isEmpty": return `(len(${r}) == 0)`
+                    default: return self.unsupported(m.span, `the string method \`${m.name}\``)
+                }
+            case MethodKind.Map(n):
+                switch (n) {
+                    case "len": return `len(${r})`
+                    case "get": return `${r}.get(${arg0})`
+                    case "set": return `${self.need("mset")}(${r}, ${a})`
+                    case "has": return `(${arg0} in ${r})`
+                    case "delete": return `${self.need("mdel")}(${r}, ${arg0})`
+                    case "clear": return `${r}.clear()`
+                    case "keys": return `list(${r}.keys())`
+                    case "values": return `list(${r}.values())`
+                    case "isEmpty": return `(len(${r}) == 0)`
+                    default: return self.unsupported(m.span, `the Map method \`${m.name}\``)
+                }
+            case MethodKind.Set(n):
+                self.need("set")
+                switch (n) {
+                    case "len": return `len(${r}.d)`
+                    case "add": return `_av_sadd(${r}, ${arg0})`
+                    case "has": return `(${arg0} in ${r}.d)`
+                    case "delete": return `${self.need("mdel")}(${r}.d, ${arg0})`
+                    case "clear": return `${r}.d.clear()`
+                    case "values": return `list(${r}.d)`
+                    case "isEmpty": return `(len(${r}.d) == 0)`
+                    default: return self.unsupported(m.span, `the Set method \`${m.name}\``)
+                }
+            // python_prelude.av `tasks`: each wait is a generator, `yield from` it
+            case MethodKind.Channel(n):
+                self.need("chan")
+                if (n == SELECTED) { return `${self.rt("tselect", "_av_selected")}()` }
+                switch (n) {
+                    case "send":
+                        self.sends([args[0].value])
+                        return self.yf(`_av_send(${r}, ${arg0})`)
+                    case "receive": return self.yf(`_av_recv(${r}, 0)`)
+                    // (the loop over a channel: waits while the channel is open, null once it is closed and empty)
+                    case "tryReceive": return self.yf(`_av_recv(${r}, 1)`)
+                    case "receiveWithin":
+                        self.need("ttimer")
+                        return self.yf(`_av_recv(${r}, 2, ${arg0})`)
+                    case "close": return `_av_close(${r})`
+                    default: return self.unsupported(m.span, `the Channel method \`${m.name}\``)
+                }
+            case MethodKind.Task(n):
+                self.need("tasks")
+                switch (n) {
+                    case "wait":
+                        self.sends([e])
+                        return self.yf(`${self.rt("twait", "_av_wait")}(${r})`)
+                    // A `Task<void>` answers whether it ended in time
+                    case "waitWithin":
+                        self.sends([e])
+                        return self.yf(`${self.rt("twaitw", "_av_waitw")}(${r}, ${arg0}, ${if (self.ty(e) is Ty.Bool) { "True" } else { "False" }})`)
+                    case "cancel": return `${self.rt("tcancel", "_av_cancel")}(${r})`
+                    default: return self.unsupported(m.span, `the Task method \`${m.name}\``)
+                }
+        }
+    }
+
+    // A method called on a value held in an `any`: Aevium's own methods of arrays, strings, maps and sets
+    // through `_av_dm`.
+    function pyRooted(x: Expr): boolean {
+        switch (x.kind) {
+            case ExprKind.Ident(n): return self.pyNames.has(self.nameOf(n))
+            case ExprKind.Field(b, _): return self.pyRooted(b)
+            default: return false
+        }
+    }
+
+    // Is `callee` a value of type `any` called in a program with a `py.` import (a Python function)?
+    function pyCallee(callee: Expr): boolean => self.py && nonNull(self.ty(callee)) is Ty.Dyn
+
+    // The arguments that go to Python converted: a `u8[]`, and on a board a Map (as a `dict`): their places,
+    // a number for a positional one, the quoted name for a named one.
+    function bufIx(args: Arg[]): string[] {
+        const out: string[] = []
+        if (!self.py) { return out }
+        let pos = 0
+        for (const a of args) {
+            const t = nonNull(self.ty(a.value))
+            let conv = false
+            if (t is Ty.Array(x)) {
+                if (x is Ty.Num(k)) { conv = k == NumKind.U8 }
+            } else if (t is Ty.App(n, _)) {
+                conv = self.circuit && n == "Map"
+            }
+            if (conv) { out.push(if (a.name != null) { pyStr(a.name!.name) } else { `${pos}` }) }
+            if (a.name == null) { pos += 1 }
+        }
+        return out
+    }
+
+    // The positional arguments, the places of `bufIx` and the named arguments (`"n": v`), from their code `cs`.
+    function bufParts(args: Arg[], cs: string[]): (string, string, string) {
+        const pos: string[] = []
+        const kw: string[] = []
+        for (let k = 0; k < args.length; k++) {
+            const n = args[k].name
+            if (n != null) {
+                kw.push(`${pyStr(n!.name)}: ${cs[k]}`)
+            } else {
+                pos.push(cs[k])
+            }
+        }
+        return (pos.join(", "), self.bufIx(args).join(", "), kw.join(", "))
+    }
+
+    // `f(args)` for a Python function `f` with arguments `bufIx` converts.
+    function pyBufCall(f: string, args: Arg[], cs: string[]): string {
+        const (pos, ix, kw) = self.bufParts(args, cs)
+        return `${self.need("pb")}(${f}, [${pos}], (${ix},), {${kw}})`
+    }
+
+    function dynMethod(r: string, m: Ident, a: string): string {
+        if (DYN_METHODS.includes(m.name)) {
+            return `${self.need("dm")}(${r}, ${pyStr(m.name)}${if (a.length > 0) { ", " } else { "" }}${a})`
+        }
+        // Another name: the object's own method, or the interpreter's panic for a value that has none
+        const h = dynHint(m.name)
+        return `${self.need("dget")}(${r}, ${pyStr(m.name)}${if (h.length > 0) { `, ${pyStr(h)}` } else { "" }})(${a})`
+    }
+}
+
+// "a Point", "an Apple": a type's name in a run-time message, as the interpreter words it.
+function article(n: string): string {
+    const first = if (n.length > 0) { n.slice(0, 1) } else { "" }
+    return if (first.length > 0 && "AEIOUaeiou".includes(first)) { `an ${n}` } else { `a ${n}` }
+}
+
+// Does the Python code `code` use the name `name` (a whole word; not an attribute `.name`, not inside a
+// string literal)?
+function mentions(code: string, name: string): boolean {
+    let word: string[] = []
+    let attr = false
+    let quoted = false
+    let escaped = false
+    let before = ""
+    for (const c of code.chars()) {
+        if (quoted) {
+            if (escaped) {
+                escaped = false
+            } else if (c == "\\") {
+                escaped = true
+            } else if (c == "\"") {
+                quoted = false
+            }
+            continue
+        }
+        const part = (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || (c >= "0" && c <= "9") || c == "_"
+        if (part) {
+            if (word.length == 0) { attr = before == "." }
+            word.push(c)
+            continue
+        }
+        if (word.length > 0 && !attr && word.join("") == name) { return true }
+        word = []
+        before = c
+        if (c == "\"") { quoted = true }
+    }
+    return word.length > 0 && !attr && word.join("") == name
+}
+
+// The variable of `using x = e` when `fin` is the `finally` block the parser wrote for it, else null.
+function usingOf(fin: Block): Expr || null {
+    if (fin.stmts.length != 1 || fin.tail != null) { return null }
+    if (fin.stmts[0].kind is StmtKind.Expr(e)) {
+        if (e.kind is ExprKind.MethodCall(recv, m, args)) {
+            if (m.name == "close" && args.length == 0 && m.span == e.span && recv.kind is ExprKind.Ident) { return recv }
+        }
+    }
+    return null
+}
+
+// Does a value of type `t` hold an Aevium tuple that `_av_s` shows (then printed as a tuple)?
+function hasTupleTy(t: Ty): boolean {
+    switch (t) {
+        case Ty.Struct(n): return isTuple(n)
+        case Ty.App(n, xs): return isTuple(n) || xs.some((x) => hasTupleTy(x))
+        case Ty.Array(x): return hasTupleTy(x)
+        case Ty.Nullable(x): return hasTupleTy(x)
+        default: return false
+    }
+}
+
+// How `_av_acast` checks an element of type `t`: the Python type and its name in the message (`None`: not
+// checked).
+function elemCheck(t: Ty): (string, string) {
+    if (t is Ty.Int || wholeKind(t) != null) { return ("int", pyStr("an integer")) }
+    if (t is Ty.Float || isF32(t)) { return ("float", pyStr("a number")) }
+    if (t is Ty.Str) { return ("str", pyStr("a string")) }
+    if (t is Ty.Bool) { return ("bool", pyStr("a boolean")) }
+    return ("None", pyStr(""))
+}
+
+// The arguments' code without the `name=` of the named ones (`vals` as `argCodes` made them).
+function codesOf(args: Arg[], vals: string[]): string[] {
+    const out: string[] = []
+    for (let k = 0; k < args.length; k++) {
+        const n = args[k].name
+        out.push(if (n != null) { vals[k].slice(n!.name.length + 1) } else { vals[k] })
+    }
+    return out
+}
+
+function argValues(args: Arg[]): Expr[] {
+    const vals: Expr[] = []
+    for (const a of args) { vals.push(a.value) }
+    return vals
+}
+
+// The sized kind a conversion built-in makes (`u8(x)`), or null.
+function numKindOf(b: string): NumKind || null {
+    switch (b) {
+        case "i8": return NumKind.I8
+        case "i16": return NumKind.I16
+        case "i32": return NumKind.I32
+        case "u8": return NumKind.U8
+        case "u16": return NumKind.U16
+        case "u32": return NumKind.U32
+        case "u64": return NumKind.U64
+        case "usize": return NumKind.USize
+        default: return null
+    }
+}
+
+// The array methods that change the length (python_prelude.av `fxm`).
+const FXM_OPS: string[] = ["push", "pop", "insert", "remove", "clear", "reserve"]
+
+// Is `s` one plain name (letters, digits, `_`)?
+function isName(s: string): boolean {
+    if (s.length == 0) { return false }
+    for (const c of s) {
+        const ch = c.codePointAt(0)
+        const ok = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95
+        if (!ok) { return false }
+    }
+    return true
+}
+
+// Is a value of type `t` the same after a copy (a number, a string, a boolean, `null`, or one of them or
+// `null`)?
+function plainTy(t: Ty): boolean {
+    switch (t) {
+        case Ty.Int: return true
+        case Ty.Float: return true
+        case Ty.Num(_): return true
+        case Ty.Bool: return true
+        case Ty.Str: return true
+        case Ty.Void: return true
+        case Ty.Null: return true
+        case Ty.Lit(_): return true
+        case Ty.Nullable(i): return plainTy(i)
+        // Channels and tasks are shared, not copied
+        case Ty.App(n, _): return n == CHANNEL_TYPE || n == TASK_TYPE
+        default: return false
+    }
+}
+
+// Does the program have tasks: `spawn`, a channel, `parallel`, `select`, `cancelled()`, a task's methods? A
+// program whose only task word is `sleep` has none: one task, which `time.sleep` pauses.
+function hasTasks(info: Info): boolean {
+    if (!info.usesTasks) { return false }
+    for (const k of info.calls.values()) {
+        if (k is CallKind.Builtin(b)) {
+            if (b == SPAWN || b == SELECT || b == "parallel" || b == "Channel" || b == "cancelled") { return true }
+        }
+    }
+    for (const m of info.methods.values()) {
+        if (m is MethodKind.Channel || m is MethodKind.Task) { return true }
+    }
+    return false
+}
+
+// The whole program as one Python file.
+export function generate(prog0: Program, info0: Info, sources: Sources, forBoard: boolean): PyOutput {
+    let prog = prog0
+    let info = info0
+    const pruned = prune(prog0, info0, sources, Roots {})
+    if (pruned != null) {
+        const (p, i) = pruned!
+        prog = p
+        info = i
+    }
+    // tasks: the lambdas that wait, and the places that would hand one to code that does not wait: E0928
+    const tasks = hasTasks(info)
+    const waits = if (tasks) { analyzeWaits(prog, info) } else { Waits {} }
+    const waitDiags = if (tasks) { waitProblems(prog, info, true) } else { [] }
+    if (waitDiags.length > 0) {
+        return PyOutput { code: "", diags: waitDiags }
+    }
+    let g = Gen { info: info, sources: sources, circuit: forBoard, tasks: tasks, waits: waits }
+    g.wrap64 = process.env("AEVIUM_PY_WRAP64") == "1"
+    g.lib.circuit = forBoard
+    g.bufs.push([])
+    for (const r of PY_RESERVED) { g.used.add(r) }
+    g.module(prog)
+    // Again, with the loop variables that functions made in the loop change as cells: see `cells`
+    if (g.cellFound.size > 0 || g.tcopyFound) {
+        const cells = g.cellFound
+        const tcopies = g.tcopyFound
+        g = Gen { info: info, sources: sources, circuit: forBoard, tasks: tasks, waits: waits, tcopies: tcopies }
+        if (tcopies) { g.helpers.add("tcopy") }
+        g.wrap64 = process.env("AEVIUM_PY_WRAP64") == "1"
+        g.lib.circuit = forBoard
+        g.cells = cells
+        g.bufs.push([])
+        for (const r of PY_RESERVED) { g.used.add(r) }
+        g.module(prog)
+    }
+    const body = g.bufs.pop()!
+    // The program inside `try`: an error nobody caught prints `panic: ...` / `error: ...` on stderr and stops
+    // with 101, as the interpreter
+    g.helpers.add("throw")
+    if (tasks) {
+        g.helpers.add("tasks")
+        if (!g.tcopies) { g.helpers.add("tnocopy") }
+    }
+    if (g.lib.want.length > 0) {
+        for (const n of ["math", "inf", "panic", "caught", "s"]) { g.helpers.add(n) }
+    }
+    // The library's helpers this program calls: python_lib.av
+    const libHelpers = g.lib.helpers()
+    if (libHelpers.includes("_AvMap(")) { g.helpers.add("omap") }
+    const head: string[] = [
+        if (forBoard) { "# code.py for CircuitPython, made by Aevium (av build -t circuitpython)" } else { "# Made by Aevium (av build -t python)" },
+        preludeOf(g.helpers, forBoard, g.py),
+        "",
+    ]
+    if (libHelpers.length > 0) { head.push(libHelpers) }
+    const lines: string[] = ["def _av_program():"]
+    if (g.lib.jsonTab) {
+        lines.push(`    ${jsonTable(prog, info, (n) => g.nameOf(n), (f) => g.pyName(f))}`)
+    }
+    let any = false
+    // With tasks the program is the main task, a generator that `_av_run` runs: python_prelude.av `tasks`
+    if (tasks && !body.some((l) => l.includes("(yield from "))) {
+        lines.push("    if _AV_NEVER:")
+        lines.push("        yield")
+    }
+    for (const l of body) {
+        if (l.trim().length > 0) { any = true }
+        lines.push(`    ${l}`)
+    }
+    if (!any) { lines.push("    pass") }
+    lines.push("")
+    lines.push("try:")
+    lines.push(if (tasks) { "    _av_run(_av_program())" } else { "    _av_program()" })
+    lines.push("except _AvThrow as _av_e:")
+    lines.push("    _av_top(_av_e)")
+    // In a program with a `py.` import, an error of Python's that nobody caught stops it as the interpreter's
+    // bridge does
+    if (g.py) {
+        lines.push("except Exception as _av_x:")
+        lines.push("    _av_m = str(_av_x)")
+        lines.push("    if \"recursion\" in _av_m:")
+        lines.push("        _av_m = \"stack overflow (too much recursion)\"")
+        // With tasks, the runtime's exit: CPython would run the `finally` of the tasks left waiting
+        if (tasks) {
+            lines.push("    _av_die(\"panic: \" + _av_m)")
+        } else {
+            lines.push("    print(\"panic: \" + _av_m, file=sys.stderr)")
+            lines.push("    sys.exit(101)")
+        }
+        lines.push("")
+        return PyOutput { code: head.join("\n") + "\n" + lines.join("\n"), diags: g.diags }
+    }
+    lines.push("except RuntimeError as _av_x:")
+    lines.push("    if \"recursion\" not in str(_av_x):")
+    lines.push("        raise")
+    lines.push("    print(\"panic: stack overflow (too much recursion)\", file=sys.stderr)")
+    lines.push("    sys.exit(101)")
+    lines.push("")
+    return PyOutput { code: head.join("\n") + "\n" + lines.join("\n"), diags: g.diags }
+}

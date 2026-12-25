@@ -1,0 +1,1321 @@
+// References (`ref`) and value types (`value class`) in the x86 backend.
+
+import { Program, Item, Ident, Expr, ExprKind, Arg, BinOp, refPlace } from "../ast.av"
+import { Span } from "../source.av"
+import { Gen, Place, Var, Piece, RtArg, word, wl, sym, layoutSize, elemSize } from "../x86.av"
+import { Info, Ty, NumKind, IdentRes, spanKey, pairKey, nonNull, sameTy } from "../check.av"
+import { visitExprs, visitStmt, Visit } from "../cgen.av"
+import { isTuple } from "../modules.av"
+import * as m64 from "./m64.av"
+import * as dbg from "./dbg.av"
+
+// A `ref` name of the function being compiled: where its three words are (the frame offset of the first), and
+// the type of the place.
+export class RefVar {
+    declare {
+        at: integer
+        ty: Ty
+        // A `ref` local naming a value stored in place in a `raw` object (`ref v = o.v`): the byte offset of
+        // the value in the object.
+        inplace: integer || null
+    }
+    function copy(): RefVar => RefVar { at: self.at, ty: self.ty, inplace: self.inplace }
+}
+
+export class State {
+    declare {
+        // The `ref` names, by where they are declared (`spanKey`).
+        vars: Map<string, RefVar> = new Map()
+        // The path tables made so far: their words (joined with ",") -> the label.
+        paths: Map<string, string> = new Map()
+        // The copy routines made so far (their text is added to `Gen.eqRoutines`).
+        routines: Set<string> = new Set()
+        // Fixed-size array fields of values used in place, by node: not copied.
+        fixedPlaces: Set<integer> = new Set()
+        // `ref o.v` where `v` is a value stored in place in a `raw` object: of each such argument of the call
+        // being compiled (`flushWritebacks`).
+        writebacks: (integer, integer, integer, string)[] = []
+    }
+}
+
+class RootVisit implements Visit {
+    declare {
+        info: Info
+        out: Set<string>
+    }
+    function expr(e: Expr) {
+        const p0 = refPlace(e)
+        if (p0 == null) { return }
+        let p = p0!
+        while (p.kind is ExprKind.Field(b, _)) {
+            const bt = nonNull(self.info.ty(b.id))
+            if (!isValueIn(self.info, bt)) {
+                break
+            }
+            p = b
+        }
+        if (p.kind is ExprKind.Ident(n) && n != "this" && self.info.idents.get(p.id) == IdentRes.Local && !self.info.refIdents.has(p.id)) {
+            const d = self.info.defs.get(p.id)
+            if (d != null) {
+                self.out.add(spanKey(d!))
+            }
+        }
+    }
+}
+
+// Where the local variables are declared that some `ref` names: they live in boxes of the heap, like the
+// variables a lambda shares.
+export function refRoots(prog: Program, info: Info): Set<string> {
+    const out: Set<string> = new Set()
+    if (info.refTargets.size == 0) {
+        return out
+    }
+    const onExpr = RootVisit { info: info, out: out }
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Fn(f):
+                for (const s of f.body.stmts) {
+                    visitStmt(s, onExpr)
+                }
+                if (f.body.tail != null) {
+                    visitExprs(f.body.tail!, onExpr)
+                }
+                break
+            case Item.Impl(im):
+                for (const m of im.methods) {
+                    for (const s of m.body.stmts) {
+                        visitStmt(s, onExpr)
+                    }
+                    if (m.body.tail != null) {
+                        visitExprs(m.body.tail!, onExpr)
+                    }
+                }
+                break
+            case Item.Stmt(s):
+                visitStmt(s, onExpr)
+                break
+            default:
+                break
+        }
+    }
+    return out
+}
+
+// A type whose places may be smaller than a word (see `pathTableSized`).
+function smallPlace(t: Ty): boolean {
+    if (t is Ty.Bool) { return true }
+    if (t is Ty.Num(k)) {
+        return k == NumKind.U8 || k == NumKind.I8 || k == NumKind.U16 || k == NumKind.I16 || m64.on()
+    }
+    return false
+}
+
+function isNullableText(t: Ty): boolean {
+    if (t is Ty.Nullable(x)) { return x is Ty.Str }
+    return false
+}
+
+// Is this a `value define` type?
+export function isValue(g: Gen, t: Ty): boolean {
+    return isValueIn(g.info, t)
+}
+
+function isValueIn(info: Info, t: Ty): boolean {
+    if (t is Ty.Struct(n)) { return info.valueTypes.has(n) }
+    return false
+}
+
+// The `ref` name an expression is a use of.
+function refVar(g: Gen, e: Expr): RefVar || null {
+    const d = g.info.defs.get(e.id)
+    if (d == null) { return null }
+    const rv = g.refs.vars.get(spanKey(d!))
+    if (rv == null) { return null }
+    return rv!.copy()
+}
+
+// Makes `name` a `ref` name of the function: its three words are in the frame at `at`.
+function refDeclare(g: Gen, name: string, ty: Ty, decl: Span, at: integer, inplace: integer || null) {
+    // In the scopes: a variable in a box whose address is 0
+    let zero = 0
+    const p = g.alloc(1)
+    if (p is Place.Frame(z)) { zero = z }
+    g.emit(`movl $0, ${zero}(%ebp)`)
+    g.refs.vars.set(spanKey(decl), RefVar { at: at, ty: ty, inplace: inplace })
+    dbg.dbgRef(g, name, zero, at)
+    g.scopes[g.scopes.length - 1].set(name, Var { place: Place.Boxed(zero), ty: ty })
+}
+
+// A `ref` parameter: three words at `at(%ebp)`.
+export function refParameter(g: Gen, name: string, t: Ty, span: Span, at: integer): integer {
+    g.words(t, span)
+    refDeclare(g, name, t, span, at, null)
+    return at + 12
+}
+
+// The offset in its object of the value a `ref` local names, when that value is stored in place in a `raw`
+// object (`refLet`); `e` is a use of the name.
+export function refInplaceAt(g: Gen, e: Expr): integer || null {
+    if (!(e.kind is ExprKind.Ident) || !g.info.refIdents.has(e.id)) {
+        return null
+    }
+    const rv = refVar(g, e)
+    if (rv == null) { return null }
+    return rv!.inplace
+}
+
+// The object of an in-place place found by `inplace`, in %eax: `root` is an expression, or the use of a `ref`
+// local that names a value in place.
+export function inplaceObj(g: Gen, root: Expr) {
+    const rv = if (refInplaceAt(g, root) != null) { refVar(g, root) } else { null }
+    if (rv != null) {
+        g.emit(`movl ${rv!.at}(%ebp), %eax`)
+    } else {
+        g.expr(root)
+    }
+}
+
+// `ref name = place` (a `let` whose value is the hidden call `__ref(place)`).
+export function refLet(g: Gen, name: Ident, value: Expr): boolean {
+    const p0 = refPlace(value)
+    if (p0 == null) { return false }
+    const p = p0!
+    const ty = g.ty(value)
+    g.words(ty, name.span)
+    let at = 0
+    const slot = g.alloc(3)
+    if (slot is Place.Frame(a)) { at = a }
+    // A value stored in place in a `raw` object: the ref keeps the object and the offset
+    let inplace: integer || null = null
+    const ip = g.inplace(p)
+    if (ip != null && ip!.dynamic == null && isValue(g, g.ty(p))) {
+        inplace = ip!.off
+    }
+    refTriple(g, p)
+    g.emit(`movl %eax, ${at}(%ebp)`)
+    g.emit(`movl %edx, ${at + 4}(%ebp)`)
+    g.emit(`movl %ecx, ${at + 8}(%ebp)`)
+    refDeclare(g, name.name, ty, name.span, at, inplace)
+    return true
+}
+
+// An argument written `ref place`: its three words go to `at(%esp)`.
+export function refArgAt(g: Gen, e: Expr, at: integer): boolean {
+    const p0 = refPlace(e)
+    if (p0 == null) { return false }
+    const p = p0!
+    // The real 64-bit model: a `string | null` field of a `raw` object, or of a value stored in place in one,
+    // is a cell
+    const nullableText = Ty.Nullable(Ty.Str)
+    if (m64.on() && isNullableText(g.ty(p))) {
+        let fieldRoot: Expr || null = null
+        let fieldOff = 0
+        const ip1 = g.inplace(p)
+        if (ip1 != null && ip1!.dynamic == null) {
+            fieldRoot = ip1!.root
+            fieldOff = ip1!.off
+        } else if (p.kind is ExprKind.Field(obj, f)) {
+            const ot = g.ty(obj)
+            if (ot is Ty.Struct(s) && g.info.rawTypes.has(s) && !g.info.valueTypes.has(s)) {
+                const fo = g.rawField(s, f.name, p.span)
+                if (fo != null) {
+                    fieldRoot = obj
+                    fieldOff = fo!.0
+                }
+            }
+        }
+        if (fieldRoot != null) {
+            const root = fieldRoot!
+            const off = fieldOff
+            let objs = 0
+            const op = g.alloc(1)
+            if (op is Place.Frame(o)) { objs = o }
+            let slot = 0
+            const bp = g.newBox()
+            if (bp is Place.Boxed(s)) { slot = s }
+            inplaceObj(g, root)
+            g.emit(`movl %eax, ${objs}(%ebp)`)
+            g.loadAt("%eax", off, nullableText)
+            g.store(Place.Boxed(slot), 2)
+            g.emit(`movl ${slot}(%ebp), %eax`)
+            g.emit(`movl %eax, ${at}(%esp)`)
+            g.emit(`movl $-1, ${at + 4}(%esp)`)
+            g.emit(`movl $0, ${at + 8}(%esp)`)
+            g.refs.writebacks.push((objs, slot, off, ""))
+            return true
+        }
+    }
+    // A whole value stored in place in a `raw` object: a copy of it goes in a box of its own, the call gets a
+    // `ref` to that
+    const ip = g.inplace(p)
+    if (ip != null && ip!.dynamic == null) {
+        const pt = g.ty(p)
+        if (pt is Ty.Struct(vt) && g.info.valueTypes.has(vt)) {
+            const root = ip!.root
+            const off = ip!.off
+            let objs = 0
+            const op = g.alloc(1)
+            if (op is Place.Frame(o)) { objs = o }
+            let slot = 0
+            const bp = g.newBox()
+            if (bp is Place.Boxed(s)) { slot = s }
+            inplaceObj(g, root)
+            g.emit(`movl %eax, ${objs}(%ebp)`)
+            g.emit("pushl %eax")
+            g.rvLoad(vt, off)
+            g.emit("addl $4, %esp")
+            g.store(Place.Boxed(slot), 1)
+            const path = pathTable(g, [0], false)
+            g.emit(`movl ${slot}(%ebp), %eax`)
+            g.emit("movl $-2, %edx")
+            g.emit(`movl ${path}, %ecx`)
+            g.emit(`movl %eax, ${at}(%esp)`)
+            g.emit(`movl %edx, ${at + 4}(%esp)`)
+            g.emit(`movl %ecx, ${at + 8}(%esp)`)
+            g.refs.writebacks.push((objs, slot, off, vt))
+            return true
+        }
+    }
+    refTriple(g, p)
+    g.emit(`movl %eax, ${at}(%esp)`)
+    g.emit(`movl %edx, ${at + 4}(%esp)`)
+    g.emit(`movl %ecx, ${at + 8}(%esp)`)
+    return true
+}
+
+// After a call: the copies of values stored in place that were passed by `ref` (since the writebacks at
+// `mark`) are written back into their objects.
+export function flushWritebacks(g: Gen, mark: integer) {
+    if (g.refs.writebacks.length <= mark) {
+        return
+    }
+    const pending = g.refs.writebacks.slice(mark)
+    while (g.refs.writebacks.length > mark) { g.refs.writebacks.pop() }
+    g.emit("pushl %edx")
+    g.emit("pushl %eax")
+    for (const (objs, slot, off, vt) of pending) {
+        // A `string | null` cell of the real 64-bit model: `refArgAt`
+        if (vt.length == 0) {
+            g.load(Place.Boxed(slot), 2)
+            g.emit(`movl ${objs}(%ebp), %ecx`)
+            g.storeAt("%ecx", off, Ty.Nullable(Ty.Str))
+            g.wb(Ty.Str)
+            continue
+        }
+        g.emit(`movl ${objs}(%ebp), %eax`)
+        g.emit("pushl %eax")
+        g.load(Place.Boxed(slot), 1)
+        g.emit("pushl %eax")
+        g.rvStore(vt, off)
+        g.emit("addl $8, %esp")
+    }
+    g.emit("popl %eax")
+    g.emit("popl %edx")
+}
+
+// The table of a path, as an operand (`$0` when there is nothing to say).
+function pathTable(g: Gen, steps: integer[], wide: boolean): string {
+    return pathTableSized(g, steps, wide, word())
+}
+
+// The label of a path table with these words, made once.
+function pathLabel(g: Gen, words: integer[]): string {
+    const key = words.map((w) => `${w}`).join(",")
+    const have = g.refs.paths.get(key)
+    if (have != null) {
+        return `$${have!}`
+    }
+    const label = `rp_${g.refs.paths.size}`
+    const text = words.map((w) => `${i32(w)}`)
+    g.rodata.push(".align 4")
+    g.rodata.push(`${label}: .long ${text.join(", ")}`)
+    g.refs.paths.set(key, label)
+    return `$${label}`
+}
+
+// `pathTable` for a place of `bytes` bytes: 1 or 2 set bit 30 or 29 of the first word, which says how the
+// place is read and written (`av_ref_load`, `av_ref_store`).
+function pathTableSized(g: Gen, steps: integer[], wide: boolean, bytes: integer): string {
+    let small = 0
+    if (bytes == 1) {
+        small = 0x40000000
+    } else if (bytes == 2) {
+        small = 0x20000000
+    } else if (bytes == 4 && m64.on()) {
+        // The real 64-bit model: a place of 4 bytes in a word-sized world
+        small = 0x08000000
+    }
+    if (steps.length == 0 && !wide && small == 0) {
+        return "$0"
+    }
+    const words: integer[] = [steps.length | (if (wide) { 0x80000000 } else { 0 }) | small]
+    for (const s of steps) { words.push(s & 0xFFFFFFFF) }
+    return pathLabel(g, words)
+}
+
+// The path of a `string | null` field of a `raw` object in the real 64-bit model: the place holds 0 or the
+// address of a 16-byte cell (bits 27 and 28 of the first word).
+function pathTableCell(g: Gen, steps: integer[]): string {
+    const words: integer[] = [steps.length | 0x18000000]
+    for (const s of steps) { words.push(s & 0xFFFFFFFF) }
+    return pathLabel(g, words)
+}
+
+// `pathTable` for a fixed-size array field of a `raw` object (bit 28 of the first word), with its number of
+// elements and their size after the steps (see `av_ref_arr`).
+function pathTableFixed(g: Gen, steps: integer[], n: integer, size: integer): string {
+    const words: integer[] = [steps.length | 0x10000000]
+    for (const s of steps) { words.push(s & 0xFFFFFFFF) }
+    words.push(n & 0xFFFFFFFF)
+    words.push(size)
+    return pathLabel(g, words)
+}
+
+// Works out the place `ref place` names, once: base in %eax, index in %edx, path in %ecx.
+function refTriple(g: Gen, place: Expr) {
+    // A number, string or reference inside a value stored in place in a `raw` object (`o.pos.x`, `o.v.name`):
+    // a field of that object at a longer offset
+    const ip = g.inplace(place)
+    if (ip != null && ip!.dynamic == null) {
+        const root = ip!.root
+        const off = ip!.off
+        const ft = g.ty(place)
+        // A whole value in place: the object and its offset, `refLet` remembers it
+        if (isValue(g, ft)) {
+            const path = pathTable(g, [off], false)
+            inplaceObj(g, root)
+            g.emit("movl $-2, %edx")
+            g.emit(`movl ${path}, %ecx`)
+            return
+        }
+        if (!isValue(g, ft)) {
+            const w = g.words(ft, place.span)
+            const size = layoutSize(ft)
+            if (m64.on() && isNullableText(ft)) {
+                const path = pathTableCell(g, [off])
+                inplaceObj(g, root)
+                g.emit("movl $-2, %edx")
+                g.emit(`movl ${path}, %ecx`)
+                return
+            }
+            if (size < w * word() && !(w == 1 && (size == 1 || size == 2 || (m64.on() && size == 4)))) {
+                g.unsupported(place.span, "a `ref` to this field of a `raw` object")
+                return
+            }
+            const small = if (size < word()) { size } else { word() }
+            const path = pathTableSized(g, [off], false, small)
+            inplaceObj(g, root)
+            g.emit("movl $-2, %edx")
+            g.emit(`movl ${path}, %ecx`)
+            return
+        }
+    }
+    const steps: integer[] = []
+    let cur = place
+    while (cur.kind is ExprKind.Field(b, f)) {
+        const bt = nonNull(g.ty(b))
+        if (!isValue(g, bt)) {
+            break
+        }
+        let sname = ""
+        if (bt is Ty.Struct(s2)) { sname = s2 }
+        const cf = g.classField(sname, f.name, cur.span)
+        if (cf == null) { return }
+        steps.insert(0, cf!.1)
+        cur = b
+    }
+    switch (cur.kind) {
+        case ExprKind.Ident(n):
+            // Another `ref`: the same place, or a field inside the value it names
+            if (g.info.refIdents.has(cur.id)) {
+                const rv0 = refVar(g, cur)
+                if (rv0 == null) {
+                    g.unsupported(cur.span, "this use of a `ref`")
+                    return
+                }
+                const rv = rv0!
+                if (steps.length == 0) {
+                    g.emit(`movl ${rv.at + 8}(%ebp), %ecx`)
+                } else {
+                    const more = pathTable(g, steps, false)
+                    g.at(place.span)
+                    g.emit(`pushl ${more}`)
+                    g.emit(`pushl ${rv.at + 8}(%ebp)`)
+                    g.emit("call av_ref_path")
+                    g.emit("addl $8, %esp")
+                    g.emit("movl %eax, %ecx")
+                }
+                g.emit(`movl ${rv.at}(%ebp), %eax`)
+                g.emit(`movl ${rv.at + 4}(%ebp), %edx`)
+                return
+            }
+            const v = g.lookup(n)
+            if (v != null && v!.place is Place.Boxed(slot)) {
+                steps.insert(0, 0)
+                const path = pathTable(g, steps, false)
+                g.emit(`movl ${slot}(%ebp), %eax`)
+                g.emit("movl $-2, %edx")
+                g.emit(`movl ${path}, %ecx`)
+            } else if (v != null && v!.place is Place.Global(l)) {
+                const path = pathTable(g, steps, false)
+                g.emit(`movl $${l}, %eax`)
+                g.emit("movl $-1, %edx")
+                g.emit(`movl ${path}, %ecx`)
+            } else if (v != null && v!.place is Place.Frame(o) && n == "this" && steps.length > 0) {
+                // `this` of a method of a value type: the value the method was called on
+                const path = pathTable(g, steps, false)
+                g.emit(`movl ${o}(%ebp), %eax`)
+                g.emit("movl $-2, %edx")
+                g.emit(`movl ${path}, %ecx`)
+            } else {
+                g.unsupported(cur.span, `a \`ref\` to \`${n}\` here`)
+            }
+            break
+        case ExprKind.Field(b, f):
+            refTripleField(g, cur, b, f, steps)
+            break
+        case ExprKind.Index(b, i):
+            const el = g.element(g.ty(b), b.span)
+            if (el == null) { return }
+            const (_, w, _, size) = el!
+            // 1- and 2-byte elements: see `pathTableSized`
+            const path = pathTableSized(g, steps, w == 2, size)
+            g.expr(b)
+            g.emit("pushl %eax")
+            g.expr(i)
+            g.convert(g.ty(i), Ty.Int)
+            g.emit("popl %ecx")
+            const ok = g.label()
+            const bad = g.label()
+            // The real 64-bit model: the index is one word, compared unsigned
+            if (!m64.on()) {
+                g.emit("testl %edx, %edx")
+                g.emit(`jne ${bad}`)
+            }
+            g.emit("cmpl (%ecx), %eax")
+            g.emit(`jb ${ok}`)
+            g.placeLabel(bad)
+            g.at(cur.span)
+            if (!m64.on()) {
+                g.emit("pushl %edx")
+            }
+            g.emit("pushl %eax")
+            g.emit("pushl (%ecx)")
+            g.emit("call av_panic_index")
+            g.placeLabel(ok)
+            g.emit("movl %eax, %edx")
+            g.emit("movl %ecx, %eax")
+            g.emit(`movl ${path}, %ecx`)
+            break
+        default:
+            g.unsupported(cur.span, "a `ref` to this kind of place")
+            break
+    }
+}
+
+function refTripleField(g: Gen, cur: Expr, b: Expr, f: Ident, steps: integer[]) {
+    let small = word()
+    let off = 0
+    const cls = g.classOf(b)
+    if (cls != null) {
+        const cf = g.classField(cls!, f.name, cur.span)
+        if (cf == null) { return }
+        off = cf!.1
+    } else {
+        // A field of a `raw` object: only fields stored as they are held can be named
+        const fo = g.fieldOf(b, f.name, cur.span)
+        if (fo == null) { return }
+        const (foff, ft) = fo!
+        off = foff
+        if (ft is Ty.Struct(n) && g.info.valueTypes.has(n)) {
+            g.unsupported(cur.span, "a `ref` to a `value class` value stored in a `raw` object")
+            return
+        }
+        const w = g.words(ft, cur.span)
+        let fixed: integer || null = null
+        const bt = g.ty(b)
+        if (bt is Ty.Struct(s)) {
+            fixed = g.info.fixedFields.get(pairKey(s, f.name))
+        }
+        // A fixed-size array field: the elements in the object, see `av_ref_arr`
+        if (fixed != null && ft is Ty.Array(et)) {
+            const ew = g.words(et, cur.span)
+            const size = elemSize(et, ew)
+            if (!(et is Ty.Int || et is Ty.Float || et is Ty.Bool || et is Ty.Num) || size != layoutSize(et)) {
+                g.unsupported(cur.span, "a `ref` to a fixed-size array field of this kind of element (values in a `raw` object are not arrays of their own: copy it with `let a = o.vs` and write it back with `o.vs = a`)")
+                return
+            }
+            steps.insert(0, off)
+            const path = pathTableFixed(g, steps, fixed!, size)
+            g.expr(b)
+            g.emit("movl $-2, %edx")
+            g.emit(`movl ${path}, %ecx`)
+            return
+        }
+        // A string or a reference: its words at the start of its room
+        const size = layoutSize(ft)
+        // The real 64-bit model: a `string | null` field is a cell
+        if (m64.on() && isNullableText(ft)) {
+            steps.insert(0, off)
+            const path = pathTableCell(g, steps)
+            g.expr(b)
+            g.emit("movl $-2, %edx")
+            g.emit(`movl ${path}, %ecx`)
+            return
+        }
+        if (size < w * word() && !(w == 1 && (size == 1 || size == 2 || (m64.on() && size == 4)))) {
+            g.unsupported(cur.span, "a `ref` to this field of a `raw` object")
+            return
+        }
+        small = if (size < word()) { size } else { word() }
+    }
+    steps.insert(0, off)
+    const path = pathTableSized(g, steps, false, small)
+    g.expr(b)
+    g.emit("movl $-2, %edx")
+    g.emit(`movl ${path}, %ecx`)
+}
+
+// The address of the place a `ref` name stands for, in %ecx, as the place is now.
+function refAddress(g: Gen, rv: RefVar, span: Span) {
+    g.at(span)
+    g.emit(`leal ${rv.at}(%ebp), %ecx`)
+    g.emit("call av_ref_at")
+}
+
+// The value of a place of a 1- or 2-byte type (or a boolean) that a `ref` names, in %eax (`av_ref_load`).
+function refSmallLoad(g: Gen, rv: RefVar, span: Span) {
+    g.at(span)
+    g.emit(`leal ${rv.at}(%ebp), %ecx`)
+    g.emit("call av_ref_load")
+    g.wrap(rv.ty)
+}
+
+// A `ref` name read: the value of the place it names.
+export function refRead(g: Gen, e: Expr): boolean {
+    if (!(e.kind is ExprKind.Ident) || !g.info.refIdents.has(e.id)) {
+        return false
+    }
+    const rv0 = refVar(g, e)
+    if (rv0 == null) {
+        g.unsupported(e.span, "this use of a `ref`")
+        return true
+    }
+    const rv = rv0!
+    const w = g.words(rv.ty, e.span)
+    if (rv.inplace != null && rv.ty is Ty.Struct(vt)) {
+        // A value in place: a new object made from its bytes in the object
+        g.emit(`pushl ${rv.at}(%ebp)`)
+        g.rvLoad(vt, rv.inplace!)
+        g.emit("addl $4, %esp")
+        const t = g.ty(e)
+        g.convert(rv.ty, t)
+        return true
+    }
+    if (smallPlace(rv.ty)) {
+        refSmallLoad(g, rv, e.span)
+    } else if (rv.ty is Ty.Array) {
+        // The array the place holds, or one that is a fixed-size array field: `av_ref_arr`
+        g.at(e.span)
+        g.emit(`leal ${rv.at}(%ebp), %ecx`)
+        g.emit("call av_ref_arr")
+    } else if (m64.on() && isNullableText(rv.ty)) {
+        // A place that may be a cell: `av_ref_nstr_load`
+        g.at(e.span)
+        g.emit(`leal ${rv.at}(%ebp), %ecx`)
+        g.emit("call av_ref_nstr_load")
+    } else {
+        refAddress(g, rv, e.span)
+        if (w == 2) {
+            g.emit(`${wl()}movl ${word()}(%ecx), %edx`)
+        }
+        if (w >= 1) {
+            g.emit("movl (%ecx), %eax")
+        }
+    }
+    // A `T | null` place read where it is known not to be `null`
+    const t = g.ty(e)
+    g.convert(rv.ty, t)
+    return true
+}
+
+// `name = value` and `name op= value` where `name` is a `ref`: the value, then the place as it is now is read
+// (for `op=`) and written.
+export function refAssign(g: Gen, op: BinOp || null, target: Expr, value: Expr, span: Span): boolean {
+    if (!(target.kind is ExprKind.Ident) || !g.info.refIdents.has(target.id)) {
+        return false
+    }
+    const rv0 = refVar(g, target)
+    if (rv0 == null) {
+        g.unsupported(target.span, "this use of a `ref`")
+        return true
+    }
+    const rv = rv0!
+    const vt = rv.ty
+    if (rv.inplace != null) {
+        // A value in place: written in the object's bytes
+        g.inplaceAssign(target, rv.inplace!, null, vt, op, value, span)
+        return true
+    }
+    const w = g.words(vt, target.span)
+    const nstr = isNullableText(vt)
+    if ((vt is Ty.Str || nstr) && op == BinOp.Add) {
+        // `text += more`: the pieces of `more`, then the text the place holds now
+        const saved = g.frame
+        const pieces: Piece[] = []
+        g.stringPieces(value, pieces)
+        const current = g.alloc(2)
+        if (m64.on() && nstr) {
+            g.at(target.span)
+            g.emit(`leal ${rv.at}(%ebp), %ecx`)
+            g.emit("call av_ref_nstr_load")
+        } else {
+            refAddress(g, rv, target.span)
+            g.emit(`${wl()}movl ${word()}(%ecx), %edx`)
+            g.emit("movl (%ecx), %eax")
+        }
+        g.store(current, 2)
+        pieces.insert(0, Piece.Value(current, Ty.Str))
+        g.joinPieces(pieces, span)
+        g.frame = saved
+    } else if (op != null) {
+        // `n += 1` where `n: integer | null` is known not to be `null`: worked out on the value, which then
+        // goes into a block of its own
+        const inner = nonNull(vt)
+        const iw = g.words(inner, target.span)
+        g.expr(value)
+        g.convert(g.ty(value), inner)
+        g.pushValue(iw)
+        if (smallPlace(vt)) {
+            refSmallLoad(g, rv, target.span)
+        } else if (m64.on() && isNullableText(vt)) {
+            g.at(target.span)
+            g.emit(`leal ${rv.at}(%ebp), %ecx`)
+            g.emit("call av_ref_nstr_load")
+        } else {
+            refAddress(g, rv, target.span)
+            if (w == 2) {
+                g.emit(`${wl()}movl ${word()}(%ecx), %edx`)
+            }
+            g.emit("movl (%ecx), %eax")
+        }
+        const same = sameTy(inner, vt)
+        if (!same) {
+            g.convert(vt, inner)
+        }
+        g.emit("popl %ebx")
+        if (iw == 2) {
+            g.emit("popl %ecx")
+        }
+        g.binop(op!, inner, span)
+        if (!same) {
+            g.convert(inner, vt)
+        }
+    } else {
+        g.expr(value)
+        g.convert(g.ty(value), vt)
+    }
+    if (smallPlace(vt)) {
+        // The value as its type holds it, then 1, 2 or 4 bytes of it: see `av_ref_store`
+        g.wrap(vt)
+        g.at(target.span)
+        g.emit(`leal ${rv.at}(%ebp), %ecx`)
+        g.emit("call av_ref_store")
+        return true
+    }
+    // An array: through `av_ref_arr_set`, which copies the elements into a fixed-size array field of a `raw`
+    // object instead of storing the array
+    if (vt is Ty.Array) {
+        fixedPanic(g)
+        g.at(target.span)
+        g.emit(`leal ${rv.at}(%ebp), %ecx`)
+        g.emit("call av_ref_arr_set")
+        return true
+    }
+    if (m64.on() && isNullableText(vt)) {
+        g.at(target.span)
+        g.emit(`leal ${rv.at}(%ebp), %ecx`)
+        g.emit("call av_ref_nstr_store")
+        return true
+    }
+    refAddress(g, rv, target.span)
+    if (w >= 1) {
+        g.emit("movl %eax, (%ecx)")
+    }
+    if (w == 2) {
+        g.emit(`${wl()}movl %edx, ${word()}(%ecx)`)
+    }
+    g.wb(vt)
+    return true
+}
+
+// After an expression was worked out: when the checker says its value is a copy, the copy is made here.
+export function valueCopySite(g: Gen, e: Expr) {
+    if (g.info.valueTypes.size == 0) {
+        return
+    }
+    if (g.info.copies.has(e.id)) {
+        const t = g.ty(e)
+        // An `any` read as a value: copied where it is converted, anys.av `copyOut`
+        g.anys.copyNext = t is Ty.Dyn
+        valueCopy(g, t)
+    } else if (g.info.deepCopies.has(e.id)) {
+        const t = g.ty(e)
+        valueDeepCopy(g, t)
+    }
+}
+
+// The variable of `for (const x of xs)` is a copy of each element (`xs`: the array).
+export function valueLoopCopy(g: Gen, iter: Expr, t: Ty) {
+    if (g.info.copyLoops.has(iter.id)) {
+        valueCopy(g, t)
+    }
+}
+
+// A function that a built-in array method calls with the elements gets copies of them.
+export function valueCallbackCopy(g: Gen, f: Expr, t: Ty) {
+    if (g.info.deepCopies.has(f.id)) {
+        valueCopy(g, t)
+    }
+}
+
+// The value in %eax (of type `t`) becomes a copy of itself when `t` is a value type (or `T | null` of one).
+export function valueCopy(g: Gen, t: Ty) {
+    let name = ""
+    let nullable = false
+    if (t is Ty.Struct(s) && isValue(g, t)) {
+        name = s
+    } else if (t is Ty.Nullable(x) && x is Ty.Struct(s2) && isValue(g, x)) {
+        name = s2
+        nullable = true
+    } else {
+        return
+    }
+    const routine = copyRoutine(g, name)
+    const skip = g.label()
+    if (nullable) {
+        g.emit("testl %eax, %eax")
+        g.emit(`jz ${skip}`)
+    }
+    g.emit("pushl %eax")
+    g.emit(`call ${routine}`)
+    g.emit("addl $4, %esp")
+    if (nullable) {
+        g.placeLabel(skip)
+    }
+}
+
+// Does a value of this type hold values of value types directly?
+function holdsValues(g: Gen, t: Ty): boolean {
+    switch (t) {
+        case Ty.Array(x): return holdsValues(g, x)
+        case Ty.Nullable(x): return holdsValues(g, x)
+        case Ty.Struct(k):
+            if (isValue(g, t)) { return true }
+            if (isTuple(g.baseOf(k))) {
+                const si = g.structInfo(k)
+                if (si == null) { return false }
+                for (const (_, ft) of si!.fields) {
+                    if (holdsValues(g, ft)) { return true }
+                }
+            }
+            return false
+        default: return false
+    }
+}
+
+// The result of a built-in method that hands out elements (in %eax): the values in it become copies.
+function valueDeepCopy(g: Gen, t: Ty) {
+    if (!holdsValues(g, t) || g.wordsOf(t) != 1) {
+        return
+    }
+    const routine = deepRoutine(g, t)
+    g.emit("pushl %eax")
+    g.emit(`call ${routine}`)
+    g.emit("addl $4, %esp")
+}
+
+function newRoutine(g: Gen, label: string): boolean {
+    if (g.refs.routines.has(label)) { return false }
+    g.refs.routines.add(label)
+    return true
+}
+
+// The routine that copies a value of value type `name` (its argument; the copy is its result).
+function copyRoutine(g: Gen, name: string): string {
+    const label = `vc_${sym(name)}`
+    if (!newRoutine(g, label)) {
+        return label
+    }
+    const (fields, size) = g.classFields(name, Span { file: 0, lo: 0, hi: 0 })
+    // The real 64-bit model: `size` and `at` are real bytes, words of 8
+    const w = if (m64.on()) { m64.WORD } else { "" }
+    const copy = if (m64.on()) { "m64 cld\n    m64 rep movsq" } else { "cld\n    rep movsl" }
+    const parts: string[] = [`${label}:\n    ${w}pushl $${size}\n    call av_alloc\n    addl $4, %esp\n    pushl %esi\n    pushl %edi\n    movl 12(%esp), %esi\n    movl %eax, %edi\n    movl $${div(size, word())}, %ecx\n    ${copy}\n    popl %edi\n    popl %esi\n`]
+    const inside: (integer, string)[] = []
+    for (const (f, ft, at, _) of fields) {
+        const nt = nonNull(ft)
+        if (nt is Ty.Struct(s) && g.info.valueTypes.has(s)) {
+            inside.push((at, copyRoutine(g, s)))
+        } else if (nt is Ty.Array(et) && g.info.fixedFields.has(pairKey(name, f))) {
+            // A fixed-size array field is part of the value: copied with it
+            inside.push((at, fixedDup(g, et, null)))
+        }
+    }
+    if (inside.length > 0) {
+        // The new block stays on the stack, where the collector finds it
+        parts.push("    pushl %eax\n")
+        for (const (at, inner) of inside) {
+            parts.push(`    movl (%esp), %ecx\n    ${w}movl ${at}(%ecx), %eax\n    testl %eax, %eax\n    jz 1f\n    pushl %eax\n    call ${inner}\n    addl $4, %esp\n    movl (%esp), %ecx\n    ${w}movl %eax, ${at}(%ecx)\n1:\n`)
+        }
+        parts.push("    popl %eax\n")
+    }
+    parts.push("    ret\n")
+    g.eqRoutines.push((label, parts.join("")))
+    return label
+}
+
+// If `x.f` is a fixed-size array field of a value: its number of elements and the type of its elements.
+export function valueFixed(g: Gen, obj: Expr, f: string): (integer, Ty) || null {
+    if (g.info.fixedFields.size == 0) {
+        return null
+    }
+    const ot = g.ty(obj)
+    if (!(ot is Ty.Struct)) { return null }
+    let s = ""
+    if (ot is Ty.Struct(name)) { s = name }
+    if (!g.info.valueTypes.has(s)) {
+        return null
+    }
+    const n = g.info.fixedFields.get(pairKey(s, f))
+    if (n == null) { return null }
+    const si = g.structInfo(s)
+    if (si == null) { return null }
+    for (const (name, ft) of si!.fields) {
+        if (name == f) {
+            if (ft is Ty.Array(et)) {
+                const r: (integer, Ty) = (n!, et)
+                return r
+            }
+            return null
+        }
+    }
+    return null
+}
+
+// The routine that copies an array of elements of type `et`, for a fixed-size array field of a value; with
+// `check`, the array must have that many elements.
+export function fixedDup(g: Gen, et: Ty, check: integer || null): string {
+    const t = Ty.Array(et)
+    const label = if (check != null) { `vfs_${sym(t.show())}_${check!}` } else { `vfd_${sym(t.show())}` }
+    if (!newRoutine(g, label)) {
+        return label
+    }
+    const el = g.element(t, Span { file: 0, lo: 0, hi: 0 })
+    if (el == null) { return label }
+    const (_, _, scan, size) = el!
+    const parts: string[] = [`${label}:\n    pushl %esi\n    pushl %edi\n    movl 12(%esp), %esi\n`]
+    if (check != null) {
+        const n = check!
+        const panicLabel = fixedPanic(g)
+        parts.push(`    cmpl $${n}, (%esi)\n    je 1f\n    pushl (%esi)\n    pushl $${n}\n    call ${panicLabel}\n1:\n`)
+    }
+    // The real 64-bit model: the elements' address at 8 is a real offset
+    const w = wl()
+    parts.push(`    pushl $${if (scan) { 1 } else { 0 }}\n    pushl $${size}\n    pushl (%esi)\n    call av_arr_new\n    addl $12, %esp\n    movl (%esi), %ecx\n    imull $${size}, %ecx, %ecx\n    ${w}movl 8(%esi), %esi\n    ${w}movl 8(%eax), %edi\n    cld\n    rep movsb\n    popl %edi\n    popl %esi\n    ret\n`)
+    g.eqRoutines.push((label, parts.join("")))
+    return label
+}
+
+// The routine that copies the `n` elements of a fixed-size array field of a `raw` object out into a new array
+// (`into` false), or the elements of an array in (`into` true).
+export function rawFixedCopy(g: Gen, et: Ty, n: integer, into: boolean, span: Span): string || null {
+    const w0 = g.wordsOf(et) ?? 0
+    const plainElement = et is Ty.Int || et is Ty.Float || et is Ty.Bool || et is Ty.Num
+    if (!plainElement || !(w0 == 1 || w0 == 2) || elemSize(et, w0) != layoutSize(et)) {
+        g.unsupported(span, "a whole fixed-size array of this kind of element (use its elements)")
+        return null
+    }
+    const size = elemSize(et, w0)
+    const t = Ty.Array(et)
+    const label = `${if (into) { "rfi" } else { "rfo" }}_${sym(t.show())}_${n}`
+    if (!newRoutine(g, label)) {
+        return label
+    }
+    const bytes = n * size
+    const w = wl()
+    let text = ""
+    if (into) {
+        const panicLabel = fixedPanic(g)
+        text = `${label}:\n    movl 12(%esp), %eax\n    cmpl $${n}, (%eax)\n    je 1f\n    pushl (%eax)\n    pushl $${n}\n    call ${panicLabel}\n1:  pushl %esi\n    pushl %edi\n    movl 12(%esp), %edi\n    addl 16(%esp), %edi\n    movl 20(%esp), %esi\n    ${w}movl 8(%esi), %esi\n    movl $${bytes}, %ecx\n    cld\n    rep movsb\n    popl %edi\n    popl %esi\n    ret\n`
+    } else {
+        text = `${label}:\n    pushl %esi\n    pushl %edi\n    pushl $0\n    pushl $${size}\n    pushl $${n}\n    call av_arr_new\n    addl $12, %esp\n    movl 12(%esp), %esi\n    addl 16(%esp), %esi\n    ${w}movl 8(%eax), %edi\n    movl $${bytes}, %ecx\n    cld\n    rep movsb\n    popl %edi\n    popl %esi\n    ret\n`
+    }
+    g.eqRoutines.push((label, text))
+    return label
+}
+
+// `av_panic_fixed(n, given)`: "a fixed-size array holds n elements, but given were given".
+export function fixedPanic(g: Gen): string {
+    const label = "av_panic_fixed"
+    if (!newRoutine(g, label)) {
+        return label
+    }
+    const a = "a fixed-size array holds "
+    const b = " elements, but "
+    const c = " were given"
+    const la = g.string(a)
+    const lb = g.string(b)
+    const lc = g.string(c)
+    // The real 64-bit model: the numbers are printed as one word each
+    let first = "pushl $0\n    pushl 8(%esp)\n    call av_print_u64\n    addl $8, %esp"
+    let second = "pushl $0\n    pushl 12(%esp)\n    call av_print_u64\n    addl $8, %esp"
+    if (m64.on()) {
+        first = "pushl 4(%esp)\n    call av_print_int\n    addl $4, %esp"
+        second = "pushl 8(%esp)\n    call av_print_int\n    addl $4, %esp"
+    }
+    const text = `${label}:\n    call av_panic_begin\n    pushl $${a.length}\n    pushl $${la}\n    call av_write\n    addl $8, %esp\n    ${first}\n    pushl $${b.length}\n    pushl $${lb}\n    call av_write\n    addl $8, %esp\n    ${second}\n    pushl $${c.length}\n    pushl $${lc}\n    call av_write\n    addl $8, %esp\n    jmp av_panic_where\n`
+    g.eqRoutines.push((label, text))
+    return label
+}
+
+// The routine that makes copies of the values a value of type `t` holds (see `valueDeepCopy`): its argument
+// is the value, its result the value to use.
+function deepRoutine(g: Gen, t: Ty): string {
+    if (t is Ty.Struct(s) && isValue(g, t)) {
+        return copyRoutine(g, s)
+    }
+    const label = `vd_${sym(t.show())}`
+    if (!newRoutine(g, label)) {
+        return label
+    }
+    const parts: string[] = [`${label}:\n`]
+    switch (t) {
+        case Ty.Nullable(x):
+            const inner1 = deepRoutine(g, x)
+            parts.push(`    movl 4(%esp), %eax\n    testl %eax, %eax\n    jz 1f\n    jmp ${inner1}\n1:  ret\n`)
+            break
+        case Ty.Array(x):
+            const inner2 = deepRoutine(g, x)
+            const w2 = wl()
+            const k2 = word()
+            parts.push(`    pushl %ebx\n    pushl %esi\n    movl 12(%esp), %esi\n    xorl %ebx, %ebx\n1:  cmpl (%esi), %ebx\n    jae 2f\n    ${w2}movl 8(%esi), %eax\n    ${w2}pushl (%eax,%ebx,${k2})\n    call ${inner2}\n    addl $4, %esp\n    ${w2}movl 8(%esi), %ecx\n    ${w2}movl %eax, (%ecx,%ebx,${k2})\n    incl %ebx\n    jmp 1b\n2:  movl %esi, %eax\n    popl %esi\n    popl %ebx\n    ret\n`)
+            break
+        case Ty.Struct(k):
+            // A tuple: its parts
+            const (fields, _) = g.classFields(k, Span { file: 0, lo: 0, hi: 0 })
+            for (const (_, ft, at, fw) of fields) {
+                if (fw != 1 || !holdsValues(g, ft)) {
+                    continue
+                }
+                const inner3 = deepRoutine(g, ft)
+                const w3 = wl()
+                parts.push(`    movl 4(%esp), %ecx\n    ${w3}pushl ${at}(%ecx)\n    call ${inner3}\n    addl $4, %esp\n    movl 4(%esp), %ecx\n    ${w3}movl %eax, ${at}(%ecx)\n`)
+            }
+            parts.push("    movl 4(%esp), %eax\n    ret\n")
+            break
+        default:
+            parts.push("    movl 4(%esp), %eax\n    ret\n")
+            break
+    }
+    g.eqRoutines.push((label, parts.join("")))
+    return label
+}
+
+// The array methods of this file: `xs.reserve(n)`.
+export function refsArrayMethod(g: Gen, m: string, name: Span, recv: Expr, args: Arg[], size: integer, scan: boolean): boolean {
+    if (m != "reserve") {
+        return false
+    }
+    if (args.length == 0) { return true }
+    const n = args[0].value
+    g.rtCall("av_arr_reserve", [RtArg.Value(recv), RtArg.Whole(n), RtArg.Word(size + (if (scan) { 256 } else { 0 }))], name)
+    return true
+}
+
+// The runtime routines of this file (paragraphs: see `runtimeFor`).
+export const RUNTIME: string = [
+    `\n`,
+    `/* av_ref_at: %ecx = the address of the three words of a \`ref\` -> %ecx the address of the place it\n`,
+    `   names, as it is now. Keeps every other register. */\n`,
+    `av_ref_at:\n`,
+    `    pushl %eax\n`,
+    `    pushl %edx\n`,
+    `    pushl %esi\n`,
+    `    movl 8(%ecx), %esi\n`,
+    `    movl 4(%ecx), %edx\n`,
+    `    movl (%ecx), %eax\n`,
+    `    xorl %ecx, %ecx\n`,
+    `    testl %esi, %esi\n`,
+    `    jz 1f\n`,
+    `    movl (%esi), %ecx\n`,
+    `    addl $4, %esi\n`,
+    `1:  cmpl $-1, %edx\n`,
+    `    je 4f\n`,
+    `    cmpl $-2, %edx\n`,
+    `    jne 2f\n`,
+    `    addl (%esi), %eax\n`,
+    `    addl $4, %esi\n`,
+    `    decl %ecx\n`,
+    `    jmp 4f\n`,
+    `2:  cmpl (%eax), %edx\n`,
+    `    jae 9f\n`,
+    `    movl 8(%eax), %eax\n`,
+    `    testl %ecx, %ecx\n`,
+    `    jns 3f\n`,
+    `    andl $0x7fffffff, %ecx\n`,
+    `    leal (%eax,%edx,8), %eax\n`,
+    `    jmp 4f\n`,
+    `3:  testl $0x40000000, %ecx\n`,
+    `    jz 10f\n`,
+    `    addl %edx, %eax\n`,
+    `    jmp 4f\n`,
+    `10: testl $0x20000000, %ecx\n`,
+    `    jz 11f\n`,
+    `    leal (%eax,%edx,2), %eax\n`,
+    `    jmp 4f\n`,
+    `11: leal (%eax,%edx,4), %eax\n`,
+    `4:  andl $0x0fffffff, %ecx\n`,
+    `    jz 6f\n`,
+    `5:  movl (%eax), %eax\n`,
+    `    testl %eax, %eax\n`,
+    `    jz 8f\n`,
+    `    addl (%esi), %eax\n`,
+    `    addl $4, %esi\n`,
+    `    decl %ecx\n`,
+    `    jnz 5b\n`,
+    `6:  movl %eax, %ecx\n`,
+    `    popl %esi\n`,
+    `    popl %edx\n`,
+    `    popl %eax\n`,
+    `    ret\n`,
+    `9:  pushl $0\n`,
+    `    pushl %edx\n`,
+    `    pushl (%eax)\n`,
+    `    call av_panic_index\n`,
+    `8:  pushl $0\n`,
+    `    pushl $0\n`,
+    `    pushl $av_msg_ref_null_len\n`,
+    `    pushl $av_msg_ref_null\n`,
+    `    call av_panic\n`,
+    `\n`,
+    `/* av_ref_load: %ecx = the address of the three words of a \`ref\` to a place of a 1- or 2-byte type or a\n`,
+    `   boolean -> %eax its value (zero-extended: the caller extends the sign), %ecx its address. Keeps %edx\n`,
+    `   and %ebx. */\n`,
+    `av_ref_load:\n`,
+    `    pushl 8(%ecx)\n`,
+    `    call av_ref_at\n`,
+    `    popl %eax\n`,
+    `    testl %eax, %eax\n`,
+    `    jz 3f\n`,
+    `    movl (%eax), %eax\n`,
+    `    testl $0x40000000, %eax\n`,
+    `    jnz 1f\n`,
+    `    testl $0x20000000, %eax\n`,
+    `    jnz 2f\n`,
+    `3:  movl (%ecx), %eax\n`,
+    `    ret\n`,
+    `1:  movzbl (%ecx), %eax\n`,
+    `    ret\n`,
+    `2:  movzwl (%ecx), %eax\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_ref_store: %ecx = the address of the three words of such a \`ref\`, %eax = the value: stores it (a\n`,
+    `   word, or its low 1 or 2 bytes, as for av_ref_load). Keeps %eax, %edx and %ebx. */\n`,
+    `av_ref_store:\n`,
+    `    pushl 8(%ecx)\n`,
+    `    call av_ref_at\n`,
+    `    pushl %edx\n`,
+    `    movl 4(%esp), %edx\n`,
+    `    testl %edx, %edx\n`,
+    `    jz 3f\n`,
+    `    movl (%edx), %edx\n`,
+    `    testl $0x40000000, %edx\n`,
+    `    jnz 1f\n`,
+    `    testl $0x20000000, %edx\n`,
+    `    jnz 2f\n`,
+    `3:  movl %eax, (%ecx)\n`,
+    `    jmp 4f\n`,
+    `1:  movb %al, (%ecx)\n`,
+    `    jmp 4f\n`,
+    `2:  movw %ax, (%ecx)\n`,
+    `4:  popl %edx\n`,
+    `    addl $4, %esp\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_ref_arr: %ecx = the address of the three words of a \`ref\` to an array -> %eax the array the place\n`,
+    `   holds. Keeps %ebx. */\n`,
+    `av_ref_arr:\n`,
+    `    pushl (%ecx)\n`,
+    `    pushl 8(%ecx)\n`,
+    `    call av_ref_at\n`,
+    `    popl %eax\n`,
+    `    testl %eax, %eax\n`,
+    `    jz 1f\n`,
+    `    testl $0x10000000, (%eax)\n`,
+    `    jnz 2f\n`,
+    `1:  addl $4, %esp\n`,
+    `    movl (%ecx), %eax\n`,
+    `    ret\n`,
+    `2:  pushl %esi\n`,
+    `    pushl %edi\n`,
+    `    movl %eax, %esi\n`,
+    `    movl %ecx, %edi\n`,
+    `    pushl $16\n`,
+    `    call av_alloc\n`,
+    `    addl $4, %esp\n`,
+    `    movl (%esi), %ecx\n`,
+    `    andl $0x0fffffff, %ecx\n`,
+    `    movl 4(%esi,%ecx,4), %edx\n`,
+    `    movl %edx, (%eax)\n`,
+    `    movl %edx, 4(%eax)\n`,
+    `    movl %edi, 8(%eax)\n`,
+    `    movl 8(%esp), %edx\n`,
+    `    movl %edx, 12(%eax)\n`,
+    `    popl %edi\n`,
+    `    popl %esi\n`,
+    `    addl $4, %esp\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_ref_arr_set: %ecx = the address of the three words of a \`ref\` to an array, %eax = an array:\n`,
+    `   stores it in the place; into a fixed-size array field (see av_ref_arr) its elements are copied.\n`,
+    `   Keeps %ebx. */\n`,
+    `av_ref_arr_set:\n`,
+    `    pushl %eax\n`,
+    `    pushl 8(%ecx)\n`,
+    `    call av_ref_at\n`,
+    `    popl %edx\n`,
+    `    popl %eax\n`,
+    `    testl %edx, %edx\n`,
+    `    jz 1f\n`,
+    `    testl $0x10000000, (%edx)\n`,
+    `    jnz 2f\n`,
+    `1:  movl %eax, (%ecx)\n`,
+    `    ret\n`,
+    `2:  pushl %esi\n`,
+    `    pushl %edi\n`,
+    `    movl %ecx, %edi\n`,
+    `    movl (%edx), %ecx\n`,
+    `    andl $0x0fffffff, %ecx\n`,
+    `    leal 4(%edx,%ecx,4), %edx\n`,
+    `    movl (%edx), %ecx\n`,
+    `    cmpl (%eax), %ecx\n`,
+    `    je 3f\n`,
+    `    pushl (%eax)\n`,
+    `    pushl %ecx\n`,
+    `    call av_panic_fixed\n`,
+    `3:  imull 4(%edx), %ecx\n`,
+    `    movl 8(%eax), %esi\n`,
+    `    cld\n`,
+    `    rep movsb\n`,
+    `    popl %edi\n`,
+    `    popl %esi\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_ref_path(path, more): the table of a path (0: none) followed by the steps of the table \`more\`, as\n`,
+    `   one table (a new block, unless there was no path) */\n`,
+    `av_ref_path:\n`,
+    `    movl 4(%esp), %eax\n`,
+    `    testl %eax, %eax\n`,
+    `    jnz 1f\n`,
+    `    movl 8(%esp), %eax\n`,
+    `    ret\n`,
+    `1:  pushl %ebx\n`,
+    `    pushl %esi\n`,
+    `    pushl %edi\n`,
+    `    movl 16(%esp), %esi\n`,
+    `    movl (%esi), %ebx\n`,
+    `    andl $0x7fffffff, %ebx\n`,
+    `    movl 20(%esp), %eax\n`,
+    `    addl (%eax), %ebx\n`,
+    `    leal 4(,%ebx,4), %eax\n`,
+    `    pushl %eax\n`,
+    `    call av_alloc_bytes\n`,
+    `    addl $4, %esp\n`,
+    `    movl %eax, %edi\n`,
+    `    movl (%esi), %ecx\n`,
+    `    movl %ecx, %edx\n`,
+    `    andl $0x80000000, %edx\n`,
+    `    orl %ebx, %edx\n`,
+    `    movl %edx, (%edi)\n`,
+    `    andl $0x7fffffff, %ecx\n`,
+    `    addl $4, %esi\n`,
+    `    addl $4, %edi\n`,
+    `    cld\n`,
+    `    rep movsl\n`,
+    `    movl 20(%esp), %esi\n`,
+    `    movl (%esi), %ecx\n`,
+    `    addl $4, %esi\n`,
+    `    rep movsl\n`,
+    `    popl %edi\n`,
+    `    popl %esi\n`,
+    `    popl %ebx\n`,
+    `    ret\n`,
+    `\n`,
+    `av_msg_ref_null:\n`,
+    `    .ascii "this \`ref\` names a field of a value that is \`null\` now"\n`,
+    `av_msg_ref_null_end:\n`,
+    `.set av_msg_ref_null_len, av_msg_ref_null_end - av_msg_ref_null\n`,
+    `\n`,
+    `/* av_arr_reserve(array, n: 64 bits, element size + 256 * scan): room for n elements in all (the\n`,
+    `   elements move to a larger block once, now); nothing when there is that much room already */\n`,
+    `av_arr_reserve:\n`,
+    `    pushl %ebx\n`,
+    `    pushl %esi\n`,
+    `    pushl %edi\n`,
+    `    movl 16(%esp), %ebx\n`,
+    `    movl 24(%esp), %eax\n`,
+    `    testl %eax, %eax\n`,
+    `    js 8f\n`,
+    `    jnz 9f\n`,
+    `    movl 20(%esp), %eax\n`,
+    `    cmpl 4(%ebx), %eax\n`,
+    `    jbe 7f\n`,
+    `    movzbl 28(%esp), %ecx\n`,
+    `    mull %ecx\n`,
+    `    testl %edx, %edx\n`,
+    `    jz 1f\n`,
+    `9:  movl $-1, %eax\n`,
+    `1:  pushl %eax\n`,
+    `    testl $256, 32(%esp)\n`,
+    `    jnz 2f\n`,
+    `    call av_alloc_bytes\n`,
+    `    jmp 3f\n`,
+    `2:  call av_alloc\n`,
+    `3:  addl $4, %esp\n`,
+    `    movl %eax, %edi\n`,
+    `    movl 8(%ebx), %esi\n`,
+    `    movl (%ebx), %ecx\n`,
+    `    movzbl 28(%esp), %edx\n`,
+    `    imull %edx, %ecx\n`,
+    `    cld\n`,
+    `    rep movsb\n`,
+    `    pushl %eax\n`,
+    `    cmpl $0, 12(%ebx)\n`,
+    `    jne 5f\n`,
+    `    pushl 8(%ebx)\n`,
+    `    call av_release\n`,
+    `    addl $4, %esp\n`,
+    `    /* not the elements of a fixed-size array field of a \`raw\` object: av_ref_arr */\n`,
+    `5:  popl %eax\n`,
+    `    movl %eax, 8(%ebx)\n`,
+    `    movl 20(%esp), %eax\n`,
+    `    movl %eax, 4(%ebx)\n`,
+    `7:  popl %edi\n`,
+    `    popl %esi\n`,
+    `    popl %ebx\n`,
+    `    ret\n`,
+    `8:  call av_panic_begin\n`,
+    `    pushl $av_msg_reserve_len\n`,
+    `    pushl $av_msg_reserve\n`,
+    `    call av_write\n`,
+    `    pushl 32(%esp)\n`,
+    `    pushl 32(%esp)\n`,
+    `    call av_print_i64\n`,
+    `    jmp av_panic_where\n`,
+    `\n`,
+    `av_msg_reserve:\n`,
+    `    .ascii "the capacity of an array cannot be negative, not "\n`,
+    `av_msg_reserve_end:\n`,
+    `.set av_msg_reserve_len, av_msg_reserve_end - av_msg_reserve\n`,
+].join("")

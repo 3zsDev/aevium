@@ -1,0 +1,1092 @@
+// Calling C from arm64 programs (`-t arm64`): `extern "lib" function`, `mem.callback(f)`, and what a dynamic
+// program needs. A program that calls no C is not touched: it stays a static one.
+import * as process from internal.process
+import { toBytes } from internal.text
+import { Gen, Place, Loc, aapcs, sym, norm } from "../arm64.av"
+import { Program, Item, Expr, ExprKind, Arg, FnDecl } from "../ast.av"
+import { Ty, NumKind, isNumKind, cVarargs, CVarargs } from "../check.av"
+import { Diagnostic } from "../diag.av"
+import { Span, demangle } from "../source.av"
+import * as libs from "./libs.av"
+import * as tasks from "./tasks.av"
+import * as os from "./os.av"
+import { Os } from "./os.av"
+
+// The C functions the program calls: (library file, C name).
+let NEEDED: (string, string)[] = []
+// The callback routines made so far.
+let CALLBACKS: Set<string> = new Set()
+// The `extern "lib"` functions of the program: Aevium name -> (library, C name).
+let EXTERNS: Map<string, (string, string)> = new Map()
+// The C routines `cFunction` made so far: label -> library, C name and types.
+let MADE: Map<string, string> = new Map()
+// A Linux program that calls C and hands it callbacks: the main thread lets go of being the main task around
+// its C calls (`bridge`), callbacks run as it.
+let MAIN_HOOKS = false
+// A callback that uses top-level variables was made (`av_ml_in`): `av_tk_ml` = 1.
+let MAIN_LOCK = false
+
+// Does this program have the hooks of the main task's lock (Linux, calls C, hands C a callback; arm64.av)?
+export function mainHooks(): boolean {
+    return MAIN_HOOKS
+}
+
+// Does a macOS program that calls C and hands it a callback get the main task's lock (as a Linux one:
+// `bridge`'s hooks, `av_ml_in` / `av_ml_own`, tasks.av `ASM_ML_MAC`)?
+export function macMainHooks(): boolean {
+    return os.current() == Os.Macos && process.env("AEVIUM_MAC_CB_OLD") != "1"
+}
+
+// How a routine reads the thread's slot into x9 (x10 is used too): Linux `[TPIDR_EL0 + 16]`, macOS our
+// pthread key's TSD slot, Windows the TEB's word.
+export function slotRead(): string {
+    switch (os.current()) {
+        case Os.Linux: return "    mrs x9, tpidr_el0\n    ldr x9, [x9, #16]\n"
+        case Os.Macos: return "    mrs x9, tpidrro_el0\n    and x9, x9, #-8\n    adrp x10, av_tsd_off\n    ldr x10, [x10, :lo12:av_tsd_off]\n    ldr x9, [x9, x10]\n"
+        case Os.Windows: return "    ldr x9, [x18, #0x28]\n"
+    }
+}
+
+export function setMainHooks(v: boolean) {
+    MAIN_HOOKS = v
+    MAIN_LOCK = false
+}
+
+// Was a callback that runs as the main task on a thread C made made (`av_tk_ml`, tasks.av `taskFinish`)?
+export function mainLock(): boolean {
+    return MAIN_LOCK
+}
+
+// A `mem.callback` entry (`cb_<name>`) was made: C may call back, maybe on a thread of its own (`av_tk_fok`).
+export function callbacksMade(): boolean {
+    for (const l of CALLBACKS.values()) {
+        if (l.startsWith("cb_")) { return true }
+    }
+    return false
+}
+
+// Forget what a former build needed; note the program's C functions (`fnptr(f)` of one is its address).
+export function reset(prog: Program) {
+    NEEDED.clear()
+    CALLBACKS.clear()
+    EXTERNS.clear()
+    MADE.clear()
+    for (const it of prog.items) {
+        if (it is Item.Fn(f)) {
+            if (f.external && f.mods.library != null) {
+                const cName = if (f.mods.cName != null) { f.mods.cName!.0 } else { demangle(f.name.name) }
+                EXTERNS.set(f.name.name, (f.mods.library!, cName))
+            }
+        }
+    }
+}
+
+// Does the program call C libraries (so it is a dynamic one)?
+export function dynamic(): boolean {
+    return NEEDED.length > 0
+}
+
+// The file of the shared library `extern "name"` means: the usual short names, a name with `.so` in it (or a
+// path) as it is, else `lib<name>.so`.
+function libraryFile(name: string): string {
+    switch (os.current()) {
+        // macOS: libSystem holds the C library, the math library, pthreads and the dynamic loader
+        case Os.Macos:
+            // (also the Linux file names of those libraries, as a program written for Linux names them: `extern "libm.so.6"`)
+            if (["System", "c", "m", "dl", "pthread", "rt", "util", "libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0", "librt.so.1", "libutil.so.1", "libSystem.dylib", "libSystem.B.dylib"].includes(name)) {
+                return "/usr/lib/libSystem.B.dylib"
+            }
+            if (name.includes("/")) { return name }
+            if (name.endsWith(".dylib")) { return `/usr/lib/${name}` }
+            return `/usr/lib/lib${name}.dylib`
+        // Windows: the C library is the universal one; else <name>.dll
+        case Os.Windows:
+            if (name == "c" || name == "m" || name == "ucrt") { return "ucrtbase.dll" }
+            if (name.toLowerCase().endsWith(".dll")) { return name }
+            return `${name}.dll`
+        case Os.Linux:
+            break
+    }
+    switch (name) {
+        case "c": return "libc.so.6"
+        case "m": return "libm.so.6"
+        case "dl": return "libdl.so.2"
+        case "pthread": return "libpthread.so.0"
+        case "rt": return "librt.so.1"
+        default: break
+    }
+    if (name.includes(".so") || name.includes("/")) { return name }
+    return `lib${name}.so`
+}
+
+// Is this library opened at the first call (`os_ffi_find`) instead of bound by the loader? Windows: every
+// one; macOS: the ones that are not libSystem (which dyld binds, as libc on Linux).
+function lazy(library: string): boolean {
+    switch (os.current()) {
+        case Os.Windows: return true
+        case Os.Macos: return libraryFile(library) != "/usr/lib/libSystem.B.dylib"
+        case Os.Linux: return false
+    }
+}
+
+// Does the program call a C library that is opened at the first call (so the library file ffi.av is loaded)?
+export function wantsFfi(prog: Program): boolean {
+    for (const it of prog.items) {
+        if (it is Item.Fn(f) && f.external && f.mods.library != null) {
+            if (lazy(f.mods.library!)) { return true }
+        }
+    }
+    return false
+}
+
+function noteNeeded(library: string, name: string) {
+    const file = libraryFile(library)
+    // Linux: the program ends through the C library's `exit`; macOS and Windows end through `av_os_exit`
+    if (NEEDED.length == 0 && os.current() == Os.Linux) {
+        NEEDED.push(("libc.so.6", "exit"))
+    }
+    for (const (_, known) of NEEDED) {
+        if (known == name) { return }
+    }
+    NEEDED.push((file, name))
+}
+
+// A C function the runtime calls itself (tasks.av: pthread_create in a dynamic program).
+export function need(library: string, name: string) {
+    noteNeeded(library, name)
+}
+
+// The arguments for `av link` of a dynamic program: `--needed library:name,name` for each library.
+export function neededArgs(): string[] {
+    const out: string[] = []
+    const libsSeen: string[] = []
+    for (const (lib, _) of NEEDED) {
+        if (!libsSeen.includes(lib)) {
+            libsSeen.push(lib)
+        }
+    }
+    for (const lib of libsSeen) {
+        const names: string[] = []
+        for (const (l, name) of NEEDED) {
+            if (l == lib) { names.push(name) }
+        }
+        // A Linux dynamic program: `--needed`; macOS and Windows: `--import` names each function's library
+        out.push(if (os.current() == Os.Linux) { "--needed" } else { "--import" })
+        out.push(`${lib}:${names.join(",")}`)
+    }
+    return out
+}
+
+// The program's end calls `exit` of the C library when it is there (it writes out what the C library's own
+// buffers hold), else the system call.
+export function dynamicExit(out: string): string {
+    return out.replaceAll(
+        "    mov x8, #94\n    svc #0",
+        "    adrp x9, __imp_exit\n    ldr x9, [x9, :lo12:__imp_exit]\n    cbz x9, 1f\n    blr x9\n1:  mov x8, #94\n    svc #0",
+    )
+}
+
+// How a value crosses into C.
+enum K {
+    // A whole number, boolean or address: the next of x0-x7
+    Int
+    // `number`: the next of d0-d7
+    F64
+    // `f32`: the next of s0-s7
+    F32
+    // A string: a pointer to a NUL-terminated copy (an Int in C)
+    Str
+}
+
+// Where C wants an argument.
+enum C {
+    X(n: integer)
+    D(n: integer)
+    Stack(o: integer)
+}
+
+function roundUp(v: integer, d: integer): integer {
+    return div(v + d - 1, d) * d
+}
+
+// The places C wants arguments of these kinds in (x0-x7, d0-d7, then 8 bytes each on the stack), and the
+// bytes of stack they take (a multiple of 16).
+function cPlaces(kinds: K[]): (C[], integer) {
+    let x = 0
+    let d = 0
+    let stack = 0
+    const out: C[] = []
+    for (const k of kinds) {
+        const float = k == K.F64 || k == K.F32
+        if (!float && x < 8) {
+            out.push(C.X(x))
+            x += 1
+        } else if (float && d < 8) {
+            out.push(C.D(d))
+            d += 1
+        } else {
+            out.push(C.Stack(stack))
+            stack += 8
+        }
+    }
+    return (out, roundUp(stack, 16))
+}
+
+// The bytes an argument of this type takes on Apple's stack (natural size).
+function argSize(t: Ty): integer {
+    if (t is Ty.Bool || isNumKind(t, NumKind.U8) || isNumKind(t, NumKind.I8)) { return 1 }
+    if (isNumKind(t, NumKind.U16) || isNumKind(t, NumKind.I16)) { return 2 }
+    if (isNumKind(t, NumKind.U32) || isNumKind(t, NumKind.I32) || isNumKind(t, NumKind.F32)) { return 4 }
+    return 8
+}
+
+class ApplePlaces {
+    declare {
+        to: C[]
+        stack: integer
+        width: integer[]
+    }
+}
+
+// `cPlaces` for macOS: the registers as there, the stack arguments packed (each at its natural alignment, 1,
+// 2, 4 or 8 bytes); also the width of each.
+function applePlaces(kinds: K[], sizes: integer[], fixed: integer): ApplePlaces {
+    let x = 0
+    let d = 0
+    let stack = 0
+    const out: C[] = []
+    const width: integer[] = []
+    for (let i = 0; i < kinds.length && i < sizes.length; i++) {
+        const k = kinds[i]
+        const size = sizes[i]
+        const float = k == K.F64 || k == K.F32
+        if (i >= fixed) {
+            stack = roundUp(stack, 8)
+            out.push(C.Stack(stack))
+            width.push(8)
+            stack += 8
+            continue
+        }
+        width.push(size)
+        if (!float && x < 8) {
+            out.push(C.X(x))
+            x += 1
+        } else if (float && d < 8) {
+            out.push(C.D(d))
+            d += 1
+        } else {
+            stack = roundUp(stack, size)
+            out.push(C.Stack(stack))
+            stack += size
+        }
+    }
+    return ApplePlaces { to: out, stack: roundUp(stack, 16), width: width }
+}
+
+// The assembly that brings register `r` (a number) into its type's range, after C (which leaves the upper
+// bits of a small number undefined) gave it.
+function narrow(t: Ty, r: integer): string {
+    if (t is Ty.Bool || isNumKind(t, NumKind.U8)) { return `    uxtb w${r}, w${r}\n` }
+    if (isNumKind(t, NumKind.U16)) { return `    uxth w${r}, w${r}\n` }
+    if (isNumKind(t, NumKind.I8)) { return `    sxtb w${r}, w${r}\n` }
+    if (isNumKind(t, NumKind.I16)) { return `    sxth w${r}, w${r}\n` }
+    if (isNumKind(t, NumKind.U32) || isNumKind(t, NumKind.I32) || isNumKind(t, NumKind.F32)) { return `    mov w${r}, w${r}\n` }
+    return ""
+}
+
+function cKind(g: Gen, t: Ty): K || null {
+    switch (t) {
+        case Ty.Int: return K.Int
+        case Ty.Bool: return K.Int
+        case Ty.FnPtr(_, _): return K.Int
+        case Ty.Ptr(_): return K.Int
+        case Ty.Num(k):
+            if (k == NumKind.F32) { return K.F32 }
+            return K.Int
+        case Ty.Float: return K.F64
+        case Ty.Str: return K.Str
+        case Ty.Struct(s):
+            if (g.info.rawTypes.has(s)) { return K.Int }
+            return null
+        default: return null
+    }
+}
+
+function badResult(g: Gen, ret: Ty): boolean {
+    if (ret is Ty.Void) { return false }
+    const k = cKind(g, ret)
+    return k == null || k! == K.Str
+}
+
+// `extern "library" function name(...)`: the routine `name` (the label Aevium code calls) that calls the C
+// function.
+export function cFunction(g: Gen, f: FnDecl): string {
+    if (f.mods.library == null) { return "" }
+    const lib = f.mods.library!
+    if (g.opts.freestanding) {
+        g.unsupported(f.name.span, "functions of C libraries (`extern \"lib\"`) in a kernel: nothing loads libraries there")
+        return ""
+    }
+    const name = f.name.name
+    const sig0 = g.info.fns.get(name)
+    if (sig0 == null) { return "" }
+    const sig = sig0!
+    if (sig.refs.some((r) => r)) {
+        g.unsupported(f.name.span, "a `ref` parameter of a C function")
+        return ""
+    }
+    const cName = if (f.mods.cName != null) { f.mods.cName!.0 } else { demangle(name) }
+    const label = demangle(name)
+    // A C function with `...`: a routine for each list of argument types it is called with, `cVarargCall`
+    if (sig.variadic) {
+        if (lazy(lib)) {
+            lazySlot(g, f.name.span, lib, cName, label)
+        }
+        return ""
+    }
+    const params: (string, Ty)[] = []
+    const types: string[] = []
+    for (const (n, t) of sig.params) {
+        params.push((n, norm(t)))
+        types.push(norm(t).show())
+    }
+    const key = `${lib} ${cName} (${types.join(", ")}): ${norm(sig.ret).show()}`
+    const made = MADE.get(label)
+    if (made != null) {
+        if (made! != key) {
+            g.unsupported(f.name.span, `two declarations of the C function \`${label}\` that differ (\`${made!}\` and \`${key}\`): give one its own name and the C name after \`=\` (\`extern "c" function cOther(): i32 = "${cName}"\`)`)
+        }
+        return ""
+    }
+    MADE.set(label, key)
+    return cRoutine(g, f.name.span, label, label, params, norm(sig.ret), lib, cName, null)
+}
+
+function byteList(s: string): string {
+    const parts: string[] = []
+    for (const b of toBytes(s)) { parts.push(`${b}`) }
+    parts.push("0")
+    return parts.join(", ")
+}
+
+// The slot `cfw_<label>` of a C function found at the first call and the texts it is found by (made once);
+// the finder's label.
+function lazySlot(g: Gen, span: Span, lib: string, cName: string, label: string): string || null {
+    const found = libs.internal("os_ffi_find")
+    if (found == null) {
+        g.unsupported(span, "C libraries (the library file ffi.av is missing `os_ffi_find`)")
+        return null
+    }
+    const finder = g.flabel(found!)
+    const slot = `cfw_${label}`
+    if (!CALLBACKS.has(slot)) {
+        CALLBACKS.add(slot)
+        // macOS: the file's whole path, so that `os_ffi_find` opens exactly it; Windows: the name as written
+        const file = if (os.current() == Os.Macos) { libraryFile(lib) } else { lib }
+        g.rodata.push(`clw_${label}: .byte ${byteList(file)}`)
+        g.rodata.push(`cnw_${label}: .byte ${byteList(cName)}`)
+        g.bss.push(`.p2align 3\ncfw_${label}:\n    .space 8`)
+    }
+    return finder
+}
+
+// The routine `label` that calls the C function (library, C name) of the Aevium function `base` (its
+// demangled name) with arguments of these types.
+function cRoutine(g: Gen, span: Span, label: string, base: string, params: (string, Ty)[], ret: Ty, lib: string, cName: string, fixed: integer || null): string {
+    const kinds: K[] = []
+    for (const (n, t) of params) {
+        const kind = cKind(g, t)
+        if (kind == null) {
+            g.unsupported(span, `the parameter \`${n}\` of a C function has the type \`${t.show()}\` (numbers, booleans, strings, function pointers and \`raw\` objects cross into C)`)
+            return ""
+        }
+        kinds.push(kind!)
+    }
+    if (badResult(g, ret)) {
+        g.unsupported(span, `a C function that gives back \`${ret.show()}\` (numbers, booleans and addresses come back; read text with \`mem.readCString\`)`)
+        return ""
+    }
+    // Apple's arm64 packs stack arguments by their size, not in 8-byte words as the other systems
+    const sizes: integer[] = []
+    if (os.current() == Os.Macos) {
+        for (const (_, t) of params) { sizes.push(argSize(t)) }
+    }
+    if (lazy(lib)) {
+        const finder = lazySlot(g, span, lib, cName, base)
+        if (finder == null) { return "" }
+        return bridge(g, label, kinds, ret, lib, cName, sizes, finder, fixed, base)
+    }
+    noteNeeded(lib, cName)
+    return bridge(g, label, kinds, ret, lib, cName, sizes, null, fixed, base)
+}
+
+// A call of `extern "lib" function f(fixed..., ...args: any[])`: the arguments one by one through the routine
+// `<f>__v<types>` made for this list of types.
+export function cVarargCall(g: Gen, e: Expr, name: string, args: Arg[]): boolean {
+    const ex = EXTERNS.get(name)
+    if (ex == null) { return false }
+    const (lib, cName) = ex!
+    const sig0 = g.info.fns.get(name)
+    if (sig0 == null) { return false }
+    const sig = sig0!
+    if (g.opts.freestanding) {
+        return true
+    }
+    const ty = (x: Expr): Ty => norm(g.ty(x))
+    let v: CVarargs || null = null
+    switch (cVarargs(g.info, sig, args, e.span, ty)) {
+        case d: Diagnostic:
+            g.diags.push(d)
+            return true
+        case ok: CVarargs:
+            v = ok
+            break
+    }
+    const flat = v!.args
+    const params: (string, Ty)[] = []
+    for (const (n, t) of v!.params) { params.push((n, norm(t))) }
+    const base = demangle(name)
+    const label = `${base}__v${v!.code}`
+    const ret = norm(sig.ret)
+    if (!CALLBACKS.has(label)) {
+        CALLBACKS.add(label)
+        const text = cRoutine(g, e.span, label, base, params, ret, lib, cName, sig.params.length - 1)
+        g.extra.push((label, text))
+    }
+    const noDefaults: (Expr || null)[] = []
+    g.callWith(label, 0, null, flat, params, noDefaults, e.span)
+    g.externResult(ret)
+    return true
+}
+
+// The routine that calls C: Aevium's convention in (a value in the next of x0-x7, a float as its bits, a
+// string two), C's out.
+function bridge(g: Gen, label: string, kinds: K[], ret: Ty, gotLib: string || null, gotName: string, sizes: integer[], finder: string || null, fixed: integer || null, varBase: string): string {
+    // The slot of a function found at the first call: its own, also for each `...` routine
+    const cslot = if (fixed != null) { varBase } else { label }
+    const skip = if (gotLib == null) { 1 } else { 0 }
+    const words: integer[] = []
+    for (const k of kinds) { words.push(if (k == K.Str) { 2 } else { 1 }) }
+    const (from, _) = aapcs(words)
+    let nstr = 0
+    for (const k of kinds) {
+        if (k == K.Str) { nstr += 1 }
+    }
+    // A program with the main task's lock, not a C function with `...`: the main thread lets go of being the
+    // main task for the call
+    const hook = mainHooks() && fixed == null
+    const ml = 64 + 8 * nstr
+    // frame: 8 words for x0-x7 as they came, then a pointer for each string's copy
+    const frame = roundUp(ml + if (hook) { 96 } else { 0 }, 16)
+    // Where each word of an argument is as it came
+    const src = (k: integer, w: integer): integer => {
+        switch (from[k]) {
+            case Loc.Reg(n): return 8 * (n + w)
+            case Loc.Stack(st): return frame + 16 + st + 8 * w
+        }
+    }
+    const s: string[] = [`.type ${label}, %function\n${label}:\n    stp x29, x30, [sp, #-16]!\n    sub sp, sp, #${frame}\n    mov x29, sp\n`]
+    for (let k = 0; k < 4; k++) {
+        s.push(`    stp x${2 * k}, x${2 * k + 1}, [x29, #${16 * k}]\n`)
+    }
+    // A library opened at the first call: `os_ffi_find(lib, name)`, its answer kept in `cfw_<label>`
+    if (finder != null) {
+        s.push(`    adrp x16, cfw_${cslot}\n    ldr x16, [x16, :lo12:cfw_${cslot}]\n    cbnz x16, 5f\n    adrp x0, clw_${cslot}\n    add x0, x0, :lo12:clw_${cslot}\n    adrp x1, cnw_${cslot}\n    add x1, x1, :lo12:cnw_${cslot}\n    bl ${finder!}\n    adrp x9, cfw_${cslot}\n    str x0, [x9, :lo12:cfw_${cslot}]\n5:\n`)
+    }
+    // A string: a copy with a 0 at its end, 16-byte aligned, below the frame
+    const slot: integer[] = []
+    for (let k = 0; k < kinds.length; k++) { slot.push(0) }
+    let at = 64
+    for (let k = 0; k < kinds.length; k++) {
+        if (kinds[k] != K.Str) {
+            continue
+        }
+        slot[k] = at
+        at += 8
+        s.push(`    ldr x9, [x29, #${src(k, 0)}]\n    ldr x10, [x29, #${src(k, 1)}]\n    add x11, x10, #16\n    lsr x11, x11, #4\n    lsl x11, x11, #4\n    mov x12, sp\n    sub x12, x12, x11\n    mov sp, x12\n    str x12, [x29, #${slot[k]}]\n    mov x13, x12\n    cbz x10, 2f\n1:  ldrb w14, [x9], #1\n    strb w14, [x13], #1\n    sub x10, x10, #1\n    cbnz x10, 1b\n2:  strb wzr, [x13]\n`)
+    }
+    // macOS: stack arguments packed by size, those after `...` 8 bytes each
+    let to: C[] = []
+    let stack = 0
+    let width: integer[] = []
+    if (sizes.length == 0) {
+        const places: K[] = []
+        for (let k = skip; k < kinds.length; k++) {
+            const kk = kinds[k]
+            if (fixed != null && os.current() == Os.Windows && (kk == K.F64 || kk == K.F32)) {
+                places.push(K.Int)
+            } else {
+                places.push(kk)
+            }
+        }
+        const (t, st) = cPlaces(places)
+        to = t
+        stack = st
+        const w: integer[] = []
+        for (const _ of t) { w.push(8) }
+        width = w
+    } else {
+        const ks: K[] = []
+        for (let k = skip; k < kinds.length; k++) { ks.push(kinds[k]) }
+        const ss: integer[] = []
+        for (let k = skip; k < sizes.length; k++) { ss.push(sizes[k]) }
+        const ap = applePlaces(ks, ss, fixed ?? 9223372036854775807)
+        to = ap.to
+        stack = ap.stack
+        width = ap.width
+    }
+    if (stack > 0) {
+        s.push(`    sub sp, sp, #${stack}\n`)
+    }
+    // The value of argument k in x9 (a float: its bits)
+    const load = (k: integer, reg: string): string => {
+        if (kinds[k] == K.Str) {
+            return `    ldr ${reg}, [x29, #${slot[k]}]\n`
+        }
+        return `    ldr ${reg}, [x29, #${src(k, 0)}]\n`
+    }
+    for (let i = 0; i < to.length; i++) {
+        const k = i + skip
+        switch (to[i]) {
+            case C.Stack(o):
+                s.push(load(k, "x9"))
+                const w = width[k - skip]
+                const op = if (w == 1) { "strb" } else if (w == 2) { "strh" } else { "str" }
+                s.push(`    ${op} ${if (w == 8) { "x" } else { "w" }}9, [sp, #${o}]\n`)
+                break
+            case C.D(n):
+                s.push(load(k, "x9"))
+                const f32 = kinds[k] == K.F32
+                s.push(`    fmov ${if (f32) { "s" } else { "d" }}${n}, ${if (f32) { "w" } else { "x" }}9\n`)
+                break
+            case C.X(_):
+                break
+        }
+    }
+    for (let i = 0; i < to.length; i++) {
+        if (to[i] is C.X(n)) {
+            s.push(load(i + skip, `x${n}`))
+        }
+    }
+    let msg = ""
+    let find = ""
+    if (gotLib != null && finder != null) {
+        msg = `the C library \`${gotLib!}\` has no function \`${gotName}\``
+        find = `    adrp x16, cfw_${cslot}\n    ldr x16, [x16, :lo12:cfw_${cslot}]\n`
+    } else if (gotLib != null) {
+        msg = `the C library \`${gotLib!}\` has no function \`${gotName}\``
+        find = `    adrp x16, __imp_${gotName}\n    ldr x16, [x16, :lo12:__imp_${gotName}]\n`
+    } else {
+        msg = "call of a function pointer that is 0"
+        find = `    ldr x16, [x29, #${src(0, 0)}]\n`
+    }
+    const missing = g.string(msg)
+    // The main thread, still the main task (av_ml_lock 0) on the main block, lets go of it for the call.
+    let call = ""
+    if (hook) {
+        // The thread's slot: Linux `[TPIDR_EL0 + 16]`, macOS our key's TSD slot, `slotRead`
+        const sr = slotRead()
+        const c: string[] = [`1:\n    str xzr, [x29, #${ml}]\n    adrp x9, av_tk_ml\n    ldr x9, [x9, :lo12:av_tk_ml]\n    cbz x9, 6f\n${sr}    adrp x10, av_ctx_main\n    add x10, x10, :lo12:av_ctx_main\n    cmp x9, x10\n    b.ne 6f\n    adrp x9, av_ml_lock\n    ldr x9, [x9, :lo12:av_ml_lock]\n    cbnz x9, 6f\n    adrp x9, av_ml_lo\n    ldr x10, [x9, :lo12:av_ml_lo]\n    str x10, [x29, #${ml + 8}]\n    mov x10, #1\n    str x10, [x29, #${ml}]\n`]
+        for (let r = 0; r < 10; r++) {
+            c.push(`    str x${19 + r}, [x29, #${ml + 16 + 8 * r}]\n`)
+        }
+        c.push(`    mov x10, sp\n    str x10, [x9, :lo12:av_ml_lo]\n    bl av_ml_give\n6:  blr x16\n    ldr x9, [x29, #${ml}]\n    cbz x9, 7f\n    mov x9, #0\n    bl av_ml_take\n    ldr x9, [x29, #${ml + 8}]\n    adrp x10, av_ml_lo\n    str x9, [x10, :lo12:av_ml_lo]\n7:\n`)
+        call = c.join("")
+    } else {
+        call = "1:  blr x16\n"
+    }
+    s.push(`${find}    cbnz x16, 1f\n    adrp x0, ${missing}\n    add x0, x0, :lo12:${missing}\n    mov x1, #${toBytes(msg).length}\n    mov x2, #0\n    bl av_panic\n${call}`)
+    if (ret is Ty.Float) {
+        s.push("    fmov x0, d0\n")
+    } else if (isNumKind(ret, NumKind.F32)) {
+        s.push("    fmov w0, s0\n")
+    }
+    s.push("    mov sp, x29\n")
+    s.push(`    add sp, sp, #${frame}\n    ldp x29, x30, [sp], #16\n    ret\n`)
+    return s.join("")
+}
+
+// The code that stops a callback on a thread the C library made when the callback uses top-level variables,
+// however far down: a panic with the reason.
+function foreignStop(g: Gen, name: string): string {
+    const why = g.info.globalUsers.get(name)
+    if (why == null) { return "" }
+    const msg = `\`${demangle(name)}\` cannot run on a thread made by C: ${why!}; on arm64 such a callback runs apart from the main task: send what it makes through a top-level \`const\` channel, or give it the values as parameters`
+    const text = g.string(msg)
+    return `    adrp x0, ${text}\n    add x0, x0, :lo12:${text}\n    mov x1, #${toBytes(msg).length}\n    mov x2, #0\n    bl av_panic\n`
+}
+
+// `mem.callback(f)`: the address of a routine C can call that calls the top-level function `f`, with the
+// registers C expects kept (x19-x28, d8-d15). x0 = the address.
+export function cCallback(g: Gen, e: Expr, args: Arg[]) {
+    let name: string || null = null
+    if (args.length > 0) {
+        if (args[0].value.kind is ExprKind.Ident(n)) {
+            name = n
+        }
+    }
+    let label: string || null = null
+    if (name != null) {
+        label = callbackRoutine(g, e.span, name!)
+    } else {
+        g.unsupported(e.span, "this cannot be passed to C as a function: not the name of a top-level function")
+    }
+    if (label != null) {
+        g.addressOf("x0", label!)
+    }
+}
+
+function isFloatTy(t: Ty): boolean {
+    const n = norm(t)
+    return n is Ty.Float || isNumKind(n, NumKind.F32)
+}
+
+function fitsC(g: Gen, t: Ty): boolean {
+    if (t is Ty.Void) { return true }
+    const k = cKind(g, t)
+    return k != null && k! != K.Str
+}
+
+// `fnptr(f)`: a C function through its GOT slot, a function with numbers with a fraction a callback routine;
+// any other function is its own address. False: not one of these, the caller goes on.
+export function fnptrC(g: Gen, e: Expr, name: string): boolean {
+    const ex = EXTERNS.get(name)
+    if (ex != null) {
+        const (lib, cName) = ex!
+        if (lazy(lib)) {
+            // Opened here: `os_ffi_find` once, the address kept in `cfw_<label>`, shared with the function's
+            // own bridge
+            const found = libs.internal("os_ffi_find")
+            if (found == null) {
+                g.unsupported(e.span, "`fnptr` of a C function (the library file ffi.av is missing `os_ffi_find`)")
+                return true
+            }
+            const finder = g.flabel(found!)
+            const label = demangle(name)
+            const n = g.label()
+            g.emit(`adrp x16, cfw_${label}`)
+            g.emit(`ldr x0, [x16, :lo12:cfw_${label}]`)
+            g.emit(`cbnz x0, ${n}`)
+            g.emit(`adrp x0, clw_${label}`)
+            g.emit(`add x0, x0, :lo12:clw_${label}`)
+            g.emit(`adrp x1, cnw_${label}`)
+            g.emit(`add x1, x1, :lo12:cnw_${label}`)
+            g.emit(`bl ${finder}`)
+            g.emit(`adrp x9, cfw_${label}`)
+            g.emit(`str x0, [x9, :lo12:cfw_${label}]`)
+            g.placeLabel(n)
+            return true
+        }
+        g.emit(`adrp x0, __imp_${cName}`)
+        g.emit(`ldr x0, [x0, :lo12:__imp_${cName}]`)
+        return true
+    }
+    const sig0 = g.info.fns.get(name)
+    if (sig0 == null) { return false }
+    const sig = sig0!
+    if (sig.tparams.length > 0 || g.info.externs.has(name)) {
+        return false
+    }
+    // A program with the main task's lock calls every `fnptr` through the bridge, which lets go of the main
+    // task
+    let asMain = mainHooks() && !sig.refs.some((r) => r) && !sig.variadic
+    if (asMain) {
+        for (const (_, t) of sig.params) {
+            if (!fitsC(g, norm(t))) {
+                asMain = false
+                break
+            }
+        }
+    }
+    asMain = asMain && fitsC(g, norm(sig.ret))
+    let anyFloat = false
+    for (const (_, t) of sig.params) {
+        if (isFloatTy(t)) { anyFloat = true }
+    }
+    if (!(anyFloat || isFloatTy(sig.ret) || asMain)) {
+        return false
+    }
+    const l = callbackRoutine(g, e.span, name)
+    if (l != null) {
+        g.addressOf("x0", l!)
+    }
+    return true
+}
+
+// A `fnptr` call whose type has numbers with a fraction or strings: through a bridge that takes the
+// function's address as its first argument.
+export function fnptrNeedsBridge(pts: Ty[], ret: Ty): boolean {
+    const odd = (t: Ty): boolean => {
+        const n = norm(t)
+        return n is Ty.Float || isNumKind(n, NumKind.F32) || n is Ty.Str
+    }
+    for (const t of pts) {
+        if (odd(t)) { return true }
+    }
+    return odd(ret)
+}
+
+// A `fnptr` call in a program with the main task's lock (`mainHooks`): through the bridge, which lets go of
+// the main task around the call as an `extern` call does. Types the bridge cannot take keep the plain call.
+export function fnptrLetsGo(g: Gen, pts: Ty[], ret0: Ty): boolean {
+    const ret = norm(ret0)
+    if (!mainHooks()) { return false }
+    for (const t of pts) {
+        if (cKind(g, norm(t)) == null) { return false }
+    }
+    return fitsC(g, ret)
+}
+
+// The bridge for calls of this type of `fnptr`: its label (made once), or null when the type cannot cross
+// into C.
+export function fnptrBridge(g: Gen, span: Span, pts: Ty[], ret0: Ty): string || null {
+    const kinds: K[] = [K.Int]
+    for (const t of pts) {
+        const k = cKind(g, norm(t))
+        if (k == null) {
+            g.unsupported(span, `a call of a function pointer with a parameter of the type \`${t.show()}\``)
+            return null
+        }
+        kinds.push(k!)
+    }
+    const ret = norm(ret0)
+    if (badResult(g, ret)) {
+        g.unsupported(span, `a call of a function pointer that gives back \`${ret.show()}\``)
+        return null
+    }
+    const code: string[] = []
+    for (const k of kinds) {
+        code.push(if (k == K.Int) { "i" } else if (k == K.F64) { "d" } else if (k == K.F32) { "f" } else { "s" })
+    }
+    const r = if (ret is Ty.Void) { "v" } else if (ret is Ty.Float) { "d" } else if (isNumKind(ret, NumKind.F32)) { "f" } else { "i" }
+    const label = `cc_${code.join("")}_${r}`
+    if (!CALLBACKS.has(label)) {
+        CALLBACKS.add(label)
+        const noSizes: integer[] = []
+        const text = bridge(g, label, kinds, ret, null, "", noSizes, null, null, "")
+        g.extra.push((label, text))
+    }
+    return label
+}
+
+function callbackFail(g: Gen, span: Span, why: string): string || null {
+    g.unsupported(span, `this cannot be passed to C as a function: ${why} (a top-level function by its name, with numbers, booleans and addresses as parameters and result)`)
+    return null
+}
+
+// The routine C calls for the top-level function `name` (made once): its label.
+function callbackRoutine(g: Gen, span: Span, name: string): string || null {
+    const sig0 = g.info.fns.get(name)
+    if (sig0 == null) { return callbackFail(g, span, "not the name of a top-level function") }
+    const sig = sig0!
+    if (sig.tparams.length > 0 || sig.refs.some((r) => r) || sig.variadic || g.info.externs.has(name)) {
+        return callbackFail(g, span, "a generic function, one with `ref` or `...rest` parameters, or a C function")
+    }
+    const params: Ty[] = []
+    for (const (_, t) of sig.params) { params.push(norm(t)) }
+    const ret = norm(sig.ret)
+    const kinds: K[] = []
+    for (const t of params) {
+        const k = cKind(g, t)
+        if (k == null || k! == K.Str) {
+            return callbackFail(g, span, `a parameter has the type \`${t.show()}\``)
+        }
+        kinds.push(k!)
+    }
+    if (badResult(g, ret)) {
+        return callbackFail(g, span, `it gives back \`${ret.show()}\``)
+    }
+    const target = g.flabel(name)
+    const label = `cb_${sym(name)}`
+    if (!CALLBACKS.has(label)) {
+        CALLBACKS.add(label)
+        // frame: x29, x30 | x19-x28 | d8-d15 | x0-x7 as C gave them | d0-d7 |
+        let slot = ""
+        switch (os.current()) {
+            case Os.Linux:
+                slot = "    mrs x9, tpidr_el0\n    ldr x9, [x9, #16]\n"
+                break
+            case Os.Macos:
+                slot = "    mrs x9, tpidrro_el0\n    and x9, x9, #-8\n    adrp x10, av_tsd_off\n    ldr x10, [x10, :lo12:av_tsd_off]\n    ldr x9, [x9, x10]\n"
+                break
+            case Os.Windows:
+                slot = "    ldr x9, [x18, #0x28]\n"
+                break
+        }
+        const foreign = tasks.on() && (tasks.dynamic() || tasks.foreign())
+        const frame = if (foreign) { 304 } else { 288 }
+        const s: string[] = [`.type ${label}, %function\n${label}:\n    stp x29, x30, [sp, #-${frame}]!\n    mov x29, sp\n`]
+        for (let k = 0; k < 5; k++) {
+            s.push(`    stp x${19 + 2 * k}, x${20 + 2 * k}, [x29, #${16 + 16 * k}]\n`)
+        }
+        for (let k = 0; k < 4; k++) {
+            s.push(`    fmov x9, d${8 + 2 * k}\n    fmov x10, d${9 + 2 * k}\n    stp x9, x10, [x29, #${96 + 16 * k}]\n`)
+        }
+        for (let k = 0; k < 4; k++) {
+            s.push(`    stp x${2 * k}, x${2 * k + 1}, [x29, #${160 + 16 * k}]\n`)
+        }
+        for (let k = 0; k < 4; k++) {
+            s.push(`    fmov x9, d${2 * k}\n    fmov x10, d${2 * k + 1}\n    stp x9, x10, [x29, #${224 + 16 * k}]\n`)
+        }
+        // A Linux program with the main task's lock: a callback that uses top-level variables runs as the
+        // main task, `av_ml_in`
+        const asMain = foreign && mainHooks() && (tasks.dynamic() || os.current() == Os.Macos)
+        if (foreign && asMain) {
+            const entry = if (g.info.globalUsers.has(name)) { "av_ml_in" } else { "av_ml_own" }
+            if (entry == "av_ml_in") {
+                MAIN_LOCK = true
+            }
+            s.push(`    str xzr, [x29, #288]\n${slot}    cbnz x9, ${label}_h\n    mov x0, x29\n    bl av_tk_fenter\n    str x0, [x29, #288]\n${label}_h:\n    ldr x0, [x29, #288]\n    bl ${entry}\n    str x0, [x29, #296]\n`)
+        } else if (foreign) {
+            const stop = foreignStop(g, name)
+            s.push(`    str xzr, [x29, #288]\n${slot}    cbnz x9, ${label}_h\n    mov x0, x29\n    bl av_tk_fenter\n    str x0, [x29, #288]\n${stop}${label}_h:\n`)
+        }
+        const (from, _) = cPlaces(kinds)
+        const ones: integer[] = []
+        for (const _ of kinds) { ones.push(1) }
+        const (to, stack) = aapcs(ones)
+        if (stack > 0) {
+            s.push(`    sub sp, sp, #${stack}\n`)
+        }
+        for (let k = 0; k < params.length && k < kinds.length; k++) {
+            const t = params[k]
+            let at = 0
+            switch (from[k]) {
+                case C.X(n):
+                    at = 160 + 8 * n
+                    break
+                case C.D(n):
+                    at = 224 + 8 * n
+                    break
+                case C.Stack(o):
+                    at = frame + o
+                    break
+            }
+            s.push(`    ldr x9, [x29, #${at}]\n`)
+            s.push(narrow(t, 9))
+            switch (to[k]) {
+                case Loc.Reg(n):
+                    s.push(`    mov x${n}, x9\n`)
+                    break
+                case Loc.Stack(o):
+                    s.push(`    str x9, [sp, #${o}]\n`)
+                    break
+            }
+        }
+        s.push(`    bl ${target}\n`)
+        if (ret is Ty.Float) {
+            s.push("    fmov d0, x0\n")
+        } else if (isNumKind(ret, NumKind.F32)) {
+            s.push("    fmov s0, w0\n")
+        }
+        s.push("    mov sp, x29\n")
+        if (asMain) {
+            s.push("    ldr x9, [x29, #296]\n    bl av_ml_out\n")
+        }
+        if (foreign) {
+            s.push(`    ldr x1, [x29, #288]\n    cbz x1, ${label}_d\n    bl av_tk_fleave\n${label}_d:\n`)
+        }
+        for (let k = 0; k < 4; k++) {
+            s.push(`    ldp x9, x10, [x29, #${96 + 16 * k}]\n    fmov d${8 + 2 * k}, x9\n    fmov d${9 + 2 * k}, x10\n`)
+        }
+        for (let k = 0; k < 5; k++) {
+            s.push(`    ldp x${19 + 2 * k}, x${20 + 2 * k}, [x29, #${16 + 16 * k}]\n`)
+        }
+        s.push(`    ldp x29, x30, [sp], #${frame}\n    ret\n`)
+        g.extra.push((label, s.join("")))
+    }
+    return label
+}
+
+// The calls of `internal.mem` that work on memory outside the collector and on text (the routines are at
+// `RUNTIME`): their arguments go to x0, x1 as they come. False: not one of them.
+export function memCall(g: Gen, e: Expr, name: string, args: Arg[]): boolean {
+    let routine = ""
+    switch (name) {
+        case "alloc":
+            routine = "av_alloc_manual"
+            break
+        case "free":
+            routine = "av_free"
+            break
+        case "stringAt":
+            routine = "av_string_at"
+            break
+        case "cString":
+            routine = "av_c_string"
+            break
+        case "readCString":
+            routine = "av_read_c_string"
+            break
+        case "bytesAt":
+            routine = "av_bytes_at"
+            break
+        case "data":
+            g.expr(args[0].value)
+            g.emit("ldr x0, [x0, #16]")
+            return true
+        default:
+            return false
+    }
+    const saved = g.frame
+    const slots: (integer, integer)[] = []
+    for (const a of args) {
+        g.expr(a.value)
+        const w = if (g.ty(a.value) is Ty.Str) { 2 } else { 1 }
+        const at = g.alloc(w)
+        g.store(Place.Frame(at), w)
+        slots.push((at, w))
+    }
+    let reg = 0
+    for (const (at, w) of slots) {
+        for (let i = 0; i < w; i++) {
+            g.frameOp("ldr", `x${reg}`, at + 8 * i)
+            reg += 1
+        }
+    }
+    g.emit(`bl ${routine}`)
+    g.frame = saved
+    return true
+}
+
+// The routines of `mem.alloc`, `mem.free`, `mem.c_string`, `mem.readCString`, `mem.stringAt` and
+// `mem.bytesAt`.
+export const RUNTIME: string = [
+    `/* av_alloc_manual(x0 = bytes): the address of a zeroed block outside the heap */\n`,
+    `.type av_alloc_manual, %function\n`,
+    `av_alloc_manual:\n`,
+    `    movz x2, #0x100, lsl #32\n`,
+    `    cmp x0, x2\n`,
+    `    b.hs av_oom\n`,
+    `    add x1, x0, #16\n`,
+    `    add x1, x1, #4095\n`,
+    `    lsr x1, x1, #12\n`,
+    `    lsl x1, x1, #12\n`,
+    `    mov x10, x1\n`,
+    `    mov x0, #0\n`,
+    `    mov x2, #3\n`,
+    `    mov x3, #0x22\n`,
+    `    mov x4, #-1\n`,
+    `    mov x5, #0\n`,
+    `    mov x8, #222\n`,
+    `    svc #0\n`,
+    `    cmn x0, #4095\n`,
+    `    b.hs av_oom\n`,
+    `    str x10, [x0]\n`,
+    `    movz x11, #0xB10C\n`,
+    `    movk x11, #0x5AFE, lsl #16\n`,
+    `    str x11, [x0, #8]\n`,
+    `    add x0, x0, #16\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_free(x0 = address): gives a block of mem.alloc back (0 is ignored) */\n`,
+    `.type av_free, %function\n`,
+    `av_free:\n`,
+    `    cbz x0, 9f\n`,
+    `    lsl x9, x0, #60\n`,
+    `    cbnz x9, 8f\n`,
+    `    ldr x9, [x0, #-8]\n`,
+    `    movz x11, #0xB10C\n`,
+    `    movk x11, #0x5AFE, lsl #16\n`,
+    `    cmp x9, x11\n`,
+    `    b.ne 8f\n`,
+    `    str xzr, [x0, #-8]\n`,
+    `    ldr x1, [x0, #-16]\n`,
+    `    sub x0, x0, #16\n`,
+    `    mov x8, #215\n`,
+    `    svc #0\n`,
+    `9:  ret\n`,
+    `8:  adrp x0, 7f\n`,
+    `    add x0, x0, :lo12:7f\n`,
+    `    mov x1, #77\n`,
+    `    mov x2, #0\n`,
+    `    b av_panic\n`,
+    `7:  .ascii "mem.free: this address did not come from mem.alloc, or was given back already"\n`,
+    `    .p2align 2\n`,
+    `\n`,
+    `/* av_string_at(x0 = address, x1 = length): a copy of the bytes, as a string (x0:x1) */\n`,
+    `.type av_string_at, %function\n`,
+    `av_string_at:\n`,
+    `    cbz x1, 1f\n`,
+    `    stp x29, x30, [sp, #-48]!\n`,
+    `    stp x19, x20, [sp, #16]\n`,
+    `    str x21, [sp, #32]\n`,
+    `    mov x19, x0\n`,
+    `    mov x20, x1\n`,
+    `    mov x0, x1\n`,
+    `    mov x1, #4\n`,
+    `    bl av_alloc\n`,
+    `    mov x21, x0\n`,
+    `    mov x1, x19\n`,
+    `    mov x2, x20\n`,
+    `    bl av_memmove\n`,
+    `    mov x0, x21\n`,
+    `    mov x1, x20\n`,
+    `    ldr x21, [sp, #32]\n`,
+    `    ldp x19, x20, [sp, #16]\n`,
+    `    ldp x29, x30, [sp], #48\n`,
+    `1:  ret\n`,
+    `\n`,
+    `/* av_c_string(x0:x1 = a string): a copy with a 0 after it, from av_alloc_manual */\n`,
+    `.type av_c_string, %function\n`,
+    `av_c_string:\n`,
+    `    stp x29, x30, [sp, #-48]!\n`,
+    `    stp x19, x20, [sp, #16]\n`,
+    `    str x21, [sp, #32]\n`,
+    `    mov x19, x0\n`,
+    `    mov x20, x1\n`,
+    `    add x0, x1, #1\n`,
+    `    bl av_alloc_manual\n`,
+    `    mov x21, x0\n`,
+    `    mov x1, x19\n`,
+    `    mov x2, x20\n`,
+    `    bl av_memmove\n`,
+    `    add x9, x21, x20\n`,
+    `    strb wzr, [x9]\n`,
+    `    mov x0, x21\n`,
+    `    ldr x21, [sp, #32]\n`,
+    `    ldp x19, x20, [sp, #16]\n`,
+    `    ldp x29, x30, [sp], #48\n`,
+    `    ret\n`,
+    `\n`,
+    `/* av_read_c_string(x0 = address of text with a 0 after it): a copy as a string */\n`,
+    `.type av_read_c_string, %function\n`,
+    `av_read_c_string:\n`,
+    `    cbnz x0, 1f\n`,
+    `    adrp x0, 7f\n`,
+    `    add x0, x0, :lo12:7f\n`,
+    `    mov x1, #31\n`,
+    `    mov x2, #0\n`,
+    `    b av_panic\n`,
+    `7:  .ascii "readCString: the address is 0"\n`,
+    `    .p2align 2\n`,
+    `1:  mov x1, x0\n`,
+    `2:  ldrb w2, [x1], #1\n`,
+    `    cbnz w2, 2b\n`,
+    `    sub x1, x1, x0\n`,
+    `    sub x1, x1, #1\n`,
+    `    b av_string_at\n`,
+    `\n`,
+    `/* av_bytes_at(x0 = address, x1 = count): a new array of u8 holding a copy */\n`,
+    `.type av_bytes_at, %function\n`,
+    `av_bytes_at:\n`,
+    `    stp x29, x30, [sp, #-48]!\n`,
+    `    stp x19, x20, [sp, #16]\n`,
+    `    str x21, [sp, #32]\n`,
+    `    mov x19, x0\n`,
+    `    mov x20, x1\n`,
+    `    mov x0, x1\n`,
+    `    mov x1, #1\n`,
+    `    mov x2, #4\n`,
+    `    bl rt_arr_new\n`,
+    `    mov x21, x0\n`,
+    `    ldr x0, [x21, #16]\n`,
+    `    mov x1, x19\n`,
+    `    mov x2, x20\n`,
+    `    bl av_memmove\n`,
+    `    mov x0, x21\n`,
+    `    ldr x21, [sp, #32]\n`,
+    `    ldp x19, x20, [sp, #16]\n`,
+    `    ldp x29, x30, [sp], #48\n`,
+    `    ret`,
+].join("")

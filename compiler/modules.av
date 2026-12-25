@@ -1,0 +1,2406 @@
+// Multi-file programs: loads `import ... from "./file.av"` recursively, checks that imported names are
+// exported, resolves aliases and namespaces, and merges every file into one program (dependencies first, like
+// ES modules).
+
+import * as text from internal.text
+import * as fs from "./inputs.av"
+import * as process from internal.process
+import {
+    NodeId, Program, Item, Expr, ExprKind, Stmt, StmtKind, Block, Ident, UseDecl, UseKind, TypeExpr, TypeKind,
+    FnDecl, Pattern, InterpPart, Arg, BinOp, UnOp, VisitMut, walkProgramExprs, COMPTIME, USIZE_MAX,
+} from "./ast.av"
+import { ModuleCtx, BuildTarget, FNPTR } from "./check.av"
+import * as check from "./check.av"
+import { Diagnostic, didYouMean, removedSpelling } from "./diag.av"
+import { Span, span, SourceFile, Sources, sourceFile } from "./source.av"
+import { Token, Tk, StrPiece, lex, readAsKeywords, OldKeywords } from "./lexer.av"
+import { parse, ATOMIC_CELLS, asyncWords } from "./parser.av"
+import { ITERATOR_PRELUDE, wantsIterator } from "./parse_generators.av"
+import * as stdlib from "./stdlib.av"
+import * as names07 from "./names07.av"
+import * as fix from "./fix.av"
+import * as web from "./web.av"
+import * as app from "./app.av"
+import * as tools from "./tools.av"
+import * as pkg from "./pkg.av"
+import * as parseCache from "./parse_cache.av"
+import * as pathbuf from "./pathbuf.av"
+import { PTR, ATOMIC_FIELD, LAYOUT_BUILTINS } from "./check_lowlevel.av"
+import { TASK_BUILTINS } from "./check_tasks.av"
+import * as comptime from "./check_comptime.av"
+import * as shaders from "./check_shaders.av"
+import { NUMERIC_PRELUDE } from "./check_genops.av"
+
+class Module {
+    declare {
+        file: integer
+        prog: Program
+        // For each `import ... from "./x.av"`: index of that module in `modules`.
+        deps: (integer, UseDecl)[]
+    }
+    function copy(): Module {
+        const ds: (integer, UseDecl)[] = []
+        for (const (i, u) of self.deps) { ds.push((i, u.copy())) }
+        return Module { file: self.file, prog: self.prog.copy(), deps: ds }
+    }
+}
+
+export class Loaded {
+    declare {
+        sources: Sources
+        prog: Program
+        ctx: ModuleCtx
+        diags: Diagnostic[]
+    }
+}
+
+// Whether programs are being loaded for the x86 target: then its hidden library modules
+// (`stdlib.X86_MODULES`) are loaded with every program.
+let X86 = false
+
+export function setX86(on: boolean) {
+    X86 = on
+}
+
+// Whether the hidden modules are loaded for the arm64 target.
+let ARM64 = false
+
+export function setArm64(on: boolean) {
+    ARM64 = on
+}
+
+export function arm64(): boolean => ARM64
+
+// What reading a file depends on besides its text (`parse_cache.av`): the language version the project is
+// read as, and the target flags of the library modules.
+function modeKey(): string {
+    const (a, b, c) = fix.readingKey()
+    return `${a}.${b}.${c}.${X86}.${ARM64}.${FIRMWARE}`
+}
+
+// ... for the firmware targets.
+let FIRMWARE = false
+
+export function setFirmware(on: boolean) {
+    FIRMWARE = on
+}
+
+export function firmware(): boolean => FIRMWARE
+
+// Where a file of the program first names a function of `internal.random` that draws from the operating
+// system, and which.
+let RANDOM_USE: (string, Span) || null = null
+let RANDOM_FILE = -1
+
+export function randomUse(at: Span): (string, Span) || null => if (at.file == RANDOM_FILE) { RANDOM_USE } else { null }
+
+function noteRandomUse(name: string, sp: Span) {
+    if (RANDOM_USE == null && !["seeded", "Seeded", "setSource"].includes(name)) { RANDOM_USE = (name, sp) }
+}
+
+// ... for the wasi target.
+let WASI = false
+
+export function setWasi(on: boolean) {
+    WASI = on
+}
+
+export function wasi(): boolean => WASI
+
+export function canonical(p: string): string => pathbuf.canonical(p)
+
+const TUPLE_PRELUDE = `class Tuple2<A, B> { declare { _0: A, _1: B } }
+class Tuple3<A, B, C> { declare { _0: A, _1: B, _2: C } }
+class Tuple4<A, B, C, D> { declare { _0: A, _1: B, _2: C, _3: D } }
+class Tuple5<A, B, C, D, E> { declare { _0: A, _1: B, _2: C, _3: D, _4: E } }
+class Tuple6<A, B, C, D, E, F> { declare { _0: A, _1: B, _2: C, _3: D, _4: E, _5: F } }
+`
+
+// `Math.min(a, b)` / `Math.max(a, b)` of two `number`s: as in JavaScript, a NaN argument gives NaN, and
+// `-0.0` is smaller than `0.0`. One source for every target, so they cannot disagree.
+const MINMAX_PRELUDE = `function __fmin(a: number, b: number): number {
+  if (a != a) { return a }
+  if (b != b) { return b }
+  if (a == b) { if (1.0 / a < 0.0) { return a } return b }
+  if (a < b) { return a }
+  return b
+}
+function __fmax(a: number, b: number): number {
+  if (a != a) { return a }
+  if (b != b) { return b }
+  if (a == b) { if (1.0 / a > 0.0) { return a } return b }
+  if (a > b) { return a }
+  return b
+}
+`
+
+// `atomic<T>`: one hidden `raw class` per number type (`parser.ATOMIC_CELLS`), whose field is the value.
+function atomicPrelude(): string {
+    const target = check.currentTarget().name
+    const plain = target == "interp" || target == "js" || target == "wasm"
+    const f = ATOMIC_FIELD
+    let out = ""
+    for (const (t, cell, m) of ATOMIC_CELLS) {
+        let to = ""
+        let from = ""
+        if (t == "i32") {
+            to = "u32"
+            from = "i32"
+        } else if (t == "integer") {
+            to = "u64"
+            from = "integer"
+        }
+        const at = "integer(this.address())"
+        const body = (op: string, args: string): string => `${from}(mem.atomic${op}${m}(${at}${args}))`
+        let load = ""
+        let store = ""
+        let add = ""
+        let xchg = ""
+        let cas = ""
+        if (plain) {
+            load = `this.${f}`
+            store = `this.${f} = v`
+            add = `const old = this.${f}\n        this.${f} = old + v\n        return old`
+            xchg = `const old = this.${f}\n        this.${f} = v\n        return old`
+            cas = `if (this.${f} != expected) { return false }\n        this.${f} = v\n        return true`
+        } else {
+            load = body("Load", "")
+            store = `mem.atomicStore${m}(${at}, ${to}(v))`
+            add = `return ${body("Add", `, ${to}(v)`)}`
+            xchg = `return ${body("Exchange", `, ${to}(v)`)}`
+            cas = `return mem.atomicCompareExchange${m}(${at}, ${to}(expected), ${to}(v))`
+        }
+        const bits = (name: string, op: string): string => `    function ${name}(v: ${t}): ${t} {\n        let old = this.load()\n        while (!this.cas(old, old ${op} v)) { old = this.load() }\n        return old\n    }\n`
+        out += `raw class ${cell} {\n    declare {\n        ${f}: ${t}\n    }\n`
+            + `    function load(): ${t} { return ${load} }\n`
+            + `    function store(v: ${t}) { ${store} }\n`
+            + `    function add(v: ${t}): ${t} {\n        ${add}\n    }\n`
+            + `    function sub(v: ${t}): ${t} { return this.add(${t}(0) - v) }\n`
+            + `    function exchange(v: ${t}): ${t} {\n        ${xchg}\n    }\n`
+            + `    function cas(expected: ${t}, v: ${t}): boolean {\n        ${cas}\n    }\n`
+            + bits("bitAnd", "&") + bits("bitOr", "|") + bits("bitXor", "^")
+            + `    function toString(): string { return string(this.load()) }\n}\n`
+    }
+    return out
+}
+
+// `ns.f(...)` in the built-in prelude: the library function itself (what the loader makes of a namespace call
+// in a file that imports the library module).
+class LibCalls implements VisitMut {
+    declare {
+        ns: string
+    }
+    function expr(e: Expr) {
+        if (e.kind is ExprKind.MethodCall(recv, method, args) && recv.kind is ExprKind.Ident(n) && n == self.ns) {
+            const callee = Expr { id: recv.id, span: method.span, kind: ExprKind.Ident(`${self.ns}::${method.name}`) }
+            e.kind = ExprKind.Call(callee, args)
+        }
+    }
+}
+
+// `mem.f(...)` in the built-in prelude: the library function itself (what the loader makes of a namespace
+// call in a file that imports `internal.mem`).
+function memCalls(prog: Program) {
+    walkProgramExprs(prog, LibCalls { ns: "mem" })
+}
+
+// The tokens written inside the `{...}` of texts (and inside those), each run ended by an `Eof`: the flag
+// scans of `load` read them after the file's own tokens.
+function nestedTokens(toks: Token[]): Token[] {
+    const out: Token[] = []
+    for (const t of toks) {
+        if (t.kind is Tk.Str(pieces)) {
+            for (const p of pieces) {
+                if (p is StrPiece.Code(inner, sp)) {
+                    for (const x of inner) { out.push(x) }
+                    out.push(Token { kind: Tk.Eof, span: t.span, nl: false })
+                    for (const x of nestedTokens(inner)) { out.push(x) }
+                }
+            }
+        }
+    }
+    return out
+}
+
+// `x.toFixed(digits)` of a `number`: `internal.text`'s `format`, which gives the same digits as JavaScript's
+// `toFixed` on every target.
+const TOFIXED_PRELUDE = "function __toFixed(x: number, digits: integer): string => text.format(x, digits)\n"
+
+function textCalls(prog: Program) {
+    walkProgramExprs(prog, LibCalls { ns: "text" })
+}
+
+// Is `name` one of the built-in tuple types (`Tuple2` ...)?
+export function isTuple(name: string): boolean {
+    if (!name.startsWith("Tuple")) { return false }
+    const n = name.slice(5)
+    if (n.length == 0) { return false }
+    for (const c of n.chars()) {
+        if (!(c >= "0" && c <= "9")) { return false }
+    }
+    return true
+}
+
+// Load `entry` and everything it imports.
+export function load(entry: string): Loaded {
+    // App mode makes up its entry file: `app.av`
+    return loadWith(entry, app.entryText(entry))
+}
+
+// The driver will read the same program again: keep what the first read made of the program's own files.
+let SHARE = false
+// The program's own files as the first read left them (entry path, loader), until the next read takes them.
+let KEPT: (string, Loader) || null = null
+
+// While on, the program's own files are read, lexed and parsed once for the reads that follow each other: the
+// second read takes the first one's result.
+export function shareParse(on: boolean) {
+    SHARE = on
+    if (!on) {
+        KEPT = null
+    }
+}
+
+// The built-in library modules that the program's files and the library modules they import name, read as the
+// next read will: with `shareParse` on, what is read here is kept for it.
+export function stdImports(entry: string): string[] {
+    const entryPath = canonical(entry)
+    let l = Loader {}
+    if (SHARE && TEXTS.size == 0 && KEPT != null && KEPT!.0 == entryPath) {
+        l = KEPT!.1
+    } else {
+        l.load(entryPath, null)
+        if (SHARE && TEXTS.size == 0) {
+            KEPT = (entryPath, l.copy())
+        }
+    }
+    const out: string[] = []
+    for (const m of l.modules) {
+        for (const it of m.prog.items) {
+            if (it is Item.Use(u)) {
+                if (u.kind == UseKind.Std && !out.includes(u.module)) { out.push(u.module) }
+            }
+        }
+    }
+    return out
+}
+
+// `decideTargetIfs`: a value worked out from `target.*` and literals.
+enum C {
+    I(value: integer)
+    S(value: string)
+    B(value: boolean)
+}
+
+function isIdent(e: Expr, name: string): boolean {
+    if (e.kind is ExprKind.Ident(n)) { return n == name }
+    return false
+}
+
+function sameKind(x: C, y: C): boolean => (x is C.I && y is C.I) || (x is C.S && y is C.S) || (x is C.B && y is C.B)
+
+function cValue(e: Expr, t: BuildTarget): C || null {
+    switch (e.kind) {
+        case ExprKind.Int(i): return C.I(i)
+        case ExprKind.Str(s): return C.S(s)
+        case ExprKind.Bool(b): return C.B(b)
+        case ExprKind.Field(base, f):
+            if (!isIdent(base, "target")) { return null }
+            switch (f.name) {
+                case "name": return C.S(t.name)
+                case "arch": return C.S(t.arch)
+                case "os": return C.S(t.os)
+                case "pointerBits": return C.I(t.pointerBits)
+                case "freestanding": return C.B(t.freestanding)
+                case "cpu": return C.S(t.cpu)
+                case "board": return C.S(t.board)
+                default: return null
+            }
+        case ExprKind.Unary(op, x):
+            if (op != UnOp.Not) { return null }
+            const v = cValue(x, t)
+            if (v == null) { return null }
+            if (v is C.B(b)) { return C.B(!b) }
+            return null
+        case ExprKind.Binary(op, a, b):
+            const x = cValue(a, t)
+            if (x == null) { return null }
+            const y = cValue(b, t)
+            if (y == null) { return null }
+            if (op == BinOp.Eq && sameKind(x!, y!)) { return C.B(x == y) }
+            if (op == BinOp.Ne && sameKind(x!, y!)) { return C.B(x != y) }
+            if (x is C.B(p) && y is C.B(q)) {
+                if (op == BinOp.And) { return C.B(p && q) }
+                if (op == BinOp.Or) { return C.B(p || q) }
+            }
+            if (x is C.I(p) && y is C.I(q)) {
+                if (op == BinOp.Lt) { return C.B(p < q) }
+                if (op == BinOp.Le) { return C.B(p <= q) }
+                if (op == BinOp.Gt) { return C.B(p > q) }
+                if (op == BinOp.Ge) { return C.B(p >= q) }
+            }
+            return null
+        default: return null
+    }
+}
+
+// A statement after which nothing runs: a `return`, or a block that ends with one.
+function ends(s: Stmt): boolean {
+    switch (s.kind) {
+        case StmtKind.Return(_, _): return true
+        case StmtKind.Expr(e):
+            if (e.kind is ExprKind.Block(inner)) {
+                return inner.tail == null && inner.stmts.length > 0 && ends(inner.stmts[inner.stmts.length - 1])
+            }
+            return false
+        default: return false
+    }
+}
+
+class Decide implements VisitMut {
+    declare {
+        target: BuildTarget || null
+    }
+    function expr(e: Expr) {
+        if (self.target == null) { return }
+        const t = self.target!
+        let decided: boolean || null = null
+        if (e.kind is ExprKind.If(cond, _, _) && cond.kind is ExprKind.Call(callee, args) && callee.kind is ExprKind.Ident(n) && n == COMPTIME && args.length == 1 && args[0].name == null) {
+            const v = cValue(args[0].value, t)
+            if (v != null) {
+                if (v! is C.B(b)) { decided = b }
+            }
+        }
+        if (decided == null) { return }
+        const yes = decided!
+        const sp = e.span
+        if (e.kind is ExprKind.If(_, then, els)) {
+            if (yes) {
+                e.set(Expr { id: e.id, span: then.span, kind: ExprKind.Block(then) })
+            } else if (els != null) {
+                e.set(els!)
+            } else {
+                e.set(Expr { id: e.id, span: sp, kind: ExprKind.Block(Block { stmts: [], tail: null, span: sp }) })
+            }
+        }
+        // An `else if (comptime ...)` on the side that stays
+        self.expr(e)
+    }
+    function block(b: Block) {
+        for (let i = 0; i < b.stmts.length; i++) {
+            if (ends(b.stmts[i])) {
+                if (i + 1 < b.stmts.length || b.tail != null) {
+                    b.stmts = b.stmts.slice(0, i + 1)
+                    b.tail = null
+                }
+                return
+            }
+        }
+    }
+}
+
+// A name `target` of the file's own would hide the built-in one.
+class OwnTarget implements VisitMut {
+    declare {
+        found: boolean = false
+    }
+    function stmt(s: Stmt) {
+        if (s.kind is StmtKind.Let(_, _, name, _, _, _)) {
+            self.found = self.found || name.name == "target"
+        }
+    }
+}
+
+// The x86 target's own library: each `if (comptime <condition on target.*>)` becomes the side it picks while
+// the file is read, and nothing runs after a `return`.
+function decideTargetIfs(prog: Program) {
+    // A name `target` of the file's own would hide the built-in one: its conditions are left to the checker
+    const own = OwnTarget {}
+    walkProgramExprs(prog, own)
+    let isOwn = own.found
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Fn(d):
+                if (d.name.name == "target") { isOwn = true }
+                for (const p of d.params) {
+                    if (p.name.name == "target") { isOwn = true }
+                }
+                break
+            case Item.Struct(s):
+                if (s.name.name == "target") { isOwn = true }
+                break
+            case Item.Stmt(s):
+                if (s.kind is StmtKind.Let(_, _, name, _, _, _)) {
+                    if (name.name == "target") { isOwn = true }
+                }
+                break
+            default:
+                break
+        }
+    }
+    walkProgramExprs(prog, Decide { target: if (isOwn) { null } else { check.currentTarget() } })
+}
+
+// Texts read instead of the files on disk, by canonical path (`readInstead`).
+let TEXTS: Map<string, string> = new Map()
+// The program loaded last got the built-in `Numeric` (not one of its own).
+let NUMERIC_BUILTIN = false
+
+// Is `Numeric` the built-in interface in the program loaded last?
+export function numericBuiltin(): boolean => NUMERIC_BUILTIN
+
+// Until the guard's `drop()`, this task loads these texts instead of the files on disk (keys: any spelling of
+// the path).
+export function readInstead(texts: Map<string, string>): ReadInstead {
+    const m: Map<string, string> = new Map()
+    for (const (p, t) of texts) { m.set(canonical(p), t) }
+    const before = TEXTS
+    TEXTS = m
+    return ReadInstead { before: before }
+}
+
+export class ReadInstead {
+    declare {
+        before: Map<string, string>
+    }
+    function drop() {
+        TEXTS = self.before
+        self.before = new Map()
+    }
+}
+
+// Like `load`, but `entryText` replaces the entry file's contents on disk (editors send unsaved buffers this
+// way; imports still resolve from the real path).
+export function loadWith(entry: string, entryText: string || null): Loaded {
+    return loadOverriding(entry, if (entryText == null) { null } else { (canonical(entry), entryText!) })
+}
+
+// Like `load`, but the file at `path` (exactly as `Sources` records it: an imported file, or a library
+// module's `<internal>/x.av`) reads as `text`.
+export function loadOverriding(entry: string, override: (string, string) || null): Loaded {
+    let l = Loader { entryText: override }
+    const entryPath = canonical(entry)
+    const share = SHARE && l.entryText == null && TEXTS.size == 0
+    let kept: (string, Loader) || null = null
+    if (share && KEPT != null) {
+        kept = KEPT
+        KEPT = null
+        if (kept!.0 != entryPath) { kept = null }
+    }
+    let entryIndex: integer || null = null
+    if (kept != null) {
+        l = kept!.1
+        entryIndex = l.byPath.get(entryPath)
+    } else {
+        entryIndex = l.load(entryPath, null)
+        if (share) {
+            KEPT = (entryPath, l.copy())
+        }
+    }
+    // The x86 target's own library code.
+    const beforeExtra = l.modules.length
+    if (X86) {
+        for (const name of stdlib.X86_MODULES) {
+            l.load(stdlib.avModulePath(name), null)
+        }
+    }
+    // Built-in tuple types, declared in a hidden source file.
+    const preludeFile = l.sources.add(sourceFile("<built-in>", "<built-in>", TUPLE_PRELUDE))
+    let preludeText = if (l.minmax) { `${TUPLE_PRELUDE}${MINMAX_PRELUDE}` } else { TUPLE_PRELUDE }
+    if (l.iterators) {
+        preludeText += ITERATOR_PRELUDE
+    }
+    if (l.tofixed) {
+        preludeText += TOFIXED_PRELUDE
+    }
+    if (l.atomics) {
+        preludeText += atomicPrelude()
+    }
+    NUMERIC_BUILTIN = l.numeric.0 && !l.numeric.1
+    if (l.numeric.0 && !l.numeric.1) {
+        preludeText += NUMERIC_PRELUDE
+    }
+    const ptoks = lex(preludeText, preludeFile, l.diags)
+    const (prelude, pdiags, pnext) = parse(ptoks, l.nextId)
+    l.nextId = pnext
+    for (const d of pdiags) { l.diags.push(d) }
+    if (l.atomics) {
+        memCalls(prelude)
+    }
+    if (l.tofixed) {
+        textCalls(prelude)
+    }
+    const ctx = ModuleCtx {}
+    for (const f of l.sources.files) {
+        ctx.names.push(f.name)
+        ctx.paths.push(f.path)
+    }
+    const multi = l.modules.length > 1
+    const entryIdx = entryIndex ?? (if (l.modules.length > 0) { l.modules.length - 1 } else { 0 })
+    const entryFile = if (entryIdx < l.modules.length) { l.modules[entryIdx].file } else { 0 }
+    const order: integer[] = []
+    for (let i = beforeExtra; i < l.modules.length; i++) { order.push(i) }
+    for (let i = 0; i < beforeExtra && i < l.modules.length; i++) { order.push(i) }
+    // Files that import each other: their top-level code runs in `order`
+    const runAt: integer[] = []
+    for (let i = 0; i < l.modules.length; i++) { runAt.push(0) }
+    for (let k = 0; k < order.length; k++) {
+        runAt[order[k]] = k
+    }
+    const groups = cycleGroups(l.modules)
+    for (const g of groups) {
+        g.sort((a, b) => runAt[a] - runAt[b])
+    }
+    const groupOf: Map<integer, integer> = new Map()
+    for (let gi = 0; gi < groups.length; gi++) {
+        for (const mi of groups[gi]) { groupOf.set(mi, gi) }
+    }
+    for (const g of groups) {
+        const fs: integer[] = []
+        for (const mi of g) { fs.push(l.modules[mi].file) }
+        ctx.cycles.push(fs)
+    }
+    const exports: Set<string>[] = []
+    for (const m of l.modules) {
+        const s: Set<string> = new Set()
+        for (const e of m.prog.exports) { s.add(e.name) }
+        exports.push(s)
+    }
+    const declared: Set<string>[] = []
+    for (const m of l.modules) { declared.push(topLevelNames(m.prog)) }
+    const merged = Program {}
+    for (const it of prelude.items) { merged.items.push(it) }
+    const preludeLen = merged.items.length
+    const modules = l.modules
+    l.modules = []
+    // Module index (load order) -> display name of its file.
+    const fileNames: string[] = []
+    const files: integer[] = []
+    for (const m of modules) {
+        fileNames.push(ctx.names[m.file])
+        files.push(m.file)
+    }
+    // Top-level names of every file except the one being run get a per-file suffix (`helper` -> `helper$2`),
+    // so two files can both define `helper`.
+    const internal = (name: string, file: integer): string => if (file == entryFile && !(multi && shadowsBuiltin(name))) { name } else { mangle(name, file) }
+    // Module -> internal names of its top-level variables, for the files of a cycle
+    const topVars: Map<integer, Set<string>> = new Map()
+    for (const (mi, _) of groupOf) {
+        const m = modules[mi]
+        const s: Set<string> = new Set()
+        for (const it of m.prog.items) {
+            if (it is Item.Stmt(st)) {
+                if (st.kind is StmtKind.Let(_, _, name, _, _, _)) { s.add(internal(name.name, m.file)) }
+            }
+        }
+        topVars.set(mi, s)
+    }
+    // Reads in functions of cycle files that name something outside the function: `Guards`
+    const fnReads: Set<NodeId> = new Set()
+    // The file of `internal.random`, if loaded: `random.seed` was removed, E0137
+    let randomFile = -1
+    RANDOM_USE = null
+    for (const f of files) {
+        if (ctx.paths[f] == stdlib.avModulePath("random")) { randomFile = f }
+    }
+    RANDOM_FILE = randomFile
+    for (const mi of order) {
+        const m = modules[mi]
+        const visible: Set<string> = new Set()
+        // Name in this file -> internal name
+        const map: Map<string, string> = new Map()
+        const namespaces: Map<string, Ns> = new Map()
+        const imported: Map<string, Span> = new Map()
+        // (language 0.7, camelCase: library names written the old way, in a file of the program's own; `names07.av`)
+        const ofProgram = names07.userPath(ctx.paths[m.file])
+        let n07: names07.FileNames || null = null
+        if (names07.on() && ofProgram) {
+            n07 = names07.FileNames { text: l.sources.get(m.file).bytes }
+        }
+        for (const (dep, u) of m.deps) {
+            const libModule = names07.moduleOfPath(ctx.paths[files[dep]])
+            if (n07 != null && libModule != null && u.alias != null) {
+                n07!.libNs.set(u.alias!.name, libModule!)
+            }
+            for (const (imp0, local) of u.names) {
+                const imp = imp0.copy()
+                if (n07 != null && libModule != null) {
+                    imp.name = n07!.importName(libModule!, imp, local, declared[mi], (n: string): boolean => exports[dep].has(n), l.diags)
+                }
+                if (!exports[dep].has(imp.name) && imp.name == "seed" && ctx.paths[files[dep]] == stdlib.avModulePath("random")) {
+                    l.diags.push(seedRemoved(imp.span))
+                    continue
+                }
+                if (ofProgram && files[dep] == randomFile) { noteRandomUse(imp.name, imp.span) }
+                if (!exports[dep].has(imp.name)) {
+                    const fileName = fileNames[dep]
+                    let d = Diagnostic.error("E0405", `\`${imp.name}\` is not exported from \`${fileName}\``).primary(imp.span, "not exported")
+                    if (declared[dep].has(imp.name)) {
+                        d = d.help(`add \`export\` before its declaration in \`${fileName}\``)
+                    } else {
+                        const all: string[] = []
+                        for (const s of exports[dep].values()) { all.push(s) }
+                        const hint = didYouMean(imp.name, all)
+                        const list = all.copy()
+                        list.sort()
+                        d = d.helpOpt(if (hint == null) { null } else { `did you mean \`${hint!}\`?` })
+                        if (list.length == 0) {
+                            d = d.note(`\`${fileName}\` does not export anything yet`)
+                        } else {
+                            d = d.note(`\`${fileName}\` exports: ${list.join(", ")}`)
+                        }
+                    }
+                    l.diags.push(d)
+                    continue
+                }
+                const target = internal(imp.name, files[dep])
+                visible.add(target)
+                map.set(local.name, target)
+                imported.set(local.name, local.span)
+            }
+            // `import * as geo from "./geometry.av"` (or a default import): `geo.area(...)`
+            if (u.alias != null) {
+                namespaces.set(u.alias!.name, Ns.Local(files[dep], files[dep] == entryFile, declared[dep]))
+                for (const n of exports[dep].values()) { visible.add(internal(n, files[dep])) }
+            }
+        }
+        for (const n of declared[mi].values()) {
+            const sp = imported.get(n)
+            if (sp != null) {
+                l.diags.push(
+                    Diagnostic.error("E0409", `\`${n}\` is both imported and declared in this file`)
+                        .primary(sp!, "imported here")
+                        .help(`rename one of them, or import it under another name: \`import { ${n} as other_${n} } ...\``),
+                )
+            }
+            map.set(n, internal(n, m.file))
+        }
+        // Named std imports are resolved by the checker, which knows about shadowing.
+        for (const u of uses(m.prog.items)) {
+            if (u.kind != UseKind.Std) {
+                continue
+            }
+            let known = false
+            for (const (n, _) of stdlib.MODULES) {
+                if (n == u.module) { known = true }
+            }
+            // (`internal.osRandom` of library code, already turned into its module at load: `stdlib.LIBRARY_ONLY_MODULES`)
+            for (const (_, n) of stdlib.LIBRARY_ONLY_MODULES) {
+                if (n == u.module) { known = true }
+            }
+            if (!known) {
+                // `Math` is not imported: it is not one of the modules
+                const mods: string[] = []
+                for (const x of stdlib.allModules()) {
+                    if (x != "math") { mods.push(`internal.${x}`) }
+                }
+                const hint = didYouMean(u.module, stdlib.allModules())
+                let help: string || null = null
+                if (hint == "math") {
+                    help = "`Math` is a global, there is nothing to import: write `Math.sqrt(x)`"
+                } else if (hint != null) {
+                    help = `did you mean \`internal.${hint!}\`?`
+                }
+                const d = Diagnostic.error("E0408", `there is no built-in library module \`internal.${u.module}\``)
+                    .primary(u.moduleSpan, "unknown module")
+                    .helpOpt(help)
+                    .note(`modules: ${mods.join(", ")}`)
+                l.diags.push(d)
+                continue
+            }
+            if (u.module == "math" && fix.atLeast(0, 7)) {
+                l.diags.push(
+                    Diagnostic.error("E0131", "`internal.math` was removed in language 0.7: `Math` is a global, there is nothing to import")
+                        .primary(u.moduleSpan, "leave this import out")
+                        .note("write `Math.sqrt(x)`, `Math.PI`, ... where it is used")
+                        .help("`av fix` rewrites the old spellings of a project (`av fix --step 0.7 <folder>` for code outside a project)"),
+                )
+            }
+            for (const (imp, local) of u.names) {
+                stdMember(u.module, imp.name, imp.span, l.diags)
+                if (n07 != null) {
+                    const module = u.module
+                    n07!.importName(module, imp, local, declared[mi], (n: string): boolean => stdlib.findFn(module, n) != null || stdlib.findConst(module, n) != null, l.diags)
+                }
+            }
+            if (u.alias != null) {
+                namespaces.set(u.alias!.name, Ns.Std(u.module))
+            }
+        }
+        if (!namespaces.has("Math") && !map.has("Math")) {
+            namespaces.set("Math", Ns.Std("math"))
+        }
+        if (m.file != entryFile) {
+            for (const it of m.prog.items) {
+                if (it is Item.Fn(f)) {
+                    if (f.name.name == "main") {
+                        l.diags.push(
+                            Diagnostic.error("E0407", "only the file you run can define `main`")
+                                .primary(f.name.span, "`main` in an imported file")
+                                .help("rename this function, or call it from the main file"),
+                        )
+                    }
+                }
+            }
+        }
+        // Imported names point at their internal names (editors use them for hovers).
+        for (const it of m.prog.items) {
+            if (it is Item.Use(u)) {
+                if (u.kind == UseKind.Local) {
+                    for (const (imp, local) of u.names) {
+                        const target = map.get(local.name)
+                        if (target != null) {
+                            imp.name = target!
+                        }
+                    }
+                }
+            }
+        }
+        const r = Renamer { map: map, ns: namespaces, names07: n07, randomFile: randomFile, ofProgram: ofProgram }
+        r.items(m.prog.items)
+        if (groupOf.has(mi)) {
+            for (const id of r.fnReads.values()) { fnReads.add(id) }
+            r.fnReads = new Set()
+        }
+        // top-level code that reads a top-level variable of a file of its cycle whose own top-level code runs
+        // later
+        const gi = groupOf.get(mi)
+        if (gi != null) {
+            const reads = r.topReads
+            r.topReads = []
+            for (const (written, target, sp) of reads) {
+                let later = -1
+                for (const pj of groups[gi!]) {
+                    if (runAt[pj] > runAt[mi] && topVars.get(pj)!.has(target)) {
+                        later = pj
+                        break
+                    }
+                }
+                if (later < 0) { continue }
+                const run: string[] = []
+                for (const pj of groups[gi!]) { run.push(fileNames[pj]) }
+                l.diags.push(
+                    Diagnostic.error("E0412", `\`${written}\` is read before \`${fileNames[later]}\` has run its top-level code`)
+                        .primary(sp, `\`${fileNames[later]}\` is set up after this file`)
+                        .note(`these files import each other; their top-level code runs in this order: ${run.join(", ")}`)
+                        .help("read it inside a function that runs later, or move the variable into a file that both import"),
+                )
+            }
+        }
+        for (const a of m.prog.aliases) {
+            r.topName(a.name)
+            const ts: Set<string> = new Set()
+            for (const t of a.tparams) { ts.add(t.name) }
+            r.tscopes.push(ts)
+            r.ty(a.ty)
+            r.tscopes.pop()
+        }
+        for (const a of m.prog.aliases) { merged.aliases.push(a) }
+        m.prog.aliases = []
+        // `f<Point>(...)`: the types written at calls
+        for (const (_, tys) of m.prog.typeArgs) {
+            for (const t of tys) { r.ty(t) }
+        }
+        for (const (k, v) of m.prog.typeArgs) { merged.typeArgs.set(k, v) }
+        m.prog.typeArgs = new Map()
+        // `implements Comparable<Point>`, `T extends A & B`: the interfaces written there
+        for (const (_, t) of m.prog.ifaceRefs) {
+            r.ty(t)
+        }
+        for (const (k, v) of m.prog.ifaceRefs) { merged.ifaceRefs.set(k, v) }
+        m.prog.ifaceRefs = new Map()
+        for (const (k, v) of m.prog.strictEqs) { merged.strictEqs.set(k, v) }
+        m.prog.strictEqs = new Map()
+        for (const (k, v) of m.prog.switches) { merged.switches.set(k, v) }
+        m.prog.switches = new Map()
+        for (const s of r.refs) { merged.nsRefs.push(s) }
+        for (const d of r.diags) { l.diags.push(d) }
+        if (multi) {
+            ctx.visible.set(m.file, visible)
+        }
+        if (m.file == entryFile) {
+            for (const e of m.prog.exports) {
+                const c = e.copy()
+                c.name = internal(c.name, m.file)
+                merged.exports.push(c)
+            }
+        }
+        for (const it of m.prog.items) { merged.items.push(it) }
+        m.prog.items = []
+    }
+    // A top-level variable of a cycle read by code that may run before its `let`: the program stops there
+    if (topVars.size > 0 && !EDITOR) {
+        const vars: Map<string, (string, string)> = new Map()
+        for (const (mi, names) of topVars) {
+            for (const v of names.values()) {
+                const written = v.split("$")[0]
+                vars.set(v, (`__ready$${v}`, `read before its module was set up: \`${written}\` of \`${fileNames[mi]}\``))
+            }
+        }
+        const cycleFiles: Set<integer> = new Set()
+        for (const (mi, _) of groupOf) { cycleFiles.add(files[mi]) }
+        const g = Guards { vars: vars, ids: fnReads, nextId: l.nextId }
+        for (let i = preludeLen; i < merged.items.length; i++) {
+            g.item(merged.items[i], cycleFiles)
+        }
+        const used = g.used
+        g.used = new Set()
+        if (used.size > 0) {
+            // Each flag is declared before all code, and set right after its variable's `let`
+            const items: Item[] = []
+            const decls: Item[] = []
+            const all = merged.items
+            merged.items = []
+            for (const it of all) {
+                let set: (string, Span) || null = null
+                if (it is Item.Stmt(st)) {
+                    if (st.kind is StmtKind.Let(_, _, name, _, _, sp)) {
+                        if (used.has(name.name)) { set = (vars.get(name.name)!.0, sp) }
+                    }
+                }
+                items.push(it)
+                if (set != null) {
+                    const (flag, sp) = set!
+                    const at = span(sp.file, sp.hi, sp.hi)
+                    const target = g.node(at, ExprKind.Ident(flag))
+                    const value = g.node(at, ExprKind.Bool(true))
+                    items.push(Item.Stmt(Stmt { kind: StmtKind.Assign(null, target, value, at) }))
+                    const off = g.node(at, ExprKind.Bool(false))
+                    const id = g.node(at, ExprKind.Null).id
+                    decls.push(Item.Stmt(Stmt { kind: StmtKind.Let(id, true, Ident { name: flag, span: at }, TypeExpr { kind: TypeKind.Named(Ident { name: "boolean", span: at }) }, off, at) }))
+                }
+            }
+            merged.items = items.slice(0, preludeLen).concat(decls).concat(items.slice(preludeLen))
+            // The flags are read by every file of the cycle: E0404 must not see them as missing imports
+            for (const f of cycleFiles.values()) {
+                let s = ctx.visible.get(f)
+                if (s == null) {
+                    s = new Set()
+                    ctx.visible.set(f, s!)
+                }
+                for (const v of used.values()) { s!.add(vars.get(v)!.0) }
+            }
+        }
+        l.nextId = g.nextId
+    }
+    merged.nextId = l.nextId + 1
+    return Loaded { sources: l.sources, prog: merged, ctx: ctx, diags: l.diags }
+}
+
+function topLevelNames(p: Program): Set<string> {
+    const s: Set<string> = new Set()
+    for (const it of p.items) {
+        switch (it) {
+            case Item.Fn(f):
+                s.add(f.name.name)
+                break
+            case Item.Struct(d):
+                s.add(d.name.name)
+                break
+            case Item.Enum(e):
+                s.add(e.name.name)
+                break
+            case Item.Interface(i):
+                s.add(i.name.name)
+                break
+            case Item.Stmt(st):
+                if (st.kind is StmtKind.Let(_, _, name, _, _, _)) { s.add(name.name) }
+                break
+            default:
+                break
+        }
+    }
+    for (const a of p.aliases) {
+        s.add(a.name.name)
+    }
+    return s
+}
+
+function kwIn(t: Tk, words: string[]): boolean {
+    if (t is Tk.Kw(w)) { return words.includes(w) }
+    return false
+}
+
+function pIn(t: Tk, words: string[]): boolean {
+    if (t is Tk.P(w)) { return words.includes(w) }
+    return false
+}
+
+function identName(t: Tk): string || null {
+    if (t is Tk.Ident(n)) { return n }
+    return null
+}
+
+// The imports among `items`.
+function uses(items: Item[]): UseDecl[] {
+    const out: UseDecl[] = []
+    for (const it of items) {
+        if (it is Item.Use(u)) { out.push(u) }
+    }
+    return out
+}
+
+function identIs(t: Tk, name: string): boolean {
+    if (t is Tk.Ident(n)) { return n == name }
+    return false
+}
+
+class Loader {
+    declare {
+        sources: Sources = Sources {}
+        diags: Diagnostic[] = []
+        modules: Module[] = []
+        byPath: Map<string, integer> = new Map()
+        loading: string[] = []
+        // Imports that lead back to a file still loading (an import cycle).
+        late: (string, integer, string)[] = []
+        nextId: NodeId = 0
+        entryText: (string, string) || null = null
+        // Some file writes `Math.min` / `Math.max` (they get `MINMAX_PRELUDE`).
+        minmax: boolean = false
+        // Some file writes `.toFixed(` (the hidden `__toFixed`, `TOFIXED_PRELUDE`).
+        tofixed: boolean = false
+        // Some file writes `function*` or `Iterator` (they get `ITERATOR_PRELUDE`).
+        iterators: boolean = false
+        // Some file writes `atomic<` (they get `atomicPrelude`).
+        atomics: boolean = false
+        // Some file names `Numeric` / declares its own `interface Numeric`.
+        numeric: (boolean, boolean) = (false, false)
+    }
+
+    function copy(): Loader {
+        const ds: Diagnostic[] = []
+        for (const d of self.diags) { ds.push(d.copy()) }
+        const ms: Module[] = []
+        for (const m of self.modules) { ms.push(m.copy()) }
+        const bp: Map<string, integer> = new Map()
+        for (const (k, v) of self.byPath) { bp.set(k, v) }
+        return Loader {
+            sources: self.sources.copy(), diags: ds, modules: ms, byPath: bp, loading: self.loading.copy(), late: self.late.copy(),
+            nextId: self.nextId, entryText: self.entryText, minmax: self.minmax, tofixed: self.tofixed, iterators: self.iterators,
+            atomics: self.atomics, numeric: self.numeric,
+        }
+    }
+
+    // Returns the module index of `path`, loading it (and its imports) if needed.
+    function load(path: string, site: Span || null): integer || null {
+        const have = self.byPath.get(path)
+        if (have != null) {
+            return have
+        }
+        // An import cycle: the file is set up after the one importing it, as ES modules
+        if (self.loading.includes(path)) {
+            return if (site != null) { LATE } else { null }
+        }
+        let overrideText: string || null = null
+        if (self.entryText != null && self.entryText!.0 == path) { overrideText = self.entryText!.1 }
+        if (overrideText == null) { overrideText = TEXTS.get(path) }
+        // A library module written in Aevium: its text is built into `av`.
+        const lib = stdlib.avModuleOf(path)
+        if (overrideText == null && lib != null) {
+            overrideText = stdlib.avModule(lib!) ?? web.moduleSource(lib!) ?? stdlib.hiddenAvModule(lib!) ?? stdlib.x86Module(lib!)
+        }
+        const read = overrideText ?? pathbuf.readToString(path)
+        if (read == null) {
+            if (site != null) {
+                self.diags.push(
+                    Diagnostic.error("E0402", `cannot find \`${pathbuf.displayName(path)}\``)
+                        .primary(site!, "no file at this path")
+                        .note("paths are relative to the file containing the `import`"),
+                )
+            }
+            return null
+        }
+        const src = read!
+        const name = if (lib != null) { `internal/${lib!}.av` } else { pathbuf.displayName(path) }
+        // The editor keeps what reading a file made: `parse_cache.av`
+        const cacheKey = if (parseCache.on()) { parseCache.key(src, modeKey()) } else { null }
+        const kept = if (cacheKey != null) { parseCache.lookup(path, cacheKey!, self.sources.files.length, self.nextId) } else { null }
+        // A library module is written for the current language, whatever the project's version
+        const current = if (lib != null) { readAsKeywords() } else { null }
+        const idStart = self.nextId
+        const diagStart = self.diags.length
+        const ownFlags = (self.minmax, self.tofixed, self.iterators, self.atomics, self.numeric)
+        self.minmax = false
+        self.tofixed = false
+        self.iterators = false
+        self.atomics = false
+        self.numeric = (false, false)
+        let file = 0
+        let prog = Program {}
+        if (kept != null) {
+            const k = kept!
+            file = self.sources.add(sourceFile(name, path, src))
+            for (const d of k.diags) { self.diags.push(d) }
+            self.nextId = k.idEnd
+            const (a, b, c, d, e) = k.flags
+            self.minmax = a
+            self.tofixed = b
+            self.iterators = c
+            self.atomics = d
+            self.numeric = e
+            prog = k.prog
+        } else {
+            file = self.sources.add(sourceFile(name, path, src))
+            const toks = lex(self.sources.get(file).text, file, self.diags)
+            // `123n` and `bigint` (type and conversion `bigint(x)`): `internal.bigint` without an import.
+            let ownBigint = false
+            for (let i = 0; i + 1 < toks.length; i++) {
+                const a = toks[i].kind
+                const b = toks[i + 1].kind
+                if (identIs(b, "bigint") && (kwIn(a, ["as", "function", "class", "const", "let", "enum", "interface"]) || identIs(a, "type"))) { ownBigint = true }
+                if (identIs(a, "bigint") && b == Tk.P(".")) { ownBigint = true }
+            }
+            // Library modules too, except `internal.bigint` itself: `lib/js/*.av` use `0n` and the type
+            let usesBig = false
+            if (lib != "bigint") {
+                for (const t of toks) {
+                    if (t.kind is Tk.Big) { usesBig = true }
+                }
+            }
+            if (lib != "bigint" && !ownBigint) {
+                for (let i = 0; i < toks.length; i++) {
+                    if (identIs(toks[i].kind, "bigint")) {
+                        if (i > 0 && toks[i - 1].kind == Tk.P(".")) {
+                            continue
+                        }
+                        usesBig = true
+                        if (i + 1 < toks.length && toks[i + 1].kind == Tk.P("(") && !(i > 0 && (pIn(toks[i - 1].kind, [".", "?."]) || kwIn(toks[i - 1].kind, ["function", "fn"])))) {
+                            toks[i].kind = Tk.Ident("__bigFrom")
+                        }
+                    }
+                }
+            }
+            // A web script needs no `async` / `await` since language 0.7: its calls wait by themselves.
+            if (lib == null && web.isScript(path) && fix.atLeast(0, 7)) {
+                const asyncs = asyncWords(toks)
+                for (let i = 0; i < toks.length; i++) {
+                    const t = toks[i]
+                    let word = ""
+                    if (asyncs.includes(i)) {
+                        word = "async"
+                    } else if (t.kind == Tk.Kw("await")) {
+                        word = "await"
+                    } else {
+                        continue
+                    }
+                    self.diags.push(removedSpelling(t.span, word, "").note("not needed: in a web script every call waits by itself until its value is there (`fetch`, timers, `npm.` libraries)"))
+                }
+            }
+            // `console.log(...)` was removed in language 0.7: `print` (and `warn`, `error`).
+            if (lib == null && web.isScript(path) && fix.atLeast(0, 7)) {
+                for (let i = 0; i + 2 < toks.length; i++) {
+                    if (!identIs(toks[i].kind, "console") || toks[i + 1].kind != Tk.P(".")) { continue }
+                    const m = identName(toks[i + 2].kind)
+                    if (m == null) { continue }
+                    let now = ""
+                    if (m == "log") {
+                        now = "print"
+                    } else if (m == "warn") {
+                        now = "warn"
+                    } else if (m == "error") {
+                        now = "error"
+                    } else {
+                        continue
+                    }
+                    self.diags.push(removedSpelling(toks[i].span.to(toks[i + 2].span), `console.${m}`, now))
+                }
+            }
+            // `warn(...)` / `error(...)` write to standard error through `internal.process`, which a program
+            // then needs without importing it.
+            let writesErr = false
+            if (lib == null && !web.isScript(path)) {
+                for (let i = 0; i + 2 < toks.length; i++) {
+                    if ((identIs(toks[i + 1].kind, "warn") || identIs(toks[i + 1].kind, "error")) && toks[i + 2].kind == Tk.P("(") && !(pIn(toks[i].kind, [".", "?."]) || kwIn(toks[i].kind, ["function", "fn"]))) {
+                        writesErr = true
+                        break
+                    }
+                }
+            }
+            // The words below count where they are written inside a text's `{...}` too: `flat`
+            const flat: Token[] = []
+            for (const t of toks) { flat.push(t) }
+            for (const t of nestedTokens(toks)) { flat.push(t) }
+            for (let i = 0; i + 2 < flat.length; i++) {
+                if (identIs(flat[i].kind, "Math") && flat[i + 1].kind == Tk.P(".") && (identIs(flat[i + 2].kind, "min") || identIs(flat[i + 2].kind, "max"))) {
+                    self.minmax = true
+                    break
+                }
+            }
+            for (let i = 0; i + 1 < flat.length; i++) {
+                if (flat[i].kind == Tk.P(".") && identIs(flat[i + 1].kind, "toFixed")) {
+                    self.tofixed = true
+                    break
+                }
+            }
+            // `function*` / `Iterator`: the built-in `Iterator<T>` class, `parse_generators.av`
+            if (wantsIterator(flat)) {
+                self.iterators = true
+            }
+            // `atomic<u32>`: the cell classes of `atomicPrelude`
+            for (let i = 0; i + 1 < flat.length; i++) {
+                if (identIs(flat[i].kind, "atomic") && flat[i + 1].kind == Tk.P("<")) {
+                    self.atomics = true
+                    break
+                }
+            }
+            // `T extends Numeric`: the built-in interface, `check_genops.av`; not when the program declares
+            // its own
+            let namesNumeric = false
+            for (const t of flat) {
+                if (identIs(t.kind, "Numeric")) { namesNumeric = true }
+            }
+            if (namesNumeric) {
+                self.numeric = (true, self.numeric.1)
+                const word = (t: Token): string || null => {
+                    if (t.kind is Tk.Kw(k)) { return k }
+                    if (t.kind is Tk.Ident(n)) { return n }
+                    return null
+                }
+                for (let i = 0; i + 1 < flat.length; i++) {
+                    const w0 = word(flat[i])
+                    if ((w0 == "interface" || w0 == "class" || w0 == "enum" || w0 == "type") && word(flat[i + 1]) == "Numeric") {
+                        self.numeric = (self.numeric.0, true)
+                        break
+                    }
+                }
+            }
+            // Names of the browser written the old way: `request_frame`
+            const olds: (string, Span)[] = []
+            if (lib == null && web.isScript(path) && names07.on()) {
+                const now = web.preludeNames()
+                for (let i = 0; i < toks.length; i++) {
+                    const t = toks[i]
+                    const n0 = identName(t.kind)
+                    if (n0 == null) { continue }
+                    const n = n0!
+                    // Not a member, a declaration of the script's own, or a `name:` key / parameter
+                    const afterDot = (i > 0 && (pIn(toks[i - 1].kind, [".", "?."]) || kwIn(toks[i - 1].kind, ["let", "const", "function", "fn"])))
+                        || (i + 1 < toks.length && toks[i + 1].kind == Tk.P(":"))
+                    let seen = false
+                    for (const (o, _) of olds) {
+                        if (o == n) { seen = true }
+                    }
+                    if (!afterDot && !seen) {
+                        const r = names07.renamed("name", "web", n)
+                        if (r != null && now.includes(r!)) {
+                            olds.push((n, t.span))
+                        }
+                    }
+                }
+            }
+            const (p, pdiags, next) = parse(toks, self.nextId)
+            prog = p
+            self.nextId = next
+            for (const d of pdiags) { self.diags.push(d) }
+            if (lib != null && stdlib.X86_MODULES.includes(lib!)) {
+                decideTargetIfs(prog)
+            }
+            if (usesBig) {
+                const at = span(file, 0, 0)
+                const id = (n: string): Ident => Ident { name: n, span: at }
+                const names: (Ident, Ident)[] = [(id("lit"), id("__bigLit")), (id("big"), id("__bigFrom"))]
+                if (!ownBigint) {
+                    names.push((id("Big"), id("bigint")))
+                }
+                prog.items = [Item.Use(UseDecl { kind: UseKind.Std, kindSpan: at, module: "bigint", moduleSpan: at, alias: null, names: names, namespace: false, span: at })].concat(prog.items)
+            }
+            let ownWarn = false
+            for (const it of prog.items) {
+                if (it is Item.Fn(f)) {
+                    if (f.name.name == "warn" || f.name.name == "error") { ownWarn = true }
+                }
+            }
+            if (writesErr && !ownWarn) {
+                const at = span(file, 0, 0)
+                const alias = Ident { name: "__process", span: at }
+                prog.items = [Item.Use(UseDecl { kind: UseKind.Std, kindSpan: at, module: "process", moduleSpan: at, alias: alias, names: [], namespace: true, span: at })].concat(prog.items)
+            }
+            // A web script (`.avw`) gets the browser (`document`, `fetch`, ...) without an import.
+            if (lib == null && web.isScript(path)) {
+                web.addPrelude(prog, file, olds)
+            }
+            // The made-up entry of app mode imports the page's web scripts: `app.av`
+            app.addEntryImports(path, prog, file)
+            // Below language 0.7, `from internal.http` used as the module of 0.6 was is that module: `get`
+            // and `post` give text and throw, lib/net/http06.av
+            if (lib == null && !fix.atLeast(0, 7) && !fix.readingBothSpellings()) {
+                const sf = self.sources.get(file)
+                for (const it of prog.items) {
+                    if (it is Item.Use(u)) {
+                        if (http06Import(u, sf.text, sf.bytes)) {
+                            u.kind = UseKind.Local
+                            u.module = "internal:http06"
+                        }
+                    }
+                }
+            }
+            // Language 0.7, camelCase: `from internal.gpu_gl` -> `internal.gpuGl`, `names07.av`
+            if (lib == null && names07.on()) {
+                const bytes = self.sources.get(file).bytes
+                for (const it of prog.items) {
+                    if (it is Item.Use(u)) {
+                        if (u.kind == UseKind.Std) {
+                            names07.modulePath(u, bytes, self.diags)
+                        }
+                    }
+                }
+            }
+            // `from internal.csv` where `csv` is written in Aevium: from here on it is imported like a local
+            // file (module `internal:csv`)
+            for (const it of prog.items) {
+                if (it is Item.Use(u)) {
+                    // Library code only: `internal.osRandom` is the built-in module `random`, the part of
+                    // lib/crypto/random.av each target makes itself, `stdlib.LIBRARY_ONLY_MODULES`
+                    if (lib != null && u.kind == UseKind.Std) {
+                        let builtIn: string || null = null
+                        for (const (name, module) of stdlib.LIBRARY_ONLY_MODULES) {
+                            if (name == u.module) { builtIn = module }
+                        }
+                        if (builtIn != null) {
+                            u.module = builtIn!
+                            continue
+                        }
+                    }
+                    // The x86 target's hidden modules import each other the same way
+                    const hidden = lib != null && (stdlib.X86_MODULES.includes(u.module) || web.hiddenModule(u.module) != null || stdlib.HIDDEN_AV_MODULES.includes(u.module))
+                    if (u.kind == UseKind.Std && (stdlib.isLibraryModule(u.module) || hidden)) {
+                        u.kind = UseKind.Local
+                        u.module = `internal:${u.module}`
+                    }
+                }
+            }
+            if (cacheKey != null) {
+                const flags = (self.minmax, self.tofixed, self.iterators, self.atomics, self.numeric)
+                const ds: Diagnostic[] = []
+                for (let i = diagStart; i < self.diags.length; i++) { ds.push(self.diags[i].copy()) }
+                parseCache.store(path, parseCache.Parsed { key: cacheKey!, file: file, idStart: idStart, idEnd: self.nextId, prog: prog.copy(), diags: ds, flags: flags, bodiless: null, numbered: false })
+            }
+        }
+        self.minmax = self.minmax || ownFlags.0
+        self.tofixed = self.tofixed || ownFlags.1
+        self.iterators = self.iterators || ownFlags.2
+        self.atomics = self.atomics || ownFlags.3
+        self.numeric = (self.numeric.0 || ownFlags.4.0, self.numeric.1 || ownFlags.4.1)
+        self.loading.push(path)
+        const dir = pathbuf.parent(path) ?? "."
+        const deps: (integer, UseDecl)[] = []
+        for (const u of uses(prog.items)) {
+            if (u.kind != UseKind.Local) { continue }
+            let target = ""
+            if (u.module.startsWith("internal:")) {
+                target = stdlib.avModulePath(u.module.slice(9))
+            } else if (lib != null) {
+                // A library module has no folder: it can only import other library modules
+                self.diags.push(Diagnostic.error("E0402", "a library module can only import other library modules").primary(u.moduleSpan, "not a library module"))
+                continue
+            } else if (u.module.startsWith("pkg:")) {
+                switch (tools.resolvePackage(dir, u.module.slice(4))) {
+                    case p: string:
+                        target = canonical(p)
+                        break
+                    case e: tools.PackageError:
+                        self.diags.push(Diagnostic.error("E0411", e.message).primary(u.moduleSpan, "cannot find this package").help(e.help))
+                        continue
+                }
+            } else {
+                const t = canonical(pathbuf.join(dir, u.module))
+                // A fetched package imports only its own files, as its `embed` reads only them
+                const root = pkg.fetchedPackageOf(path)
+                if (root != null && !pathbuf.startsWith(t, canonical(root!))) {
+                    self.diags.push(Diagnostic.error("E0402", "a fetched package can only import files inside its own folder").primary(u.moduleSpan, "outside this package"))
+                    continue
+                }
+                target = t
+            }
+            const i = self.load(target, u.moduleSpan)
+            if (i != null) {
+                if (i == LATE) {
+                    self.late.push((path, deps.length, target))
+                }
+                deps.push((i!, u.copy()))
+            }
+        }
+        self.loading.pop()
+        self.modules.push(Module { file: file, prog: prog, deps: deps })
+        const idx = self.modules.length - 1
+        self.byPath.set(path, idx)
+        // The imports of this file from inside its cycle, pushed before it
+        let i = 0
+        while (i < self.late.length) {
+            if (self.late[i].2 == path) {
+                const (from, at, _) = self.late[i]
+                const last = self.late.pop()!
+                if (i < self.late.length) { self.late[i] = last }
+                const m = self.byPath.get(from)
+                if (m != null) {
+                    const dm = self.modules[m!]
+                    dm.deps[at] = (idx, dm.deps[at].1)
+                }
+            } else {
+                i += 1
+            }
+        }
+        current?.drop()
+        return idx
+    }
+}
+
+// A module index not known yet (`Loader.late`).
+const LATE = USIZE_MAX
+
+// Set by `av lsp`: programs are loaded for the editor, which runs nothing (no `Guards`).
+let EDITOR = false
+
+export function setEditor() {
+    EDITOR = true
+}
+
+// The groups of modules that import each other (directly or through others), in load order, each with its
+// modules in load order. A module that imports only itself is a group too.
+function cycleGroups(modules: Module[]): integer[][] {
+    // Tarjan's strongly connected components, without recursion: a project can be deep
+    const n = modules.length
+    const index: integer[] = []
+    const low: integer[] = []
+    const on: boolean[] = []
+    for (let i = 0; i < n; i++) {
+        index.push(USIZE_MAX)
+        low.push(0)
+        on.push(false)
+    }
+    const stack: integer[] = []
+    const groups: integer[][] = []
+    let next = 0
+    for (let root = 0; root < n; root++) {
+        if (index[root] != USIZE_MAX) {
+            continue
+        }
+        const work: (integer, integer)[] = [(root, 0)]
+        while (work.length > 0) {
+            const top = work.length - 1
+            const (v, k) = work[top]
+            if (index[v] == USIZE_MAX) {
+                index[v] = next
+                low[v] = next
+                next += 1
+                stack.push(v)
+                on[v] = true
+            }
+            const deps = modules[v].deps
+            if (k < deps.length) {
+                const w = deps[k].0
+                work[top] = (v, k + 1)
+                if (w >= n) {
+                    continue
+                }
+                if (index[w] == USIZE_MAX) {
+                    work.push((w, 0))
+                } else if (on[w]) {
+                    if (index[w] < low[v]) { low[v] = index[w] }
+                }
+                continue
+            }
+            work.pop()
+            if (work.length > 0) {
+                const p = work[work.length - 1].0
+                if (low[v] < low[p]) { low[p] = low[v] }
+            }
+            if (low[v] == index[v]) {
+                const g: integer[] = []
+                while (stack.length > 0) {
+                    const w = stack.pop()!
+                    on[w] = false
+                    g.push(w)
+                    if (w == v) {
+                        break
+                    }
+                }
+                let self = false
+                for (const (d, _) of modules[v].deps) {
+                    if (d == v) { self = true }
+                }
+                if (g.length > 1 || self) {
+                    g.sort((a, b) => a - b)
+                    groups.push(g)
+                }
+            }
+        }
+    }
+    groups.sort(compareLists)
+    return groups
+}
+
+function compareLists(a: integer[], b: integer[]): integer {
+    for (let i = 0; i < a.length && i < b.length; i++) {
+        if (a[i] != b[i]) { return if (a[i] < b[i]) { -1 } else { 1 } }
+    }
+    return a.length - b.length
+}
+
+// Puts `if (!flag) { panic("read before its module was set up ...") }` before each statement of a function,
+// method or lambda (in a file of a cycle) that reads a top-level variable of a cycle.
+class Guards {
+    declare {
+        // Internal name of a variable -> (its flag, the panic's message)
+        vars: Map<string, (string, string)>
+        // The reads that are not of a local (`Renamer.fnReads`).
+        ids: Set<NodeId>
+        nextId: NodeId
+        inFn: integer = 0
+        // The variables some guard reads the flag of.
+        used: Set<string> = new Set()
+    }
+
+    function node(sp: Span, kind: ExprKind): Expr {
+        self.nextId += 1
+        return Expr { id: self.nextId - 1, span: sp, kind: kind }
+    }
+
+    function guards(reads: (string, Span)[]): Stmt[] {
+        const seen: Set<string> = new Set()
+        const out: Stmt[] = []
+        for (const (v, sp) of reads) {
+            if (seen.has(v)) {
+                continue
+            }
+            seen.add(v)
+            self.used.add(v)
+            const (flag, msg) = self.vars.get(v)!
+            const f = self.node(sp, ExprKind.Ident(flag))
+            const cond = self.node(sp, ExprKind.Unary(UnOp.Not, f))
+            const p = self.node(sp, ExprKind.Ident("panic"))
+            const m = self.node(sp, ExprKind.Str(msg))
+            const stop = self.node(sp, ExprKind.Call(p, [Arg { name: null, value: m }]))
+            const then = Block { stmts: [Stmt { kind: StmtKind.Expr(stop) }], tail: null, span: sp }
+            out.push(Stmt { kind: StmtKind.Expr(self.node(sp, ExprKind.If(cond, then, null))) })
+        }
+        return out
+    }
+
+    function item(it: Item, files: Set<integer>) {
+        switch (it) {
+            case Item.Fn(f):
+                if (files.has(f.name.span.file)) { self.function(f) }
+                break
+            case Item.Impl(im):
+                if (files.has(im.target.span.file)) {
+                    for (const m of im.methods) { self.function(m) }
+                }
+                break
+            case Item.Interface(i):
+                if (files.has(i.name.span.file)) {
+                    for (const d of i.defaults) { self.function(d) }
+                }
+                break
+            case Item.Struct(s):
+                if (files.has(s.name.span.file)) {
+                    for (const x of s.extras) {
+                        if (x.default != null) {
+                            self.inFn += 1
+                            self.wrapped(x.default!)
+                            self.inFn -= 1
+                        }
+                    }
+                }
+                break
+            // top-level code: only the lambdas in it; its own reads are E0412 or safe
+            case Item.Stmt(s):
+                if (files.has(s.span().file)) {
+                    const reads: (string, Span)[] = []
+                    self.stmt(s, reads)
+                }
+                break
+            default:
+                break
+        }
+    }
+
+    function function(f: FnDecl) {
+        self.inFn += 1
+        const reads: (string, Span)[] = []
+        for (const p of f.params) {
+            if (p.default != null) {
+                self.expr(p.default!, reads)
+            }
+        }
+        self.block(f.body)
+        const first = self.guards(reads)
+        f.body.stmts = first.concat(f.body.stmts)
+        self.inFn -= 1
+    }
+
+    // An expression that is code of its own (a lambda's body, a field's default): its reads are checked in a
+    // block around it.
+    function wrapped(e: Expr) {
+        const reads: (string, Span)[] = []
+        self.expr(e, reads)
+        if (reads.length == 0) {
+            return
+        }
+        const stmts = self.guards(reads)
+        const sp = e.span
+        const inner = Expr { id: e.id, span: e.span, kind: e.kind }
+        e.set(self.node(sp, ExprKind.Block(Block { stmts: stmts, tail: inner, span: sp })))
+    }
+
+    function block(b: Block) {
+        const old = b.stmts
+        b.stmts = []
+        for (const s of old) {
+            const reads: (string, Span)[] = []
+            self.stmt(s, reads)
+            for (const g of self.guards(reads)) { b.stmts.push(g) }
+            b.stmts.push(s)
+        }
+        if (b.tail != null) {
+            const reads: (string, Span)[] = []
+            self.expr(b.tail!, reads)
+            for (const g of self.guards(reads)) { b.stmts.push(g) }
+        }
+    }
+
+    // The reads of the statement's own expressions go to `reads`; its blocks get their own checks.
+    function stmt(s: Stmt, reads: (string, Span)[]) {
+        switch (s.kind) {
+            case StmtKind.Let(_, _, _, _, value, _):
+                self.expr(value, reads)
+                break
+            case StmtKind.Assign(_, target, value, _):
+                self.expr(target, reads)
+                self.expr(value, reads)
+                break
+            case StmtKind.Expr(e):
+                self.expr(e, reads)
+                break
+            case StmtKind.Throw(e, _):
+                self.expr(e, reads)
+                break
+            case StmtKind.Return(e, _):
+                if (e != null) { self.expr(e!, reads) }
+                break
+            case StmtKind.Break(_):
+                break
+            case StmtKind.Continue(_):
+                break
+            case StmtKind.While(cond, body, _):
+                self.expr(cond, reads)
+                self.block(body)
+                break
+            case StmtKind.For(_, _, _, iter, body, _):
+                self.expr(iter, reads)
+                self.block(body)
+                break
+            case StmtKind.CFor(init, cond, update, body, _):
+                if (init != null) {
+                    self.stmt(init!, reads)
+                }
+                if (cond != null) {
+                    self.expr(cond!, reads)
+                }
+                if (update != null) {
+                    self.stmt(update!, reads)
+                }
+                self.block(body)
+                break
+            case StmtKind.Try(body, handler, fin, _):
+                self.block(body)
+                if (handler != null) {
+                    self.block(handler!.1)
+                }
+                if (fin != null) {
+                    self.block(fin!)
+                }
+                break
+        }
+    }
+
+    function expr(e: Expr, reads: (string, Span)[]) {
+        switch (e.kind) {
+            case ExprKind.Ident(n):
+                if (self.inFn > 0 && self.ids.has(e.id) && self.vars.has(n)) {
+                    reads.push((n, e.span))
+                }
+                break
+            case ExprKind.Int(_): break
+            case ExprKind.Float(_): break
+            case ExprKind.Bool(_): break
+            case ExprKind.Str(_): break
+            case ExprKind.Null: break
+            case ExprKind.Interp(parts):
+                for (const p of parts) {
+                    if (p is InterpPart.Expr(x)) {
+                        self.expr(x, reads)
+                    }
+                }
+                break
+            case ExprKind.Array(xs):
+                for (const x of xs) { self.expr(x, reads) }
+                break
+            case ExprKind.Unary(_, x):
+                self.expr(x, reads)
+                break
+            case ExprKind.Await(x):
+                self.expr(x, reads)
+                break
+            case ExprKind.Field(x, _):
+                self.expr(x, reads)
+                break
+            case ExprKind.OptField(x, _):
+                self.expr(x, reads)
+                break
+            case ExprKind.Binary(_, a, b):
+                self.expr(a, reads)
+                self.expr(b, reads)
+                break
+            case ExprKind.Index(a, b):
+                self.expr(a, reads)
+                self.expr(b, reads)
+                break
+            case ExprKind.Range(lo, hi, _):
+                self.expr(lo, reads)
+                self.expr(hi, reads)
+                break
+            case ExprKind.Call(callee, args):
+                self.expr(callee, reads)
+                for (const a of args) { self.expr(a.value, reads) }
+                break
+            case ExprKind.MethodCall(recv, _, args):
+                self.expr(recv, reads)
+                for (const a of args) { self.expr(a.value, reads) }
+                break
+            case ExprKind.OptMethodCall(recv, _, args):
+                self.expr(recv, reads)
+                for (const a of args) { self.expr(a.value, reads) }
+                break
+            case ExprKind.If(cond, then, els):
+                self.expr(cond, reads)
+                self.block(then)
+                if (els != null) {
+                    self.expr(els!, reads)
+                }
+                break
+            case ExprKind.Block(b):
+                self.block(b)
+                break
+            case ExprKind.Match(scrut, arms):
+                self.expr(scrut, reads)
+                for (const arm of arms) {
+                    if (arm.guard != null) {
+                        self.expr(arm.guard!, reads)
+                    }
+                    self.expr(arm.body, reads)
+                }
+                break
+            case ExprKind.Lambda(params, _, body):
+                self.inFn += 1
+                for (const p of params) {
+                    if (p.default != null) {
+                        self.wrapped(p.default!)
+                    }
+                }
+                self.wrapped(body)
+                self.inFn -= 1
+                break
+            case ExprKind.StructLit(_, fields):
+                for (const (_, x) of fields) { self.expr(x, reads) }
+                break
+            case ExprKind.New(_, args):
+                for (const a of args) { self.expr(a.value, reads) }
+                break
+            case ExprKind.Is(value, _, _):
+                self.expr(value, reads)
+                break
+        }
+    }
+}
+
+// Is this `from internal.http` written for the module of language 0.6 (lib/net/http06.av)?
+export function http06Import(u: UseDecl, src: string, bytes: u8[]): boolean {
+    const OLD = ["get", "post", "serve"]
+    let written = ""
+    if (u.moduleSpan.lo <= u.moduleSpan.hi && u.moduleSpan.hi <= bytes.length) {
+        written = text.fromBytes(bytes.slice(u.moduleSpan.lo, u.moduleSpan.hi))
+    }
+    if (u.kind != UseKind.Std || u.module != "http" || !(written.endsWith(".http") || written == "http")) {
+        return false
+    }
+    for (const (imp, _) of u.names) {
+        if (!OLD.includes(imp.name)) { return false }
+    }
+    if (u.alias == null) { return true }
+    const alias = u.alias!.name
+    const toks = lex(src, u.span.file, [])
+    for (let i = 0; i + 2 < toks.length; i++) {
+        if (identIs(toks[i].kind, alias) && toks[i + 1].kind == Tk.P(".") && toks[i + 2].kind is Tk.Ident(m)) {
+            if (!OLD.includes(m)) { return false }
+        }
+    }
+    return true
+}
+
+// Is `name` part of `internal.module`? Reports it if not.
+function stdMember(module: string, name0: string, sp: Span, diags: Diagnostic[]): boolean {
+    // Language 0.7, camelCase: the spelling the module has now; reported by `names07.av`
+    const name = names07.bind("name", module, name0, (n: string): boolean => stdlib.findFn(module, n) != null || stdlib.findConst(module, n) != null)
+    const now = stdlib.formerName(module, name)
+    if (now != null && fix.atLeast(0, 7)) {
+        diags.push(removedSpelling(sp, name, now!))
+        return true
+    }
+    if (stdlib.findFn(module, name) != null || stdlib.findConst(module, name) != null) {
+        return true
+    }
+    const all = stdlib.moduleNames(module)
+    const hint = didYouMean(name, all)
+    // `Math` is a global, not a module to import
+    const shown = if (module == "math") { "Math" } else { `internal.${module}` }
+    diags.push(
+        Diagnostic.error("E0405", `\`${name}\` is not part of \`${shown}\``)
+            .primary(sp, "not in this module")
+            .helpOpt(if (hint == null) { null } else { `did you mean \`${hint!}\`?` })
+            .note(`\`${shown}\` has: ${all.join(", ")}`),
+    )
+    return false
+}
+
+// The type words that `typeName` never renames.
+const BUILTIN_TYPE_WORDS: string[] = ["integer", "number", "string", "boolean"]
+
+// E0137: `random.seed` is gone: `internal.random` draws from the operating system, and repeatable numbers
+// come from a generator object of their own.
+function seedRemoved(sp: Span): Diagnostic {
+    return Diagnostic.error("E0137", "`random.seed` was removed: `internal.random` takes every number from the operating system")
+        .primary(sp, "there is no global seed")
+        .note("a seed for the whole program would let any library make every `random` call predictable")
+        .help("for repeatable numbers make a generator of their own: `const rng = random.seeded(42)`, then `rng.int(1, 7)`, `rng.random()`, `rng.choice(xs)`, `rng.shuffle(xs)`, `rng.sample(xs, k)`, `rng.normal()` (the same numbers `random.seed(42)` gave)")
+}
+
+// Is `name` a word the language gives a meaning without an import (a conversion, a built-in function,
+// `Channel`, `ptr`, ...)?
+export function shadowsBuiltin(name: string): boolean {
+    return ["integer", "i64", "number", "f64", "byte", "string", "boolean", FNPTR, PTR].includes(name)
+        || check.isBuiltin(name)
+        || TASK_BUILTINS.includes(name)
+        || comptime.BUILTINS.includes(name)
+        || LAYOUT_BUILTINS.includes(name)
+        || shaders.BUILTINS.includes(name)
+}
+
+// Internal name of a top-level name declared in `file` (see `source.demangle`).
+export function mangle(name: string, file: integer): string => `${name}$${file}`
+
+// What a namespace alias (`import * as geo from ...`) stands for.
+enum Ns {
+    Local(file: integer, entry: boolean, names: Set<string>)
+    Std(module: string)
+}
+
+// The text before and after the first `.`.
+function splitDot(s: string): (string, string) || null {
+    const i = s.indexOf(".")
+    if (i < 0) { return null }
+    return (s.slice(0, i), s.slice(i + 1))
+}
+
+// Rewrites the names in one file to internal names: top-level and imported names via `map`, `ns.name` through
+// namespace imports.
+class Renamer {
+    declare {
+        map: Map<string, string>
+        ns: Map<string, Ns>
+        // Local variables in scope (innermost last); empty at the top level of the file.
+        scopes: Set<string>[] = []
+        // Type parameters in scope.
+        tscopes: Set<string>[] = []
+        refs: Span[] = []
+        diags: Diagnostic[] = []
+        // Language 0.7, camelCase (in a file of the program's own).
+        names07: names07.FileNames || null
+        // Inside a function, method, lambda or field default (0: the file's top-level code).
+        inFn: integer = 0
+        // Names the top-level code reads from the file's top level or its imports: (as written, internal
+        // name, place).
+        topReads: (string, string, Span)[] = []
+        // Names read inside a function, method, lambda or field default that are not local there (by node
+        // id): the reads `Guards` may check.
+        fnReads: Set<NodeId> = new Set()
+        // The file of `internal.random` (-1: not loaded), for the message of the removed `random.seed`.
+        randomFile: integer = -1,
+        // A file of the program's own (not a library module)?
+        ofProgram: boolean = false
+    }
+
+    function isLocal(n: string): boolean {
+        for (const s of self.scopes) {
+            if (s.has(n)) { return true }
+        }
+        return false
+    }
+
+    function bind(n: string) {
+        if (self.scopes.length > 0) {
+            self.scopes[self.scopes.length - 1].add(n)
+        }
+    }
+
+    // A declaration at the top level of the file.
+    function topName(i: Ident) {
+        const x = self.map.get(i.name)
+        if (x != null) {
+            i.name = x!
+        }
+    }
+
+    function namespace(n: string): Ns || null {
+        if (self.isLocal(n)) {
+            return null
+        }
+        return self.ns.get(n)
+    }
+
+    // `ns.member` -> the internal name it stands for.
+    function member(ns: string, member0: string, sp: Span): string {
+        const table = self.ns
+        const entry = table.get(ns)
+        // Language 0.7, camelCase: `fs.read_file` -> `fs.readFile`, `names07.av`
+        let member = member0
+        if (self.names07 != null && entry != null) {
+            const f = self.names07!
+            switch (entry!) {
+                case Ns.Std(module):
+                    member = f.member(module, member0, sp, (n: string): boolean => stdlib.findFn(module, n) != null || stdlib.findConst(module, n) != null, self.diags)
+                    break
+                case Ns.Local(_, _, names):
+                    const lm = f.libNs.get(ns)
+                    if (lm != null) {
+                        member = f.member(lm!, member0, sp, (n: string): boolean => names.has(n), self.diags)
+                    }
+                    break
+            }
+        }
+        if (entry != null) {
+            switch (entry!) {
+                case Ns.Std(module):
+                    stdMember(module, member, sp, self.diags)
+                    const m = stdlib.formerName(module, member) ?? member
+                    return `${module}::${m}`
+                case Ns.Local(file, isEntry, names):
+                    if (self.ofProgram && file == self.randomFile) { noteRandomUse(member, sp) }
+                    if ((!isEntry || shadowsBuiltin(member)) && names.has(member)) {
+                        return mangle(member, file)
+                    }
+                    if (file == self.randomFile && member == "seed") {
+                        self.diags.push(seedRemoved(sp))
+                    }
+                    return member
+            }
+        }
+        return member
+    }
+
+    // A name used as a value: the name it becomes.
+    function valueName(name: string, sp: Span): string {
+        if (self.isLocal(name)) {
+            return name
+        }
+        if (self.names07 != null) {
+            self.names07!.localUse(name, sp)
+        }
+        const parts = splitDot(name)
+        if (parts != null) {
+            const (ns, rest) = parts!
+            if (self.namespace(ns) != null) {
+                const now = self.member(ns, rest, sp)
+                if (self.inFn == 0) {
+                    self.topReads.push((rest, now, sp))
+                }
+                return now
+            }
+            return name
+        }
+        const x = self.map.get(name)
+        if (x != null) {
+            if (self.inFn == 0) {
+                self.topReads.push((name, x!, sp))
+            }
+            return x!
+        }
+        return name
+    }
+
+    // `new geo.Circle(...)` / `geo.Point { ... }`: the span of `geo`, for editor coloring.
+    function nsPart(id: Ident) {
+        const parts = splitDot(id.name)
+        if (parts != null) {
+            const ns = parts!.0
+            const len = text.toBytes(ns).length
+            if (self.namespace(ns) != null && id.span.hi >= id.span.lo + len) {
+                self.refs.push(span(id.span.file, id.span.lo, id.span.lo + len))
+            }
+        }
+    }
+
+    // A name used as a type (type parameters shadow top-level types).
+    function typeName(id: Ident) {
+        for (const s of self.tscopes) {
+            if (s.has(id.name)) { return }
+        }
+        if (BUILTIN_TYPE_WORDS.includes(id.name)) { return }
+        const parts = splitDot(id.name)
+        if (parts != null) {
+            const (ns, rest) = parts!
+            // `x is Shape.Circle`, `x is geo.Shape.Circle`: a variant after the enum's name
+            let ty = rest
+            let variant = ""
+            const more = splitDot(rest)
+            if (more != null) {
+                ty = more!.0
+                variant = `.${more!.1}`
+            }
+            if (self.ns.has(ns)) {
+                id.name = `${self.member(ns, ty, id.span)}${variant}`
+            } else {
+                const x = self.map.get(ns)
+                if (x != null) {
+                    id.name = `${x!}.${rest}`
+                }
+            }
+            return
+        }
+        const x = self.map.get(id.name)
+        if (x != null) {
+            id.name = x!
+        }
+    }
+
+    function items(items: Item[]) {
+        for (const it of items) {
+            switch (it) {
+                case Item.Fn(f):
+                    self.topName(f.name)
+                    self.function(f)
+                    break
+                case Item.Struct(s):
+                    self.topName(s.name)
+                    if (s.parent != null) {
+                        self.typeName(s.parent!)
+                    }
+                    for (const b of s.bounds) {
+                        if (b != null) { self.typeName(b!) }
+                    }
+                    const ts: Set<string> = new Set()
+                    for (const t of s.tparams) { ts.add(t.name) }
+                    self.tscopes.push(ts)
+                    // `extends Base<T>`: the child's type parameters, this file's types
+                    for (const t of s.parentArgs) {
+                        self.ty(t)
+                    }
+                    for (const (_, t) of s.fields) {
+                        self.ty(t)
+                    }
+                    // `mode: Mode: 2`: the enum of a bitfield, `checkRawLayouts`
+                    for (const m of s.members) {
+                        self.ty(m.ty)
+                    }
+                    // Default values are code of this file: `count: integer = START`
+                    self.inFn += 1
+                    for (const x of s.extras) {
+                        if (x.default != null) { self.expr(x.default!) }
+                    }
+                    self.inFn -= 1
+                    self.tscopes.pop()
+                    break
+                case Item.Enum(e):
+                    self.topName(e.name)
+                    const ets: Set<string> = new Set()
+                    for (const t of e.tparams) { ets.add(t.name) }
+                    self.tscopes.push(ets)
+                    for (const variant of e.variants) {
+                        for (const (_, t) of variant.fields) {
+                            self.ty(t)
+                        }
+                    }
+                    self.tscopes.pop()
+                    break
+                case Item.Impl(im):
+                    self.typeName(im.target)
+                    for (const i of im.ifaces) {
+                        self.typeName(i)
+                    }
+                    for (const m of im.methods) {
+                        self.function(m)
+                    }
+                    break
+                case Item.Interface(i):
+                    self.topName(i.name)
+                    // `interface Comparable<T>`: its own type parameters
+                    const its: Set<string> = new Set()
+                    for (const t of i.tparams) { its.add(t.name) }
+                    self.tscopes.push(its)
+                    for (const p of i.parents) {
+                        self.typeName(p)
+                    }
+                    for (const d of i.defaults) {
+                        self.function(d)
+                    }
+                    for (const (_, ps, r) of i.methods) {
+                        for (const p of ps) {
+                            if (p.ty != null) {
+                                self.ty(p.ty!)
+                            }
+                        }
+                        if (r != null) {
+                            self.ty(r!)
+                        }
+                    }
+                    for (const (_, t) of i.fields) {
+                        self.ty(t)
+                    }
+                    self.tscopes.pop()
+                    break
+                case Item.Use(_):
+                    break
+                case Item.Stmt(s):
+                    self.stmt(s)
+                    break
+            }
+        }
+    }
+
+    function function(f: FnDecl) {
+        self.inFn += 1
+        self.functionInner(f)
+        self.inFn -= 1
+    }
+
+    function functionInner(f: FnDecl) {
+        const ts: Set<string> = new Set()
+        for (const (t, _) of f.tparams) { ts.add(t.name) }
+        self.tscopes.push(ts)
+        for (const (_, bound) of f.tparams) {
+            if (bound != null) {
+                self.typeName(bound!)
+            }
+        }
+        self.scopes.push(new Set())
+        for (const p of f.params) {
+            if (p.ty != null) {
+                self.ty(p.ty!)
+            }
+            if (p.default != null) {
+                self.expr(p.default!)
+            }
+            self.bind(p.name.name)
+        }
+        if (f.ret != null) {
+            self.ty(f.ret!)
+        }
+        self.block(f.body)
+        self.scopes.pop()
+        self.tscopes.pop()
+    }
+
+    function ty(t: TypeExpr) {
+        switch (t.kind) {
+            case TypeKind.Named(id):
+                self.typeName(id)
+                break
+            case TypeKind.Array(inner, _):
+                self.ty(inner)
+                break
+            case TypeKind.Nullable(inner, _):
+                self.ty(inner)
+                break
+            case TypeKind.Fixed(inner, _, _):
+                self.ty(inner)
+                break
+            case TypeKind.Applied(id, args, _):
+                self.typeName(id)
+                for (const a of args) {
+                    self.ty(a)
+                }
+                break
+            case TypeKind.Fn(ps, r, _):
+                for (const p of ps) {
+                    self.ty(p)
+                }
+                if (r != null) {
+                    self.ty(r!)
+                }
+                break
+        }
+    }
+
+    function block(b: Block) {
+        self.scopes.push(new Set())
+        for (const s of b.stmts) {
+            self.stmt(s)
+        }
+        if (b.tail != null) {
+            self.expr(b.tail!)
+        }
+        self.scopes.pop()
+    }
+
+    function stmt(s: Stmt) {
+        switch (s.kind) {
+            case StmtKind.Let(_, _, name, ty, value, _):
+                if (ty != null) {
+                    self.ty(ty!)
+                }
+                self.expr(value)
+                if (self.scopes.length == 0) {
+                    self.topName(name)
+                } else {
+                    self.bind(name.name)
+                }
+                break
+            case StmtKind.Assign(_, target, value, _):
+                self.expr(target)
+                self.expr(value)
+                break
+            case StmtKind.Expr(e):
+                self.expr(e)
+                break
+            case StmtKind.Throw(e, _):
+                self.expr(e)
+                break
+            case StmtKind.Return(e, _):
+                if (e != null) {
+                    self.expr(e!)
+                }
+                break
+            case StmtKind.Break(_):
+                break
+            case StmtKind.Continue(_):
+                break
+            case StmtKind.While(cond, body, _):
+                self.expr(cond)
+                self.block(body)
+                break
+            case StmtKind.For(_, _, variable, iter, body, _):
+                self.expr(iter)
+                const vs: Set<string> = new Set()
+                vs.add(variable.name)
+                self.scopes.push(vs)
+                self.block(body)
+                self.scopes.pop()
+                break
+            case StmtKind.CFor(init, cond, update, body, _):
+                self.scopes.push(new Set())
+                if (init != null) {
+                    self.stmt(init!)
+                }
+                if (cond != null) {
+                    self.expr(cond!)
+                }
+                if (update != null) {
+                    self.stmt(update!)
+                }
+                self.block(body)
+                self.scopes.pop()
+                break
+            case StmtKind.Try(body, handler, fin, _):
+                self.block(body)
+                if (handler != null) {
+                    const (variable, b) = handler!
+                    const hs: Set<string> = new Set()
+                    if (variable != null) { hs.add(variable!.name) }
+                    self.scopes.push(hs)
+                    self.block(b)
+                    self.scopes.pop()
+                }
+                if (fin != null) {
+                    self.block(fin!)
+                }
+                break
+        }
+    }
+
+    function pattern(p: Pattern) {
+        switch (p) {
+            // A name that refers to something declared at the top level (or imported) keeps referring to it.
+            case Pattern.Bind(i):
+                if (!self.isLocal(i.name) && self.map.has(i.name)) {
+                    i.name = self.map.get(i.name)!
+                } else {
+                    self.bind(i.name)
+                }
+                break
+            case Pattern.Variant(enumName, _, binds, _):
+                self.typeName(enumName)
+                for (const b of binds) {
+                    self.pattern(b)
+                }
+                break
+            default:
+                break
+        }
+    }
+
+    function expr(e: Expr) {
+        // `geo.area`, `geo.area(x)`, `math.PI`: members of a namespace import.
+        let viaNs: (string, Span, string, Span) || null = null
+        if (e.kind is ExprKind.Field(base, f)) {
+            if (base.kind is ExprKind.Ident(n)) {
+                if (self.namespace(n) != null) { viaNs = (n, base.span, f.name, f.span) }
+            }
+        } else if (e.kind is ExprKind.MethodCall(recv, method, _)) {
+            if (recv.kind is ExprKind.Ident(n)) {
+                if (self.namespace(n) != null) { viaNs = (n, recv.span, method.name, method.span) }
+            }
+        }
+        if (viaNs != null) {
+            const (ns, nsSpan, member, mspan) = viaNs!
+            self.refs.push(nsSpan)
+            const name = self.member(ns, member, mspan)
+            if (self.inFn == 0) {
+                self.topReads.push((member, name, mspan))
+            } else if (e.kind is ExprKind.Field) {
+                self.fnReads.add(e.id)
+            }
+            if (e.kind is ExprKind.MethodCall(recv, _, args)) {
+                for (const a of args) {
+                    self.expr(a.value)
+                }
+                const callee = Expr { id: recv.id, span: mspan, kind: ExprKind.Ident(name) }
+                e.kind = ExprKind.Call(callee, args)
+            } else {
+                e.kind = ExprKind.Ident(name)
+            }
+            return
+        }
+        const sp = e.span
+        const id = e.id
+        switch (e.kind) {
+            case ExprKind.Ident(n):
+                if (self.inFn > 0 && !self.isLocal(n)) {
+                    self.fnReads.add(id)
+                }
+                const now = self.valueName(n, sp)
+                if (now != n) { e.kind = ExprKind.Ident(now) }
+                break
+            case ExprKind.Int(_): break
+            case ExprKind.Float(_): break
+            case ExprKind.Bool(_): break
+            case ExprKind.Str(_): break
+            case ExprKind.Null: break
+            case ExprKind.Interp(parts):
+                for (const p of parts) {
+                    if (p is InterpPart.Expr(x)) {
+                        self.expr(x)
+                    }
+                }
+                break
+            case ExprKind.Array(xs):
+                for (const x of xs) {
+                    self.expr(x)
+                }
+                break
+            case ExprKind.Unary(_, x):
+                self.expr(x)
+                break
+            case ExprKind.Await(x):
+                self.expr(x)
+                break
+            case ExprKind.Field(x, _):
+                self.expr(x)
+                break
+            case ExprKind.OptField(x, _):
+                self.expr(x)
+                break
+            case ExprKind.Binary(_, a, b):
+                self.expr(a)
+                self.expr(b)
+                break
+            case ExprKind.Index(a, b):
+                self.expr(a)
+                self.expr(b)
+                break
+            case ExprKind.Range(lo, hi, _):
+                self.expr(lo)
+                self.expr(hi)
+                break
+            case ExprKind.Call(callee, args):
+                self.expr(callee)
+                for (const a of args) {
+                    self.expr(a.value)
+                }
+                break
+            case ExprKind.MethodCall(recv, _, args):
+                self.expr(recv)
+                for (const a of args) {
+                    self.expr(a.value)
+                }
+                break
+            case ExprKind.OptMethodCall(recv, _, args):
+                self.expr(recv)
+                for (const a of args) {
+                    self.expr(a.value)
+                }
+                break
+            case ExprKind.If(cond, then, els):
+                self.expr(cond)
+                self.block(then)
+                if (els != null) {
+                    self.expr(els!)
+                }
+                break
+            case ExprKind.Block(b):
+                self.block(b)
+                break
+            case ExprKind.Match(scrut, arms):
+                self.expr(scrut)
+                for (const arm of arms) {
+                    self.scopes.push(new Set())
+                    for (const p of arm.pats) {
+                        self.pattern(p)
+                    }
+                    if (arm.guard != null) {
+                        self.expr(arm.guard!)
+                    }
+                    self.expr(arm.body)
+                    self.scopes.pop()
+                }
+                break
+            case ExprKind.Lambda(params, ret, body):
+                self.inFn += 1
+                self.scopes.push(new Set())
+                for (const p of params) {
+                    if (p.ty != null) {
+                        self.ty(p.ty!)
+                    }
+                    if (p.default != null) {
+                        self.expr(p.default!)
+                    }
+                    self.bind(p.name.name)
+                }
+                if (ret != null) {
+                    self.ty(ret!)
+                }
+                self.expr(body)
+                self.scopes.pop()
+                self.inFn -= 1
+                break
+            case ExprKind.StructLit(name, fields):
+                self.nsPart(name)
+                self.typeName(name)
+                for (const (_, x) of fields) {
+                    self.expr(x)
+                }
+                break
+            case ExprKind.New(name, args):
+                self.nsPart(name)
+                self.typeName(name)
+                for (const a of args) {
+                    self.expr(a.value)
+                }
+                break
+            case ExprKind.Is(value, ty, _):
+                self.expr(value)
+                self.ty(ty)
+                break
+        }
+    }
+}

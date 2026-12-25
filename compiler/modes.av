@@ -1,0 +1,574 @@
+// Language modes (`"use strict types"`, `"use manual memory"`, ...): settings that change which programs are
+// accepted.
+
+import { Item, Program, ExprKind, StmtKind, Expr, Stmt, Block, FnDecl, Ident, UseKind, REF_ARRAY, refPlace } from "./ast.av"
+import { ModuleCtx, Info, Ty, externSymbol, spanKey } from "./check.av"
+import { writtenForMember } from "./check_lowlevel.av"
+import { Visit, visitStmt, visitExprs } from "./cgen.av"
+import * as fix from "./fix.av"
+import { Diagnostic } from "./diag.av"
+import { Sources, Span, demangle } from "./source.av"
+import * as tools from "./tools.av"
+import * as stdlib from "./stdlib.av"
+import * as firmware from "./firmware.av"
+import * as cgen from "./cgen.av"
+import * as pathbuf from "./pathbuf.av"
+
+// The lines a file can start with to choose a mode for itself.
+export const DIRECTIVES: string[] = [
+    "use strict", "use static", "use dynamic", "use exact division", "use whole division", "use single floats", "use double floats", "use manual memory", "use safe memory",
+    "use checked overflow", "use wrapping overflow", "use full ranges", "use fast ranges",
+]
+
+// A `"use ..."` line at the top level of a file; such lines are removed from the program.
+function directive(it: Item): (string, Span) || null {
+    if (it is Item.Stmt(s) && s.kind is StmtKind.Expr(e) && e.kind is ExprKind.Str(x)) {
+        if (DIRECTIVES.includes(x) || x.startsWith("use heap ") || x.startsWith("use stack ")) {
+            return (x, e.span)
+        }
+    }
+    return null
+}
+
+// What the `"use ..."` lines and the project settings ask for.
+export class Modes {
+    declare {
+        // Strict mode (any file's `"use strict"`, or the entry file's project).
+        strict: boolean
+        // Per file (by index in `Sources`): are written types required?
+        staticFiles: boolean[]
+        // Per file: may it use raw memory, assembly and outside code?
+        manualFiles: boolean[]
+        // `"use ..."` lines that came after other code (reported by `checkStatic`).
+        misplaced: Diagnostic[]
+        // `"use stack 1G"` in the entry file: the main task's stack in bytes (`cgen.mainStack`).
+        stack: integer || null
+    }
+}
+
+// `path.parent()`, or the empty path.
+function dirOf(p: string): string => pathbuf.parent(p) ?? ""
+
+// Project settings, looked up once per folder.
+class ByDir {
+    declare {
+        seen: Set<string> = new Set()
+        found: Map<string, tools.Manifest> = new Map()
+    }
+    function get(dir: string): tools.Manifest || null {
+        if (self.seen.has(dir)) {
+            return self.found.get(dir)
+        }
+        const m = tools.findManifest(dir)
+        self.seen.add(dir)
+        if (m != null) {
+            self.found.set(dir, m!)
+        }
+        return m
+    }
+}
+
+// Each file's project settings for division and floats, written into the checker's `ctx`.
+export function settings(sources: Sources, ctx: ModuleCtx) {
+    const byDir = ByDir {}
+    const flags = (pick: (m: tools.Manifest) => boolean): boolean[] => {
+        const out: boolean[] = []
+        for (const f of sources.files) {
+            // Library modules written in Aevium always use the default settings
+            if (stdlib.avModuleOf(f.path) != null) {
+                out.push(false)
+                continue
+            }
+            const m = byDir.get(dirOf(f.path))
+            out.push(m != null && pick(m!))
+        }
+        return out
+    }
+    ctx.exactDivision = flags((m: tools.Manifest): boolean => m.divisionExact)
+    ctx.singleFloat = flags((m: tools.Manifest): boolean => m.floatSingle)
+    ctx.checkedOverflow = flags((m: tools.Manifest): boolean => m.overflowCheck)
+    ctx.fullRanges = flags((m: tools.Manifest): boolean => m.fullRanges)
+}
+
+// Where an item starts, for "something other than a `"use ..."` line has come".
+function itemAt(it: Item): Span {
+    switch (it) {
+        case Item.Fn(f): return f.name.span
+        case Item.Struct(s): return s.span
+        case Item.Enum(e): return e.span
+        case Item.Impl(i): return i.span
+        case Item.Interface(i): return i.span
+        case Item.Use(u): return u.span
+        case Item.Stmt(s): return s.span()
+    }
+}
+
+// A `let __ready$x = false` that modules.av's `load` declares before all code for a top-level variable of an
+// import cycle: its place is in the variable's file, but it is not that file's code.
+function readyFlag(it: Item): boolean {
+    if (it is Item.Stmt(s) && s.kind is StmtKind.Let(_, _, name, _, _, _)) {
+        return name.name.startsWith("__ready$")
+    }
+    return false
+}
+
+// `list[file] = on`, when there is such a file.
+function setAt(list: boolean[], file: integer, on: boolean) {
+    if (file < list.length) {
+        list[file] = on
+    }
+}
+
+// Reads and removes the `"use ..."` lines, and looks up each file's project settings. What the checker itself
+// must know (division, floats) is written into `ctx`.
+export function take(sources: Sources, prog: Program, ctx: ModuleCtx): Modes {
+    settings(sources, ctx)
+    const dirOfFile = (i: integer): string => if (i < sources.files.length) { dirOf(sources.files[i].path) } else { "" }
+    const byDir = ByDir {}
+    const lib = (i: integer): boolean => i < sources.files.length && stdlib.avModuleOf(sources.files[i].path) != null
+    const manifest = (i: integer): tools.Manifest || null => if (lib(i)) { null } else { byDir.get(dirOfFile(i)) }
+    const m0 = manifest(0)
+    let strict = m0 != null && m0!.strict
+    const staticFiles: boolean[] = []
+    for (let i = 0; i < sources.files.length; i++) {
+        const m = manifest(i)
+        staticFiles.push(m != null && m!.typingStatic)
+    }
+    const manualFiles: boolean[] = []
+    for (let i = 0; i < sources.files.length; i++) {
+        const m = manifest(i)
+        manualFiles.push(m != null && m!.memoryManual)
+    }
+    // Files in which something other than a `"use ..."` line has come.
+    const begun: Set<integer> = new Set()
+    const misplaced: Diagnostic[] = []
+    let stack: integer || null = null
+    const kept: Item[] = []
+    for (const it of prog.items) {
+        const found = directive(it)
+        if (found == null) {
+            const at = itemAt(it)
+            // Items made by the compiler itself have no place in a file
+            if (!(at.file == 0 && at.lo == 0 && at.hi == 0) && !readyFlag(it)) {
+                begun.add(at.file)
+            }
+            kept.push(it)
+            continue
+        }
+        const (d, sp) = found!
+        if (begun.has(sp.file)) {
+            misplaced.push(
+                Diagnostic.error("E0394", `\`"${d}"\` must come before the rest of the file`)
+                    .primary(sp, "a `\"use ...\"` line after other code")
+                    .note("it chooses how the whole file is read, so it goes at the top, before imports and code")
+                    .help("move this line to the top of the file"),
+            )
+            continue
+        }
+        const file = sp.file
+        switch (d) {
+            case "use strict":
+                strict = true
+                break
+            case "use static":
+                setAt(staticFiles, file, true)
+                break
+            case "use dynamic":
+                setAt(staticFiles, file, false)
+                break
+            case "use exact division":
+                setAt(ctx.exactDivision, file, true)
+                break
+            case "use whole division":
+                setAt(ctx.exactDivision, file, false)
+                break
+            case "use single floats":
+                setAt(ctx.singleFloat, file, true)
+                break
+            case "use double floats":
+                setAt(ctx.singleFloat, file, false)
+                break
+            case "use manual memory":
+                setAt(manualFiles, file, true)
+                break
+            case "use safe memory":
+                setAt(manualFiles, file, false)
+                break
+            case "use checked overflow":
+                setAt(ctx.checkedOverflow, file, true)
+                break
+            case "use wrapping overflow":
+                setAt(ctx.checkedOverflow, file, false)
+                break
+            case "use full ranges":
+                setAt(ctx.fullRanges, file, true)
+                break
+            case "use fast ranges":
+                setAt(ctx.fullRanges, file, false)
+                break
+            default:
+                if (d.startsWith("use stack ")) {
+                    // `"use stack 1G"`: the main task's stack, for the whole program, so only in its entry
+                    // file
+                    const size = firmware.parseSize(d.slice(10))
+                    if (file != 0) {
+                        misplaced.push(
+                            Diagnostic.error("E0394", `\`"${d}"\` can only be in the program's first file`)
+                                .primary(sp, "in a file that another file imports")
+                                .note("the stack of the main task belongs to the whole program, so the file that is run says it")
+                                .help("move this line to the top of the file you run or build"),
+                        )
+                    } else if (size != null && size! >= cgen.MAIN_STACK_MIN && size! <= cgen.MAIN_STACK_MAX) {
+                        stack = size
+                    } else {
+                        misplaced.push(
+                            Diagnostic.error("E0394", `\`"${d}"\` does not give a stack size`)
+                                .primary(sp, "expected a size from 1M to 16G")
+                                .help("for example `\"use stack 1G\"` (the stack of the main task; `--stack` on the command line wins)"),
+                        )
+                    }
+                } else {
+                    // `"use heap 64M"`: the heap of a freestanding program (as `--heap`, which wins)
+                    const size = if (d.startsWith("use heap ")) { firmware.parseSize(d.slice(9)) } else { null }
+                    if (size != null && size! >= 64 * 1024) {
+                        cgen.setFreeHeapDefault(size!)
+                    } else {
+                        misplaced.push(
+                            Diagnostic.error("E0394", `\`"${d}"\` does not give a heap size`)
+                                .primary(sp, "expected a size of at least 64K")
+                                .help("for example `\"use heap 64M\"` (the heap of a freestanding program; `--heap` on the command line wins)"),
+                        )
+                    }
+                }
+                break
+        }
+    }
+    prog.items = kept
+    // `fullRanges` (0.6): one warning for the whole program (the checker does the work).
+    if (ctx.fullRanges.includes(true)) {
+        misplaced.push(
+            Diagnostic.warning("W0013", "inclusive ranges end properly at the largest `integer` (`full_ranges`), so `..=` and `step` loops are slower")
+                .note("`full_ranges = true` in control/config.avc, or a `\"use full ranges\"` line, is on for this program")
+                .help("leave it off (the default) unless a loop really ends at 9223372036854775807; then such a loop never ends in native code"),
+        )
+    }
+    return Modes { strict: strict, staticFiles: staticFiles, manualFiles: manualFiles, misplaced: misplaced, stack: stack }
+}
+
+class AtFinder implements Visit {
+    declare {
+        info: Info
+        found: Span[]
+    }
+    function expr(e: Expr) {
+        if (e.kind is ExprKind.MethodCall && self.info.rawOps.get(e.id) == "at") {
+            self.found.push(e.span)
+        }
+    }
+}
+
+function visitBody(b: Block, f: Visit) {
+    for (const s of b.stmts) {
+        visitStmt(s, f)
+    }
+    if (b.tail != null) {
+        visitExprs(b.tail!, f)
+    }
+}
+
+// With safe memory (the default), a file cannot use the features that reach past the language's own checks:
+// `internal.mem`, `Type.at(address)`, `asm(...)` and `extern function`.
+export function checkMemory(prog: Program, info: Info, modes: Modes): Diagnostic[] {
+    const manual = (sp: Span): boolean => sp.file < modes.manualFiles.length && modes.manualFiles[sp.file]
+    const uses: (Span, string)[] = []
+    for (const sp of info.asmUses) {
+        uses.push((sp, "inline assembly (`asm`)"))
+    }
+    const at = AtFinder { info: info, found: [] }
+    for (const it of prog.items) {
+        if (it is Item.Use(u)) {
+            if (u.kind == UseKind.Std && u.module == "mem") {
+                uses.push((u.span, "`internal.mem` (raw memory)"))
+            }
+        } else if (it is Item.Fn(f)) {
+            if (f.external) {
+                uses.push((f.name.span, "an `extern function` (code from outside Aevium)"))
+            } else if (info.madeEq.has(f.name.name)) {
+                // Not the comparison the compiler makes for `==` on a type with `inline` fields
+            } else {
+                visitBody(f.body, at)
+            }
+        } else if (it is Item.Impl(im)) {
+            // Not the methods the parser wrote for `inline` fields: they stay inside the object
+            for (const m of im.methods) {
+                if (!writtenForMember(m)) {
+                    visitBody(m.body, at)
+                }
+            }
+        } else if (it is Item.Stmt(s)) {
+            let externConst = false
+            if (s.kind is StmtKind.Let(_, _, _, _, value, span)) {
+                if (externSymbol(value) != null) {
+                    uses.push((span, "an `extern const` (a symbol from outside Aevium)"))
+                    externConst = true
+                }
+            }
+            if (!externConst) {
+                visitStmt(s, at)
+            }
+        }
+    }
+    // `ptr<T>(address)`, `p[i]`: `check_lowlevel.av`.
+    for (const sp of info.pointerUses) {
+        uses.push((sp, "a typed pointer (`ptr<T>(address)`, `p[i]`)"))
+    }
+    for (const sp of info.inlineUses) {
+        uses.push((sp, "an `inline` field read as an object (a reference into another object)"))
+    }
+    for (const sp of at.found) {
+        uses.push((sp, "`Type.at(address)` (an object placed at an address)"))
+    }
+    uses.sort((a, b) => if (a.0.file != b.0.file) { a.0.file - b.0.file } else { a.0.lo - b.0.lo })
+    const reported: integer[] = []
+    const diags: Diagnostic[] = []
+    for (const (sp, what) of uses) {
+        // One report per file: its first use
+        if (manual(sp) || reported.includes(sp.file)) {
+            continue
+        }
+        reported.push(sp.file)
+        diags.push(
+            Diagnostic.error("E0393", `${what} needs manual memory`)
+                .primary(sp, "not allowed with safe memory")
+                .note("with safe memory (the default) a program cannot damage memory by mistake; raw memory, placed objects, assembly and outside code are the features that can")
+                .help("put the line `\"use manual memory\"` at the top of this file, or set `memory = \"manual\"` under `[language]` in control/config.avc"),
+        )
+    }
+    return diags
+}
+
+// A variable the compiler made up while rewriting the program (taking a tuple apart, a pattern's inner
+// value): there is nowhere to write its type.
+function madeUp(name: Ident, value: Expr): boolean {
+    const r = root(value)
+    return name.name.startsWith("__") || (r != null && r!.startsWith("__"))
+}
+
+// The hidden name that a tuple, array or object pattern is taken apart from (see `Parser.destructureLets`),
+// as opposed to the other names the compiler makes up.
+function patternTmp(name: string): boolean {
+    for (const p of ["__tuple", "__arr", "__obj"]) {
+        if (name.startsWith(p) && name.length > p.length) {
+            const c = name.slice(p.length, p.length + 1)
+            if (c >= "0" && c <= "9") { return true }
+        }
+    }
+    return false
+}
+
+function root(e: Expr): string || null {
+    switch (e.kind) {
+        case ExprKind.Ident(n): return n
+        case ExprKind.Field(inner, _): return root(inner)
+        case ExprKind.Index(inner, _): return root(inner)
+        case ExprKind.MethodCall(inner, _, _): return root(inner)
+        default: return null
+    }
+}
+
+// Can this type be written down exactly as the compiler worked it out?
+function writable(t: Ty): boolean {
+    switch (t) {
+        case Ty.Err: return false
+        case Ty.Infer: return false
+        case Ty.Never: return false
+        case Ty.Null: return false
+        case Ty.Void: return false
+        case Ty.Array(x): return writable(x)
+        case Ty.Nullable(x): return writable(x)
+        case Ty.Fn(ps, r): return ps.every((p) => writable(p)) && (r is Ty.Void || writable(r))
+        case Ty.App(_, xs): return xs.every((x) => writable(x))
+        default: return true
+    }
+}
+
+class Finder implements Visit {
+    declare {
+        modes: Modes
+        info: Info
+        diags: Diagnostic[]
+        // The hidden variables of patterns whose type is written as a whole, so that their parts need no
+        // types of their own.
+        typed: Set<string>
+    }
+    function isStatic(sp: Span): boolean => sp.file < self.modes.staticFiles.length && self.modes.staticFiles[sp.file]
+    function typeOf(id: integer): string || null {
+        const t = self.info.locals.get(id)
+        if (t == null || !writable(t!)) { return null }
+        return demangle(t!.show())
+    }
+    function expr(e: Expr) {
+        if (!(e.kind is ExprKind.Lambda)) { return }
+        if (!self.isStatic(e.span)) {
+            return
+        }
+        if (e.kind is ExprKind.Lambda(params, _, _)) {
+            for (const p of params) {
+                if (p.ty != null && patternTmp(p.name.name)) {
+                    self.typed.add(p.name.name)
+                }
+            }
+            for (const p of params) {
+                // Parameters the compiler made up have no place for a type: a tuple taken apart
+                if (p.ty != null || p.name.name.startsWith("__") || p.name.span == e.span) {
+                    continue
+                }
+                // Only when the type is known exactly; anything else already has its own error.
+                const d = self.info.decls.get(spanKey(p.name.span))
+                if (d == null || !writable(d!.0)) { continue }
+                const t = demangle(d!.0.show())
+                self.diags.push(
+                    Diagnostic.error("E0392", `static typing: parameter \`${p.name.name}\` needs its type written`)
+                        .primary(p.name.span, "no type here")
+                        .help(`write the type after the name, in brackets: \`(${p.name.name}: ${t}) => ...\``)
+                        .note("this file uses static typing (`typing = \"static\"` in control/config.avc, or a `\"use static\"` line); with dynamic typing the compiler takes the type from where the function is used"),
+                )
+            }
+        }
+    }
+    function stmt(s: Stmt) {
+        // Since language 0.4: loop variables and the parts of patterns need their types too.
+        const since04 = fix.atLeast(0, 4)
+        const note = "this file uses static typing (`typing = \"static\"` in control/config.avc, or a `\"use static\"` line); with dynamic typing the compiler works the type out"
+        if (s.kind is StmtKind.For(id, mutable, variable, _, _, _)) {
+            if (since04 && self.isStatic(variable.span) && !variable.name.startsWith("__")) {
+                const word = if (mutable) { "let" } else { "const" }
+                const t = self.typeOf(id) ?? "integer"
+                self.diags.push(
+                    Diagnostic.error("E0390", `static typing: the loop variable \`${variable.name}\` needs its type written`)
+                        .primary(variable.span, "no type here")
+                        .help(`write the type after the name: \`for (${word} ${variable.name}: ${t} of ...)\``)
+                        .note(note),
+                )
+            }
+            return
+        }
+        if (s.kind is StmtKind.Let(id, mutable, name, ty, value, span)) {
+            self.letStmt(id, mutable, name, ty != null, value, span, since04, note)
+        }
+    }
+    function letStmt(id: integer, mutable: boolean, name: Ident, hasTy: boolean, value: Expr, span: Span, since04: boolean, note: string) {
+        // A pattern's hidden variable with a written type: its parts are typed through it
+        const r0 = root(value)
+        if (patternTmp(name.name) && (hasTy || (r0 != null && self.typed.has(r0!)))) {
+            self.typed.add(name.name)
+        }
+        // A `comptime const` without a written type got one from the compiler: since language 0.5 it needs
+        // one written, like any `const`
+        const comptimeTyped = self.info.comptimeTyped.has(id)
+        if ((hasTy && !(comptimeTyped && fix.atLeast(0, 5))) || !self.isStatic(name.span)) {
+            return
+        }
+        // A function declared inside a function is such a `const`, made by the parser, whose types are
+        // written on the function
+        const nestedFn = value.kind is ExprKind.Lambda && value.span == span
+        const word = if (mutable) { "let" } else { "const" }
+        // A part of a pattern: `const (a, b) = pair` takes `a` and `b` from a hidden variable.
+        const partOf = if (r0 != null && patternTmp(r0!) && !name.name.startsWith("__")) { r0 } else { null }
+        if (partOf != null) {
+            const r = partOf!
+            if (since04 && !self.typed.has(r)) {
+                const t = self.typeOf(id) ?? "integer"
+                const n = name.name
+                const help = if (r.startsWith("__obj")) {
+                    `an object pattern takes its types from the whole: write the type after the pattern, as in \`${word} { ${n}, ... }: Point = ...\``
+                } else {
+                    `in a tuple or array pattern, write the type after the name (\`${n}: ${t}\`); or write the type of the whole after the pattern, as an object pattern must (\`{ x, y }: Point\`)`
+                }
+                self.diags.push(
+                    Diagnostic.error("E0390", `static typing: \`${n}\` needs its type written`)
+                        .primary(name.span, "no type here")
+                        .help(help)
+                        .note(note),
+                )
+            }
+            return
+        }
+        // A loop over a map: the checker gave the loop variable each `(key, value)` here
+        let mapEntry = false
+        if (value.kind is ExprKind.StructLit(t, _)) {
+            mapEntry = t.name == "Tuple2" && t.span.lo == t.span.hi && value.span == name.span && !name.name.startsWith("__")
+        }
+        if (mapEntry) {
+            if (since04) {
+                const t = self.typeOf(id) ?? "integer"
+                self.diags.push(
+                    Diagnostic.error("E0390", `static typing: the loop variable \`${name.name}\` needs its type written`)
+                        .primary(name.span, "no type here")
+                        .help(`write the type after the name: \`for (${word} ${name.name}: ${t} of ...)\``)
+                        .note(note),
+                )
+            }
+            return
+        }
+        if (madeUp(name, value) || nestedFn) {
+            return
+        }
+        const lt = self.info.locals.get(id)
+        const t = if (lt != null) { demangle(lt!.show()) } else { "integer" }
+        // `ref y = place` and `for (ref y of xs)` are `let`s of the hidden call `__ref(...)`
+        const rp = refPlace(value)
+        const place = rp ?? value
+        let inLoop = false
+        if (place.kind is ExprKind.Index(b, _)) {
+            if (b.kind is ExprKind.Ident(n)) {
+                inLoop = n.startsWith(REF_ARRAY)
+            }
+        }
+        const help = if (inLoop) {
+            `write the type after the name: \`for (ref ${name.name}: ${t} of ...)\``
+        } else if (comptimeTyped) {
+            `write the type after the name: \`comptime const ${name.name}: ${t} = ...\``
+        } else if (rp != null) {
+            `write the type after the name: \`ref ${name.name}: ${t} = ...\``
+        } else {
+            `write the type after the name: \`${word} ${name.name}: ${t} = ...\``
+        }
+        self.diags.push(Diagnostic.error("E0390", `static typing: \`${name.name}\` needs its type written`).primary(name.span, "no type here").help(help).note(note))
+    }
+}
+
+// A function's parameters always have their types written, patterns included.
+function typedParams(d: FnDecl, f: Finder) {
+    for (const p of d.params) {
+        if (patternTmp(p.name.name)) {
+            f.typed.add(p.name.name)
+        }
+    }
+}
+
+// With static typing, every `let` and `const` and every parameter of a `=>` function must say its type.
+export function checkStatic(prog: Program, info: Info, modes: Modes): Diagnostic[] {
+    const start: Diagnostic[] = []
+    for (const d of modes.misplaced) { start.push(d) }
+    if (!modes.staticFiles.includes(true)) {
+        return start
+    }
+    const f = Finder { modes: modes, info: info, diags: start, typed: new Set() }
+    for (const it of prog.items) {
+        if (it is Item.Stmt(s)) {
+            visitStmt(s, f)
+        } else if (it is Item.Fn(d)) {
+            if (!d.external) {
+                typedParams(d, f)
+                visitBody(d.body, f)
+            }
+        } else if (it is Item.Impl(im)) {
+            for (const m of im.methods) {
+                typedParams(m, f)
+                visitBody(m.body, f)
+            }
+        }
+    }
+    return f.diags
+}

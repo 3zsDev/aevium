@@ -1,0 +1,888 @@
+// Lexer: turns source text into tokens. Newlines are significant only as statement separators, so each token
+// records whether a newline preceded it.
+
+import { fromBytes, toBytes, fromCode } from internal.text
+import { Diagnostic, removedSpelling } from "./diag.av"
+import { Span, span as mkSpan } from "./source.av"
+import { atLeast } from "./fix.av"
+import { isAlphabetic, isAlphanumeric, isWhitespace, decodeAt, charLen, pushChar } from "./chars.av"
+
+export enum Tk {
+    Int(value: integer)
+    Float(value: number)
+    // `123n`, `0xFFn`: a `bigint` literal, as written without the `n` (digits, or `0x` and hex digits; no `_`).
+    Big(digits: string)
+    Str(pieces: StrPiece[])
+    Ident(name: string)
+    Kw(word: string)
+    P(punct: string)
+    Eof
+
+    function copy(): Tk {
+        switch (this) {
+            case Tk.Str(pieces):
+                const ps: StrPiece[] = []
+                for (const p of pieces) { ps.push(p.copy()) }
+                return Tk.Str(ps)
+            default: return this
+        }
+    }
+}
+
+export enum StrPiece {
+    Lit(text: string)
+    // Tokens of an interpolated `{expr}`, plus the span of the code inside the braces.
+    Code(tokens: Token[], span: Span)
+
+    function copy(): StrPiece {
+        switch (this) {
+            case StrPiece.Code(toks, sp):
+                const ts: Token[] = []
+                for (const t of toks) { ts.push(t.copy()) }
+                return StrPiece.Code(ts, sp)
+            default: return this
+        }
+    }
+}
+
+export class Token {
+    declare {
+        kind: Tk
+        span: Span
+        // True if a newline appeared between the previous token and this one.
+        nl: boolean
+    }
+    function copy(): Token => Token { kind: self.kind.copy(), span: self.span, nl: self.nl }
+}
+
+export const KEYWORDS: string[] = [
+    "fn", "function", "let", "const", "var", "if", "else", "while", "for", "in", "return", "break", "continue", "match",
+    "switch", "true", "false", "null", "define", "class", "enum", "interface", "new", "static", "this", "import", "export",
+    "as", "await", "try", "catch", "finally", "throw", "private", "public",
+    // Not Aevium keywords, but reserved so the parser can suggest the right one.
+    "struct", "impl", "use",
+]
+const KEYWORD_SET: Set<string> = new Set(KEYWORDS)
+
+// The keywords that were names before language 0.3.
+export const KEYWORDS_SINCE_0_3: string[] = ["private", "public"]
+
+// 0: keywords; 1: names (`private`); 2: names as `av fix` renames them (`private_`).
+let OLD_KEYWORDS = 0
+
+// While the returned guard lives (until its `drop()`), this task reads the words of `KEYWORDS_SINCE_0_3` as
+// names, as the language did before 0.3.
+export function readAsNames(): OldKeywords {
+    const before = OLD_KEYWORDS
+    OLD_KEYWORDS = 1
+    return OldKeywords { before: before }
+}
+
+// The same for `av fix`, but each such name reads as it is renamed, so that a file already renamed and a file
+// not renamed yet that it imports agree on the names.
+export function readAsRenamedNames(): OldKeywords {
+    const before = OLD_KEYWORDS
+    OLD_KEYWORDS = 2
+    return OldKeywords { before: before }
+}
+
+// While the returned guard lives, the words are keywords again (for library modules, which are written for
+// the current language whatever the project's version is).
+export function readAsKeywords(): OldKeywords {
+    const before = OLD_KEYWORDS
+    OLD_KEYWORDS = 0
+    return OldKeywords { before: before }
+}
+
+export class OldKeywords {
+    declare {
+        before: integer
+    }
+    function drop() {
+        OLD_KEYWORDS = self.before
+    }
+}
+
+const PUNCTS: string[] = [
+    "===", "!==", "...", "..=", "??=", "&&=", "||=", "**=", "**", "?.", "??", "|>", "->", "=>", "==", "!=", "<=", ">=", "&&", "||", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "..", "+", "-",
+    "*", "/", "%", "=", "<", ">", "!", "(", ")", "[", "]", "{", "}", ",", ".", ":", ";", "|", "?", "&", "^", "~",
+]
+
+const PUNCT_BYTES: (string, u8[])[][] = punctTable()
+
+function punctTable(): (string, u8[])[][] {
+    const t: (string, u8[])[][] = []
+    for (let i = 0; i < 128; i++) { t.push([]) }
+    for (const p of PUNCTS) {
+        const b = toBytes(p)
+        t[integer(b[0])].push((p, b))
+    }
+    return t
+}
+
+export function lex(text: string, file: integer, diags: Diagnostic[]): Token[] {
+    const bytes = toBytes(text)
+    // A UTF-8 byte order mark, which some Windows editors write first, is not part of the code
+    const pos = if (bytes.length >= 3 && bytes[0] == u8(0xEF) && bytes[1] == u8(0xBB) && bytes[2] == u8(0xBF)) { 3 } else { 0 }
+    return Lexer { text: bytes, file: file, pos: pos, end: bytes.length, diags: diags }.run()
+}
+
+function isIdentStart(c: integer): boolean => c == 0x5F || isAlphabetic(c)
+function isIdentChar(c: integer): boolean => c == 0x5F || isAlphanumeric(c)
+function isAsciiDigit(c: integer): boolean => c >= 0x30 && c <= 0x39
+function isAsciiHexdigit(c: integer): boolean => (c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66) || (c >= 0x41 && c <= 0x46)
+function digitValue(c: integer, radix: integer): integer {
+    let v = -1
+    if (c >= 0x30 && c <= 0x39) { v = c - 0x30 } else if (c >= 0x61 && c <= 0x7A) { v = c - 0x61 + 10 } else if (c >= 0x41 && c <= 0x5A) { v = c - 0x41 + 10 }
+    return if (v < radix) { v } else { -1 }
+}
+// The one-character text of a character.
+function charText(c: integer): string => fromCode(c)
+
+const NL = 0x0A
+const CR = 0x0D
+const SLASH = 0x2F
+const STAR = 0x2A
+const DOT = 0x2E
+const UNDERSCORE = 0x5F
+
+class Lexer {
+    declare {
+        text: u8[]
+        file: integer
+        pos: integer
+        end: integer
+        diags: Diagnostic[]
+        reported: boolean = false
+    }
+
+    function sp(lo: integer, hi: integer): Span => mkSpan(self.file, lo, hi)
+    // The text of bytes `lo..hi`.
+    function cut(lo: integer, hi: integer): string => fromBytes(self.text.slice(lo, hi))
+    function peek(): integer {
+        if (self.pos >= self.end) {
+            return -1
+        }
+        const b = self.text[self.pos]
+        if (b < u8(0x80)) { return integer(b) }
+        return decodeAt(self.text, self.pos)
+    }
+    function peek2(): integer {
+        const at = if (self.pos < self.end) { self.pos } else { self.end }
+        if (at >= self.end) { return -1 }
+        const b = self.text[at]
+        const next = at + (if (b < u8(0x80)) { 1 } else { charLen(decodeAt(self.text, at)) })
+        if (next >= self.end) { return -1 }
+        const b2 = self.text[next]
+        if (b2 < u8(0x80)) { return integer(b2) }
+        return decodeAt(self.text, next)
+    }
+    function bump(): integer {
+        const c = self.peek()
+        if (c < 0) { return -1 }
+        self.pos += charLen(c)
+        return c
+    }
+    function startsWith(p: u8[]): boolean {
+        if (self.pos + p.length > self.end) { return false }
+        for (let i = 0; i < p.length; i++) {
+            if (self.text[self.pos + i] != p[i]) { return false }
+        }
+        return true
+    }
+
+    function run(): Token[] {
+        const toks: Token[] = []
+        let nl = false
+        while (true) {
+            // Whitespace and comments.
+            const c0 = self.peek()
+            if (c0 < 0) {
+                toks.push(Token { kind: Tk.Eof, span: self.sp(self.end, self.end), nl: true })
+                return toks
+            }
+            if (c0 == NL) {
+                nl = true
+                self.bump()
+                continue
+            }
+            if (isWhitespace(c0)) {
+                self.bump()
+                continue
+            }
+            if (c0 == SLASH && self.peek2() == SLASH) {
+                const from = self.pos
+                while (true) {
+                    const c = self.peek()
+                    if (c < 0 || c == NL) {
+                        break
+                    }
+                    self.bump()
+                }
+                self.warnSlashDoc(from)
+                continue
+            }
+            if (c0 == SLASH && self.peek2() == STAR) {
+                self.blockComment()
+                continue
+            }
+            const start = self.pos
+            const c = c0
+            // `t.1.0`: after a `.`, a number is a tuple part, never a fraction.
+            let afterDot = false
+            if (toks.length > 0) {
+                const last = toks[toks.length - 1]
+                if (last.kind is Tk.P(p) && (p == "." || p == "?.") && last.span.hi == start) { afterDot = true }
+            }
+            let kind: Tk = Tk.Eof
+            if (isAsciiDigit(c)) {
+                kind = self.number(afterDot)
+            } else if (c == 0x72 && (self.peek2() == 0x22 || self.peek2() == 0x27)) {
+                // `r"C:\path"`: a raw string, whose backslashes are plain characters.
+                self.bump()
+                kind = self.rawString()
+            } else if (isIdentStart(c)) {
+                while (true) {
+                    const k = self.peek()
+                    if (k < 0 || !isIdentChar(k)) { break }
+                    self.bump()
+                }
+                const word = self.cut(start, self.pos)
+                // Spellings removed in language 0.7.
+                if (atLeast(0, 7)) {
+                    let afterIs = false
+                    if (toks.length > 0 && toks[toks.length - 1].kind is Tk.Ident(w)) { afterIs = w == "is" }
+                    let newWord: string || null = null
+                    switch (word) {
+                        case "and": newWord = "&&"; break
+                        case "or": newWord = "||"; break
+                        // `x is not T` keeps the word
+                        case "not":
+                            if (!afterIs) { newWord = "!" }
+                            break
+                        case "fn": newWord = "function"; break
+                        default: break
+                    }
+                    if (newWord != null) {
+                        self.diags.push(removedSpelling(self.sp(start, self.pos), word, newWord))
+                    }
+                }
+                switch (word) {
+                    // Word forms of the logical operators.
+                    case "and": kind = Tk.P("&&"); break
+                    case "or": kind = Tk.P("||"); break
+                    case "not": kind = Tk.P("!"); break
+                    default:
+                        if (word == "in" && atLeast(0, 7)) {
+                            // `in` is a name since language 0.7 (`for (x of xs)` is the loop).
+                            kind = Tk.Ident(word)
+                        } else if (word == "match" && atLeast(0, 7)) {
+                            // `match` too: the old `match (x) { ... }` is found by its shape.
+                            kind = Tk.Ident(word)
+                        } else if (KEYWORD_SET.has(word)) {
+                            if (KEYWORDS_SINCE_0_3.includes(word) && OLD_KEYWORDS != 0) {
+                                kind = Tk.Ident(if (OLD_KEYWORDS == 2) { `${word}_` } else { word })
+                            } else {
+                                kind = Tk.Kw(word)
+                            }
+                        } else {
+                            kind = Tk.Ident(word)
+                        }
+                }
+            } else if (c == 0x22 || c == 0x27 || c == 0x60) {
+                kind = self.string(c)
+            } else {
+                let found: string || null = null
+                if (c < 0x80) {
+                    for (const (p, pb) of PUNCT_BYTES[c]) {
+                        if (self.startsWith(pb)) {
+                            found = p
+                            self.pos += pb.length
+                            break
+                        }
+                    }
+                }
+                if (found != null) {
+                    // `===` / `!==` are accepted for JS habits; `==` is already strict.
+                    kind = Tk.P(if (found == "===") { "==" } else if (found == "!==") { "!=" } else { found })
+                } else {
+                    self.bump()
+                    let d = Diagnostic.error("E0002", `unexpected character \`${charText(c)}\``).primary(self.sp(start, self.pos), "this character is not valid here")
+                    switch (c) {
+                        case 0x26: d = d.help("use `&&` for logical and"); break
+                        case 0x23: d = d.help("comments start with `//`"); break
+                        case 0x40: case 0x24: case 0x60: d = d.help("this character has no meaning in Aevium"); break
+                        default: break
+                    }
+                    self.diags.push(d)
+                    continue
+                }
+            }
+            toks.push(Token { kind: kind, span: self.sp(start, self.pos), nl: nl })
+            nl = false
+        }
+        return toks
+    }
+
+    // W0014: a `///` line directly above a declaration (a doc comment is `/** ... */`).
+    function warnSlashDoc(from: integer) {
+        // Exactly three slashes, on the bytes `from..pos`
+        const n = self.pos - from
+        const isDoc = n >= 3 && self.text[from + 2] == u8(SLASH) && (n == 3 || self.text[from + 3] != u8(SLASH))
+        if (!isDoc || !atLeast(0, 7)) {
+            return
+        }
+        // The next line: `rest.stripPrefix('\n').or_else(|| rest.stripPrefix("\r\n"))`
+        let p = self.pos
+        if (p < self.end && self.text[p] == u8(NL)) {
+            p += 1
+        } else if (p + 1 < self.end && self.text[p] == u8(CR) && self.text[p + 1] == u8(NL)) {
+            p += 2
+        } else {
+            return
+        }
+        // Past the spaces of the line, then the word up to the first character that is
+        // not alphanumeric or `_`
+        while (p < self.end && self.text[p] != u8(NL)) {
+            const c = decodeAt(self.text, p)
+            if (!isWhitespace(c)) { break }
+            p += charLen(c)
+        }
+        const w0 = p
+        while (p < self.end) {
+            const c = decodeAt(self.text, p)
+            if (!(isAlphanumeric(c) || c == UNDERSCORE)) { break }
+            p += charLen(c)
+        }
+        const word = self.cut(w0, p)
+        const DECLS: string[] = [
+            "export", "function", "class", "define", "enum", "interface", "const", "let", "type", "declare", "async", "static", "public",
+            "private", "protected", "readonly", "abstract", "get", "set", "raw", "packed", "union", "extern", "inline", "writeonly",
+        ]
+        if (DECLS.includes(word)) {
+            self.diags.push(
+                Diagnostic.warning("W0014", "write `/** */` for a doc comment")
+                    .primary(self.sp(from, self.pos), "`///` is an ordinary comment")
+                    .help("`av fix --step 0.7` rewrites it as `/** ... */`"),
+            )
+        }
+    }
+
+    function blockComment() {
+        const start = self.pos
+        self.pos += 2
+        let depth = 1
+        while (depth > 0) {
+            const c = self.peek()
+            if (c < 0) {
+                self.diags.push(
+                    Diagnostic.error("E0003", "unterminated block comment")
+                        .primary(self.sp(start, start + 2), "comment starts here")
+                        .help("close it with `*/`"),
+                )
+                return
+            }
+            if (c == SLASH && self.peek2() == STAR) {
+                self.pos += 2
+                depth += 1
+            } else if (c == STAR && self.peek2() == SLASH) {
+                self.pos += 2
+                depth -= 1
+            } else {
+                self.bump()
+            }
+        }
+    }
+
+    // `n` right after the digits of a whole number (and not the start of a longer word): the literal is a
+    // `bigint`. Decimal and hexadecimal only.
+    function bigSuffix(start: integer, radix: integer, digits: string): Tk || null {
+        const n2 = self.peek2()
+        if (self.peek() != 0x6E || (n2 >= 0 && isIdentChar(n2))) {
+            return null
+        }
+        self.bump()
+        if (radix == 2 || radix == 8) {
+            self.diags.push(
+                Diagnostic.error("E0005", "invalid bigint literal")
+                    .primary(self.sp(start, self.pos), "binary and octal `bigint` literals do not exist")
+                    .help("write it in decimal or hexadecimal (`0xFFn`)"),
+            )
+            return Tk.Big("0")
+        }
+        return Tk.Big(if (radix == 16) { `0x${digits}` } else { digits })
+    }
+
+    // After `from`: some `_`, then a digit.
+    function digitAfterUnderscores(from: integer): boolean {
+        let i = from
+        if (i > self.end) { return false }
+        while (i < self.end && self.text[i] == u8(UNDERSCORE)) { i++ }
+        return i < self.end && isAsciiDigit(integer(self.text[i]))
+    }
+
+    // The digits of one part of a number (`radix`), with the `_` between them taken out.
+    function digitRun(radix: integer, after: string || null): string {
+        const from = self.pos
+        while (true) {
+            const c = self.peek()
+            if (c < 0 || !(digitValue(c, radix) >= 0 || c == UNDERSCORE)) { break }
+            self.bump()
+        }
+        // The run is ASCII: digits and `_`
+        const run = self.text.slice(from, self.pos)
+        const next = self.peek()
+        let bad: (Span, string, string) || null = null
+        let twice = -1
+        for (let i = 0; i + 1 < run.length; i++) {
+            if (run[i] == u8(UNDERSCORE) && run[i + 1] == u8(UNDERSCORE)) {
+                twice = i
+                break
+            }
+        }
+        if (after != null && run.length > 0 && run[0] == u8(UNDERSCORE)) {
+            const near = if (after.startsWith("`")) { `this \`_\` comes right after ${after}` } else { `this \`_\` is next to ${after}` }
+            const fix = if (after == "the point") {
+                "put `_` only between two digits: `1_000.000_5`"
+            } else if (after == "the exponent letter") {
+                "put `_` only between two digits: `1e1_000`"
+            } else {
+                "start with a digit: `0xFF_FF`"
+            }
+            bad = (self.sp(from, from + 1), near, fix)
+        } else if (twice >= 0) {
+            bad = (self.sp(from + twice, from + twice + 2), "two `_` in a row", "write one `_` between digits: `1_000`")
+        } else if (run.length > 0 && run[run.length - 1] == u8(UNDERSCORE)) {
+            const i = run.length - 1
+            const fix = "put `_` only between two digits: `1_000`"
+            const near = if (next == DOT) {
+                "this `_` is next to the point"
+            } else if ((next == 0x65 || next == 0x45) && radix == 10) {
+                "this `_` is next to the exponent letter"
+            } else {
+                "this `_` has no digit after it"
+            }
+            bad = (self.sp(from + i, from + i + 1), near, fix)
+        }
+        if (bad != null && !self.reported) {
+            self.reported = true
+            self.diags.push(Diagnostic.error("E0005", "invalid digit separator in a number").primary(bad.0, bad.1).help(bad.2))
+        }
+        const out: u8[] = []
+        for (const b of run) {
+            if (b != u8(UNDERSCORE)) { out.push(b) }
+        }
+        return fromBytes(out)
+    }
+
+    function number(afterDot: boolean): Tk {
+        const start = self.pos
+        if (afterDot) {
+            while (true) {
+                const c = self.peek()
+                if (c < 0 || !isAsciiDigit(c)) { break }
+                self.bump()
+            }
+            const v = parseI64(self.cut(start, self.pos))
+            return Tk.Int(if (v == null) { 0 } else { v })
+        }
+        let radix = 10
+        if (self.peek() == 0x30) {
+            const c2 = self.peek2()
+            if (c2 == 0x78) { radix = 16 } else if (c2 == 0x62) { radix = 2 } else if (c2 == 0x6F) { radix = 8 }
+        }
+        self.reported = false
+        if (radix != 10) {
+            self.pos += 2
+            const prefix = `\`${self.cut(start, self.pos)}\``
+            const digits = self.digitRun(radix, prefix)
+            const big = self.bigSuffix(start, radix, digits)
+            if (big != null) {
+                return big
+            }
+            // Hex, octal and binary literals may use all 64 bits (`0xFFFF_FFFF_FFFF_FFFF`).
+            const v = parseU64Radix(digits, radix)
+            if (v == null) {
+                self.diags.push(
+                    Diagnostic.error("E0005", "invalid integer literal")
+                        .primary(self.sp(start, self.pos), "this number cannot be represented as an `integer`")
+                        .note("`integer` is a 64-bit signed integer"),
+                )
+                return Tk.Int(0)
+            }
+            return Tk.Int(v)
+        }
+        const parts: string[] = [self.digitRun(10, null)]
+        let isFloat = false
+        // `1._5`: a `_` right after the point is the error, not a method call
+        const n2 = self.peek2()
+        if (self.peek() == DOT && ((n2 >= 0 && isAsciiDigit(n2)) || self.digitAfterUnderscores(self.pos + 1))) {
+            isFloat = true
+            self.bump()
+            parts.push(".")
+            parts.push(self.digitRun(10, "the point"))
+        }
+        if (self.peek() == 0x65 || self.peek() == 0x45) {
+            const save = self.pos
+            self.bump()
+            let sign: integer = -1
+            if (self.peek() == 0x2B || self.peek() == 0x2D) {
+                sign = self.bump()
+            }
+            const c = self.peek()
+            if ((c >= 0 && isAsciiDigit(c)) || self.digitAfterUnderscores(self.pos)) {
+                isFloat = true
+                parts.push("e")
+                if (sign >= 0) { parts.push(charText(sign)) }
+                parts.push(self.digitRun(10, "the exponent letter"))
+            } else {
+                self.pos = save
+            }
+        }
+        const text = parts.join("")
+        if (!isFloat) {
+            const big = self.bigSuffix(start, 10, text)
+            if (big != null) {
+                return big
+            }
+        }
+        if (isFloat) {
+            // The text is always a valid float here: digits, a point with digits, an exponent with digits
+            return Tk.Float(number(text))
+        }
+        const v = parseI64(text)
+        if (v == null) {
+            self.diags.push(
+                Diagnostic.error("E0005", "integer literal is too large")
+                    .primary(self.sp(start, self.pos), "does not fit in a 64-bit `integer`")
+                    .note(`the largest \`integer\` is ${9223372036854775807}`)
+                    .help("if you meant a floating point number, add `.0`"),
+            )
+            return Tk.Int(0)
+        }
+        return Tk.Int(v)
+    }
+
+    // `"..."` and `'...'` are plain strings; `` `...${expr}...` `` is a template string with interpolation
+    // that may span several lines.
+    function string(quote: integer): Tk {
+        const start = self.pos
+        const template = quote == 0x60
+        self.bump() // opening quote
+        const pieces: StrPiece[] = []
+        let buf: u8[] = []
+        while (true) {
+            const c = self.peek()
+            if (c < 0) {
+                self.unterminated(start, quote)
+                break
+            }
+            if (c == quote) {
+                self.bump()
+                break
+            }
+            if (c == NL && !template) {
+                self.unterminated(start, quote)
+                break
+            }
+            if (c == 0x24 && !template && self.peek2() == 0x7B) {
+                const at = self.pos
+                self.diags.push(
+                    Diagnostic.warning("W0002", "`\${...}` only works inside backtick strings")
+                        .primary(self.sp(at, at + 2), "this is plain text in a quoted string")
+                        .help("use backticks to insert a value: `total: \${total}`"),
+                )
+                buf.push(u8(0x24))
+                self.bump()
+                continue
+            }
+            if (c == 0x5C) {
+                const escStart = self.pos
+                self.bump()
+                const e = self.bump()
+                switch (e) {
+                    case 0x6E: buf.push(u8(0x0A)); break
+                    case 0x74: buf.push(u8(0x09)); break
+                    case 0x72: buf.push(u8(0x0D)); break
+                    case 0x30: buf.push(u8(0)); break
+                    case 0x5C: case 0x22: case 0x27: case 0x60: case 0x24: case 0x7B: case 0x7D:
+                        buf.push(u8(e))
+                        break
+                    default:
+                        if (e == 0x75 && self.peek() == 0x7B) {
+                            self.bump()
+                            const hs = self.pos
+                            while (true) {
+                                const h = self.peek()
+                                if (h < 0 || !isAsciiHexdigit(h)) { break }
+                                self.bump()
+                            }
+                            const hex = self.text.slice(hs, self.pos)
+                            const ok = self.peek() == 0x7D
+                            if (ok) {
+                                self.bump()
+                            }
+                            const ch = charFromHex(hex)
+                            if (ch >= 0 && ok) {
+                                pushChar(buf, ch)
+                            } else {
+                                self.diags.push(
+                                    Diagnostic.error("E0004", "invalid unicode escape")
+                                        .primary(self.sp(escStart, self.pos), "")
+                                        .help("write it as `\\u{1F600}` with 1-6 hex digits"),
+                                )
+                            }
+                        } else if (e == 0x78 || e == 0x75) {
+                            // `\x41`: a character by two hex digits (`\xE9` is é, as in JavaScript);`\u0041`: by four.
+                            const want = if (e == 0x78) { 2 } else { 4 }
+                            const hs = self.pos
+                            while (true) {
+                                const h = self.peek()
+                                if (!(self.pos - hs < want && h >= 0 && isAsciiHexdigit(h))) { break }
+                                self.bump()
+                            }
+                            const hex = self.text.slice(hs, self.pos)
+                            const ch = if (hex.length == want) { charFromHex(hex) } else { -1 }
+                            if (ch >= 0) {
+                                pushChar(buf, ch)
+                            } else {
+                                self.diags.push(
+                                    Diagnostic.error("E0004", `invalid escape \`${self.cut(escStart, self.pos)}\``)
+                                        .primary(self.sp(escStart, self.pos), "")
+                                        .help(if (e == 0x78) {
+                                            "write exactly two hex digits, as in `\\x41`; for other characters use `\\u20AC` or `\\u{1F600}`"
+                                        } else {
+                                            "write exactly four hex digits, as in `\\u00E9`, or `\\u{1F600}` with 1-6 digits"
+                                        }),
+                                )
+                            }
+                        } else {
+                            const shownEsc = if (e < 0) { "" } else { charText(e) }
+                            self.diags.push(
+                                Diagnostic.error("E0004", `unknown escape sequence \`\\${shownEsc}\``)
+                                    .primary(self.sp(escStart, self.pos), "unknown escape")
+                                    .note("valid escapes: \\n \\t \\r \\0 \\\\ \\\" \\' \\` \\$ \\x41 \\u0041 \\u{...}; or write a raw string: r\"C:\\path\""),
+                            )
+                        }
+                }
+                continue
+            }
+            if (c == 0x24 && template && self.peek2() == 0x7B) {
+                const open = self.pos
+                self.pos += 2
+                const codeStart = self.pos
+                const close = self.findInterpEnd(codeStart)
+                if (close >= 0) {
+                    if (buf.length > 0) {
+                        pieces.push(StrPiece.Lit(fromBytes(buf)))
+                        buf = []
+                    }
+                    const span = self.sp(codeStart, close)
+                    if (self.blank(codeStart, close)) {
+                        self.diags.push(
+                            Diagnostic.error("E0006", "empty interpolation in string")
+                                .primary(self.sp(open, close + 1), "expected an expression inside `\${}`")
+                                .help("to write a literal `\${`, escape it: `\\\${`"),
+                        )
+                    } else {
+                        const toks = Lexer { text: self.text, file: self.file, pos: codeStart, end: close, diags: self.diags }.run()
+                        pieces.push(StrPiece.Code(toks, span))
+                    }
+                    self.pos = close + 1
+                } else {
+                    self.diags.push(
+                        Diagnostic.error("E0006", "unterminated interpolation in string")
+                            .primary(self.sp(open, open + 2), "this `\${` is never closed")
+                            .help("close it with `}`, or write `\\\${` for a literal `\${`"),
+                    )
+                    // Skip to the end of the line to recover.
+                    while (true) {
+                        const k = self.peek()
+                        if (k < 0 || k == NL) { break }
+                        self.bump()
+                    }
+                    break
+                }
+                continue
+            }
+            const n = charLen(c)
+            for (let i = 0; i < n; i++) { buf.push(self.text[self.pos + i]) }
+            self.bump()
+        }
+        if (buf.length > 0 || pieces.length == 0) {
+            pieces.push(StrPiece.Lit(fromBytes(buf)))
+        }
+        return Tk.Str(pieces)
+    }
+
+    // Whether there is only white space from `lo` to `hi`.
+    function blank(lo: integer, hi: integer): boolean {
+        let i = lo
+        while (i < hi) {
+            const c = decodeAt(self.text, i)
+            if (!isWhitespace(c)) { return false }
+            i += charLen(c)
+        }
+        return true
+    }
+
+    // After the `r` of `r"..."` / `r'...'`: the text up to the closing quote, as it is written (no escapes,
+    // no `${...}`), on one line.
+    function rawString(): Tk {
+        const start = self.pos - 1
+        const quote = self.bump()
+        const from = self.pos
+        while (true) {
+            const c = self.peek()
+            if (c == quote) { break }
+            if (c < 0 || c == NL) {
+                self.unterminated(start, quote)
+                return Tk.Str([StrPiece.Lit(self.cut(from, self.pos))])
+            }
+            self.bump()
+        }
+        const s = self.cut(from, self.pos)
+        self.bump()
+        return Tk.Str([StrPiece.Lit(s)])
+    }
+
+    // Find the `}` closing an interpolation that starts at `from`, skipping nested braces and nested string
+    // literals (-1: none).
+    function findInterpEnd(from: integer): integer {
+        const b = self.text
+        let i = from
+        let depth = 0
+        while (i < self.end) {
+            const x = integer(b[i])
+            if (x == 0x7B) {
+                depth += 1
+            } else if (x == 0x7D) {
+                if (depth == 0) {
+                    return i
+                }
+                depth -= 1
+            } else if (x == 0x22 || x == 0x27 || x == 0x60) {
+                const q = b[i]
+                i += 1
+                while (i < self.end && b[i] != q && (q == u8(0x60) || b[i] != u8(NL))) {
+                    if (b[i] == u8(0x5C)) {
+                        i += 1
+                    }
+                    i += 1
+                }
+            }
+            i += 1
+        }
+        return -1
+    }
+
+    function unterminated(start: integer, quote: integer) {
+        const help = if (quote == 0x60) {
+            "add a closing backtick (`)"
+        } else {
+            `add a closing \`${charText(quote)}\` before the end of the line (use backticks for multi-line strings)`
+        }
+        self.diags.push(
+            Diagnostic.error("E0001", "unterminated string literal")
+                .primary(self.sp(start, start + 1), "this string is never closed")
+                .help(help),
+        )
+    }
+}
+
+function charFromHex(hex: u8[]): integer {
+    if (hex.length == 0) { return -1 }
+    let v = 0
+    for (const h of hex) {
+        v = v * 16 + digitValue(integer(h), 16)
+        // Anything past 0x10FFFF is no character, also when it would not fit in a `u32`
+        if (v > 0x10FFFF) { return -1 }
+    }
+    if (v >= 0xD800 && v <= 0xDFFF) { return -1 }
+    return v
+}
+
+export function parseI64(s: string): integer || null {
+    const b = toBytes(s)
+    let i = 0
+    let neg = false
+    if (b.length > 0 && (b[0] == u8(0x2B) || b[0] == u8(0x2D))) {
+        neg = b[0] == u8(0x2D)
+        i = 1
+    }
+    if (i >= b.length) { return null }
+    let v = 0
+    for (; i < b.length; i++) {
+        const d = integer(b[i]) - 0x30
+        if (d < 0 || d > 9) { return null }
+        // Accumulate as a negative number: -9223372036854775808 fits
+        if (v < (-9223372036854775807 - 1 + d) / 10) { return null }
+        v = v * 10 - d
+    }
+    if (neg) { return v }
+    if (v == -9223372036854775807 - 1) { return null }
+    return -v
+}
+
+// The number `digits` stand for in radix 2, 8 or 16 (the digits are valid ones), as the `integer`
+// with the same 64 bits; null when empty or past 64 bits.
+function parseU64Radix(s: string, radix: integer): integer || null {
+    const b = toBytes(s)
+    if (b.length == 0) { return null }
+    const bits = if (radix == 16) { 4 } else if (radix == 8) { 3 } else { 1 }
+    let v = 0
+    for (const x of b) {
+        // The bits about to be shifted out must be zero
+        if ((v >>> (64 - bits)) != 0) { return null }
+        v = (v << bits) | digitValue(integer(x), radix)
+    }
+    return v
+}
+
+// The one rule of `_` in numbers, for `av fmt` and the editor's grey digit hints: a decimal literal whose
+// whole-number part has 5 or more digits is written with `_` every three digits from the right.
+export function digitGroups(lit: string): (string, integer[]) || null {
+    const b = toBytes(lit)
+    if (b.length == 0 || !isAsciiDigit(integer(b[0]))) { return null }
+    if (lit.startsWith("0x") || lit.startsWith("0b") || lit.startsWith("0o")) { return null }
+    let whole = b.length
+    for (let i = 0; i < b.length; i++) {
+        if (!isAsciiDigit(integer(b[i])) && b[i] != u8(UNDERSCORE)) {
+            whole = i
+            break
+        }
+    }
+    const digits: u8[] = []
+    for (let i = 0; i < whole; i++) {
+        if (b[i] != u8(UNDERSCORE)) { digits.push(b[i]) }
+    }
+    if (digits.length < 5) {
+        return null
+    }
+    const out: u8[] = []
+    const at: integer[] = []
+    for (let i = 0; i < digits.length; i++) {
+        if (i > 0 && (digits.length - i) % 3 == 0) {
+            out.push(u8(UNDERSCORE))
+            at.push(i)
+        }
+        out.push(digits[i])
+    }
+    for (let i = whole; i < b.length; i++) { out.push(b[i]) }
+    return (fromBytes(out), at)
+}
+
+// `digitGroups` of the number token `i` of `toks` (made from the text `b`); a tuple part (`t.10000`) is not a
+// number.
+export function groupedNumber(b: u8[], toks: Token[], i: integer): (string, integer[]) || null {
+    const t = toks[i]
+    if (!(t.kind is Tk.Int || t.kind is Tk.Float || t.kind is Tk.Big)) {
+        return null
+    }
+    if (i > 0 && toks[i - 1].kind is Tk.P(p) && (p == "." || p == "?.") && toks[i - 1].span.hi == t.span.lo) {
+        return null
+    }
+    // `text.get(lo..hi)?`: null when the span is not inside the text
+    if (t.span.hi > b.length || t.span.lo > t.span.hi) { return null }
+    return digitGroups(fromBytes(b.slice(t.span.lo, t.span.hi)))
+}

@@ -1,0 +1,2300 @@
+// The checker's part for features that are rewritten into what the backends already know, so every target
+// gives the same results.
+
+import { Span, span, demangle } from "./source.av"
+import { Diagnostic } from "./diag.av"
+import {
+    Expr, ExprKind, Stmt, StmtKind, Block, Ident, Arg, Arm, Pattern, Param, TypeExpr, TypeKind, FnDecl, Mods, Program, Item,
+    EnumDecl, Variant, InterpPart, RawMember, RawMemberKind, BinOp, UnOp, NodeId, VisitMut, walkType, walkProgramExprs,
+    NON_NULL_MESSAGE, OR_TYPE, CAUGHT_PREFIX, ANY_OP_EQ,
+} from "./ast.av"
+import { DEFER_SLOT, TRY_MARK, ELSE_MARK } from "./parser.av"
+import { atLeast, NOTE_CLASS_IDENTITY, NOTE_NESTED_TEXT } from "./fix.av"
+import { isTuple } from "./modules.av"
+import { isHiddenField } from "./check_genops.av"
+import { paramHasOp } from "./check_v06.av"
+import { names08Member } from "./check_names08.av"
+import {
+    Checker, Ty, NumKind, FnSig, CallKind, IdentRes, sameTy, compat, widens, an, subst, onFirmware, fieldPath, spanKey, nonNull,
+    hasParams, pairKey,
+} from "./check.av"
+
+export class DecidedState {
+    declare {
+        // Operations to check for overflow (by expression id): the operator (`null`: unary minus) and the
+        // sized type.
+        overflow: Map<integer, (BinOp || null, NumKind)> = new Map()
+        // The types declared with `class` (they compare by identity unless they have `operator ==`).
+        classes: Set<string> = new Set()
+        // The equality functions made so far: the type (as text) -> the function's name.
+        eqFns: Map<string, string> = new Map()
+        // Functions made while checking, whose bodies are checked at the end (`checkMadeFns`).
+        made: FnDecl[] = []
+        // Each enum's declaration after its name: the places of the names `eqFn`'s patterns bind
+        // (`bindPlaces`).
+        enumText: Map<string, Span> = new Map()
+        // The last place `bindPlaces` gave out in each enum's declaration.
+        enumPlaces: Map<string, integer> = new Map()
+        // The expression checked next is an operand of arithmetic: a whole number there is not turned into a
+        // `number` on its own.
+        noWiden: boolean = false
+    }
+}
+
+// How `binaryRewrite` turns an operation on objects into calls.
+export enum BinPlan {
+    // `a.method(b)`; with `swap`, `b.method(a)` (both still worked out left to right); with `negate`,
+    // `!(...)`.
+    Method(name: string, swap: boolean, negate: boolean)
+    // `__eqN(a, b)`: equality by content; with `negate`, `!(...)`.
+    Content(func: string, negate: boolean, note: boolean)
+}
+
+// The hidden call in the functions `showFn` makes: the text of a part of a value (`nestedText`).
+export const NESTED_TEXT = "__nested_text"
+
+// `let __dvN = __defer_slot()`, written by the parser before the `try` of a plain block with `defer` whose
+// last expression may be its value (`Parser.lowerDefers`).
+export function deferSlot(s: Stmt): boolean {
+    if (s.kind is StmtKind.Let(_, _, _, _, value, _)) {
+        if (value.kind is ExprKind.Call(callee, args)) {
+            if (args.length == 0 && callee.kind is ExprKind.Ident(n)) { return n == DEFER_SLOT }
+        }
+    }
+    return false
+}
+
+// Makes syntax-tree nodes with new ids, for code the checker writes and then checks itself.
+class Mk {
+    declare {
+        c: Checker
+        sp: Span
+    }
+    function e(kind: ExprKind): Expr {
+        self.c.nextId += 1
+        return Expr { id: self.c.nextId, span: self.sp, kind: kind }
+    }
+    function id(): NodeId {
+        self.c.nextId += 1
+        return self.c.nextId
+    }
+    function name(n: string): Expr => self.e(ExprKind.Ident(n))
+    function ident(n: string): Ident => Ident { name: n, span: self.sp }
+    function field(base: Expr, f: string): Expr {
+        const fi = self.ident(f)
+        return self.e(ExprKind.Field(base, fi))
+    }
+    function bin(op: BinOp, a: Expr, b: Expr): Expr => self.e(ExprKind.Binary(op, a, b))
+    function negated(a: Expr): Expr => self.e(ExprKind.Unary(UnOp.Not, a))
+    function method(recv: Expr, m: string, args: Expr[]): Expr {
+        const mi = self.ident(m)
+        const xs: Arg[] = []
+        for (const v of args) { xs.push(Arg { name: null, value: v }) }
+        return self.e(ExprKind.MethodCall(recv, mi, xs))
+    }
+    function call(f: string, args: Expr[]): Expr {
+        const callee = self.name(f)
+        const xs: Arg[] = []
+        for (const v of args) { xs.push(Arg { name: null, value: v }) }
+        return self.e(ExprKind.Call(callee, xs))
+    }
+    function ret(v: Expr): Stmt => Stmt { kind: StmtKind.Return(v, self.sp) }
+    function ifThen(cond: Expr, then: Stmt[]): Stmt {
+        const b = Block { stmts: then, tail: null, span: self.sp }
+        return Stmt { kind: StmtKind.Expr(self.e(ExprKind.If(cond, b, null))) }
+    }
+    function letStmt(n: string, value: Expr, mutable: boolean): Stmt {
+        const id = self.id()
+        return Stmt { kind: StmtKind.Let(id, mutable, self.ident(n), null, value, self.sp) }
+    }
+    // `x!`.
+    function surely(x: Expr): Expr {
+        const msg = self.e(ExprKind.Str(NON_NULL_MESSAGE))
+        const stop = self.call("panic", [msg])
+        return self.bin(BinOp.Coalesce, x, stop)
+    }
+}
+
+// The type `t` as it would be written (for the parameters of functions the checker makes).
+export function typeExpr(t: Ty, sp: Span): TypeExpr {
+    switch (t) {
+        case Ty.Int: return named("integer", sp)
+        case Ty.Float: return named("number", sp)
+        case Ty.Num(k): return named(k.typeName(), sp)
+        case Ty.Bool: return named("boolean", sp)
+        case Ty.Str: return named("string", sp)
+        case Ty.Array(x): return TypeExpr { kind: TypeKind.Array(typeExpr(x, sp), sp) }
+        case Ty.Nullable(x): return TypeExpr { kind: TypeKind.Nullable(typeExpr(x, sp), sp) }
+        case Ty.Struct(n): return named(n, sp)
+        case Ty.Enum(n): return named(n, sp)
+        case Ty.Interface(n): return named(n, sp)
+        case Ty.Param(n, _): return named(n, sp)
+        case Ty.App(n, xs):
+            const args: TypeExpr[] = []
+            for (const x of xs) { args.push(typeExpr(x, sp)) }
+            return TypeExpr { kind: TypeKind.Applied(Ident { name: n, span: sp }, args, sp) }
+        case Ty.Fn(ps, r):
+            const params: TypeExpr[] = []
+            for (const x of ps) { params.push(typeExpr(x, sp)) }
+            return TypeExpr { kind: TypeKind.Fn(params, typeExpr(r, sp), sp) }
+        case Ty.Void: return named("void", sp)
+        // `check_unions`: a literal type by its text, a union as the parser writes it
+        case Ty.Lit(s): return named(s, sp)
+        case Ty.Union(ms):
+            let acc = typeExpr(ms[0], sp)
+            for (let i = 1; i < ms.length; i++) {
+                acc = TypeExpr { kind: TypeKind.Applied(Ident { name: OR_TYPE, span: sp }, [acc, typeExpr(ms[i], sp)], sp) }
+            }
+            return acc
+        default: return named("any", sp)
+    }
+}
+
+function named(n: string, sp: Span): TypeExpr => TypeExpr { kind: TypeKind.Named(Ident { name: n, span: sp }) }
+
+// The name of an object type (`Ty.Struct(n)` or `Ty.App(n, _)`).
+function objName(t: Ty): string || null {
+    if (t is Ty.Struct(n)) { return n }
+    if (t is Ty.App(n, _)) { return n }
+    return null
+}
+
+// Does the type of objects `t` have the instance method `m` (an `operator` method, `toString`)?
+export function objectMethod(c: Checker, t: Ty, m: string): boolean {
+    const n = objName(t)
+    if (n == null) { return false }
+    const si = c.info.structs.get(n)
+    if (si == null || si.variants != null) { return false }
+    const sig = si.methods.get(m)
+    return sig != null && sig.1
+}
+
+// In generic code the comparison cannot be chosen here: `a == b` with `T[]` stays `==`, which each target
+// compares as an `any` does, by contents.
+function hasParamFn(t: Ty): boolean {
+    switch (t) {
+        case Ty.Param(_, _): return true
+        case Ty.Array(x): return hasParamFn(x)
+        case Ty.Nullable(x): return hasParamFn(x)
+        case Ty.App(_, xs): return xs.some((x) => hasParamFn(x))
+        case Ty.Fn(ps, r): return ps.some((x) => hasParamFn(x)) || hasParamFn(r)
+        default: return false
+    }
+}
+
+// Is `==` on values of type `t` a comparison of their contents: a `define` object (field by field), an array
+// (item by item), a map or set, or `T | null` of those?
+function byContent(c: Checker, t: Ty): boolean {
+    if (hasParamFn(t)) { return false }
+    // A type with `operator ==` is compared with it everywhere: also as `T || null`, in arrays and by
+    // `contains` / `indexOf`
+    const n = objName(t)
+    if (n != null && objectMethod(c, t, "__op_eq")) { return true }
+    // An enum whose payloads hold such values: variant by variant, `enumByContent`
+    if (enumVariants(c, t) != null) { return enumByContent(c, t, []) }
+    if (n != null) {
+        if (c.ds.classes.has(n) || isTuple(n) || c.info.unionTypes.has(n)) { return false }
+        if (n == "Map" || n == "Set") { return true }
+        const si = c.info.structs.get(n)
+        return si != null && si.variants == null
+    }
+    if (t is Ty.Array) { return true }
+    if (t is Ty.Nullable(x)) { return byContent(c, x) }
+    return false
+}
+
+// The variants of the enum type `t`, with the payloads' types for its type arguments (`null`: `t` is not an
+// enum; the hidden `T || Error` enum neither).
+function enumVariants(c: Checker, t: Ty): (string, (string, Ty)[])[] || null {
+    let n = ""
+    if (t is Ty.Enum(x)) {
+        n = x
+    } else if (t is Ty.Struct(x)) {
+        n = x
+    } else if (t is Ty.App(x, _)) {
+        n = x
+    } else {
+        return null
+    }
+    if (n == OR_TYPE) { return null }
+    const si = c.info.structs.get(n)
+    if (si == null) { return null }
+    const vs = si.variants
+    if (vs == null) { return null }
+    let map: Map<string, Ty> = new Map()
+    if (t is Ty.App(_, xs)) { map = typeArgsOf(c, n, xs) }
+    const out: (string, (string, Ty)[])[] = []
+    for (const (v, fs) of vs) {
+        const parts: (string, Ty)[] = []
+        for (const (f, ft) of fs) { parts.push((f, subst(ft, map))) }
+        out.push((v, parts))
+    }
+    return out
+}
+
+// Does `==` on the enum `t` need to compare a payload by content: a `value class`, an array, a map or set, an
+// object with `operator ==`, or such a value in a tuple, a `T || null` or another enum's payload?
+function enumByContent(c: Checker, t: Ty, seen: string[]): boolean {
+    if (t is Ty.Nullable(x)) { return enumByContent(c, x, seen) }
+    if (t is Ty.App(n, xs)) {
+        if (isTuple(n)) { return xs.some((x) => enumByContent(c, x, seen)) }
+    }
+    const vs = enumVariants(c, t)
+    if (vs == null) { return byContent(c, t) }
+    const key = t.show()
+    if (seen.includes(key)) { return false }
+    seen.push(key)
+    return vs.some((v) => v.1.some((f) => enumByContent(c, f.1, seen)))
+}
+
+// `==` / `!=` / `contains` / `indexOf` on objects of a data class of another module compares identity since
+// language 0.7; `av fix --step 0.7` lists the site.
+export function noteClassIdentity(c: Checker, t0: Ty, sp: Span) {
+    let t = t0
+    if (t0 is Ty.Nullable(x)) { t = x }
+    const n = objName(t)
+    if (n == null) { return }
+    const si = c.info.structs.get(n)
+    if (si == null) { return }
+    if (si.variants != null || si.span.file == sp.file || si.methods.has("constructor") || si.methods.has("__op_eq")) { return }
+    if (!c.ds.classes.has(n) || isTuple(n) || c.info.unionTypes.has(n)) { return }
+    c.info.versionNotes.push((NOTE_CLASS_IDENTITY, sp))
+}
+
+// What `a op b` becomes when an operand is an object: a call of an `operator` method, or of an equality
+// function. `null`: the operation stays as it is.
+export function binaryPlan(c: Checker, op: BinOp, ta: Ty, tb: Ty, sp: Span): BinPlan || null {
+    const has = (m: string): boolean => objectMethod(c, ta, m)
+    const tbNull = tb is Ty.Nullable
+    let plan: BinPlan || null = null
+    if (op == BinOp.Add && has("__op_add")) {
+        plan = BinPlan.Method("__op_add", false, false)
+    } else if (op == BinOp.Sub && has("__op_sub")) {
+        plan = BinPlan.Method("__op_sub", false, false)
+    } else if (op == BinOp.Mul && has("__op_mul")) {
+        plan = BinPlan.Method("__op_mul", false, false)
+    } else if (op == BinOp.Div && has("__op_div")) {
+        plan = BinPlan.Method("__op_div", false, false)
+    } else if (op == BinOp.Rem && has("__op_rem")) {
+        plan = BinPlan.Method("__op_rem", false, false)
+    } else if (op == BinOp.Pow && has("__op_pow")) {
+        plan = BinPlan.Method("__op_pow", false, false)
+    } else if (op == BinOp.Eq && has("__op_eq") && !tbNull) {
+        // `p == maybe` with `maybe: P || null`: compared as two `P || null`, below, the same as `maybe == p`
+        plan = BinPlan.Method("__op_eq", false, false)
+    } else if (op == BinOp.Ne && has("__op_eq") && !tbNull) {
+        plan = BinPlan.Method("__op_eq", false, true)
+    } else if (op == BinOp.Lt && has("__op_lt")) {
+        plan = BinPlan.Method("__op_lt", false, false)
+    } else if (op == BinOp.Gt && has("__op_lt")) {
+        plan = BinPlan.Method("__op_lt", true, false)
+    } else if (op == BinOp.Le && has("__op_lt")) {
+        plan = BinPlan.Method("__op_lt", true, true)
+    } else if (op == BinOp.Ge && has("__op_lt")) {
+        plan = BinPlan.Method("__op_lt", false, true)
+    }
+    if (plan != null) { return plan }
+    // `==` on `define` objects and arrays: by content.
+    if (!(op == BinOp.Eq || op == BinOp.Ne) || !atLeast(0, 4) || ta == Ty.Null || tb == Ty.Null) { return null }
+    const t = if (ta is Ty.Nullable) { ta } else if (tb is Ty.Nullable) { tb } else { ta }
+    if (!compat(t, ta) || !compat(t, tb)) { return null }
+    if (!byContent(c, t)) {
+        noteClassIdentity(c, t, sp)
+        return null
+    }
+    const func = eqFn(c, t, sp)
+    const note = enumVariants(c, nonNull(t)) == null
+    return BinPlan.Content(func, op == BinOp.Ne, note)
+}
+
+// The classes with `operator ==` among the members of a general union on either side of `==` / `!=` (empty:
+// the comparison stays as it is).
+export function unionEqClasses(c: Checker, ta: Ty, tb: Ty): Ty[] {
+    const out: Ty[] = []
+    for (const t0 of [ta, tb]) {
+        let t = t0
+        if (t0 is Ty.Nullable(x)) { t = x }
+        if (t is Ty.Union(ms)) {
+            for (const m of ms) {
+                if (objectMethod(c, m, "__op_eq") && !out.some((o) => sameTy(o, m))) { out.push(m) }
+            }
+        }
+    }
+    return out
+}
+
+// `a == b` where a side is a union that holds a class with `operator ==`: the two values are compared with
+// the operator when both are objects of that class, else as `any` values.
+export function unionEqRewrite(c: Checker, op: BinOp, classes: Ty[], a: Expr, b: Expr, sp: Span): ExprKind {
+    const mk = Mk { c: c, sp: sp }
+    const n = mk.id()
+    const l = `__ul${n}`
+    const r = `__ur${n}`
+    const anyTe = TypeExpr { kind: TypeKind.Named(mk.ident("any")) }
+    const stmts: Stmt[] = [mk.letStmt(l, a, false), mk.letStmt(r, b, false)]
+    for (const s of stmts) {
+        if (s.kind is StmtKind.Let(id, m, name, _, value, at)) {
+            s.kind = StmtKind.Let(id, m, name, anyTe.copy(), value, at)
+        }
+    }
+    const lv0 = mk.name(l)
+    const rv0 = mk.name(r)
+    let chain = mk.bin(BinOp.Eq, lv0, rv0)
+    for (let i = classes.length - 1; i >= 0; i--) {
+        const cl = classes[i]
+        const lv = mk.name(l)
+        const rv = mk.name(r)
+        const lv2 = mk.name(l)
+        const rv2 = mk.name(r)
+        const cond = mk.e(ExprKind.Is(lv, typeExpr(cl, sp), false))
+        const both = mk.e(ExprKind.Is(rv, typeExpr(cl, sp), false))
+        const same = mk.bin(BinOp.Eq, lv2, rv2)
+        const yes = mk.bin(BinOp.And, both, same)
+        const then = Block { stmts: [], tail: yes, span: sp }
+        const els = mk.e(ExprKind.Block(Block { stmts: [], tail: chain, span: sp }))
+        chain = mk.e(ExprKind.If(cond, then, els))
+    }
+    const result = if (op == BinOp.Ne) { mk.negated(chain) } else { chain }
+    return ExprKind.Block(Block { stmts: stmts, tail: result, span: sp })
+}
+
+// Two tuples of one type, at least one of which may be null?
+export function maybeTuples(ta: Ty, tb: Ty): boolean {
+    if (!(ta is Ty.Nullable || tb is Ty.Nullable)) { return false }
+    const a = objName(nonNull(ta))
+    const b = objName(nonNull(tb))
+    return a != null && a == b && isTuple(a)
+}
+
+// `a == b` of tuples that may be null: both null, or neither and their parts are equal.
+export function maybeTupleEq(c: Checker, op: BinOp, a: Expr, b: Expr, sp: Span): ExprKind {
+    const mk = Mk { c: c, sp: span(sp.file, sp.lo, sp.lo) }
+    const n = mk.id()
+    const l = `__ml${n}`
+    const r = `__mr${n}`
+    const stmts: Stmt[] = [mk.letStmt(l, a, false), mk.letStmt(r, b, false)]
+    mk.sp = sp
+    const isNull = (name: string): Expr => {
+        const v = mk.name(name)
+        const nothing = mk.e(ExprKind.Null)
+        return mk.bin(BinOp.Eq, v, nothing)
+    }
+    const block = (x: Expr): Block => Block { stmts: [], tail: x, span: sp }
+    const both = isNull(r)
+    const lv = mk.name(l)
+    const rv = mk.name(r)
+    const same = mk.bin(BinOp.Eq, lv, rv)
+    const no = mk.e(ExprKind.Bool(false))
+    const inner = mk.e(ExprKind.If(isNull(r), block(no), mk.e(ExprKind.Block(block(same)))))
+    const outer = mk.e(ExprKind.If(isNull(l), block(both), mk.e(ExprKind.Block(block(inner)))))
+    return ExprKind.Block(Block { stmts: stmts, tail: if (op == BinOp.Ne) { mk.negated(outer) } else { outer }, span: sp })
+}
+
+// Is the expression a plain name or literal (`binaryRewrite`)?
+function simpleOperand(x: Expr): boolean {
+    return x.kind is ExprKind.Ident || x.kind is ExprKind.Int || x.kind is ExprKind.Float || x.kind is ExprKind.Str || x.kind is ExprKind.Bool
+}
+
+// The expression `a op b` becomes (see `binaryPlan`); it is checked again by the caller.
+export function binaryRewrite(c: Checker, plan: BinPlan, op: BinOp, a: Expr, b: Expr, sp: Span): ExprKind {
+    const mk = Mk { c: c, sp: sp }
+    switch (plan) {
+        case BinPlan.Method(name, swap, negate):
+            // The two sides are worked out left to right
+            if (swap && !(simpleOperand(a) && simpleOperand(b))) {
+                const n = mk.id()
+                const l = `__opl${n}`
+                const r = `__opr${n}`
+                const stmts: Stmt[] = [mk.letStmt(l, a, false), mk.letStmt(r, b, false)]
+                const lv = mk.name(l)
+                const rv = mk.name(r)
+                let call = mk.method(rv, name, [lv])
+                if (negate) { call = mk.negated(call) }
+                return ExprKind.Block(Block { stmts: stmts, tail: call, span: sp })
+            }
+            const recv = if (swap) { b } else { a }
+            const arg = if (swap) { a } else { b }
+            const call = mk.method(recv, name, [arg])
+            if (negate) { return mk.negated(call).kind }
+            return call.kind
+        case BinPlan.Content(func, negate, note):
+            if (note) { c.info.contentEq.push(sp) }
+            const mk2 = Mk { c: c, sp: sp }
+            const call = mk2.call(func, [a, b])
+            if (negate) { return mk2.negated(call).kind }
+            return call.kind
+    }
+}
+
+// `-a` where a's type has `operator -()`: `a.__op_neg()`.
+export function unaryOperator(c: Checker, e: Expr, t: Ty): boolean {
+    let a: Expr || null = null
+    if (e.kind is ExprKind.Unary(op, x)) {
+        if (op == UnOp.Neg) { a = x }
+    }
+    if (a == null || !objectMethod(c, t, "__op_neg")) { return false }
+    e.kind = ExprKind.Null
+    const mk = Mk { c: c, sp: e.span }
+    e.kind = mk.method(a, "__op_neg", []).kind
+    return true
+}
+
+// `a[i]` where a's type has `operator []`: `a.__op_index(i)`.
+export function indexOperator(c: Checker, e: Expr, t: Ty): boolean {
+    if (!objectMethod(c, t, "__op_index")) { return false }
+    if (e.kind is ExprKind.Index(a, i)) {
+        e.kind = ExprKind.Null
+        const mk = Mk { c: c, sp: e.span }
+        e.kind = mk.method(a, "__op_index", [i]).kind
+    }
+    return true
+}
+
+// `warn(a, b)` / `error(a, b)`: the values as text, separated by spaces as `print` does, written as a line to
+// standard error: `process.printErr(string(a) + " " + string(b))`.
+export function lowerWarn(c: Checker, e: Expr) {
+    let args: Arg[] = []
+    if (e.kind is ExprKind.Call(_, xs)) { args = xs }
+    e.kind = ExprKind.Null
+    const mk = Mk { c: c, sp: e.span }
+    let text: Expr || null = null
+    for (const a of args) {
+        const part = mk.call("string", [a.value])
+        if (text == null) {
+            text = part
+        } else {
+            const sep = mk.e(ExprKind.Str(" "))
+            const left = mk.bin(BinOp.Add, text, sep)
+            text = mk.bin(BinOp.Add, left, part)
+        }
+    }
+    const all = if (text != null) { text } else { mk.e(ExprKind.Str("")) }
+    // Firmware has no `process`: the same text as `print`
+    const sink = if (onFirmware()) { "print" } else { "process::printErr" }
+    e.kind = mk.call(sink, [all]).kind
+}
+
+// `b` of a `bigint` (`lib/data/bigint.av` `Big`) as `b.toInt()`, for `integer(b)` / `number(b)`.
+export function bigToInt(c: Checker, a: Expr) {
+    const sp = a.span
+    const inner = Expr { id: a.id, span: a.span, kind: a.kind }
+    const mk = Mk { c: c, sp: sp }
+    a.set(mk.method(inner, "toInt", []))
+}
+
+// `x.toFixed(digits)` of a `number` (or whole number): a call of `__toFixed` (`modules` `TOFIXED_PRELUDE`).
+export function lowerToFixed(c: Checker, e: Expr, whole: boolean) {
+    if (e.kind is ExprKind.MethodCall(recv0, _, args)) {
+        e.kind = ExprKind.Null
+        const mk = Mk { c: c, sp: e.span }
+        const recv = if (whole) { mk.call("number", [recv0]) } else { recv0 }
+        const all: Expr[] = [recv]
+        for (const a of args) { all.push(a.value) }
+        e.kind = mk.call("__toFixed", all).kind
+    }
+}
+
+// `Math.min(a, b)` / `Math.max(a, b)` of `number`s: a call of `__fmin` / `__fmax` (`modules`
+// `MINMAX_PRELUDE`), which agree with JavaScript on NaN and `-0.0`.
+export function lowerMinmax(c: Checker, e: Expr, which: string) {
+    if (e.kind is ExprKind.Call(_, args)) {
+        e.kind = ExprKind.Null
+        const mk = Mk { c: c, sp: e.span }
+        const name = if (which == "min") { "__fmin" } else { "__fmax" }
+        const vs: Expr[] = []
+        for (const a of args) { vs.push(a.value) }
+        e.kind = mk.call(name, vs).kind
+    }
+}
+
+// One arm of the `match` `textHook` writes for a `T || Error` result.
+function shownArm(mk: Mk, n: integer, variant: string, sp: Span): Arm {
+    const v = `__shown${n}`
+    const pat = Pattern.Variant(mk.ident(OR_TYPE), mk.ident(variant), [Pattern.Bind(mk.ident(v))], sp)
+    const val = mk.name(v)
+    return Arm { pats: [pat], guard: null, body: mk.call("string", [val]), span: sp }
+}
+
+// `x` printed or put into text, where x's type has `toString(): string`: `x.toString()`.
+export function textHook(c: Checker, x: Expr, t: Ty): boolean {
+    // A `T || Error` result shows its value, or its error
+    if (orParts(t) != null) {
+        const sp = x.span
+        const inner = Expr { id: x.id, span: x.span, kind: x.kind }
+        const mk = Mk { c: c, sp: sp }
+        const n = mk.id()
+        const arms: Arm[] = [shownArm(mk, n, "Ok", sp), shownArm(mk, n, "Err", sp)]
+        x.set(mk.e(ExprKind.Match(inner, arms)))
+        return true
+    }
+    if (!atLeast(0, 4)) { return false }
+    const found = toStringHook(c, t)
+    const hook = if (found != null) { found } else { "toString" }
+    const direct = (t is Ty.Struct || t is Ty.App || t is Ty.Enum) && ownToString(c, t)
+    if (direct) {
+        c.info.printHooks.push(x.span)
+    } else if (!atLeast(0, 5)) {
+        return false
+    }
+    // Language 0.5: an interface value or a type parameter whose interface has `toString()`
+    let call: string || null = null
+    if (direct || ownToString(c, t)) {
+        call = null
+    } else if (showsHooked(c, t, [])) {
+        call = showFn(c, t, false, x.span)
+    } else {
+        return false
+    }
+    if (!direct) { c.info.versionNotes.push((NOTE_NESTED_TEXT, x.span)) }
+    const inner = Expr { id: x.id, span: x.span, kind: x.kind }
+    const mk = Mk { c: c, sp: inner.span }
+    if (call == null) {
+        x.set(mk.method(inner, hook, []))
+    } else {
+        x.set(mk.call(call, [inner]))
+    }
+    return true
+}
+
+// `r?.field` / `r?.method(...)` where `r` is a `T || Error`: the error is passed up and the value is used, as
+// `(r?).field`.
+export function orChain(c: Checker, e: Expr, rt: Ty): boolean {
+    if (orParts(rt) == null) { return false }
+    const wrap = (x: Expr): Expr => {
+        const mk = Mk { c: c, sp: x.span }
+        return mk.call(TRY_MARK, [x])
+    }
+    switch (e.kind) {
+        case ExprKind.OptField(base, f):
+            const t = wrap(base)
+            e.kind = ExprKind.Field(t, f)
+            break
+        case ExprKind.OptMethodCall(recv, method, args):
+            const t2 = wrap(recv)
+            e.kind = ExprKind.MethodCall(t2, method, args)
+            break
+        default:
+            return false
+    }
+    return true
+}
+
+// The `__dvN.push(value)` at the end of the innermost `try`.
+function pushOf(s: Stmt, holder: string): Stmt || null {
+    if (s.kind is StmtKind.Try(body, _, _, _)) {
+        if (body.stmts.length == 0) { return null }
+        const last = body.stmts[body.stmts.length - 1]
+        let isPush = false
+        if (last.kind is StmtKind.Expr(x)) {
+            if (x.kind is ExprKind.MethodCall(recv, method, _)) {
+                if (method.name == "push" && recv.kind is ExprKind.Ident(n)) { isPush = n == holder }
+            }
+        }
+        if (isPush) { return last }
+        return pushOf(last, holder)
+    }
+    return null
+}
+
+// The value of a `holder.push(value)` statement; the statement becomes a `break`.
+function valueOf(s: Stmt): Expr || null {
+    const old = s.kind
+    s.kind = StmtKind.Break(span(0, 0, 0))
+    if (old is StmtKind.Expr(x)) {
+        if (x.kind is ExprKind.MethodCall(_, _, args)) {
+            if (args.length > 0) { return args[0].value }
+        }
+    }
+    return null
+}
+
+function lastExpr(b: Block): Expr || null {
+    if (b.stmts.length == 0) { return null }
+    const s = b.stmts[b.stmts.length - 1]
+    switch (s.kind) {
+        case StmtKind.Expr(e): return e
+        case StmtKind.Try(body, _, _, _): return lastExpr(body)
+        default: return null
+    }
+}
+
+// The holder of a plain block's value while its `defer`s run (`Parser.lowerDefers`):
+// `let __dvN = __defer_slot()` (statement `i` of `b`) becomes `const __dvN: T[] = []`.
+export function deferValue(c: Checker, b: Block, i: integer, expected: Ty || null) {
+    let holder = ""
+    let place = span(0, 0, 0)
+    if (b.stmts[i].kind is StmtKind.Let(_, _, name, _, _, sp)) {
+        holder = name.name
+        place = sp
+    } else {
+        return
+    }
+    if (i + 1 >= b.stmts.length) { return }
+    const next = b.stmts[i + 1]
+    // A copy, with the value as a plain statement, checked only to learn the value's type
+    const copy = next.copy()
+    const slot = pushOf(copy, holder)
+    if (slot == null) { return }
+    const v = valueOf(slot)
+    if (v == null) { return }
+    const vidPlace = v.span
+    slot.kind = StmtKind.Expr(v)
+    const probe0 = Expr { id: 0, span: vidPlace, kind: ExprKind.Block(Block { stmts: [copy], tail: null, span: vidPlace }) }
+    const probe = c.freshCopy(probe0)
+    const mark = c.diags.length
+    c.expr(probe, null)
+    while (c.diags.length > mark) { c.diags.pop() }
+    let found: NodeId || null = null
+    if (probe.kind is ExprKind.Block(pb)) {
+        if (pb.stmts.length > 0) {
+            if (pb.stmts[0].kind is StmtKind.Try(body, _, _, _)) {
+                const le = lastExpr(body)
+                if (le != null) { found = le.id }
+            }
+        }
+    }
+    let t = Ty.Err
+    if (expected != null && !(expected == Ty.Infer || expected == Ty.Err || expected == Ty.Void)) {
+        t = expected
+    } else if (found != null) {
+        t = c.info.ty(found)
+    }
+    if (t == Ty.Void || t == Ty.Never || t == Ty.Err || t == Ty.Infer || t == Ty.Null) {
+        // No value: `__dvN.push(c)` is `c` again, and the block has no value
+        const slot2 = pushOf(b.stmts[i + 1], holder)
+        if (slot2 != null) {
+            const v2 = valueOf(slot2)
+            if (v2 != null) { slot2.kind = StmtKind.Expr(v2) }
+        }
+        b.stmts.remove(i)
+        const tail = b.tail
+        if (tail != null && tail.kind is ExprKind.Index(h, _)) {
+            if (h.kind is ExprKind.Ident(n)) {
+                if (n == holder) { b.tail = null }
+            }
+        }
+        return
+    }
+    if (b.stmts[i].kind is StmtKind.Let(id, m, name, _, value, sp)) {
+        b.stmts[i].kind = StmtKind.Let(id, m, name, typeExpr(Ty.Array(t), place), value, sp)
+        value.kind = ExprKind.Array([])
+    }
+}
+
+// Does `t` have its own `toString(): string`: a class, `define` type or enum with that method, an interface
+// that declares it, a type parameter bound by such an interface?
+export function ownToString(c: Checker, t: Ty): boolean => toStringHook(c, t) != null
+
+// The method that shows a value of `t` as text, if `t` has its own: `toString`; below language 0.7 also
+// `to_string`, the spelling before the camelCase names.
+export function toStringHook(c: Checker, t: Ty): string || null {
+    const fits = (sig: FnSig): boolean => sig.params.length == 0 && sig.ret == Ty.Str
+    const has = (m: string): boolean => {
+        // An enum's own method too, as a class's
+        let n = objName(t)
+        if (t is Ty.Enum(en)) { n = en }
+        if (n != null) {
+            const si = c.info.structs.get(n)
+            if (si == null) { return false }
+            const ms = si.methods.get(m)
+            return ms != null && ms.1 && fits(ms.0)
+        }
+        let i: string || null = null
+        if (t is Ty.Interface(x)) {
+            i = x
+        } else if (t is Ty.Param(_, bound)) {
+            i = bound
+        }
+        if (i == null) { return false }
+        const ii = c.info.interfaces.get(i)
+        if (ii == null) { return false }
+        for (const (mn, sig) of ii.methods) {
+            if (mn == m && fits(sig)) { return true }
+        }
+        return false
+    }
+    if (has("toString")) { return "toString" }
+    if (!atLeast(0, 7) && has("to_string")) { return "to_string" }
+    return null
+}
+
+// The type parameters of a generic type `n` used with `xs` (for its fields).
+function typeArgsOf(c: Checker, n: string, xs: Ty[]): Map<string, Ty> {
+    const out: Map<string, Ty> = new Map()
+    const si = c.info.structs.get(n)
+    if (si == null) { return out }
+    for (let k = 0; k < si.tparams.length && k < xs.length; k++) { out.set(si.tparams[k], xs[k]) }
+    return out
+}
+
+// The classes that extend `n`, however far down, the deepest first.
+function descendants(c: Checker, n: string): string[] {
+    const out: (integer, string)[] = []
+    const todo: (integer, string)[] = [(0, n)]
+    while (todo.length > 0) {
+        const (d, p) = todo.pop()
+        const kids: string[] = []
+        for (const (ch, q) of c.info.parents) {
+            if (q == p) { kids.push(ch) }
+        }
+        kids.sort()
+        for (const ch of kids) {
+            if (!out.some((x) => x.1 == ch)) {
+                out.push((d + 1, ch))
+                todo.push((d + 1, ch))
+            }
+        }
+    }
+    out.sort((a, b) => {
+        if (a.0 != b.0) { return b.0 - a.0 }
+        return if (a.1 < b.1) { -1 } else if (a.1 > b.1) { 1 } else { 0 }
+    })
+    const names: string[] = []
+    for (const (_, ch) of out) { names.push(ch) }
+    return names
+}
+
+function hasParamShown(t: Ty): boolean {
+    switch (t) {
+        case Ty.Param(_, _): return true
+        case Ty.Array(x): return hasParamShown(x)
+        case Ty.Nullable(x): return hasParamShown(x)
+        case Ty.App(_, xs): return xs.some((x) => hasParamShown(x))
+        default: return false
+    }
+}
+
+// Is a value of type `t` shown differently because something inside it has its own `toString()` (an element,
+// a field, a value of a map, an object of a child class)?
+export function showsHooked(c: Checker, t: Ty, seen: string[]): boolean {
+    if (ownToString(c, t)) { return true }
+    if (hasParamShown(t)) { return false }
+    if (t is Ty.Array(x)) { return showsHooked(c, x, seen) }
+    if (t is Ty.Nullable(x)) { return showsHooked(c, x, seen) }
+    if (t is Ty.App(n, xs)) {
+        if (n == "Map" || n == "Set") { return xs.some((x) => showsHooked(c, x, seen)) }
+    }
+    let n = ""
+    if (t is Ty.Struct(x)) {
+        n = x
+    } else if (t is Ty.Enum(x)) {
+        n = x
+    } else if (t is Ty.App(x, _)) {
+        n = x
+    } else {
+        return false
+    }
+    const key = t.show()
+    if (seen.includes(key) || n == OR_TYPE || c.info.isErrorClass(n)) { return false }
+    seen.push(key)
+    const si = c.info.structs.get(n)
+    if (si == null) { return false }
+    let map: Map<string, Ty> = new Map()
+    if (t is Ty.App(_, xs)) { map = typeArgsOf(c, n, xs) }
+    const fields: Ty[] = []
+    for (const (_, ft) of si.fields) { fields.push(subst(ft, map)) }
+    const vs = si.variants
+    if (vs != null) {
+        for (const (_, payload) of vs) {
+            for (const (_, ft) of payload) { fields.push(subst(ft, map)) }
+        }
+    }
+    if (fields.some((ft) => showsHooked(c, ft, seen))) { return true }
+    // A value of a class may be an object of a child class, which is shown with its own name and fields
+    if (si.variants != null) { return false }
+    for (const ch of descendants(c, n)) {
+        const ct = c.childType(t, ch)
+        if (ct != null && showsHooked(c, ct, seen)) { return true }
+    }
+    return false
+}
+
+// `__nested_text(x)`, written in the functions `showFn` makes: the text of `x` as a part of a bigger value (a
+// string in quotes).
+export function nestedText(c: Checker, e: Expr, expected: Ty || null): Ty {
+    let x = Expr { id: 0, span: e.span, kind: ExprKind.Null }
+    if (e.kind is ExprKind.Call(_, args)) { x = args.remove(0).value }
+    const t = c.expr(x, null)
+    const sp = x.span
+    const hook = toStringHook(c, t)
+    const hooked = hook != null
+    const f: string || null = if (!hooked && showsHooked(c, t, [])) { showFn(c, t, false, sp) } else { null }
+    const mk = Mk { c: c, sp: sp }
+    if (hook != null) {
+        e.kind = mk.method(x, hook, []).kind
+    } else if (f != null) {
+        e.kind = mk.call(f, [x]).kind
+    } else {
+        const s = `__text${mk.id()}`
+        const at = span(sp.file, sp.lo, sp.lo)
+        const one0 = mk.e(ExprKind.Array([x]))
+        const shown = mk.call("string", [one0])
+        const id = mk.id()
+        const decl = Stmt { kind: StmtKind.Let(id, false, Ident { name: s, span: at }, null, shown, at) }
+        const s1 = mk.name(s)
+        const s2 = mk.name(s)
+        const one = mk.e(ExprKind.Int(1))
+        const n1 = mk.e(ExprKind.Int(1))
+        const len = mk.method(s2, "len", [])
+        const end = mk.bin(BinOp.Sub, len, n1)
+        const inner = mk.method(s1, "slice", [one, end])
+        e.kind = ExprKind.Block(Block { stmts: [decl], tail: inner, span: sp })
+    }
+    return c.expr(e, expected)
+}
+
+// The span of a type's declaration, when it has one of its own (not a hidden one).
+function ownSpan(c: Checker, n: string): Span || null {
+    const si = c.info.structs.get(n)
+    if (si == null) { return null }
+    const s = si.span
+    return if (s.hi > s.lo + 1) { s } else { null }
+}
+
+// `at(k)` of `showFn` / `eqFn`: a zero-width place `k` bytes into `sp` (at most its end).
+function atIn(sp: Span, k: integer): Span {
+    const p = if (sp.lo + k < sp.hi) { sp.lo + k } else { sp.hi }
+    return span(sp.file, p, p)
+}
+
+// `count` places for the names the patterns of `eqFn` bind for the enum `n`: each a place of its own, since
+// the backends find a name's type by its place and `__p0` is a `P` in one variant and an `integer` in the
+// next.
+function bindPlaces(c: Checker, n: string, count: integer, sp: Span): Span[] {
+    let file = sp.file
+    let lo = sp.lo + 4
+    let hi = sp.hi
+    const text = c.ds.enumText.get(n)
+    if (text != null) {
+        file = text.file
+        lo = text.lo
+        hi = text.hi
+    }
+    let next = c.ds.enumPlaces.get(n) ?? hi
+    const out: Span[] = []
+    for (let k = 0; k < count; k++) {
+        next = if (next > 0) { next - 1 } else { 0 }
+        if (next < lo) { next = lo }
+        if (next > hi) { next = hi }
+        out.push(span(file, next, next))
+    }
+    c.ds.enumPlaces.set(n, next)
+    return out
+}
+
+function plainSig(params: (string, Ty)[], spans: Span[], ret: Ty, sp: Span): FnSig {
+    return FnSig { tparams: [], defaults: [], params: params, paramSpans: spans, ret: ret, span: sp, variadic: false, refs: [] }
+}
+
+// A loop over `n` items: `let out = open; for (let i = 0; i < n; i += 1) { if (i > 0) { out += ", " }; out +=
+// item(i) }; out + close`.
+function joined(mk: Mk, stmts: Stmt[], len: Expr, open: string, item: (Mk) => Expr, close: string, sp: Span): Expr {
+    const first = mk.e(ExprKind.Str(open))
+    const id = mk.id()
+    stmts.push(Stmt { kind: StmtKind.Let(id, true, Ident { name: "out", span: atIn(sp, 0) }, null, first, sp) })
+    const zero = mk.e(ExprKind.Int(0))
+    const id2 = mk.id()
+    const init = Stmt { kind: StmtKind.Let(id2, true, Ident { name: "i", span: atIn(sp, 1) }, null, zero, sp) }
+    const iv = mk.name("i")
+    const cond = mk.bin(BinOp.Lt, iv, len)
+    const it = mk.name("i")
+    const one = mk.e(ExprKind.Int(1))
+    const update = Stmt { kind: StmtKind.Assign(BinOp.Add, it, one, sp) }
+    const iv2 = mk.name("i")
+    const zero2 = mk.e(ExprKind.Int(0))
+    const later = mk.bin(BinOp.Gt, iv2, zero2)
+    const o = mk.name("out")
+    const comma = mk.e(ExprKind.Str(", "))
+    const sep0 = Stmt { kind: StmtKind.Assign(BinOp.Add, o, comma, sp) }
+    const sep = mk.ifThen(later, [sep0])
+    const o2 = mk.name("out")
+    const part = item(mk)
+    const add = Stmt { kind: StmtKind.Assign(BinOp.Add, o2, part, sp) }
+    const body = Block { stmts: [sep, add], tail: null, span: sp }
+    stmts.push(Stmt { kind: StmtKind.CFor(init, cond, update, body, sp) })
+    const o3 = mk.name("out")
+    const end = mk.e(ExprKind.Str(close))
+    return mk.bin(BinOp.Add, o3, end)
+}
+
+function indexI(mk: Mk, arr: Expr): Expr {
+    const i = mk.name("i")
+    return mk.e(ExprKind.Index(arr, i))
+}
+
+function substFields(fs: (string, Ty)[], map: Map<string, Ty>): (string, Ty)[] {
+    const out: (string, Ty)[] = []
+    for (const (f, ft) of fs) { out.push((f, subst(ft, map))) }
+    return out
+}
+
+// What `showFn` shows of a type of the program: its fields (with the type arguments put in), and for an enum
+// its variants.
+class ShowShape {
+    declare {
+        fields: (string, Ty)[]
+        variants: (string, (string, Ty)[])[] || null
+    }
+}
+
+// The function that gives the text of a value of type `t` with the `toString()` of the objects inside it
+// (made once per type, like `eqFn`): `__showN(v: T): string`.
+export function showFn(c: Checker, t: Ty, exact: boolean, used: Span): string {
+    const key = `show ${exact} ${t.show()}`
+    const have = c.ds.eqFns.get(key)
+    if (have != null) { return have }
+    let own: Span || null = null
+    if (t is Ty.Struct(n)) {
+        own = ownSpan(c, n)
+    } else if (t is Ty.App(n, _)) {
+        own = ownSpan(c, n)
+    } else if (t is Ty.Enum(n)) {
+        own = ownSpan(c, n)
+    }
+    const sp = if (own != null) { own } else { used }
+    c.nextId += 1
+    const name = `__show${c.nextId}`
+    c.ds.eqFns.set(key, name)
+    c.info.fns.set(name, plainSig([("v", t)], [sp], Ty.Str, sp))
+    // The objects of child classes, each by the function for exactly its class.
+    const children: (string, string || null, string)[] = []
+    const on = objName(t)
+    if (on != null && !exact && !ownToString(c, t)) {
+        const si = c.info.structs.get(on)
+        if (si != null && si.variants == null) {
+            for (const ch of descendants(c, on)) {
+                const ct = c.childType(t, ch)
+                if (ct == null) { continue }
+                const f: string || null = if (!ownToString(c, ct)) { showFn(c, ct, true, used) } else { null }
+                const h = toStringHook(c, ct)
+                children.push((ch, f, if (h != null) { h } else { "toString" }))
+            }
+        }
+    }
+    let shape: ShowShape || null = null
+    let sn: string || null = on
+    if (t is Ty.Enum(x)) { sn = x }
+    if (sn != null && sn != "Map" && sn != "Set") {
+        const si = c.info.structs.get(sn)
+        if (si != null) {
+            let map: Map<string, Ty> = new Map()
+            if (t is Ty.App(_, xs)) { map = typeArgsOf(c, sn, xs) }
+            let vs: (string, (string, Ty)[])[] || null = null
+            const siv = si.variants
+            if (siv != null) {
+                const list: (string, (string, Ty)[])[] = []
+                for (const (v, fs) of siv) { list.push((v, substFields(fs, map))) }
+                vs = list
+            }
+            shape = ShowShape { fields: substFields(si.fields, map), variants: vs }
+        }
+    }
+    const mk = Mk { c: c, sp: sp }
+    const v = (m: Mk): Expr => m.name("v")
+    const text = (m: Mk, s: string): Expr => m.e(ExprKind.Str(s))
+    const nested = (m: Mk, x: Expr): Expr => m.call(NESTED_TEXT, [x])
+    const cat = (m: Mk, a: Expr, b: Expr): Expr => m.bin(BinOp.Add, a, b)
+    const stmts: Stmt[] = []
+    let tail = Expr { id: 0, span: sp, kind: ExprKind.Null }
+    let mapName: string || null = null
+    if (t is Ty.App(n, _)) {
+        if (n == "Map" || n == "Set") { mapName = n }
+    }
+    if (t is Ty.Nullable) {
+        // `if (v == null) { return "null" }; __nested_text(v!)`
+        const vv = v(mk)
+        const nul = mk.e(ExprKind.Null)
+        const isNull = mk.bin(BinOp.Eq, vv, nul)
+        const word = text(mk, "null")
+        const r = mk.ret(word)
+        stmts.push(mk.ifThen(isNull, [r]))
+        const vv2 = v(mk)
+        const inner = mk.surely(vv2)
+        tail = nested(mk, inner)
+    } else if (t is Ty.Array) {
+        const vv = v(mk)
+        const len = mk.method(vv, "len", [])
+        tail = joined(mk, stmts, len, "[", (m: Mk): Expr => {
+            const vv2 = m.name("v")
+            const x = indexI(m, vv2)
+            return nested(m, x)
+        }, "]", sp)
+    } else if (mapName != null) {
+        // `if (v.size == 0) { return "Map {}" }; const ks = v.keys(); const vs = v.values(); ...`
+        const n = mapName
+        const vv = v(mk)
+        const len = mk.method(vv, "len", [])
+        const zero = mk.e(ExprKind.Int(0))
+        const empty = mk.bin(BinOp.Eq, len, zero)
+        const word = text(mk, `${n} {}`)
+        const r = mk.ret(word)
+        stmts.push(mk.ifThen(empty, [r]))
+        const isMap = n == "Map"
+        const lists: (string, string)[] = [("ks", "keys"), ("vs", "values")]
+        for (let k = 0; k < lists.length; k++) {
+            const (local, m) = lists[k]
+            const vv2 = v(mk)
+            const all = mk.method(vv2, m, [])
+            const id = mk.id()
+            stmts.push(Stmt { kind: StmtKind.Let(id, false, Ident { name: local, span: atIn(sp, 2 + k) }, null, all, sp) })
+        }
+        const vv3 = v(mk)
+        const len2 = mk.method(vv3, "len", [])
+        tail = joined(mk, stmts, len2, `${n} { `, (m: Mk): Expr => {
+            if (isMap) {
+                const ks = m.name("ks")
+                const k0 = indexI(m, ks)
+                const k1 = m.call(NESTED_TEXT, [k0])
+                const arrow = m.e(ExprKind.Str(" => "))
+                const vs = m.name("vs")
+                const x0 = indexI(m, vs)
+                const x1 = m.call(NESTED_TEXT, [x0])
+                const left = m.bin(BinOp.Add, k1, arrow)
+                return m.bin(BinOp.Add, left, x1)
+            }
+            const vs = m.name("vs")
+            const x0 = indexI(m, vs)
+            return m.call(NESTED_TEXT, [x0])
+        }, " }", sp)
+    } else if (shape != null && shape.variants != null) {
+        // Match v { E.A => "E.A", E.B(__p0, ...) => "E.B(f: " + __nested_text(__p0) + ... ")" }
+        const variants = shape.variants!
+        let ename = ""
+        if (t is Ty.Enum(x)) {
+            ename = x
+        } else if (t is Ty.App(x, _)) {
+            ename = x
+        }
+        const shown = demangle(ename)
+        const arms: Arm[] = []
+        for (const (vname, fields) of variants) {
+            const binds: Pattern[] = []
+            for (let k = 0; k < fields.length; k++) { binds.push(Pattern.Bind(mk.ident(`__p${k}`))) }
+            const pat = Pattern.Variant(mk.ident(ename), mk.ident(vname), binds, sp)
+            let body = text(mk, `${shown}.${vname}${if (fields.length == 0) { "" } else { "(" }}`)
+            for (let k = 0; k < fields.length; k++) {
+                const f = fields[k].0
+                const label = text(mk, `${if (k > 0) { ", " } else { "" }}${f}: `)
+                body = cat(mk, body, label)
+                const p = mk.name(`__p${k}`)
+                const part = nested(mk, p)
+                body = cat(mk, body, part)
+            }
+            if (fields.length > 0) {
+                const close = text(mk, ")")
+                body = cat(mk, body, close)
+            }
+            arms.push(Arm { pats: [pat], guard: null, body: body, span: sp })
+        }
+        const vv = v(mk)
+        tail = mk.e(ExprKind.Match(vv, arms))
+    } else if (shape != null) {
+        const fields = shape.fields
+        // The objects of child classes first: if (v is Child) { return ... }
+        for (const (ch, f, hook) of children) {
+            const vv = v(mk)
+            const ty = TypeExpr { kind: TypeKind.Named(mk.ident(ch)) }
+            const test = mk.e(ExprKind.Is(vv, ty, false))
+            const vv2 = v(mk)
+            const shown = if (f != null) { mk.call(f, [vv2]) } else { mk.method(vv2, hook, []) }
+            const r = mk.ret(shown)
+            stmts.push(mk.ifThen(test, [r]))
+        }
+        const n = if (on != null) { on } else { "" }
+        const tuple = isTuple(n)
+        const shown = demangle(n)
+        // One statement per field, `out += "name: " + __nested_text(v.name)`
+        const headText = if (tuple) { "(" } else if (fields.length == 0) { `${shown} {}` } else { `${shown} { ` }
+        const head = text(mk, headText)
+        const id = mk.id()
+        stmts.push(Stmt { kind: StmtKind.Let(id, true, Ident { name: "out", span: atIn(sp, 0) }, null, head, sp) })
+        for (let k = 0; k < fields.length; k++) {
+            const f = fields[k].0
+            const label = text(mk, `${if (k > 0) { ", " } else { "" }}${if (tuple) { "" } else { `${f}: ` }}`)
+            const vv = v(mk)
+            const x = mk.field(vv, f)
+            const part = nested(mk, x)
+            const piece = cat(mk, label, part)
+            const o = mk.name("out")
+            stmts.push(Stmt { kind: StmtKind.Assign(BinOp.Add, o, piece, sp) })
+        }
+        const o = mk.name("out")
+        if (tuple || fields.length > 0) {
+            const close = text(mk, if (tuple) { ")" } else { " }" })
+            tail = cat(mk, o, close)
+        } else {
+            tail = o
+        }
+    } else {
+        const vv = v(mk)
+        tail = nested(mk, vv)
+    }
+    const f = FnDecl {
+        name: Ident { name: name, span: sp },
+        tparams: [],
+        hasSelf: false,
+        isStatic: false,
+        params: [Param { name: Ident { name: "v", span: atIn(sp, 4) }, ty: typeExpr(t, sp), default: null, isRef: false }],
+        ret: TypeExpr { kind: TypeKind.Named(Ident { name: "string", span: sp }) },
+        body: Block { stmts: stmts, tail: tail, span: sp },
+        span: sp,
+        external: false,
+        mods: Mods {},
+    }
+    c.ds.made.push(f)
+    return name
+}
+
+// `xs.contains(v)` / `xs.indexOf(v)` on an array of `define` objects or arrays: by content, as `==` (`{ const
+// a = xs; const x = v; a.any((e) => e == x) }`, `findIndex`).
+export function searchByContent(c: Checker, e: Expr): boolean {
+    if (!(e.kind is ExprKind.MethodCall)) { return false }
+    let recv0 = e
+    let method = Ident { name: "", span: e.span }
+    let args: Arg[] = []
+    if (e.kind is ExprKind.MethodCall(r, m, xs)) {
+        recv0 = r
+        method = m
+        args = xs
+    }
+    // `index_of`: the spelling before language 0.7, `names07Builtin`
+    const mn = method.name
+    if (!(mn == "contains" || mn == "includes" || mn == "indexOf" || mn == "index_of") || args.length != 1 || args[0].name != null || !atLeast(0, 4)) { return false }
+    const tsName = mn == "contains" || mn == "includes"
+    const mark = c.diags.length
+    const look = c.freshCopy(recv0)
+    const t = c.expr(look, null)
+    while (c.diags.length > mark) { c.diags.pop() }
+    if (!(t is Ty.Array)) { return false }
+    let elem = Ty.Err
+    if (t is Ty.Array(x)) { elem = x }
+    if (method.name == "index_of") { c.names07Builtin("array", method) }
+    if (tsName) {
+        // Bound and reported here: the call becomes a block below when it compares by content
+        const path = fieldPath(recv0)
+        names08Member(c, Ty.Array(elem), method, path)
+    }
+    // In generic code `==` compares as an `any` does, by contents: so does the search, through the same `==`;
+    const generic = hasParams(elem)
+    // `==` compares tuples part by part, and so does the search
+    const inner = objName(nonNull(elem))
+    const tuple = inner != null && isTuple(inner)
+    if (!generic && !tuple && !byContent(c, elem)) {
+        noteClassIdentity(c, elem, e.span)
+        return false
+    }
+    const sp = e.span
+    if (!generic && !tuple && enumVariants(c, nonNull(elem)) == null) { c.info.contentEq.push(sp) }
+    e.kind = ExprKind.Null
+    // Each declaration gets a place of its own, outside the lambda's: the native target tells by the places
+    // which variables a lambda captures
+    const start = span(sp.file, sp.lo, sp.lo)
+    const end = span(sp.file, sp.hi, sp.hi)
+    const second = span(sp.file, sp.lo + 1, sp.lo + 1)
+    const mk = Mk { c: c, sp: start }
+    const n = mk.id()
+    const xs = `__xs${n}`
+    const x = `__x${n}`
+    const item = `__item${n}`
+    const first = mk.letStmt(xs, recv0, false)
+    mk.sp = second
+    const wanted = args.remove(0).value
+    const sought = mk.letStmt(x, wanted, false)
+    // `null` and `[]` have no type of their own: the array says it
+    let bare = wanted.kind is ExprKind.Null
+    if (wanted.kind is ExprKind.Array(items)) { bare = items.length == 0 }
+    if (bare && sought.kind is StmtKind.Let(id, m, name, _, value, at)) {
+        sought.kind = StmtKind.Let(id, m, name, typeExpr(elem, sp), value, at)
+    }
+    const stmts: Stmt[] = [first, sought]
+    mk.sp = sp
+    const iv = mk.name(item)
+    const xv = mk.name(x)
+    // The parts of a tuple are compared in variables of the lambda, so they need a place inside it
+    if (tuple) { mk.sp = end }
+    const same = mk.bin(BinOp.Eq, iv, xv)
+    mk.sp = end
+    const param = Param { name: mk.ident(item), ty: typeExpr(elem, sp), default: null, isRef: false }
+    const lambda = mk.e(ExprKind.Lambda([param], null, same))
+    mk.sp = sp
+    const list = mk.name(xs)
+    const found = mk.method(list, if (method.name == "contains") { "any" } else { "findIndex" }, [lambda])
+    e.kind = ExprKind.Block(Block { stmts: stmts, tail: found, span: sp })
+    return true
+}
+
+// The function that compares two values of type `t` by content (made once per type):
+// `__eqN(a: T, b: T): boolean`.
+function eqFn(c: Checker, t: Ty, used: Span): string {
+    const key = t.show()
+    const have = c.ds.eqFns.get(key)
+    if (have != null) { return have }
+    // The code is placed in the type's own file, so that its private fields can be read
+    let own: Span || null = null
+    const on = objName(t)
+    if (on != null) {
+        own = ownSpan(c, on)
+    } else if (t is Ty.Enum(en)) {
+        own = ownSpan(c, en)
+    } else if (t is Ty.Nullable(x)) {
+        let xn = objName(x)
+        if (x is Ty.Enum(en)) { xn = en }
+        if (xn != null) { own = ownSpan(c, xn) }
+    }
+    const sp = if (own != null) { own } else { used }
+    c.nextId += 1
+    const name = `__eq${c.nextId}`
+    // Not enums: `av fix --step 0.7` gives the types listed here an `operator ==`
+    if (on != null && on != "Map" && on != "Set") {
+        const si = c.info.structs.get(on)
+        if (si != null && si.variants == null) { c.info.contentTypes.push((on, si.span)) }
+    }
+    c.ds.eqFns.set(key, name)
+    c.info.madeEq.add(name)
+    // Each parameter, and the lambda below, gets a place of its own: the native target tells by the places
+    // which variables a lambda captures
+    const spA = atIn(sp, 0)
+    const spB = atIn(sp, 1)
+    const spLambda = span(sp.file, sp.hi, sp.hi)
+    c.info.fns.set(name, plainSig([("a", t), ("b", t)], [spA, spB], Ty.Bool, sp))
+    const fields: (string, Ty)[] = []
+    // Not the hidden operator fields of a generic class: functions, `check_genops`
+    if (on != null && on != "Map" && on != "Set") {
+        const si = c.info.structs.get(on)
+        if (si != null) {
+            for (const (f, ft) of si.fields) {
+                if (!isHiddenField(f)) { fields.push((f, ft)) }
+            }
+        }
+    }
+    let rawMembers: RawMember[] = []
+    if (t is Ty.Struct(n)) {
+        const rm = c.info.rawMembers.get(n)
+        if (rm != null) { rawMembers = rm }
+    }
+    const variants = enumVariants(c, t)
+    let places: Span[] = []
+    if (variants != null) {
+        let en: string || null = null
+        if (t is Ty.Enum(x)) {
+            en = x
+        } else if (t is Ty.Struct(x)) {
+            en = x
+        } else if (t is Ty.App(x, _)) {
+            en = x
+        }
+        if (en != null) {
+            let count = 0
+            for (const (_, fs) of variants) { count += 2 * fs.length }
+            places = bindPlaces(c, en, count, sp)
+        }
+    }
+    const mk = Mk { c: c, sp: sp }
+    const a = (m: Mk): Expr => m.name("a")
+    const b = (m: Mk): Expr => m.name("b")
+    const stmts: Stmt[] = []
+    let tail = Expr { id: 0, span: sp, kind: ExprKind.Null }
+    let mapName: string || null = null
+    let keyTy = Ty.Err
+    if (t is Ty.App(n, xs)) {
+        if (n == "Map" || n == "Set") {
+            mapName = n
+            keyTy = xs[0]
+        }
+    }
+    if (t is Ty.Array) {
+        // `if (a.length != b.length) { return false }; for ... { if (!(a[i] == b[i])) { return false } }; true`
+        const al = a(mk)
+        const bl = b(mk)
+        const la = mk.method(al, "len", [])
+        const lb = mk.method(bl, "len", [])
+        const differ = mk.bin(BinOp.Ne, la, lb)
+        const no = mk.e(ExprKind.Bool(false))
+        const r = mk.ret(no)
+        stmts.push(mk.ifThen(differ, [r]))
+        const zero = mk.e(ExprKind.Int(0))
+        const init = mk.letStmt("i", zero, true)
+        const iv = mk.name("i")
+        const av = a(mk)
+        const alen = mk.method(av, "len", [])
+        const cond = mk.bin(BinOp.Lt, iv, alen)
+        const it = mk.name("i")
+        const one = mk.e(ExprKind.Int(1))
+        const update = Stmt { kind: StmtKind.Assign(BinOp.Add, it, one, sp) }
+        const av2 = a(mk)
+        const i1 = mk.name("i")
+        const bv2 = b(mk)
+        const i2 = mk.name("i")
+        const x = mk.e(ExprKind.Index(av2, i1))
+        const y = mk.e(ExprKind.Index(bv2, i2))
+        const same = mk.bin(BinOp.Eq, x, y)
+        const differ2 = mk.negated(same)
+        const no2 = mk.e(ExprKind.Bool(false))
+        const r2 = mk.ret(no2)
+        const check = mk.ifThen(differ2, [r2])
+        const body = Block { stmts: [check], tail: null, span: sp }
+        stmts.push(Stmt { kind: StmtKind.CFor(init, cond, update, body, sp) })
+        tail = mk.e(ExprKind.Bool(true))
+    } else if (t is Ty.Nullable) {
+        // `if (a == null) { return b == null }; if (b == null) { return false }; a!`
+        const av = a(mk)
+        const n1 = mk.e(ExprKind.Null)
+        const aNull = mk.bin(BinOp.Eq, av, n1)
+        const bv = b(mk)
+        const n2 = mk.e(ExprKind.Null)
+        const bNull = mk.bin(BinOp.Eq, bv, n2)
+        const r = mk.ret(bNull)
+        stmts.push(mk.ifThen(aNull, [r]))
+        const bv2 = b(mk)
+        const n3 = mk.e(ExprKind.Null)
+        const bNull2 = mk.bin(BinOp.Eq, bv2, n3)
+        const no = mk.e(ExprKind.Bool(false))
+        const r2 = mk.ret(no)
+        stmts.push(mk.ifThen(bNull2, [r2]))
+        const av3 = a(mk)
+        const bv3 = b(mk)
+        const x = mk.surely(av3)
+        const y = mk.surely(bv3)
+        tail = mk.bin(BinOp.Eq, x, y)
+    } else if (mapName != null) {
+        // A Map: the same size, and every key of `a` is in `b` with the same value. A Set: the same size, and
+        // every value of `a` is in `b`
+        const n = mapName
+        const al = a(mk)
+        const bl = b(mk)
+        const la = mk.method(al, "len", [])
+        const lb = mk.method(bl, "len", [])
+        const sameLen = mk.bin(BinOp.Eq, la, lb)
+        const bv = b(mk)
+        const kv = mk.name("k")
+        let test = mk.method(bv, "has", [kv])
+        if (n == "Map") {
+            const av = a(mk)
+            const k1 = mk.name("k")
+            const bv2 = b(mk)
+            const k2 = mk.name("k")
+            const ga = mk.method(av, "get", [k1])
+            const gb = mk.method(bv2, "get", [k2])
+            const same = mk.bin(BinOp.Eq, ga, gb)
+            test = mk.bin(BinOp.And, test, same)
+        }
+        mk.sp = spLambda
+        const param = Param { name: mk.ident("k"), ty: typeExpr(keyTy, sp), default: null, isRef: false }
+        const lambda = mk.e(ExprKind.Lambda([param], null, test))
+        mk.sp = sp
+        const av3 = a(mk)
+        const all = mk.method(av3, if (n == "Map") { "keys" } else { "values" }, [])
+        const every = mk.method(all, "all", [lambda])
+        tail = mk.bin(BinOp.And, sameLen, every)
+    } else if (variants != null) {
+        // A `match` on both: the same case, and every part equal
+        let ename = ""
+        if (t is Ty.Enum(x)) {
+            ename = x
+        } else if (t is Ty.Struct(x)) {
+            ename = x
+        } else if (t is Ty.App(x, _)) {
+            ename = x
+        }
+        const arms: Arm[] = []
+        let next = 0
+        for (const (vname, fs) of variants) {
+            const qs: Pattern[] = []
+            for (let k = 0; k < fs.length; k++) {
+                qs.push(Pattern.Bind(Ident { name: `__q${k}`, span: if (next < places.length) { places[next] } else { sp } }))
+                next += 1
+            }
+            const ps: Pattern[] = []
+            for (let k = 0; k < fs.length; k++) {
+                ps.push(Pattern.Bind(Ident { name: `__p${k}`, span: if (next < places.length) { places[next] } else { sp } }))
+                next += 1
+            }
+            const checks: Stmt[] = []
+            for (let k = 0; k < fs.length; k++) {
+                const x = mk.name(`__p${k}`)
+                const y = mk.name(`__q${k}`)
+                const same = mk.bin(BinOp.Eq, x, y)
+                const differ = mk.negated(same)
+                const no = mk.e(ExprKind.Bool(false))
+                const r = mk.ret(no)
+                checks.push(mk.ifThen(differ, [r]))
+            }
+            let yes = mk.e(ExprKind.Bool(true))
+            if (checks.length > 0) { yes = mk.e(ExprKind.Block(Block { stmts: checks, tail: yes, span: sp })) }
+            const inner: Arm[] = [Arm { pats: [Pattern.Variant(mk.ident(ename), mk.ident(vname), qs, sp)], guard: null, body: yes, span: sp }]
+            if (variants.length > 1) {
+                const no = mk.e(ExprKind.Bool(false))
+                inner.push(Arm { pats: [Pattern.Wild(sp)], guard: null, body: no, span: sp })
+            }
+            const bv = b(mk)
+            const body = mk.e(ExprKind.Match(bv, inner))
+            arms.push(Arm { pats: [Pattern.Variant(mk.ident(ename), mk.ident(vname), ps, sp)], guard: null, body: body, span: sp })
+        }
+        const av = a(mk)
+        tail = mk.e(ExprKind.Match(av, arms))
+    } else {
+        // `if (!(a.f == b.f)) { return false }; ...; true`
+        for (const (f, _) of fields) {
+            // A hidden field that holds another `raw` object itself, `ast.RawMember`: compared through its
+            // member, `a.header == b.header`
+            let member: RawMember || null = null
+            for (const m of rawMembers) {
+                if (m.hidden == f && (m.kind == RawMemberKind.Inline || m.kind is RawMemberKind.InlineArray)) {
+                    member = m
+                    break
+                }
+            }
+            if (member != null && member.kind is RawMemberKind.InlineArray(cnt)) {
+                const zero = mk.e(ExprKind.Int(0))
+                const init = mk.letStmt("i", zero, true)
+                const iv = mk.name("i")
+                const count = mk.e(ExprKind.Int(cnt))
+                const cond = mk.bin(BinOp.Lt, iv, count)
+                const it = mk.name("i")
+                const one = mk.e(ExprKind.Int(1))
+                const update = Stmt { kind: StmtKind.Assign(BinOp.Add, it, one, sp) }
+                const av = a(mk)
+                const i1 = mk.name("i")
+                const bv = b(mk)
+                const i2 = mk.name("i")
+                const ra = mk.field(av, member.name.name)
+                const rb = mk.field(bv, member.name.name)
+                const x = mk.e(ExprKind.Index(ra, i1))
+                const y = mk.e(ExprKind.Index(rb, i2))
+                const same = mk.bin(BinOp.Eq, x, y)
+                const differ = mk.negated(same)
+                const no = mk.e(ExprKind.Bool(false))
+                const r = mk.ret(no)
+                const check = mk.ifThen(differ, [r])
+                const body = Block { stmts: [check], tail: null, span: sp }
+                stmts.push(Stmt { kind: StmtKind.CFor(init, cond, update, body, sp) })
+                continue
+            }
+            const fname = if (member != null) { member.name.name } else { f }
+            const av = a(mk)
+            const bv = b(mk)
+            const x = mk.field(av, fname)
+            const y = mk.field(bv, fname)
+            const same = mk.bin(BinOp.Eq, x, y)
+            const differ = mk.negated(same)
+            const no = mk.e(ExprKind.Bool(false))
+            const r = mk.ret(no)
+            stmts.push(mk.ifThen(differ, [r]))
+        }
+        tail = mk.e(ExprKind.Bool(true))
+    }
+    const param = (n: string, at: Span): Param => Param { name: Ident { name: n, span: at }, ty: typeExpr(t, sp), default: null, isRef: false }
+    const f = FnDecl {
+        name: Ident { name: name, span: sp },
+        tparams: [],
+        hasSelf: false,
+        isStatic: false,
+        params: [param("a", spA), param("b", spB)],
+        ret: TypeExpr { kind: TypeKind.Named(Ident { name: "boolean", span: sp }) },
+        body: Block { stmts: stmts, tail: tail, span: sp },
+        span: sp,
+        external: false,
+        mods: Mods {},
+    }
+    c.ds.made.push(f)
+    return name
+}
+
+// `__any_op_eq(a: any, b: any): boolean`, made when a class has an `operator ==`: `==` of two objects held in
+// `any`s.
+export function anyOpFn(c: Checker) {
+    const classes: (integer, string, string)[] = []
+    for (const (n, si) of c.info.structs) {
+        if (si.variants != null || si.tparams.length > 0 || c.info.valueTypes.has(n) || !c.ds.classes.has(n)) { continue }
+        const m = si.methods.get("__op_eq")
+        if (m == null || !m.1 || m.0.params.length == 0) { continue }
+        const (_, pt) = m.0.params[0]
+        let w = ""
+        if (pt is Ty.Struct(x)) { w = x } else { continue }
+        const ws = c.info.structs.get(w)
+        if (ws == null || ws.tparams.length > 0) { continue }
+        let k = 0
+        let at = n
+        while (c.info.parents.has(at)) {
+            k += 1
+            at = c.info.parents.get(at)!
+        }
+        classes.push((k, n, w))
+    }
+    // Only in a program that has `any`s or generic code: there such objects may be compared as `any`s
+    if (classes.length == 0) { return }
+    let found = false
+    for (const (_, t) of c.info.types) {
+        if (t is Ty.Dyn || t is Ty.Param) {
+            found = true
+            break
+        }
+    }
+    if (!found) { return }
+    classes.sort((x, y) => if (x.0 != y.0) { y.0 - x.0 } else if (x.1 < y.1) { -1 } else if (x.1 > y.1) { 1 } else { 0 })
+    const name = ANY_OP_EQ
+    const first = c.info.structs.get(classes[0].1)
+    const sp = if (first != null) { first.span } else { span(0, 0, 0) }
+    const spA = atIn(sp, 0)
+    const spB = atIn(sp, 1)
+    c.info.fns.set(name, plainSig([("a", Ty.Dyn), ("b", Ty.Dyn)], [spA, spB], Ty.Bool, sp))
+    const mk = Mk { c: c, sp: sp }
+    const named = (n: string): TypeExpr => TypeExpr { kind: TypeKind.Named(Ident { name: n, span: sp }) }
+    // A class named at its own declaration: the classes come from several files, and a name is looked up from
+    // the file it is written in, E0404
+    const own = (n: string): TypeExpr => {
+        const si = c.info.structs.get(n)
+        return TypeExpr { kind: TypeKind.Named(Ident { name: n, span: if (si != null) { atIn(si.span, 0) } else { sp } }) }
+    }
+    const stmts: Stmt[] = []
+    for (const (_, cls, w) of classes) {
+        const av = mk.name("a")
+        const aIs = mk.e(ExprKind.Is(av, own(cls), false))
+        const bv = mk.name("b")
+        const bIs = mk.e(ExprKind.Is(bv, own(w), false))
+        const av2 = mk.name("a")
+        const bv2 = mk.name("b")
+        const same = mk.bin(BinOp.Eq, av2, bv2)
+        const r = mk.ret(same)
+        const inner = mk.ifThen(bIs, [r])
+        const no = mk.e(ExprKind.Bool(false))
+        const r2 = mk.ret(no)
+        stmts.push(mk.ifThen(aIs, [inner, r2]))
+    }
+    const tail = mk.e(ExprKind.Bool(false))
+    const param = (n: string, at: Span): Param => Param { name: Ident { name: n, span: at }, ty: named("any"), default: null, isRef: false }
+    const f = FnDecl {
+        name: Ident { name: name, span: sp },
+        tparams: [],
+        hasSelf: false,
+        isStatic: false,
+        params: [param("a", spA), param("b", spB)],
+        ret: named("boolean"),
+        body: Block { stmts: stmts, tail: tail, span: sp },
+        span: sp,
+        external: false,
+        mods: Mods {},
+    }
+    c.ds.made.push(f)
+}
+
+class OrUses implements VisitMut {
+    declare {
+        found: boolean = false
+    }
+    function ty(t: TypeExpr) {
+        if (t.kind is TypeKind.Applied(n, _, _)) {
+            if (n.name == OR_TYPE) { self.found = true }
+        }
+    }
+    function expr(e: Expr) {
+        if (e.kind is ExprKind.Call(callee, _)) {
+            if (callee.kind is ExprKind.Ident(n)) {
+                if (n == TRY_MARK || n == ELSE_MARK) { self.found = true }
+            }
+        }
+        if (e.kind is ExprKind.Lambda(params, ret, _)) {
+            for (const p of params) {
+                if (p.ty != null) { walkType(p.ty, self) }
+            }
+            if (ret != null) { walkType(ret, self) }
+        }
+    }
+}
+
+function orSig(f: FnDecl, u: OrUses) {
+    for (const p of f.params) {
+        if (p.ty != null) { walkType(p.ty, u) }
+    }
+    if (f.ret != null) { walkType(f.ret, u) }
+}
+
+// Puts the hidden enum `__Or<T, E> { Ok(value: T), Err(error: E) }` (`ast.OR_TYPE`) into a program that
+// writes `T or E`, `x?` or `x else y` somewhere.
+export function orEnum(c: Checker, prog: Program) {
+    for (const it of prog.items) {
+        if (it is Item.Enum(en)) {
+            if (en.name.name == OR_TYPE) { return }
+        }
+    }
+    const uses = OrUses {}
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Fn(f):
+                orSig(f, uses)
+                break
+            case Item.Impl(im):
+                for (const m of im.methods) { orSig(m, uses) }
+                break
+            case Item.Interface(i):
+                for (const (_, ps, r) of i.methods) {
+                    for (const p of ps) {
+                        if (p.ty != null) { walkType(p.ty, uses) }
+                    }
+                    if (r != null) { walkType(r, uses) }
+                }
+                break
+            case Item.Struct(s):
+                for (const (_, t) of s.fields) { walkType(t, uses) }
+                break
+            case Item.Enum(en):
+                for (const v of en.variants) {
+                    for (const (_, t) of v.fields) { walkType(t, uses) }
+                }
+                break
+            default:
+                break
+        }
+    }
+    for (const a of prog.aliases) { walkType(a.ty, uses) }
+    walkProgramExprs(prog, uses)
+    if (!uses.found) { return }
+    const sp = span(0, 0, 0)
+    const id = (n: string): Ident => Ident { name: n, span: sp }
+    const ty = (n: string): TypeExpr => TypeExpr { kind: TypeKind.Named(id(n)) }
+    const variant = (n: string, f: string, t: string): Variant => Variant { name: id(n), fields: [(id(f), ty(t))], span: sp, value: null }
+    const en = EnumDecl { name: id(OR_TYPE), tparams: [id("T"), id("E")], variants: [variant("Ok", "value", "T"), variant("Err", "error", "E")], span: sp }
+    prog.items.insert(0, Item.Enum(en))
+}
+
+// The parts of `T or E` (`null`: another type).
+export function orParts(t: Ty): (Ty, Ty) || null {
+    if (t is Ty.App(n, xs)) {
+        if (n == OR_TYPE && xs.length == 2) { return (xs[0], xs[1]) }
+    }
+    return null
+}
+
+// A value of type `found` where `T or E` is expected becomes `__Or.Ok(value)` (a `T`) or `__Or.Err(value)`
+// (an `E`), checked again. `null`: nothing to do.
+export function orWrap(c: Checker, e: Expr, want: Ty, found: Ty): Ty || null {
+    const parts = orParts(want)
+    if (parts == null) { return null }
+    const (ok, err) = parts
+    if (found is Ty.Dyn && err is Ty.Struct && caughtValue(c, e)) { return orWrapAny(c, e, want, err) }
+    if (found.lenient() || orParts(found) != null || found == Ty.Void) { return null }
+    let variant = ""
+    if (compat(ok, found) || widens(ok, found)) {
+        variant = "Ok"
+    } else if (compat(err, found)) {
+        variant = "Err"
+    } else {
+        return null
+    }
+    const sp = e.span
+    const inner = Expr { id: e.id, span: e.span, kind: e.kind }
+    const mk = Mk { c: c, sp: sp }
+    const recv = mk.name(OR_TYPE)
+    e.set(mk.method(recv, variant, [inner]))
+    const t = c.exprInner(e, want)
+    return c.record(e.id, t)
+}
+
+// `e` or `e.message` of a `catch (e)`: a thrown value (or its text), never a `T || E` result.
+function caughtValue(c: Checker, e: Expr): boolean {
+    let base = e
+    if (e.kind is ExprKind.Field(b, f)) {
+        if (f.name == "message") { base = b }
+    }
+    if (base.kind is ExprKind.Ident(n)) {
+        const v = c.lookup(n)
+        return v != null && c.caught.has(spanKey(v.span))
+    }
+    return false
+}
+
+// A caught error `e` or its `e.message` (an `any`) where `T || E` is wanted: cast to the
+// hidden enum it would panic for every value but a result.
+function orWrapAny(c: Checker, e: Expr, want: Ty, err: Ty): Ty {
+    const sp = e.span
+    const inner = Expr { id: e.id, span: e.span, kind: e.kind }
+    const mk = Mk { c: c, sp: sp }
+    if (inner.kind is ExprKind.Field) {
+        const recv = mk.name(OR_TYPE)
+        e.set(mk.method(recv, "Ok", [inner]))
+        const t = c.exprInner(e, want)
+        return c.record(e.id, t)
+    }
+    const n = mk.id()
+    const v = `__or${n}`
+    const testOf = mk.name(v)
+    const test = mk.e(ExprKind.Is(testOf, typeExpr(err, sp), false))
+    const arms: Arm[] = [orAnyArm(mk, v, "Err", test), orAnyArm(mk, v, "Ok", null)]
+    e.set(mk.e(ExprKind.Match(inner, arms)))
+    const t = c.exprInner(e, want)
+    return c.record(e.id, t)
+}
+
+// A case of `orWrapAny`: `v [if guard] => __Or.<variant>(v)`.
+function orAnyArm(mk: Mk, v: string, variant: string, guard: Expr || null): Arm {
+    const recv = mk.name(OR_TYPE)
+    const x = mk.name(v)
+    const body = mk.method(recv, variant, [x])
+    return Arm { pats: [Pattern.Bind(mk.ident(v))], guard: guard, body: body, span: mk.sp }
+}
+
+function orPattern(mk: Mk, variant: string, bind: Pattern, sp: Span): Pattern {
+    return Pattern.Variant(mk.ident(OR_TYPE), mk.ident(variant), [bind], sp)
+}
+
+// `x?` and `x else fallback` (the calls `__try(x)` / `__else(x, fallback)` the parser writes): with `x` a
+// `T or E`.
+export function orOperator(c: Checker, e: Expr, expected: Ty || null): Ty {
+    const sp = e.span
+    let passUp = false
+    let args: Arg[] = []
+    if (e.kind is ExprKind.Call(callee, xs)) {
+        if (callee.kind is ExprKind.Ident(n)) { passUp = n == TRY_MARK }
+        args = xs
+    }
+    const word = if (passUp) { "?" } else { "else" }
+    if (args.length == 0) { return Ty.Err }
+    const first = args[0]
+    let t = c.expr(first.value, null)
+    if (fallible(c, first.value, t)) { t = c.expr(first.value, null) }
+    if (t.lenient()) {
+        for (let k = 1; k < args.length; k++) { c.expr(args[k].value, expected) }
+        return Ty.Err
+    }
+    const parts = orParts(t)
+    if (parts == null) {
+        const what = if (passUp) { "passes the error of a `T || Error` result up" } else { "gives a fallback for the error of a `T || Error` result" }
+        const firstSpan = first.value.span
+        c.err(
+            Diagnostic.error("E0327", `\`${word}\` on ${an(t)}, which cannot be an error`)
+                .primary(firstSpan, `this is ${an(t)}`)
+                .note(`\`${word}\` ${what}; only a function whose result type says \`|| Error\` can give one back`)
+                .helpOpt(if (!passUp) { "for a value that may be `null`, the fallback is written with `??`" } else { null }),
+        )
+        for (let k = 1; k < args.length; k++) { c.expr(args[k].value, null) }
+        return t
+    }
+    const ok = parts.0
+    // `?` in the code at the top of a file: there is no caller, so the error stops the program as an uncaught
+    // `throw` does
+    const lastFn = if (c.fns.length > 0) { c.fns[c.fns.length - 1] } else { null }
+    const top = passUp && (lastFn == null || lastFn.topLevel)
+    if (passUp && !top) {
+        // The error goes back to the caller: the function must be able to give it back
+        const ret: Ty || null = if (lastFn != null && !lastFn.topLevel) { lastFn.ret } else { null }
+        if (!(ret != null && orParts(ret) != null)) {
+            let note = ""
+            if (ret != null && ret != Ty.Void) {
+                note = `the result type here is \`${ret.show()}\``
+            } else if (lastFn == null || lastFn.topLevel) {
+                note = "this is code at the top of a file, which has no caller"
+            } else {
+                note = "the function here gives back no result"
+            }
+            const d = Diagnostic.error("E0327", "`?` in a function that cannot give back an error")
+                .primary(sp, "this passes the error up to the caller")
+                .note(note)
+                .help("give the function a result type with `|| Error` (`function f(): integer || Error`), or handle the error here: `x else fallback`, or a `switch` with `case n: integer:` and `case e: Error:`")
+            c.err(d)
+            return ok
+        }
+    }
+    e.kind = ExprKind.Null
+    const fallback: Expr || null = if (args.length > 1) { args.remove(1).value } else { null }
+    const value = args.remove(0).value
+    const mk = Mk { c: c, sp: sp }
+    const n = mk.id()
+    const v = `__ok${n}`
+    const er = `__err${n}`
+    const bind = Pattern.Bind(mk.ident(v))
+    const okPat = orPattern(mk, "Ok", bind, sp)
+    const okBody = mk.name(v)
+    let errPat = Pattern.Wild(sp)
+    let errBody = okBody
+    if (fallback != null) {
+        errPat = orPattern(mk, "Err", Pattern.Wild(sp), sp)
+        errBody = fallback
+    } else {
+        const ev = mk.name(er)
+        const leave = if (top) { Stmt { kind: StmtKind.Throw(ev, sp) } } else { mk.ret(ev) }
+        const body = mk.e(ExprKind.Block(Block { stmts: [leave], tail: null, span: sp }))
+        const bind2 = Pattern.Bind(mk.ident(er))
+        errPat = orPattern(mk, "Err", bind2, sp)
+        errBody = body
+    }
+    const arms: Arm[] = [Arm { pats: [okPat], guard: null, body: okBody, span: sp }, Arm { pats: [errPat], guard: null, body: errBody, span: sp }]
+    e.kind = ExprKind.Match(value, arms)
+    return c.expr(e, if (expected != null) { expected } else { ok })
+}
+
+// `integer(text)` / `number(text)` used with `?` or `else`: the version that gives the error as a value, `():
+// integer || Error => { try { return __Or.Ok(integer(text)) } catch (e) { return __Or.Err(new
+// Error(e.message)) } }()`.
+function fallible(c: Checker, x: Expr, t: Ty): boolean {
+    if (!(x.kind is ExprKind.Call)) { return false }
+    let args: Arg[] = []
+    if (x.kind is ExprKind.Call(_, xs)) { args = xs }
+    const ck = c.info.calls.get(x.id)
+    let conversion = false
+    if (ck != null && ck is CallKind.Builtin(b)) { conversion = b == "int" || b == "float" }
+    if (!conversion || args.length != 1 || c.info.ty(args[0].value.id) != Ty.Str || !(t == Ty.Int || t == Ty.Float)) { return false }
+    const sp = x.span
+    const inner = Expr { id: x.id, span: x.span, kind: x.kind }
+    const at = span(sp.file, sp.lo, sp.lo)
+    const mk = Mk { c: c, sp: sp }
+    const n = mk.id()
+    const caught = `${CAUGHT_PREFIX}${n}`
+    const recv = mk.name(OR_TYPE)
+    const ok = mk.method(recv, "Ok", [inner])
+    const retOk = mk.ret(ok)
+    const cv = mk.name(caught)
+    const message = mk.field(cv, "message")
+    const cls = mk.ident("Error")
+    const made = mk.e(ExprKind.New(cls, [Arg { name: null, value: message }]))
+    const recv2 = mk.name(OR_TYPE)
+    const err = mk.method(recv2, "Err", [made])
+    const retErr = mk.ret(err)
+    const body = Block { stmts: [retOk], tail: null, span: sp }
+    const handler = Block { stmts: [retErr], tail: null, span: sp }
+    const caught2: (Ident || null, Block) = (Ident { name: caught, span: at }, handler)
+    const attempt = Stmt { kind: StmtKind.Try(body, caught2, null, sp) }
+    const block = mk.e(ExprKind.Block(Block { stmts: [attempt], tail: null, span: sp }))
+    const result = typeExpr(Ty.App(OR_TYPE, [t, Ty.Struct("Error")]), sp)
+    const lambda = mk.e(ExprKind.Lambda([], result, block))
+    x.set(mk.e(ExprKind.Call(lambda, [])))
+    return true
+}
+
+// The type written in `__isN is T` (the test of an arm written with a type), if `g` is one for `b`.
+function testOf(g: Expr, b: string): TypeExpr || null {
+    if (g.kind is ExprKind.Is(value, ty, negated)) {
+        if (!negated && value.kind is ExprKind.Ident(v)) {
+            if (v == b) { return ty.copy() }
+        }
+    }
+    return null
+}
+
+// `match` on a `T or E` value: the arms written with a type become arms of the hidden enum's variants.
+export function orArms(c: Checker, arms: Arm[], st: Ty) {
+    const parts = orParts(st)
+    if (parts == null) { return }
+    const (ok, err) = parts
+    for (const arm of arms) {
+        if (arm.pats.length != 1) { continue }
+        let bn: Ident || null = null
+        if (arm.pats[0] is Pattern.Bind(x)) { bn = x }
+        if (bn == null) { continue }
+        if (!bn.name.startsWith("__is") || arm.guard == null) { continue }
+        const b = bn.copy()
+        const g = arm.guard!
+        arm.guard = null
+        let written: TypeExpr || null = null
+        let rest: Expr || null = null
+        let split = false
+        if (g.kind is ExprKind.Binary(op, l, r)) {
+            if (op == BinOp.And && testOf(l, b.name) != null) {
+                written = testOf(l, b.name)
+                rest = r.copy()
+                split = true
+            }
+        }
+        if (!split) { written = testOf(g, b.name) }
+        if (written == null) {
+            arm.guard = g
+            continue
+        }
+        const wt = c.resolve(written)
+        let variant = ""
+        let exact = false
+        if (compat(ok, wt)) {
+            variant = "Ok"
+            exact = compat(wt, ok)
+        } else if (compat(err, wt)) {
+            variant = "Err"
+            exact = compat(wt, err)
+        } else if (compat(wt, err) && !compat(wt, ok)) {
+            // `e: Error` on a `T or NotFound`: every error is an `Error`
+            variant = "Err"
+            exact = true
+        } else {
+            c.err(
+                Diagnostic.error("E0328", `this case can never match: the value is \`${st.show()}\``)
+                    .primary(written.span(), `not ${an(ok)} and not ${an(err)}`)
+                    .help(`${an(st)} value is either ${an(ok)} (\`case n: ${ok.show()}:\`) or an error (\`case e: ${err.show()}:\`)`),
+            )
+            // The arm is left out, so that nothing else is reported about it
+            const asp = arm.span
+            const mk = Mk { c: c, sp: asp }
+            const no = mk.e(ExprKind.Bool(false))
+            const msg = mk.e(ExprKind.Str("unreachable"))
+            arm.pats = [Pattern.Wild(asp)]
+            arm.guard = no
+            arm.body = mk.call("panic", [msg])
+            continue
+        }
+        const asp = arm.span
+        arm.pats = [Pattern.Variant(Ident { name: OR_TYPE, span: asp }, Ident { name: variant, span: asp }, [Pattern.Bind(b)], asp)]
+        arm.guard = if (exact) { rest } else { g }
+    }
+}
+
+// A `T || Error` result used where a `T` is expected, without `?`, `else` or `match`.
+export function unhandledError(c: Checker, expected: Ty, found: Ty, sp: Span): boolean {
+    const parts = orParts(found)
+    if (parts == null) { return false }
+    const (ok, err) = parts
+    if (!compat(expected, ok) && !widens(expected, ok)) { return false }
+    c.err(
+        Diagnostic.error("E0328", `\`${found.show()}\` is used as ${an(ok)} without handling the error`)
+            .primary(sp, `this may be ${an(err)} instead of ${an(ok)}`)
+            .note("a function whose result type says `|| Error` gives back either its value or an error, and the caller decides what an error means")
+            .help("pass the error up with `?` (`f(x)?`, in a function that can give back an error too), give a fallback with `else` (`f(x) else 0`), or `switch` on it: `case n: integer:`, `case e: Error:`"),
+    )
+    return true
+}
+
+// Checks the functions made while checking (`eqFn`) and adds them to the program.
+export function checkMadeFns(c: Checker, prog: Program) {
+    while (c.ds.made.length > 0) {
+        const made = c.ds.made
+        c.ds.made = []
+        for (const f of made) {
+            const sig = c.info.fns.get(f.name.name)
+            if (sig == null) { continue }
+            c.curKey = f.name.name
+            c.fnBody(f, sig, null)
+            prog.items.push(Item.Fn(f))
+        }
+    }
+}
+
+// Makes the nodes of a rewrite after checking, with what the backends need to know about each (`Info.types`,
+// `idents`, `calls`, `locals`).
+export class Build {
+    declare {
+        c: Checker
+        span: Span
+    }
+    function id(): NodeId {
+        self.c.nextId += 1
+        return self.c.nextId
+    }
+    function node(kind: ExprKind, t: Ty): Expr {
+        const id = self.id()
+        self.c.info.types.set(id, t)
+        return Expr { id: id, span: self.span, kind: kind }
+    }
+    function local(name: string, t: Ty): Expr {
+        const e = self.node(ExprKind.Ident(name), t)
+        self.c.info.idents.set(e.id, IdentRes.Local)
+        return e
+    }
+    // `const name = value`, `value` of type `t`.
+    function letStmt(name: string, value: Expr, t: Ty): Stmt {
+        const id = self.id()
+        self.c.info.locals.set(id, t)
+        const at = span(self.span.file, self.span.lo, self.span.lo)
+        return Stmt { kind: StmtKind.Let(id, false, Ident { name: name, span: at }, null, value, self.span) }
+    }
+    // A call of a built-in function (`int`, `u8`, `panic`, ...).
+    function builtin(b: string, args: Expr[], t: Ty): Expr {
+        const callee = self.node(ExprKind.Ident(b), Ty.Void)
+        const xs: Arg[] = []
+        for (const v of args) { xs.push(Arg { name: null, value: v }) }
+        const call = self.node(ExprKind.Call(callee, xs), t)
+        self.c.info.calls.set(call.id, CallKind.Builtin(b))
+        return call
+    }
+    function int(v: integer, t: Ty): Expr => self.node(ExprKind.Int(v), t)
+    function bin(op: BinOp, a: Expr, b: Expr, t: Ty): Expr => self.node(ExprKind.Binary(op, a, b), t)
+    // `if (cond) { panic(message) }` as a statement.
+    function stopIf(cond: Expr, message: Expr): Stmt {
+        const stop = self.builtin("panic", [message], Ty.Never)
+        const then = Block { stmts: [Stmt { kind: StmtKind.Expr(stop) }], tail: null, span: self.span }
+        return Stmt { kind: StmtKind.Expr(self.node(ExprKind.If(cond, then, null), Ty.Void)) }
+    }
+}
+
+function opText(op: BinOp || null): string {
+    if (op == BinOp.Add) { return "+" }
+    if (op == BinOp.Sub) { return "-" }
+    if (op == BinOp.Mul) { return "*" }
+    if (op == BinOp.Div) { return "/" }
+    return "-"
+}
+
+// Is sized whole-number arithmetic checked for overflow in the file of `sp`?
+function overflowChecked(c: Checker, sp: Span): boolean {
+    const xs = c.modules.checkedOverflow
+    return sp.file < xs.length && xs[sp.file]
+}
+
+// Records (or forgets, when checked again with another result) an operation whose result `t` must be tested
+// for overflow. `op` is `null` for unary minus.
+export function noteOverflow(c: Checker, id: NodeId, op: BinOp || null, t: Ty, sp: Span) {
+    let kind = NumKind.I8
+    let ok = false
+    if (t is Ty.Num(k)) {
+        if (!k.isFloat() && overflowChecked(c, sp)) {
+            kind = k
+            ok = true
+        }
+    }
+    if (!ok) {
+        c.ds.overflow.delete(id)
+        return
+    }
+    let checked = false
+    if (op == null || op == BinOp.Add || op == BinOp.Sub || op == BinOp.Mul) {
+        checked = true
+    } else if (op == BinOp.Div) {
+        // Only `MIN / -1` overflows: signed types
+        checked = kind.signed()
+    }
+    if (checked) {
+        c.ds.overflow.set(id, (op, kind))
+    } else {
+        c.ds.overflow.delete(id)
+    }
+}
+
+// A part of a place worked out once (`checkedCompound`): a temporary unless it is a name or a literal.
+function placeTemp(c: Checker, e: Expr, stmts: Stmt[]): Expr {
+    if (e.kind is ExprKind.Ident || e.kind is ExprKind.Int || e.kind is ExprKind.Str || e.kind is ExprKind.Bool) { return e }
+    c.nextId += 1
+    const name = `__place${c.nextId}`
+    c.nextId += 1
+    const at = span(e.span.file, e.span.lo, e.span.lo)
+    stmts.push(Stmt { kind: StmtKind.Let(c.nextId, false, Ident { name: name, span: at }, null, e, at) })
+    return c.node(at, ExprKind.Ident(name))
+}
+
+// The object or array `e` of a place with its parts worked out once. A value (a `value class`, a fixed-size
+// array) stays the place it is: a temporary would be a copy of it.
+function placeOnce(c: Checker, e: Expr, stmts: Stmt[]): Expr {
+    const typeOf = (x: Expr): Ty => {
+        const mark = c.diags.length
+        const t = c.expr(c.freshCopy(x), null)
+        while (c.diags.length > mark) { c.diags.pop() }
+        return t
+    }
+    const isValue = (x: Expr): boolean => {
+        const t = typeOf(x)
+        if (t is Ty.Struct(n)) { return c.info.valueTypes.has(n) }
+        return false
+    }
+    if (e.kind is ExprKind.Field(base, f)) {
+        const owner = typeOf(base)
+        let fixed = false
+        if (owner is Ty.Struct(s)) { fixed = c.info.fixedFields.has(pairKey(s, f.name)) }
+        if (fixed || isValue(e)) {
+            return Expr { id: e.id, span: e.span, kind: ExprKind.Field(placeOnce(c, base, stmts), f) }
+        }
+    }
+    if (e.kind is ExprKind.Index(base, idx) && isValue(e)) {
+        const b = placeOnce(c, base, stmts)
+        return Expr { id: e.id, span: e.span, kind: ExprKind.Index(b, placeTemp(c, idx, stmts)) }
+    }
+    return placeTemp(c, e, stmts)
+}
+
+// `x += v` on a sized whole number in a file with checked overflow: written out as `x = x + v`, so that the
+// addition is checked like any other.
+export function checkedCompound(c: Checker, s: Stmt): boolean || null {
+    if (!(s.kind is StmtKind.Assign)) { return null }
+    let op = BinOp.Add
+    let target = Expr { id: 0, span: span(0, 0, 0), kind: ExprKind.Null }
+    let value = target
+    let sp = span(0, 0, 0)
+    let hasOp = false
+    if (s.kind is StmtKind.Assign(o, t, v, at)) {
+        if (o != null) {
+            op = o
+            hasOp = true
+        }
+        target = t
+        value = v
+        sp = at
+    }
+    if (!hasOp) { return null }
+    const checked = (op == BinOp.Add || op == BinOp.Sub || op == BinOp.Mul || op == BinOp.Div) && overflowChecked(c, sp)
+    // `v += w` with `operator +` in v's type is `v = v + w` too
+    let method = ""
+    if (op == BinOp.Add) {
+        method = "__op_add"
+    } else if (op == BinOp.Sub) {
+        method = "__op_sub"
+    } else if (op == BinOp.Mul) {
+        method = "__op_mul"
+    } else if (op == BinOp.Div) {
+        method = "__op_div"
+    } else if (op == BinOp.Rem) {
+        method = "__op_rem"
+    } else {
+        return null
+    }
+    // Only a place that can hold an object: a name, a field, an element
+    if (!checked && !(target.kind is ExprKind.Ident || target.kind is ExprKind.Field || target.kind is ExprKind.Index)) { return null }
+    // What the place holds, without keeping anything this look finds
+    const mark = c.diags.length
+    const look = c.freshCopy(target)
+    const t = c.expr(look, null)
+    while (c.diags.length > mark) { c.diags.pop() }
+    let sized = false
+    if (checked && t is Ty.Num(k)) { sized = !k.isFloat() }
+    if (!sized && !objectMethod(c, t, method) && !paramHasOp(c, t, method)) { return null }
+    const at0 = s.span()
+    s.kind = StmtKind.Break(at0)
+    const stmts: Stmt[] = []
+    let place = target
+    switch (target.kind) {
+        case ExprKind.Index(base, idx):
+            const b = placeOnce(c, base, stmts)
+            const i = placeTemp(c, idx, stmts)
+            place = Expr { id: target.id, span: target.span, kind: ExprKind.Index(b, i) }
+            break
+        case ExprKind.Field(base, f):
+            const b2 = placeOnce(c, base, stmts)
+            place = Expr { id: target.id, span: target.span, kind: ExprKind.Field(b2, f) }
+            break
+        default:
+            break
+    }
+    const read = c.freshCopy(place)
+    const sum = c.node(sp, ExprKind.Binary(op, read, value))
+    const assign = Stmt { kind: StmtKind.Assign(null, place, sum, sp) }
+    if (stmts.length == 0) {
+        s.set(assign)
+    } else {
+        stmts.push(assign)
+        s.kind = StmtKind.Expr(c.node(sp, ExprKind.Block(Block { stmts: stmts, tail: null, span: sp })))
+    }
+    return c.stmt(s)
+}
+
+// The rewrite of `lowerOverflow`.
+class LowerOverflow implements VisitMut {
+    declare {
+        ops: Map<integer, (BinOp || null, NumKind)>
+        c: Checker
+    }
+    function expr(e: Expr) {
+        const found = self.ops.get(e.id)
+        if (found == null) { return }
+        const (op, k) = found
+        let a = e
+        let b: Expr || null = null
+        switch (e.kind) {
+            case ExprKind.Binary(_, x, y):
+                a = x
+                b = y
+                break
+            case ExprKind.Unary(_, x):
+                a = x
+                break
+            default:
+                return
+        }
+        e.kind = ExprKind.Null
+        const kt = Ty.Num(k)
+        const g = Build { c: self.c, span: e.span }
+        const n = g.id()
+        const an = `__ov_a${n}`
+        const bn = `__ov_b${n}`
+        const rn = `__ov_r${n}`
+        const stmts: Stmt[] = [g.letStmt(an, a, kt)]
+        if (b != null) { stmts.push(g.letStmt(bn, b, kt)) }
+        // `integer overflow: 250 + 10 does not fit in u8`
+        const parts: InterpPart[] = [InterpPart.Lit("integer overflow: ")]
+        if (op == null) { parts.push(InterpPart.Lit("-(")) }
+        const av = g.local(an, kt)
+        parts.push(InterpPart.Expr(av))
+        if (op != null) {
+            parts.push(InterpPart.Lit(` ${opText(op)} `))
+            const bv = g.local(bn, kt)
+            parts.push(InterpPart.Expr(bv))
+        } else {
+            parts.push(InterpPart.Lit(")"))
+        }
+        parts.push(InterpPart.Lit(` does not fit in ${k.typeName()}`))
+        const message = g.node(ExprKind.Interp(parts), Ty.Str)
+        const read = (name: string): Expr => g.local(name, kt)
+        const wide = k.bits() <= 32 && !(k == NumKind.U32 && op == BinOp.Mul)
+        let tail = e
+        if (wide) {
+            // `const r = integer(a) op integer(b); if (r < lo || r > hi) stop; k(r)`
+            const x0 = read(an)
+            const ia = g.builtin("int", [x0], Ty.Int)
+            let r = ia
+            if (op != null) {
+                const x1 = read(bn)
+                const ib = g.builtin("int", [x1], Ty.Int)
+                r = g.bin(op, ia, ib, Ty.Int)
+            } else {
+                const zero = g.int(0, Ty.Int)
+                r = g.bin(BinOp.Sub, zero, ia, Ty.Int)
+            }
+            stmts.push(g.letStmt(rn, r, Ty.Int))
+            const (lo, hi) = k.range()
+            const r1 = g.local(rn, Ty.Int)
+            const loE = g.int(lo, Ty.Int)
+            const below = g.bin(BinOp.Lt, r1, loE, Ty.Bool)
+            const r2 = g.local(rn, Ty.Int)
+            const hiE = g.int(hi, Ty.Int)
+            const above = g.bin(BinOp.Gt, r2, hiE, Ty.Bool)
+            const cond = g.bin(BinOp.Or, below, above, Ty.Bool)
+            stmts.push(g.stopIf(cond, message))
+            const r3 = g.local(rn, Ty.Int)
+            tail = g.builtin(k.typeName(), [r3], kt)
+        } else {
+            // u64 (and u32 * u32): tested in the type itself.
+            const zero = (): Expr => g.int(0, kt)
+            let cond = e
+            if (op == BinOp.Add) {
+                // A + b < a
+                const x = read(an)
+                const y = read(bn)
+                const z = read(an)
+                const sum = g.bin(BinOp.Add, x, y, kt)
+                cond = g.bin(BinOp.Lt, sum, z, Ty.Bool)
+            } else if (op == BinOp.Sub) {
+                // B > a
+                const y = read(bn)
+                const x = read(an)
+                cond = g.bin(BinOp.Gt, y, x, Ty.Bool)
+            } else if (op == BinOp.Mul) {
+                // B != 0 && (a * b) / b != a
+                const y = read(bn)
+                const z = zero()
+                const nonzero = g.bin(BinOp.Ne, y, z, Ty.Bool)
+                const x1 = read(an)
+                const y1 = read(bn)
+                const prod = g.bin(BinOp.Mul, x1, y1, kt)
+                const y2 = read(bn)
+                const back = g.bin(BinOp.Div, prod, y2, kt)
+                const x2 = read(an)
+                const differs = g.bin(BinOp.Ne, back, x2, Ty.Bool)
+                cond = g.bin(BinOp.And, nonzero, differs, Ty.Bool)
+            } else {
+                // -a: only 0 fits
+                const x = read(an)
+                const z = zero()
+                cond = g.bin(BinOp.Ne, x, z, Ty.Bool)
+            }
+            stmts.push(g.stopIf(cond, message))
+            const x = read(an)
+            if (op != null) {
+                const y = read(bn)
+                tail = g.bin(op, x, y, kt)
+            } else {
+                tail = g.node(ExprKind.Unary(UnOp.Neg, x), kt)
+            }
+        }
+        e.kind = ExprKind.Block(Block { stmts: stmts, tail: tail, span: e.span })
+    }
+}
+
+// Rewrites every operation recorded by `noteOverflow` (see the top of this file).
+export function lowerOverflow(c: Checker, prog: Program) {
+    if (c.ds.overflow.size == 0) { return }
+    const ops = c.ds.overflow
+    c.ds.overflow = new Map()
+    walkProgramExprs(prog, LowerOverflow { ops: ops, c: c })
+    if (c.nextId + 1 > prog.nextId) { prog.nextId = c.nextId + 1 }
+}

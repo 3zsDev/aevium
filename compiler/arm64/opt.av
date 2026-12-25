@@ -1,0 +1,1882 @@
+// The optimizer of the arm64 backend. `AEVIUM_ARM64_NO_OPT=1` turns it off.
+
+import * as process from internal.process
+import { Gen, Place, Var, Loc, norm, movImm, cond, isCompare, negated, trailingZeros, isPowerOfTwo } from "../arm64.av"
+import { Expr, ExprKind, Stmt, StmtKind, Block, InterpPart, Ident, Arg, FnDecl, BinOp, UnOp, NodeId, refPlace } from "../ast.av"
+import { Ty, NumKind, CallKind, spanKey, sameTy, isNumKind, wrappingNeg, TO_NUMBER } from "../check.av"
+import { Span } from "../source.av"
+import { f64Bits } from "../x86.av"
+import { floatDisplay } from "../dump.av"
+import * as dbg from "./dbg.av"
+import * as heap from "./heap.av"
+import * as float from "./float.av"
+
+let ON: boolean || null = null
+
+// Is the optimizer on (`AEVIUM_ARM64_NO_OPT=1` turns it off; read once)?
+export function on(): boolean {
+    if (ON == null) {
+        ON = process.env("AEVIUM_ARM64_NO_OPT") != "1"
+    }
+    // A debug build keeps every local in the frame: dbg.av
+    return ON! && !dbg.on()
+}
+
+export function regKey(span: Span, name: string): string => `${spanKey(span)} ${name}`
+
+export class State {
+    declare {
+        // Declarations (their name's span) that live in a register: the register's number (key `regKey`).
+        regs: Map<string, integer> = new Map()
+        // Parameters that live in a register: where they come, the register.
+        paramRegs: (Loc, integer)[] = []
+        // The next of x19-x28 no local took (0: none for constants), and the constants of loops kept in them.
+        free: integer = 0
+        consts: (integer, integer)[] = []
+        // Registers from x28 down hold the left side of an operator while the right one is worked out
+        // (`spillTake`): x`top`.. are taken.
+        top: integer = 0
+        // The lowest register `spillTake` gave out in this function so far: a constant's register must be
+        // below it
+        low: integer = 29
+        // The program's top-level functions (for `inlineTree`).
+        fns: Map<string, FnDecl> = new Map()
+    }
+}
+
+// Where a variable of a tree is.
+enum Src {
+    Reg(r: integer)
+    Frame(off: integer)
+    Global(label: string)
+}
+
+// An expression tree of `integer`s (`f` false) or `number`s (`f` true).
+enum N {
+    I(v: integer)
+    F(bits: integer, v: number)
+    Var(src: Src)
+    Bin(op: BinOp, a: N, b: N, span: Span, u: boolean)
+    Neg(a: N)
+    BitNot(a: N)
+    ToF(a: N)
+    // A value worked out once for a function put in place (index on the stack of them).
+    Arg(k: integer)
+    // The arguments of a function put in place (worked out first, kept while `body` runs).
+    Bind(xs: (N, boolean)[], body: N)
+    // A word (8) or a byte (1) read from memory (the runtime's `av_ld` / `av_ld8`).
+    Ld(a: N, size: integer)
+}
+
+function leaf(n: N): boolean {
+    return n is N.I || n is N.F || n is N.Var || n is N.Arg
+}
+
+// May the tree be worked out after other arguments' code (it reads no memory)?
+function quiet(n: N): boolean {
+    switch (n) {
+        case N.I: return true
+        case N.F: return true
+        case N.Arg: return true
+        case N.Var(s): return s is Src.Reg
+        case N.Bin(_, a, b, _, _): return quiet(a) && quiet(b)
+        case N.Neg(a): return quiet(a)
+        case N.BitNot(a): return quiet(a)
+        case N.ToF(a): return quiet(a)
+        case N.Bind(xs, b):
+            for (const (x, _) of xs) {
+                if (!quiet(x)) { return false }
+            }
+            return quiet(b)
+        case N.Ld: return false
+    }
+}
+
+// Does the tree never panic (no `/` `%` by a value that may be 0)?
+function calm(n: N): boolean {
+    switch (n) {
+        case N.Bin(op, a, b, _, _):
+            if (op == BinOp.Div || op == BinOp.Rem) {
+                let big = false
+                if (b is N.I(c) && c >= 2) { big = true }
+                return big && calm(a)
+            }
+            return calm(a) && calm(b)
+        case N.Neg(a): return calm(a)
+        case N.BitNot(a): return calm(a)
+        case N.ToF(a): return calm(a)
+        case N.Bind(xs, b):
+            for (const (x, _) of xs) {
+                if (!calm(x)) { return false }
+            }
+            return calm(b)
+        case N.Ld(a, _): return calm(a)
+        default: return true
+    }
+}
+
+// A `u64` / `usize`: computed as unsigned.
+function unsigned(t: Ty): boolean {
+    const n = norm(t)
+    return isNumKind(n, NumKind.U64) || isNumKind(n, NumKind.USize)
+}
+
+// The tree's type: `integer` (false) or `number` (true); null for anything else.
+function kind(t: Ty): boolean || null {
+    const n = norm(t)
+    if (n is Ty.Int) { return false }
+    if (isNumKind(n, NumKind.U64) || isNumKind(n, NumKind.USize)) { return false }
+    if (n is Ty.Float) { return true }
+    return null
+}
+
+function isIntKind(t: Ty): boolean {
+    const k = kind(t)
+    return k != null && !k!
+}
+
+// The 8-bit immediate form of `fmov` (+-(16+m)/16 * 2^e, e in -3..4), as the assembler reads it.
+function fmovImm(v: number): string || null {
+    for (let e = -3; e <= 4; e++) {
+        for (let m = 0; m < 16; m++) {
+            const x = number(16 + m) / 16.0 * Math.pow(2.0, number(e))
+            if (v == x || v == -x) {
+                return `#${floatDisplay(v)}`
+            }
+        }
+    }
+    return null
+}
+
+function toU64(v: integer): u64 {
+    if (v >= 0) { return u64(v) }
+    return u64(v + 0x7FFFFFFFFFFFFFFF + 1) | (u64(1) << u64(63))
+}
+
+// The magic number and shift of a signed 64-bit division by `d` >= 3, not a power of two (Hacker's Delight
+// 10-1): n / d = >> s, plus 1 when n < 0.
+export function magic(d: integer): (integer, integer) {
+    const two63: u64 = u64(1) << u64(63)
+    const ud = toU64(d)
+    const ad: u64 = if (d < 0) { u64(0) - ud } else { ud }
+    const t: u64 = two63 + (ud >> u64(63))
+    const anc: u64 = t - u64(1) - t % ad
+    let p = 63
+    let q1: u64 = two63 / anc
+    let r1: u64 = two63 - (two63 / anc) * anc
+    let q2: u64 = two63 / ad
+    let r2: u64 = two63 - (two63 / ad) * ad
+    while (true) {
+        p += 1
+        q1 = q1 * u64(2)
+        r1 = r1 * u64(2)
+        if (r1 >= anc) {
+            q1 = q1 + u64(1)
+            r1 = r1 - anc
+        }
+        q2 = q2 * u64(2)
+        r2 = r2 * u64(2)
+        if (r2 >= ad) {
+            q2 = q2 + u64(1)
+            r2 = r2 - ad
+        }
+        const delta = ad - r2
+        if (!(q1 < delta || (q1 == delta && r1 == u64(0)))) {
+            break
+        }
+    }
+    const m = integer(q2 + u64(1))
+    return (if (d < 0) { wrappingNeg(m) } else { m }, p - 64)
+}
+
+// A register a tree's code gives: a scratch it took (`owned`: given back by the user) or a variable's / a
+// bound value's (read only).
+class Op {
+    declare {
+        r: string = ""
+        owned: boolean = false
+    }
+}
+
+// The scratch registers free now, and the values bound by functions put in place.
+class Ev {
+    declare {
+        ints: integer[] = []
+        floats: integer[] = []
+        bound: string[] = []
+    }
+
+    static function make(): Ev {
+        const ints: integer[] = []
+        for (let n = 15; n >= 9; n--) { ints.push(n) }
+        const floats: integer[] = []
+        for (let n = 31; n >= 16; n--) { floats.push(n) }
+        const bound: string[] = []
+        return Ev { ints: ints, floats: floats, bound: bound }
+    }
+
+    function takeInt(): string || null {
+        if (self.ints.length == 0) { return null }
+        const n = self.ints.pop()
+        return `x${n}`
+    }
+
+    function takeFloat(): string || null {
+        if (self.floats.length == 0) { return null }
+        const n = self.floats.pop()
+        return `d${n}`
+    }
+
+    function give(o: Op) {
+        if (o.owned) {
+            const n = parseSmall(o.r.slice(1))
+            if (o.r.startsWith("x")) {
+                self.ints.push(n)
+            } else {
+                self.floats.push(n)
+            }
+        }
+    }
+}
+
+function parseSmall(s: string): integer {
+    if (s.length == 0 || s.length > 3) { return 0 }
+    let n = 0
+    for (const c of s.chars()) {
+        const k = c.codePointAt(0) - 48
+        if (k < 0 || k > 9) { return 0 }
+        n = n * 10 + k
+    }
+    return if (n > 255) { 0 } else { n }
+}
+
+// Planning: what a function's body declares and uses.
+class Plan {
+    declare {
+        decls: (Span, string, Ty)[] = []
+        uses: Map<string, integer> = new Map()
+        banned: Set<string> = new Set()
+        tries: boolean = false
+    }
+}
+
+function addUse(p: Plan, n: string, w: integer) {
+    const old = p.uses.get(n)
+    p.uses.set(n, if (old != null) { old! + w } else { w })
+}
+
+function weight(d: integer): integer {
+    let w = 1
+    const k = if (d < 4) { d } else { 4 }
+    for (let i = 0; i < k; i++) { w = w * 8 }
+    return w
+}
+
+// The variable a `ref` place starts from.
+function rootName(e: Expr): string || null {
+    switch (e.kind) {
+        case ExprKind.Ident(n): return n
+        case ExprKind.Field(x, _): return rootName(x)
+        case ExprKind.Index(x, _): return rootName(x)
+        default: return null
+    }
+}
+
+// The x19-x28 a function's code names (its `finish` saves them).
+export function savedRegs(body: string[], st: State): string[] {
+    // x19-x28 and d8-d15 = 108..115
+    const used: boolean[] = []
+    for (let i = 0; i < 116; i++) { used.push(false) }
+    for (const l of body) {
+        // The words between characters that are not ASCII letters or digits
+        let start = -1
+        const n0 = l.length
+        for (let i = 0; i <= n0; i++) {
+            const c = if (i < n0) { l.codePointAt(i) } else { 32 }
+            const w = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+            if (w) {
+                if (start < 0) { start = i }
+                continue
+            }
+            if (start < 0) { continue }
+            const tok = l.slice(start, i)
+            start = -1
+            if (tok.length < 2) { continue }
+            const n = parseIndex(tok.slice(1))
+            if (n < 0) { continue }
+            const first = tok.slice(0, 1)
+            if ((first == "x" || first == "w") && n >= 19 && n <= 28 && tok.length == 3) {
+                used[n] = true
+            } else if ((first == "d" || first == "s") && n >= 8 && n <= 15) {
+                used[100 + n] = true
+            }
+        }
+    }
+    for (const (_, r) of st.paramRegs) { used[r] = true }
+    for (const (_, r) of st.consts) { used[r] = true }
+    const out: string[] = []
+    for (let n = 19; n < 116; n++) {
+        if (used[n]) { out.push(regName(n)) }
+    }
+    return out
+}
+
+function parseIndex(s: string): integer {
+    let n = 0
+    for (const c of s.chars()) {
+        const k = c.codePointAt(0) - 48
+        if (k < 0 || k > 9) { return -1 }
+        if (n < 1000000) { n = n * 10 + k }
+    }
+    return n
+}
+
+// The name of a register of `Place.Reg`: x19-x28, or d8-d15 for 108..115 (numbers with a fraction).
+export function regName(r: integer): string {
+    return if (r >= 100) { `d${r - 100}` } else { `x${r}` }
+}
+
+// A `try` record's words: the optimizer keeps d8-d15 in it too (128..192).
+export function tryWords(w: integer): integer {
+    return if (on()) { 24 } else { w }
+}
+
+// av_try and av_rethrow also keep and restore d8-d15 (float locals live there).
+export function floatTry(paras: (string, string)[]) {
+    for (let k = 0; k < paras.length; k++) {
+        const (name, p0) = paras[k]
+        if (name == "av_try" || name == "av_rethrow") {
+            let p = p0.replaceAll("    stp x27, x28, [x0, #96]\n    mov x0, #0", "    stp x27, x28, [x0, #96]\n    stp d8, d9, [x0, #128]\n    stp d10, d11, [x0, #144]\n    stp d12, d13, [x0, #160]\n    stp d14, d15, [x0, #176]\n    mov x0, #0")
+            p = p.replaceAll("    ldp x27, x28, [x0, #96]\n    mov x0, #1", "    ldp x27, x28, [x0, #96]\n    ldp d8, d9, [x0, #128]\n    ldp d10, d11, [x0, #144]\n    ldp d12, d13, [x0, #160]\n    ldp d14, d15, [x0, #176]\n    mov x0, #1")
+            paras[k] = (name, p)
+        }
+    }
+}
+
+// A parameter that came in x`n` into its register.
+export function paramMove(r: integer, n: integer): string {
+    return if (r >= 100) { `fmov d${r - 100}, x${n}` } else { `mov x${r}, x${n}` }
+}
+
+// Picks the locals of the function about to be compiled that live in x19-x28.
+export function planRegs(g: Gen, body: Block, params: (string, Ty, Span, boolean)[]) {
+    g.o.regs = new Map()
+    g.o.paramRegs = []
+    g.o.low = 29
+    if (!on()) {
+        return
+    }
+    const p = new Plan()
+    for (const (n, t, sp, r) of params) {
+        if (r) {
+            p.banned.add(n)
+        } else {
+            p.decls.push((sp, n, t))
+        }
+    }
+    planBlock(g, body, 0, p)
+    if (p.tries) {
+        g.o.free = 19
+        g.o.top = 29
+        return
+    }
+    const cands: (integer, integer)[] = []
+    for (let k = 0; k < p.decls.length; k++) {
+        const (sp, n, t) = p.decls[k]
+        const w0 = p.uses.get(n)
+        const w = if (w0 != null) { w0! } else { 0 }
+        // Two declarations with one name and span, as hidden names of the parser can be: neither
+        const key = spanKey(sp)
+        let same = 0
+        for (const (s2, n2, _) of p.decls) {
+            if (n2 == n && spanKey(s2) == key) { same++ }
+        }
+        const twice = same > 1
+        if (w == 0 || twice || p.banned.has(n) || g.h.captured.has(key) || !regType(g, t)) {
+            continue
+        }
+        cands.push((w, k))
+    }
+    cands.sort(candOrder)
+    // Numbers with a fraction in d8-d15 first, the rest in x19-x28
+    let nx = 0
+    let nd = 0
+    for (const (_, k) of cands) {
+        const (sp, n, t) = p.decls[k]
+        const key = regKey(sp, n)
+        if (norm(t) is Ty.Float && nd < 8) {
+            g.o.regs.set(key, 108 + nd)
+            nd += 1
+        } else if (nx < 10) {
+            g.o.regs.set(key, 19 + nx)
+            nx += 1
+        }
+    }
+    g.o.free = 19 + nx
+    g.o.top = 29
+}
+
+// The order of `planRegs`'s candidates: more uses first, then in the order of their declarations.
+function candOrder(a: (integer, integer), b: (integer, integer)): integer {
+    if (a.0 != b.0) {
+        return if (b.0 < a.0) { -1 } else { 1 }
+    }
+    if (a.1 < b.1) { return -1 }
+    if (a.1 > b.1) { return 1 }
+    return 0
+}
+
+// One word that the code reads and writes whole.
+function regType(g: Gen, t: Ty): boolean {
+    switch (norm(t)) {
+        case Ty.Int: return true
+        case Ty.Bool: return true
+        case Ty.Float: return true
+        case Ty.Num: return true
+        case Ty.Array: return true
+        case Ty.Interface: return true
+        case Ty.Struct(s): return heap.isClass(g, s)
+        default: return false
+    }
+}
+
+// The register of the declaration at `span`, if it has one.
+export function optReg(g: Gen, name: string, span: Span): integer || null => g.o.regs.get(regKey(span, name))
+
+// A parameter that lives in register `r` (moved there by `finish`).
+export function optParam(g: Gen, loc: Loc, r: integer) {
+    g.o.paramRegs.push((loc, r))
+}
+
+export function optTakeParams(g: Gen): (Loc, integer)[] {
+    const x = g.o.paramRegs
+    g.o.paramRegs = []
+    return x
+}
+
+export function optTakeConsts(g: Gen): (integer, integer)[] {
+    const x = g.o.consts
+    g.o.consts = []
+    return x
+}
+
+// A register to keep a value in while other code runs (calls too): the highest free one.
+export function spillTake(g: Gen): integer || null {
+    if (g.o.free >= 19 && g.o.free <= 28 && g.o.top > g.o.free) {
+        g.o.top -= 1
+        if (g.o.top < g.o.low) { g.o.low = g.o.top }
+        return g.o.top
+    }
+    return null
+}
+
+export function spillGive(g: Gen) {
+    g.o.top += 1
+}
+
+// A constant for the next instruction: its register (`constReg`), else loaded into x16.
+function konst(g: Gen, v: integer): string {
+    const r = constReg(g, v)
+    if (r != null) {
+        return r!
+    }
+    g.loadImm("x16", v)
+    return "x16"
+}
+
+// A constant of more than one instruction used inside a loop: kept in a register of its own (loaded once when
+// the function starts), when one is free.
+function constReg(g: Gen, v: integer): string || null {
+    if (g.loops.length == 0 || movImm("x16", v).length < 2) {
+        return null
+    }
+    for (const (c, r) of g.o.consts) {
+        if (c == v) { return `x${r}` }
+    }
+    if (!(g.o.free >= 19 && g.o.free <= 28) || g.o.free >= g.o.top || g.o.free >= g.o.low) {
+        return null
+    }
+    const r = g.o.free
+    g.o.free += 1
+    g.o.consts.push((v, r))
+    return `x${r}`
+}
+
+// Around code made in the middle of another function (a lambda's, a routine's): its own planning is empty.
+export function optEnter(g: Gen): (Map<string, integer>, (Loc, integer)[], integer, (integer, integer)[], integer, integer) {
+    const s = (g.o.regs, g.o.paramRegs, g.o.free, g.o.consts, g.o.top, g.o.low)
+    g.o.regs = new Map()
+    g.o.paramRegs = []
+    g.o.free = 0
+    g.o.consts = []
+    g.o.top = 0
+    g.o.low = 29
+    return s
+}
+
+export function optLeave(g: Gen, s: (Map<string, integer>, (Loc, integer)[], integer, (integer, integer)[], integer, integer)) {
+    const (regs, paramRegs, free, consts, top, low) = s
+    g.o.regs = regs
+    g.o.paramRegs = paramRegs
+    g.o.free = free
+    g.o.consts = consts
+    g.o.top = top
+    g.o.low = low
+}
+
+function planBlock(g: Gen, b: Block, d: integer, p: Plan) {
+    for (const s of b.stmts) {
+        planStmt(g, s, d, p)
+    }
+    if (b.tail != null) {
+        planExpr(g, b.tail!, d, p)
+    }
+}
+
+function planStmt(g: Gen, s: Stmt, d: integer, p: Plan) {
+    switch (s.kind) {
+        case StmtKind.Let(id, _, name, _, value, _):
+            let raw = false
+            if (value.kind is ExprKind.StructLit(tn, _) && g.info.rawTypes.has(tn.name)) { raw = true }
+            if (refPlace(value) == null && !raw) {
+                const lt = g.localTy(id)
+                const ty = if (lt != null) { lt! } else { g.ty(value) }
+                p.decls.push((name.span, name.name, ty))
+            }
+            planExpr(g, value, d, p)
+            break
+        case StmtKind.Assign(_, target, value, _):
+            planExpr(g, target, d, p)
+            planExpr(g, value, d, p)
+            break
+        case StmtKind.Expr(e):
+            planExpr(g, e, d, p)
+            break
+        case StmtKind.Throw(e, _):
+            planExpr(g, e, d, p)
+            break
+        case StmtKind.Return(e, _):
+            if (e != null) {
+                planExpr(g, e!, d, p)
+            }
+            break
+        case StmtKind.Break: break
+        case StmtKind.Continue: break
+        case StmtKind.While(c, body, _):
+            planExpr(g, c, d + 1, p)
+            planBlock(g, body, d + 1, p)
+            break
+        case StmtKind.For(id, _, variable, iter, body, _):
+            const lt = g.localTy(id)
+            const ty = if (lt != null) { lt! } else { Ty.Int }
+            p.decls.push((variable.span, variable.name, ty))
+            planExpr(g, iter, d, p)
+            // The variable is written each time round
+            addUse(p, variable.name, weight(d + 1))
+            planBlock(g, body, d + 1, p)
+            break
+        case StmtKind.CFor(init, c, update, body, _):
+            if (init != null) {
+                planStmt(g, init!, d, p)
+            }
+            if (c != null) {
+                planExpr(g, c!, d + 1, p)
+            }
+            if (update != null) {
+                planStmt(g, update!, d + 1, p)
+            }
+            planBlock(g, body, d + 1, p)
+            break
+        case StmtKind.Try:
+            p.tries = true
+            break
+    }
+}
+
+function planArgs(g: Gen, args: Arg[], d: integer, p: Plan) {
+    for (const a of args) { planExpr(g, a.value, d, p) }
+}
+
+function planExpr(g: Gen, e: Expr, d: integer, p: Plan) {
+    const pl = refPlace(e)
+    if (pl != null) {
+        const n = rootName(pl!)
+        if (n != null) {
+            p.banned.add(n!)
+        }
+    }
+    switch (e.kind) {
+        case ExprKind.Ident(n):
+            addUse(p, n, weight(d))
+            break
+        case ExprKind.Int: break
+        case ExprKind.Float: break
+        case ExprKind.Bool: break
+        case ExprKind.Str: break
+        case ExprKind.Null: break
+        // A lambda is a function of its own: what it shares is boxed
+        case ExprKind.Lambda: break
+        case ExprKind.Interp(parts):
+            for (const x of parts) {
+                if (x is InterpPart.Expr(y)) {
+                    planExpr(g, y, d, p)
+                }
+            }
+            break
+        case ExprKind.Array(xs):
+            for (const x of xs) { planExpr(g, x, d, p) }
+            break
+        case ExprKind.Unary(_, x):
+            planExpr(g, x, d, p)
+            break
+        case ExprKind.Await(x):
+            planExpr(g, x, d, p)
+            break
+        case ExprKind.Field(x, _):
+            planExpr(g, x, d, p)
+            break
+        case ExprKind.OptField(x, _):
+            planExpr(g, x, d, p)
+            break
+        case ExprKind.Binary(_, a, b):
+            planExpr(g, a, d, p)
+            planExpr(g, b, d, p)
+            break
+        case ExprKind.Index(a, b):
+            planExpr(g, a, d, p)
+            planExpr(g, b, d, p)
+            break
+        case ExprKind.Range(lo, hi, _):
+            planExpr(g, lo, d, p)
+            planExpr(g, hi, d, p)
+            break
+        case ExprKind.Call(callee, args):
+            planExpr(g, callee, d, p)
+            planArgs(g, args, d, p)
+            break
+        case ExprKind.MethodCall(recv, _, args):
+            planExpr(g, recv, d, p)
+            planArgs(g, args, d, p)
+            break
+        case ExprKind.OptMethodCall(recv, _, args):
+            planExpr(g, recv, d, p)
+            planArgs(g, args, d, p)
+            break
+        case ExprKind.If(c, then, els):
+            planExpr(g, c, d, p)
+            planBlock(g, then, d, p)
+            if (els != null) {
+                planExpr(g, els!, d, p)
+            }
+            break
+        case ExprKind.Block(b):
+            planBlock(g, b, d, p)
+            break
+        case ExprKind.Match(scrut, arms):
+            planExpr(g, scrut, d, p)
+            for (const a of arms) {
+                if (a.guard != null) {
+                    planExpr(g, a.guard!, d, p)
+                }
+                planExpr(g, a.body, d, p)
+            }
+            break
+        case ExprKind.StructLit(_, fields):
+            for (const (_, x) of fields) { planExpr(g, x, d, p) }
+            break
+        case ExprKind.New(_, args):
+            planArgs(g, args, d, p)
+            break
+        case ExprKind.Is(value, _, _):
+            planExpr(g, value, d, p)
+            break
+    }
+}
+
+function sameAs(g: Gen, x: Expr, t: Ty): boolean => sameTy(norm(g.ty(x)), norm(t))
+
+// The ops a tree takes: `number`s (`f`) or whole numbers.
+function treeOp(op: BinOp, f: boolean): boolean {
+    if (f) {
+        return op == BinOp.Add || op == BinOp.Sub || op == BinOp.Mul || op == BinOp.Div
+    }
+    return op == BinOp.Add || op == BinOp.Sub || op == BinOp.Mul || op == BinOp.Div || op == BinOp.Rem || op == BinOp.BitAnd || op == BinOp.BitOr || op == BinOp.BitXor || op == BinOp.Shl || op == BinOp.Shr || op == BinOp.UShr
+}
+
+// A number's tree leaf: its bits and value.
+function floatLeaf(v: number): N => N.F(f64Bits(v), v)
+
+// The tree of `e` (null: not one).
+function tree(g: Gen, e: Expr, scope: Map<string, N> || null, depth: integer, nbound: integer): N || null {
+    const t = g.ty(e)
+    const f0 = kind(t)
+    if (f0 == null) {
+        return null
+    }
+    const f = f0!
+    if (!f && scope == null && !(e.kind is ExprKind.Int)) {
+        const v = g.constInt(e)
+        if (v != null) {
+            return N.I(v!)
+        }
+    }
+    switch (e.kind) {
+        case ExprKind.Int(v):
+            return if (f) { floatLeaf(number(v)) } else { N.I(v) }
+        case ExprKind.Float(v):
+            if (f) {
+                return floatLeaf(v)
+            }
+            return null
+        case ExprKind.Ident(n):
+            return treeIdent(g, n, t, f, scope)
+        case ExprKind.Unary(op, x):
+            if (op == UnOp.Neg && sameAs(g, x, t)) {
+                const a = tree(g, x, scope, depth, nbound)
+                if (a == null) { return null }
+                return N.Neg(a!)
+            }
+            if (op == UnOp.BitNot && !f && sameAs(g, x, t)) {
+                const a = tree(g, x, scope, depth, nbound)
+                if (a == null) { return null }
+                return N.BitNot(a!)
+            }
+            return null
+        case ExprKind.Binary(op, a, b):
+            if (sameAs(g, a, t) && sameAs(g, b, t)) {
+                if (!treeOp(op, f)) {
+                    return null
+                }
+                const x = tree(g, a, scope, depth, nbound)
+                if (x == null) { return null }
+                const y = tree(g, b, scope, depth, nbound)
+                if (y == null) { return null }
+                return N.Bin(op, x!, y!, e.span, unsigned(t))
+            }
+            return null
+        case ExprKind.Call(_, args):
+            return treeCall(g, e, args, f, scope, depth, nbound)
+        default:
+            return null
+    }
+}
+
+// `tree` of a name.
+function treeIdent(g: Gen, n: string, t: Ty, f: boolean, scope: Map<string, N> || null): N || null {
+    if (scope != null) {
+        const x = scope!.get(n)
+        if (x != null) {
+            return x!
+        }
+        const c = g.consts.get(n)
+        if (c != null && !f) {
+            return N.I(c!)
+        }
+    }
+    const v = if (scope != null) { g.globals.get(n) } else { g.lookup(n) }
+    if (v == null) {
+        return null
+    }
+    if (!sameTy(norm(v!.ty), norm(t))) {
+        return null
+    }
+    switch (v!.place) {
+        case Place.Reg(r): return N.Var(Src.Reg(r))
+        case Place.Frame(o):
+            if (o >= 0 && o % 8 == 0 && div(o, 8) <= 4095) {
+                return N.Var(Src.Frame(o))
+            }
+            return null
+        case Place.Global(l): return N.Var(Src.Global(l))
+        default: return null
+    }
+}
+
+// `tree` of a call: the built-in conversions, the runtime's `av_ld` / `av_ld8`, a function put in place.
+function treeCall(g: Gen, e: Expr, args: Arg[], f: boolean, scope: Map<string, N> || null, depth: integer, nbound: integer): N || null {
+    const ck = g.info.calls.get(e.id)
+    if (ck == null) {
+        return null
+    }
+    const oneArg = args.length == 1 && args[0].name == null
+    if (ck! is CallKind.Builtin(b) && f && (b == "float" || b == TO_NUMBER) && oneArg) {
+        const x = args[0].value
+        const k = kind(g.ty(x))
+        if (k == null) {
+            return null
+        }
+        if (!k!) {
+            if (unsigned(g.ty(x))) {
+                return null
+            }
+            const a = tree(g, x, scope, depth, nbound)
+            if (a == null) { return null }
+            return N.ToF(a!)
+        }
+        return tree(g, x, scope, depth, nbound)
+    }
+    // The runtime's word and byte reads: one instruction
+    if (ck! is CallKind.Fn(name) && name == "av_ld" && !f && args.length == 1 && g.info.externs.has(name)) {
+        const a = tree(g, args[0].value, scope, depth, nbound)
+        if (a == null) { return null }
+        return N.Ld(a!, 8)
+    }
+    if (ck! is CallKind.Builtin(b) && !f && (b == "int" || b == "u64" || b == "usize") && oneArg) {
+        const x = args[0].value
+        if (x.kind is ExprKind.Call(_, a8)) {
+            const c8 = g.info.calls.get(x.id)
+            if (c8 != null && c8! is CallKind.Fn(n8) && n8 == "av_ld8" && a8.length == 1 && g.info.externs.has(n8)) {
+                const a = tree(g, a8[0].value, scope, depth, nbound)
+                if (a == null) { return null }
+                return N.Ld(a!, 1)
+            }
+        }
+        // Between `integer`, `u64` and `usize` the bits stay
+        if (isIntKind(g.ty(x))) {
+            return tree(g, x, scope, depth, nbound)
+        }
+        return null
+    }
+    if (ck! is CallKind.Fn(name)) {
+        return inlineTree(g, e, name, args, scope, depth, nbound)
+    }
+    return null
+}
+
+// A call of a function whose body is one expression of its parameters, put in place.
+function inlineTree(g: Gen, e: Expr, name: string, args: Arg[], scope: Map<string, N> || null, depth: integer, nbound: integer): N || null {
+    if (depth >= 3) {
+        return null
+    }
+    const sig = g.info.fns.get(name)
+    if (sig == null) {
+        return null
+    }
+    let named = false
+    for (const a of args) {
+        if (a.name != null) { named = true }
+    }
+    if (sig!.tparams.length > 0 || sig!.variadic || g.info.externs.has(name) || args.length != sig!.params.length || named) {
+        return null
+    }
+    const fd = g.o.fns.get(name)
+    if (fd == null) {
+        return null
+    }
+    const fn0 = fd!
+    let refs = false
+    for (const p of fn0.params) {
+        if (p.isRef) { refs = true }
+    }
+    if (fn0.body.stmts.length > 0 || refs) {
+        return null
+    }
+    if (fn0.body.tail == null) {
+        return null
+    }
+    const tail = fn0.body.tail!
+    const ret = norm(sig!.ret)
+    if (!sameTy(ret, norm(g.ty(e))) || !sameTy(norm(g.ty(tail)), ret)) {
+        return null
+    }
+    const inner: Map<string, N> = new Map()
+    const binds: (N, boolean)[] = []
+    for (let i = 0; i < args.length; i++) {
+        const a = args[i]
+        const (pn, pt) = sig!.params[i]
+        const pf = kind(pt)
+        if (pf == null) {
+            return null
+        }
+        if (!sameTy(norm(g.ty(a.value)), norm(pt))) {
+            return null
+        }
+        const n = tree(g, a.value, scope, depth, nbound + binds.length)
+        if (n == null) {
+            return null
+        }
+        if (leaf(n!)) {
+            inner.set(pn, n!)
+        } else {
+            inner.set(pn, N.Arg(nbound + binds.length))
+            binds.push((n!, pf!))
+        }
+    }
+    const body = tree(g, tail, inner, depth + 1, nbound + binds.length)
+    if (body == null) {
+        return null
+    }
+    return if (binds.length == 0) { body! } else { N.Bind(binds, body!) }
+}
+
+// Runs `f` with the code it makes kept aside: added when it gives true, dropped otherwise.
+function attempt(g: Gen, f: (Gen) => boolean): boolean {
+    const saved = g.out
+    g.out = []
+    const r = f(g)
+    const made = g.out
+    g.out = saved
+    if (r) {
+        for (const l of made) { g.out.push(l) }
+    }
+    return r
+}
+
+function own(r: string): Op => Op { r: r, owned: true }
+function borrowed(r: string): Op => Op { r: r, owned: false }
+
+// The register for a result: `dest`, else an operand's scratch, else a new one.
+function resultReg(ev: Ev, dest: string || null, a: Op, b: Op || null, isFloat: boolean): Op || null {
+    if (dest != null) {
+        ev.give(a)
+        if (b != null) {
+            ev.give(b!)
+        }
+        return borrowed(dest!)
+    }
+    if (a.owned) {
+        if (b != null) {
+            ev.give(b!)
+        }
+        return own(a.r)
+    }
+    if (b != null && b!.owned) {
+        return own(b!.r)
+    }
+    const r = if (isFloat) { ev.takeFloat() } else { ev.takeInt() }
+    if (r == null) {
+        return null
+    }
+    return own(r!)
+}
+
+function intReg(ev: Ev, dest: string || null): Op || null {
+    if (dest != null) {
+        return borrowed(dest!)
+    }
+    const r = ev.takeInt()
+    if (r == null) {
+        return null
+    }
+    return own(r!)
+}
+
+// A multiply by a power of two, which is a shift.
+function pow2(x: N): boolean {
+    if (x is N.I(c) && isPowerOfTwo(c)) { return true }
+    return false
+}
+
+// A multiply that is not by a power of two.
+function isMul(x: N): boolean {
+    if (x is N.Bin(op, m1, m2, _, _) && op == BinOp.Mul && !pow2(m1) && !pow2(m2)) { return true }
+    return false
+}
+
+// Works out an integer tree; the value ends in `dest` when given (only the last instruction writes it).
+function ie(g: Gen, n: N, ev: Ev, dest: string || null): Op || null {
+    switch (n) {
+        case N.I(v):
+            const cr = constReg(g, v)
+            if (cr != null) {
+                if (dest != null) {
+                    g.emit(`mov ${dest!}, ${cr!}`)
+                    return borrowed(dest!)
+                }
+                return borrowed(cr!)
+            }
+            const o = intReg(ev, dest)
+            if (o == null) { return null }
+            g.loadImm(o!.r, v)
+            return o
+        case N.Var(src):
+            return ieVar(g, src, ev, dest)
+        case N.Arg(k):
+            if (k >= ev.bound.length) { return null }
+            const r = ev.bound[k]
+            if (dest != null) {
+                g.emit(`mov ${dest!}, ${r}`)
+                return borrowed(dest!)
+            }
+            return borrowed(r)
+        case N.Bind(xs, body):
+            return bind(g, xs, body, ev, dest, false)
+        case N.Neg(x):
+            return ieUnary(g, "neg", x, ev, dest)
+        case N.BitNot(x):
+            return ieUnary(g, "mvn", x, ev, dest)
+        case N.Ld(addr, sz):
+            const (an, off) = address(addr, sz)
+            const a = ie(g, an, ev, null)
+            if (a == null) { return null }
+            const o = resultReg(ev, dest, a!, null, false)
+            if (o == null) { return null }
+            if (sz == 8) {
+                g.emit(`ldr ${o!.r}, [${a!.r}, #${off}]`)
+            } else {
+                g.emit(`ldrb w${o!.r.slice(1)}, [${a!.r}, #${off}]`)
+            }
+            return o
+        case N.ToF: return null
+        case N.F: return null
+        case N.Bin(op, a, b, span, u):
+            return ieBin(g, op, a, b, span, u, ev, dest)
+    }
+}
+
+// `ie` of a variable.
+function ieVar(g: Gen, src: Src, ev: Ev, dest: string || null): Op || null {
+    switch (src) {
+        case Src.Reg(r0):
+            const r = `x${r0}`
+            if (dest != null) {
+                if (dest! != r) {
+                    g.emit(`mov ${dest!}, ${r}`)
+                }
+                return borrowed(dest!)
+            }
+            return borrowed(r)
+        case Src.Frame(off):
+            const o = intReg(ev, dest)
+            if (o == null) { return null }
+            g.emit(`ldr ${o!.r}, [x29, #${off}]`)
+            return o
+        case Src.Global(l):
+            const o = intReg(ev, dest)
+            if (o == null) { return null }
+            g.addressOf(o!.r, l)
+            g.emit(`ldr ${o!.r}, [${o!.r}]`)
+            return o
+    }
+}
+
+// `ie` of `-x` / `~x`.
+function ieUnary(g: Gen, ins: string, x: N, ev: Ev, dest: string || null): Op || null {
+    const a = ie(g, x, ev, null)
+    if (a == null) { return null }
+    const o = resultReg(ev, dest, a!, null, false)
+    if (o == null) { return null }
+    g.emit(`${ins} ${o!.r}, ${a!.r}`)
+    return o
+}
+
+// `ie` of an operator.
+function ieBin(g: Gen, op: BinOp, a0: N, b0: N, span: Span, u: boolean, ev: Ev, dest: string || null): Op || null {
+    // A * b + c, c + a * b, c - a * b: one instruction
+    if (op == BinOp.Add || op == BinOp.Sub) {
+        let m: N || null = null
+        let c: N || null = null
+        if (isMul(b0)) {
+            m = b0
+            c = a0
+        } else if (op == BinOp.Add && isMul(a0)) {
+            m = a0
+            c = b0
+        }
+        if (m != null) {
+            if (m! is N.Bin(_, m1, m2, _, _)) {
+                const x = ie(g, m1, ev, null)
+                if (x == null) { return null }
+                const y = ie(g, m2, ev, null)
+                if (y == null) { return null }
+                const z = ie(g, c!, ev, null)
+                if (z == null) { return null }
+                const o = resultReg(ev, dest, x!, y!, false)
+                if (o == null) { return null }
+                ev.give(z!)
+                const ins = if (op == BinOp.Add) { "madd" } else { "msub" }
+                g.emit(`${ins} ${o!.r}, ${x!.r}, ${y!.r}, ${z!.r}`)
+                return o
+            }
+            return null
+        }
+    }
+    // A constant on the left of an operator that does not care: on the right
+    let a = a0
+    let b = b0
+    if (a0 is N.I && !(b0 is N.I) && (op == BinOp.Add || op == BinOp.Mul || op == BinOp.BitAnd || op == BinOp.BitOr || op == BinOp.BitXor)) {
+        a = b0
+        b = a0
+    }
+    if ((op == BinOp.Div || op == BinOp.Rem) && b is N.I(c) && c >= 2) {
+        return divConst(g, op, a, c, ev, dest, u)
+    }
+    const x = ie(g, a, ev, null)
+    if (x == null) { return null }
+    if (b is N.I(c)) {
+        let imm: string || null = null
+        if ((op == BinOp.Add || op == BinOp.Sub) && c >= -4095 && c <= 4095) {
+            const neg = (c < 0) != (op == BinOp.Sub)
+            const ins = if (neg) { "sub" } else { "add" }
+            const abs = if (c < 0) { -c } else { c }
+            imm = `${ins} {}, ${x!.r}, #${abs}`
+        } else if (op == BinOp.Shl || op == BinOp.Shr || op == BinOp.UShr) {
+            const ins = if (op == BinOp.Shl) { "lsl" } else if (op == BinOp.Shr && !u) { "asr" } else { "lsr" }
+            imm = `${ins} {}, ${x!.r}, #${c & 63}`
+        } else if (op == BinOp.Mul && isPowerOfTwo(c)) {
+            imm = `lsl {}, ${x!.r}, #${trailingZeros(c)}`
+        }
+        if (imm != null) {
+            const o = resultReg(ev, dest, x!, null, false)
+            if (o == null) { return null }
+            g.emit(imm!.replaceAll("{}", o!.r))
+            return o
+        }
+    }
+    // A constant operand: in x16 just before the instruction
+    let y: Op || null = null
+    if (b is N.I(c)) {
+        y = borrowed(konst(g, c))
+    } else {
+        y = ie(g, b, ev, null)
+        if (y == null) { return null }
+    }
+    let ins = ""
+    switch (op) {
+        case BinOp.Add: ins = "add"
+            break
+        case BinOp.Sub: ins = "sub"
+            break
+        case BinOp.Mul: ins = "mul"
+            break
+        case BinOp.BitAnd: ins = "and"
+            break
+        case BinOp.BitOr: ins = "orr"
+            break
+        case BinOp.BitXor: ins = "eor"
+            break
+        case BinOp.Shl: ins = "lsl"
+            break
+        case BinOp.Shr: ins = if (!u) { "asr" } else { "lsr" }
+            break
+        case BinOp.UShr: ins = "lsr"
+            break
+        default: ins = ""
+            break
+    }
+    if (ins != "") {
+        const o = resultReg(ev, dest, x!, y!, false)
+        if (o == null) { return null }
+        g.emit(`${ins} ${o!.r}, ${x!.r}, ${y!.r}`)
+        return o
+    }
+    // `/` `%` by a value: by zero it panics, as everywhere
+    if (y!.r == "x16") {
+        // A constant 0, -1 or 1: kept out of x16, which the check's code below does not need
+        const s = ev.takeInt()
+        if (s == null) { return null }
+        g.emit(`mov ${s!}, x16`)
+        return divAny(g, op, x!, own(s!), span, ev, dest, u)
+    }
+    return divAny(g, op, x!, y!, span, ev, dest, u)
+}
+
+function divAny(g: Gen, op: BinOp, x: Op, y: Op, span: Span, ev: Ev, dest: string || null, u: boolean): Op || null {
+    const d = if (u) { "udiv" } else { "sdiv" }
+    const ok = g.label()
+    g.emit(`cbnz ${y.r}, ${ok}`)
+    const pos = g.position(span)
+    g.addressOf("x17", pos)
+    g.emit(if (op == BinOp.Div) { "b av_panic_div0" } else { "b av_panic_rem0" })
+    g.placeLabel(ok)
+    if (op == BinOp.Div) {
+        const o = resultReg(ev, dest, x, y, false)
+        if (o == null) { return null }
+        g.emit(`${d} ${o!.r}, ${x.r}, ${y.r}`)
+        return o
+    }
+    g.emit(`${d} x16, ${x.r}, ${y.r}`)
+    const o = resultReg(ev, dest, x, y, false)
+    if (o == null) { return null }
+    g.emit(`msub ${o!.r}, x16, ${y.r}, ${x.r}`)
+    return o
+}
+
+// `/` or `%` by a constant >= 2: no division instruction, no check.
+function divConst(g: Gen, op: BinOp, a: N, c: integer, ev: Ev, dest: string || null, u: boolean): Op || null {
+    const x = ie(g, a, ev, null)
+    if (x == null) { return null }
+    const n = x!.r
+    if (u) {
+        // (unsigned: a power of two is a shift or a mask, others the processor's division by a non-zero constant)
+        if (isPowerOfTwo(c)) {
+            const k = trailingZeros(c)
+            const o = resultReg(ev, dest, x!, null, false)
+            if (o == null) { return null }
+            if (op == BinOp.Div) {
+                g.emit(`lsr ${o!.r}, ${n}, #${k}`)
+            } else {
+                g.emit(`lsr x17, ${n}, #${k}`)
+                g.emit(`sub ${o!.r}, ${n}, x17, lsl #${k}`)
+            }
+            return o
+        }
+        const cr = konst(g, c)
+        if (op == BinOp.Div) {
+            const o = resultReg(ev, dest, x!, null, false)
+            if (o == null) { return null }
+            g.emit(`udiv ${o!.r}, ${n}, ${cr}`)
+            return o
+        }
+        g.emit(`udiv x17, ${n}, ${cr}`)
+        const o = resultReg(ev, dest, x!, null, false)
+        if (o == null) { return null }
+        g.emit(`msub ${o!.r}, x17, ${cr}, ${n}`)
+        return o
+    }
+    if (isPowerOfTwo(c)) {
+        const k = trailingZeros(c)
+        // Towards zero: a negative number gets c - 1 added first
+        g.emit(`asr x17, ${n}, #63`)
+        g.emit(`add x17, ${n}, x17, lsr #${64 - k}`)
+        if (op == BinOp.Div) {
+            const o = resultReg(ev, dest, x!, null, false)
+            if (o == null) { return null }
+            g.emit(`asr ${o!.r}, x17, #${k}`)
+            return o
+        }
+        g.emit(`asr x17, x17, #${k}`)
+        const o = resultReg(ev, dest, x!, null, false)
+        if (o == null) { return null }
+        g.emit(`sub ${o!.r}, ${n}, x17, lsl #${k}`)
+        return o
+    }
+    const (m, s) = magic(c)
+    const mr = konst(g, m)
+    g.emit(`smulh x17, ${n}, ${mr}`)
+    if (m < 0) {
+        g.emit(`add x17, x17, ${n}`)
+    }
+    if (s > 0) {
+        g.emit(`asr x17, x17, #${s}`)
+    }
+    if (op == BinOp.Div) {
+        const o = resultReg(ev, dest, x!, null, false)
+        if (o == null) { return null }
+        g.emit(`add ${o!.r}, x17, ${n}, lsr #63`)
+        return o
+    }
+    g.emit(`add x17, x17, ${n}, lsr #63`)
+    const cr = konst(g, c)
+    const o = resultReg(ev, dest, x!, null, false)
+    if (o == null) { return null }
+    g.emit(`msub ${o!.r}, x17, ${cr}, ${n}`)
+    return o
+}
+
+// The arguments of a function put in place, then its body.
+function bind(g: Gen, xs: (N, boolean)[], body: N, ev: Ev, dest: string || null, isFloat: boolean): Op || null {
+    const held: Op[] = []
+    for (const (x, f) of xs) {
+        const o = if (f) { fe(g, x, ev, null) } else { ie(g, x, ev, null) }
+        if (o == null) { return null }
+        ev.bound.push(o!.r)
+        held.push(o!)
+    }
+    const r = if (isFloat) { fe(g, body, ev, dest) } else { ie(g, body, ev, dest) }
+    for (const o of held) {
+        ev.bound.pop()
+        ev.give(o)
+    }
+    return r
+}
+
+function floatReg(ev: Ev, dest: string || null): Op || null {
+    if (dest != null) {
+        return borrowed(dest!)
+    }
+    const r = ev.takeFloat()
+    if (r == null) {
+        return null
+    }
+    return own(r!)
+}
+
+// Works out a float tree into a d register (`dest` when given).
+function fe(g: Gen, n: N, ev: Ev, dest: string || null): Op || null {
+    switch (n) {
+        case N.F(bits, v):
+            const o = floatReg(ev, dest)
+            if (o == null) { return null }
+            if (bits == 0) {
+                g.emit(`fmov ${o!.r}, xzr`)
+            } else {
+                const i = fmovImm(v)
+                if (i != null) {
+                    g.emit(`fmov ${o!.r}, ${i!}`)
+                } else {
+                    const k = konst(g, bits)
+                    g.emit(`fmov ${o!.r}, ${k}`)
+                }
+            }
+            return o
+        case N.Var(src):
+            return feVar(g, src, ev, dest)
+        case N.Arg(k):
+            if (k >= ev.bound.length) { return null }
+            const r = ev.bound[k]
+            if (dest != null) {
+                g.emit(`fmov ${dest!}, ${r}`)
+                return borrowed(dest!)
+            }
+            return borrowed(r)
+        case N.Bind(xs, body):
+            return bind(g, xs, body, ev, dest, true)
+        case N.Neg(x):
+            const a = fe(g, x, ev, null)
+            if (a == null) { return null }
+            const o = resultReg(ev, dest, a!, null, true)
+            if (o == null) { return null }
+            g.emit(`fneg ${o!.r}, ${a!.r}`)
+            return o
+        case N.ToF(x):
+            const a = ie(g, x, ev, null)
+            if (a == null) { return null }
+            ev.give(a!)
+            const o = floatReg(ev, dest)
+            if (o == null) { return null }
+            g.emit(`scvtf ${o!.r}, ${a!.r}`)
+            return o
+        case N.Bin(op, a, b, _, _):
+            return feBin(g, op, a, b, ev, dest)
+        default:
+            return null
+    }
+}
+
+// `fe` of a variable.
+function feVar(g: Gen, src: Src, ev: Ev, dest: string || null): Op || null {
+    switch (src) {
+        case Src.Reg(r0):
+            if (r0 >= 100) {
+                const r = regName(r0)
+                if (dest != null) {
+                    if (dest! != r) {
+                        g.emit(`fmov ${dest!}, ${r}`)
+                    }
+                    return borrowed(dest!)
+                }
+                return borrowed(r)
+            }
+            const o = floatReg(ev, dest)
+            if (o == null) { return null }
+            g.emit(`fmov ${o!.r}, x${r0}`)
+            return o
+        case Src.Frame(off):
+            const o = floatReg(ev, dest)
+            if (o == null) { return null }
+            g.emit(`ldr ${o!.r}, [x29, #${off}]`)
+            return o
+        case Src.Global(l):
+            const o = floatReg(ev, dest)
+            if (o == null) { return null }
+            g.addressOf("x16", l)
+            g.emit(`ldr ${o!.r}, [x16]`)
+            return o
+    }
+}
+
+// `fe` of an operator.
+function feBin(g: Gen, op: BinOp, a: N, b: N, ev: Ev, dest: string || null): Op || null {
+    let ins = ""
+    switch (op) {
+        case BinOp.Add: ins = "fadd"
+            break
+        case BinOp.Sub: ins = "fsub"
+            break
+        case BinOp.Mul: ins = "fmul"
+            break
+        case BinOp.Div: ins = "fdiv"
+            break
+        default: return null
+    }
+    const x = fe(g, a, ev, null)
+    if (x == null) { return null }
+    // `v * v` of a variable: read once
+    if (a is N.Var(s1) && b is N.Var(s2)) {
+        if (s1 is Src.Reg(r1) && s2 is Src.Reg(r2) && r1 == r2) {
+            const o = resultReg(ev, dest, x!, null, true)
+            if (o == null) { return null }
+            g.emit(`${ins} ${o!.r}, ${x!.r}, ${x!.r}`)
+            return o
+        }
+    }
+    const y = fe(g, b, ev, null)
+    if (y == null) { return null }
+    const o = resultReg(ev, dest, x!, y!, true)
+    if (o == null) { return null }
+    g.emit(`${ins} ${o!.r}, ${x!.r}, ${y!.r}`)
+    return o
+}
+
+// Code that puts the tree's value into x register `dest` (a float's bits).
+function treeInto(g: Gen, n: N, f: boolean, dest: string): boolean {
+    const ev = Ev.make()
+    if (f && dest.startsWith("d")) {
+        if (fe(g, n, ev, dest) == null) { return false }
+    } else if (f) {
+        const o = fe(g, n, ev, null)
+        if (o == null) { return false }
+        g.emit(`fmov ${dest}, ${o!.r}`)
+    } else {
+        if (ie(g, n, ev, dest) == null) { return false }
+    }
+    return true
+}
+
+// `e` (an `integer` or `number` operation) as a tree into x0; false: not one.
+export function treeExpr(g: Gen, e: Expr): boolean {
+    let quick = false
+    switch (e.kind) {
+        case ExprKind.Binary(op, _, _):
+            quick = !isCompare(op) && !(op == BinOp.And || op == BinOp.Or || op == BinOp.Coalesce)
+            break
+        case ExprKind.Unary(op, _):
+            quick = op == UnOp.Neg || op == UnOp.BitNot
+            break
+        case ExprKind.Call:
+            quick = true
+            break
+        default:
+            break
+    }
+    if (!quick || kind(g.ty(e)) == null) {
+        return false
+    }
+    const n0 = tree(g, e, null, 0, 0)
+    if (n0 == null) {
+        return false
+    }
+    const n = n0!
+    if (leaf(n)) {
+        return false
+    }
+    const kf = kind(g.ty(e))
+    const f = kf != null && kf!
+    return attempt(g, (h: Gen) => treeInto(h, n, f, "x0"))
+}
+
+// `let name = value` of an `integer` or `number` worked out straight into its place.
+export function treeLet(g: Gen, id: NodeId, name: Ident, value: Expr): boolean {
+    const lt = g.localTy(id)
+    const ty = if (lt != null) { lt! } else { g.ty(value) }
+    const f0 = kind(ty)
+    if (f0 == null) {
+        return false
+    }
+    const f = f0!
+    if (!sameTy(norm(g.ty(value)), norm(ty)) || g.h.captured.has(spanKey(name.span))) {
+        return false
+    }
+    const n0 = tree(g, value, null, 0, 0)
+    if (n0 == null) {
+        return false
+    }
+    const n = n0!
+    const reg = optReg(g, name.name, name.span)
+    const made = attempt(g, (h: Gen) => if (reg != null) { treeInto(h, n, f, regName(reg!)) } else { treeInto(h, n, f, "x0") })
+    if (!made) {
+        return false
+    }
+    const v = g.declare(name.name, ty, name.span)
+    if (reg == null) {
+        g.store(v.place, 1)
+    }
+    return true
+}
+
+// `x = value` / `x op= value` of an `integer` or `number` variable as one tree.
+export function treeAssign(g: Gen, op: BinOp || null, target: Expr, value: Expr, span: Span): boolean {
+    if (op == null) {
+        if (target.kind is ExprKind.Index(base, idx)) {
+            return elemStore(g, base, idx, value)
+        }
+    }
+    if (!(target.kind is ExprKind.Ident)) {
+        return false
+    }
+    const name = if (target.kind is ExprKind.Ident(x)) { x } else { "" }
+    const v0 = g.lookup(name)
+    if (v0 == null) {
+        return false
+    }
+    const v = v0!
+    const f0 = kind(v.ty)
+    if (f0 == null) {
+        return false
+    }
+    const f = f0!
+    if (!sameTy(norm(g.ty(value)), norm(v.ty))) {
+        return false
+    }
+    let src: Src || null = null
+    switch (v.place) {
+        case Place.Reg(r):
+            src = Src.Reg(r)
+            break
+        case Place.Frame(o):
+            if (o >= 0 && o % 8 == 0 && div(o, 8) <= 4095) {
+                src = Src.Frame(o)
+            }
+            break
+        case Place.Global(l):
+            src = Src.Global(l)
+            break
+        default:
+            break
+    }
+    if (src == null) {
+        return false
+    }
+    const x = tree(g, value, null, 0, 0)
+    if (x == null) {
+        return false
+    }
+    let n = x!
+    if (op != null) {
+        if (!treeOp(op!, f)) {
+            return false
+        }
+        n = N.Bin(op!, N.Var(src!), x!, span, unsigned(v.ty))
+    }
+    const place = v.place
+    const tn = n
+    return attempt(g, (h: Gen) => assignInto(h, place, tn, f))
+}
+
+function assignInto(g: Gen, place: Place, n: N, f: boolean): boolean {
+    if (place is Place.Reg(r)) {
+        return treeInto(g, n, f, regName(r))
+    }
+    if (!treeInto(g, n, f, "x0")) {
+        return false
+    }
+    g.store(place, 1)
+    return true
+}
+
+// A comparison of two `integer`s or `number`s that branches to `label` when it is `when`.
+export function treeCond(g: Gen, op: BinOp, a: Expr, b: Expr, label: string, when: boolean): boolean {
+    const f0 = kind(g.ty(a))
+    if (f0 == null) {
+        return false
+    }
+    const f = f0!
+    const fb = kind(g.ty(b))
+    if (fb == null || fb! != f) {
+        return false
+    }
+    // Whole numbers of one type only: signed and unsigned compare differently
+    const uns = unsigned(g.ty(a))
+    if (!f && !sameTy(norm(g.ty(a)), norm(g.ty(b)))) {
+        return false
+    }
+    const x = tree(g, a, null, 0, 0)
+    const y = tree(g, b, null, 0, 0)
+    if (x == null || y == null) {
+        return false
+    }
+    const tx = x!
+    const ty = y!
+    return attempt(g, (h: Gen) => condInto(h, op, tx, ty, f, uns, label, when))
+}
+
+function condInto(g: Gen, op: BinOp, x0: N, y0: N, f: boolean, uns: boolean, label: string, when: boolean): boolean {
+    const ev = Ev.make()
+    if (f) {
+        const p = fe(g, x0, ev, null)
+        if (p == null) { return false }
+        let zero = false
+        if (y0 is N.F(bits, _) && bits == 0) { zero = true }
+        if (zero) {
+            g.emit(`fcmp ${p!.r}, #0.0`)
+        } else {
+            const q = fe(g, y0, ev, null)
+            if (q == null) { return false }
+            g.emit(`fcmp ${p!.r}, ${q!.r}`)
+        }
+        const c = float.floatCond(op, when)
+        g.emit(`b.${c} ${label}`)
+        return true
+    }
+    // A constant on the left: the other way round
+    let x = x0
+    let y = y0
+    let op2 = op
+    if (x0 is N.I && !(y0 is N.I)) {
+        if (op == BinOp.Lt) {
+            op2 = BinOp.Gt
+        } else if (op == BinOp.Gt) {
+            op2 = BinOp.Lt
+        } else if (op == BinOp.Le) {
+            op2 = BinOp.Ge
+        } else if (op == BinOp.Ge) {
+            op2 = BinOp.Le
+        }
+        x = y0
+        y = x0
+    }
+    const p = ie(g, x, ev, null)
+    if (p == null) { return false }
+    let done = false
+    if (y is N.I(c) && c >= 0 && c <= 4095) {
+        g.emit(`cmp ${p!.r}, #${c}`)
+        done = true
+    } else if (y is N.I(c) && c >= -4095 && c < 0) {
+        g.emit(`cmn ${p!.r}, #${-c}`)
+        done = true
+    }
+    if (!done) {
+        const q = ie(g, y, ev, null)
+        if (q == null) { return false }
+        g.emit(`cmp ${p!.r}, ${q!.r}`)
+    }
+    const op3 = if (when) { op2 } else { negated(op2) }
+    g.emit(`b.${cond(op3, !uns)} ${label}`)
+    return true
+}
+
+// Can the tree be worked out with the registers there are (a try whose code is dropped)?
+function fits(g: Gen, n: N, f: boolean): boolean {
+    const saved = g.out
+    g.out = []
+    const r = treeInto(g, n, f, "x0")
+    g.out = saved
+    return r
+}
+
+// The array `base` into x2 (a variable in a register: moved last, after `then`).
+function baseThen(g: Gen, base: Expr, then: (Gen) => void) {
+    if (base.kind is ExprKind.Ident(n)) {
+        const v = g.lookup(n)
+        if (v != null && v!.place is Place.Reg(r)) {
+            then(g)
+            g.emit(`mov x2, x${r}`)
+            return
+        }
+    }
+    g.expr(base)
+    g.emit("mov x2, x0")
+    then(g)
+}
+
+// `a[i]` of an array with an integer tree as the index (no push of the array).
+export function indexTree(g: Gen, base: Expr, idx: Expr, et: Ty): boolean {
+    if (g.constInt(idx) != null || !isIntKind(g.ty(idx))) {
+        return false
+    }
+    const n0 = tree(g, idx, null, 0, 0)
+    if (n0 == null) {
+        return false
+    }
+    const n = n0!
+    if (!fits(g, n, false)) {
+        return false
+    }
+    baseThen(g, base, (h: Gen) => {
+        treeInto(h, n, false, "x0")
+    })
+    heap.elementAt(g, et, base.span)
+    g.loadAt("x2", 0, et)
+    return true
+}
+
+// `a[i] = v` of an array of numbers or booleans: the index a tree, `v` a constant or a tree that cannot
+// panic.
+function elemStore(g: Gen, base: Expr, idx: Expr, value: Expr): boolean {
+    const bt = g.ty(base)
+    if (!(bt is Ty.Array)) {
+        return false
+    }
+    const et = if (bt is Ty.Array(x)) { norm(x) } else { Ty.Err }
+    const plain = et is Ty.Int || et is Ty.Bool || et is Ty.Float || et is Ty.Num
+    if (heap.isFixed(g, base) || !plain || !sameTy(norm(g.ty(value)), et) || !isIntKind(g.ty(idx))) {
+        return false
+    }
+    const ni0 = tree(g, idx, null, 0, 0)
+    if (ni0 == null) {
+        return false
+    }
+    const ni = ni0!
+    let cv: integer || null = null
+    let nv: N || null = null
+    let nf = false
+    const c = g.constInt(value)
+    const k = kind(et)
+    if (c != null && !(et is Ty.Float) && !isNumKind(et, NumKind.F32)) {
+        cv = c!
+    } else if (k != null) {
+        const n = tree(g, value, null, 0, 0)
+        if (n != null && calm(n!) && fits(g, n!, k!)) {
+            nv = n!
+            nf = k!
+        } else {
+            return false
+        }
+    } else {
+        return false
+    }
+    if (!fits(g, ni, false)) {
+        return false
+    }
+    baseThen(g, base, (h: Gen) => {
+        treeInto(h, ni, false, "x0")
+    })
+    heap.elementAt(g, et, base.span)
+    if (cv != null) {
+        g.loadConst(cv!, et, false)
+    } else {
+        treeInto(g, nv!, nf, "x0")
+    }
+    g.storeAt("x2", 0, et)
+    return true
+}
+
+// An argument that is not made late comes: the late ones before it are worked out now (in their order) and
+// kept in the frame, as the others are.
+export function flushLates(g: Gen, lates: (integer, integer, string[])[], values: (integer, integer)[]) {
+    const taken = lates.slice(0)
+    lates.clear()
+    for (const (k, n, code) of taken) {
+        for (const l of code) { g.out.push(l) }
+        const at = g.alloc(1)
+        g.frameOp("str", `x${n}`, at)
+        values[k] = (at, 1)
+    }
+}
+
+// An argument (of type `pt`) that can be made straight in its register x`reg` after the other arguments: the
+// code that does it.
+export function lateArg(g: Gen, e: Expr, pt: Ty, reg: integer): string[] || null {
+    const f0 = kind(pt)
+    if (f0 == null) {
+        return null
+    }
+    const f = f0!
+    if (!sameTy(norm(g.ty(e)), norm(pt))) {
+        return null
+    }
+    const n = tree(g, e, null, 0, 0)
+    if (n == null) {
+        return null
+    }
+    if (!quiet(n!)) {
+        return null
+    }
+    const saved = g.out
+    g.out = []
+    const r = treeInto(g, n!, f, `x${reg}`)
+    const made = g.out
+    g.out = saved
+    return if (r) { made } else { null }
+}
+
+// The start of `arrayAdd` (heap.av) when there is room: the length + 1 and the element's address in x2 (and
+// x0) without the call; else on to the call.
+export function arrayAddFast(g: Gen, size: integer): string {
+    const slow = g.label()
+    const done = g.label()
+    g.emit("ldr x3, [x0]")
+    g.emit("ldr x4, [x0, #8]")
+    g.emit("cmp x3, x4")
+    g.emit(`b.hs ${slow}`)
+    g.emit("add x4, x3, #1")
+    g.emit("str x4, [x0]")
+    g.emit("ldr x2, [x0, #16]")
+    if (size > 1) {
+        g.emit(`add x2, x2, x3, lsl #${trailingZeros(size)}`)
+    } else {
+        g.emit("add x2, x2, x3")
+    }
+    g.emit("mov x0, x2")
+    g.emit(`b ${done}`)
+    g.placeLabel(slow)
+    return done
+}
+
+// An address tree as base + a constant offset that a load or store of `size` bytes can take.
+function address(addr: N, size: integer): (N, integer) {
+    if (addr is N.Bin(op, b, c, _, _) && op == BinOp.Add) {
+        if (c is N.I(k) && k >= 0 && k % size == 0 && div(k, size) <= 4095) {
+            return (b, k)
+        }
+    }
+    return (addr, 0)
+}
+
+// The runtime's `av_st(at, v)` / `av_st8(at, v)` (core.av) as one store, when the address and the value are
+// trees (a byte value: a variable or a constant).
+export function memStore(g: Gen, name: string, args: Arg[]): boolean {
+    // A string's parts: x0 = address, x1 = length already, rtlib.av av_str_ptr / av_str_len
+    if ((name == "av_str_ptr" || name == "av_str_len") && args.length == 1 && args[0].name == null && g.info.externs.has(name) && norm(g.ty(args[0].value)) is Ty.Str) {
+        g.expr(args[0].value)
+        if (name == "av_str_len") {
+            g.emit("mov x0, x1")
+        }
+        return true
+    }
+    let size = 0
+    if (name == "av_st") {
+        size = 8
+    } else if (name == "av_st8") {
+        size = 1
+    } else {
+        return false
+    }
+    let named = false
+    for (const a of args) {
+        if (a.name != null) { named = true }
+    }
+    if (args.length != 2 || named || !g.info.externs.has(name) || !isIntKind(g.ty(args[0].value))) {
+        return false
+    }
+    const at0 = tree(g, args[0].value, null, 0, 0)
+    if (at0 == null) {
+        return false
+    }
+    const at = at0!
+    const v = args[1].value
+    let value: N || null = null
+    const c = g.constInt(v)
+    if (c != null) {
+        value = N.I(if (size == 1) { c! & 0xFF } else { c! })
+    } else if (size == 8 && isIntKind(g.ty(v))) {
+        const n = tree(g, v, null, 0, 0)
+        if (n == null) {
+            return false
+        }
+        value = n!
+    } else if (v.kind is ExprKind.Ident(n) && size == 1) {
+        const vr = g.lookup(n)
+        if (vr != null && vr!.place is Place.Reg(r) && r < 100) {
+            value = N.Var(Src.Reg(r))
+        } else {
+            return false
+        }
+    } else {
+        return false
+    }
+    const tv = value!
+    return attempt(g, (h: Gen) => storeInto(h, at, tv, size))
+}
+
+function storeInto(g: Gen, at: N, value: N, size: integer): boolean {
+    const ev = Ev.make()
+    const (a, off) = address(at, size)
+    const p = ie(g, a, ev, null)
+    if (p == null) { return false }
+    let r = "xzr"
+    let zero = false
+    if (value is N.I(z) && z == 0) { zero = true }
+    if (!zero) {
+        const o = ie(g, value, ev, null)
+        if (o == null) { return false }
+        r = o!.r
+    }
+    if (size == 8) {
+        g.emit(`str ${r}, [${p!.r}, #${off}]`)
+    } else {
+        g.emit(`strb w${r.slice(1)}, [${p!.r}, #${off}]`)
+    }
+    return true
+}

@@ -1,0 +1,556 @@
+// `internal.net` and `http.serve` on the interpreter. The messages are the native runtime's
+// (`runtime/aevium_net.h`), so both print the same.
+
+import { Interp, Value, Flow, intOf, bytesOf, bytesValue, arr } from "./interp.av"
+import { parkUntil } from "./interp_tasks.av"
+import { Span } from "./source.av"
+import { Program, Item, UseKind, UseDecl } from "./ast.av"
+import { Info } from "./check.av"
+import { Sources } from "./source.av"
+import { Diagnostic } from "./diag.av"
+import { analyze, disabled, Roots } from "./check_reach.av"
+import { avModuleOf } from "./stdlib.av"
+import * as sock from internal.net
+import * as time from internal.time
+import { fromBytes, toBytes } from internal.text
+
+enum SockKind {
+    Listen
+    Conn
+    // A UDP socket (`got`: the sender of the last datagram it received is known).
+    Udp
+}
+
+class Sock {
+    declare {
+        kind: SockKind
+        h: integer
+        // UDP: a datagram has arrived (the library keeps it too).
+        got: boolean = false
+    }
+}
+
+// The open sockets by handle (handles are not the system's numbers here).
+let SOCKS: Map<integer, Sock> = new Map()
+let NEXT = 3
+
+function add(s: Sock): integer {
+    const h = NEXT
+    NEXT += 1
+    SOCKS.set(h, s)
+    return h
+}
+
+function conn(h: integer): integer || null {
+    const s = SOCKS.get(h)
+    if (s != null && s.kind == SockKind.Conn) { return s.h }
+    return null
+}
+
+function listener(h: integer): integer || null {
+    const s = SOCKS.get(h)
+    if (s != null && s.kind == SockKind.Listen) { return s.h }
+    return null
+}
+
+function udp(h: integer): integer || null {
+    const s = SOCKS.get(h)
+    if (s != null && s.kind == SockKind.Udp) { return s.h }
+    return null
+}
+
+// `host:port` for messages, `[host]:port` for an IPv6 address.
+function shown(host: string, port: integer): string {
+    if (host.includes(":") && !host.startsWith("[")) {
+        return `[${host}]:${port}`
+    }
+    return `${host}:${port}`
+}
+
+// The JS and wasm targets have no sockets yet (E0943).
+export function jsRefusal(prog: Program, info: Info, sources: Sources): Diagnostic || null {
+    // Only what the program reaches: a library may use sockets on paths a page never takes
+    const live = analyze(prog, info, sources, Roots {})
+    if (!(disabled() || live.stdModules.has("net"))) {
+        return null
+    }
+    // The program's own import first; else the library module that uses sockets: `http.serve`
+    const libOf = (u: UseDecl): string || null => {
+        const f = u.span.file
+        if (f < sources.files.length) { return avModuleOf(sources.files[f].path) }
+        return null
+    }
+    const uses: UseDecl[] = []
+    for (const it of prog.items) {
+        if (it is Item.Use(u) && u.kind == UseKind.Std && u.module == "net") { uses.push(u) }
+    }
+    for (const u of uses) {
+        if (libOf(u) == null) {
+            return Diagnostic.error("E0943", "`internal.net` (sockets) is not available on the JS and wasm targets yet")
+                .primary(u.span, "needs the interpreter or native code")
+                .help("run it with `av <file>.av` or `-t native`")
+        }
+    }
+    if (uses.length > 0) {
+        const lib = libOf(uses[0])
+        const what = if (lib == "http") { "`http.serve`" } else { `\`internal.${if (lib != null) { lib } else { "net" }}\` (it uses sockets)` }
+        return Diagnostic.error("E0943", `${what} is not available on the JS and wasm targets yet`).help("run it with `av <file>.av` or `-t native`")
+    }
+    return null
+}
+
+// One millisecond's sleep that lets the other tasks run.
+function netPause(it: Interp): boolean || Flow {
+    it.out.flush()
+    return parkUntil(it, time.clock() + 1.0)
+}
+
+// A UDP socket reads its next datagram, cut to `max`, as `recv` does in native code: no sender is kept.
+function netRecv(it: Interp, h: integer, max: integer, sp: Span): u8[] || Flow {
+    const c = conn(h) ?? udp(h)
+    if (c == null) { return it.panic("net.read: the connection failed", sp) }
+    while (true) {
+        let got: u8[] || null = null
+        try {
+            got = sock.readWithin(c, max, 0)
+        } catch (e) {
+            return it.panic("net.read: the connection failed", sp)
+        }
+        if (got != null) { return got }
+        netPause(it)?
+    }
+}
+
+function netSend(it: Interp, h: integer, data: u8[], sp: Span): boolean || Flow {
+    const c = conn(h)
+    if (c == null) { return it.panic("net.write: the connection is closed", sp) }
+    let off = 0
+    while (off < data.length) {
+        let n = 0
+        try {
+            n = sock.writeWithin(c, data.slice(off, data.length), 0)
+        } catch (e) {
+            return it.panic("net.write: the connection is closed", sp)
+        }
+        if (n > 0) {
+            off += n
+        } else {
+            netPause(it)?
+        }
+    }
+    return true
+}
+
+// At most `max` bytes before the line break (a `\r` before it not counted): a peer that never sends one must
+// not fill the memory.
+function netLine(it: Interp, h: integer, max: integer, sp: Span): string || null || Flow {
+    if (max <= 0) {
+        return it.panic("net.readLine: the longest line must be at least 1 byte", sp)
+    }
+    const line: u8[] = []
+    let got = false
+    while (true) {
+        const b = netRecv(it, h, 1, sp)?
+        if (b.length == 0) {
+            break
+        }
+        got = true
+        if (b[0] == u8(10)) {
+            break
+        }
+        const n = line.length
+        if (n > max || (n == max && b[0] != u8(13))) {
+            return it.panic(`net.readLine: the line is longer than ${max} bytes`, sp)
+        }
+        line.push(b[0])
+    }
+    if (!got) {
+        return null
+    }
+    if (line.length > 0 && line[line.length - 1] == u8(13)) {
+        line.pop()
+    }
+    return fromBytes(line)
+}
+
+function netAccept(it: Interp, h: integer, sp: Span): integer || Flow {
+    const l = listener(h)
+    if (l == null) { return it.panic("net.accept: not an open listener", sp) }
+    while (true) {
+        let c: integer || null = null
+        try {
+            c = sock.acceptWithin(l, 0)
+        } catch (e) {
+            return it.panic(e.message.replaceAll("net.acceptWithin:", "net.accept:"), sp)
+        }
+        if (c != null) { return add(Sock { kind: SockKind.Conn, h: c }) }
+        netPause(it)?
+    }
+}
+
+function textArg(v: Value): string {
+    if (v is Value.Str(s)) { return s }
+    return ""
+}
+
+function boolArg(v: Value): boolean {
+    if (v is Value.Bool(b)) { return b }
+    return false
+}
+
+function deadlineIn(ms: integer): number => time.clock() + number(if (ms < 0) { 0 } else { ms })
+
+// `internal.net`.
+export function netCall(it: Interp, op: string, a: Value[], sp: Span): Value || Flow {
+    const h = if (a.length > 0) { intOf(a[0]) } else { 0 }
+    switch (op) {
+        case "listen": case "connect": case "connectWithin":
+            return openCall(it, op, a, sp)
+        case "connectUnix": case "listenUnix":
+            return unixCall(it, op, textArg(a[0]), sp)
+        case "localPort":
+            const s = SOCKS.get(h)
+            if (s != null) {
+                try {
+                    return Value.Int(sock.localPort(s.h))
+                } catch (e) {
+                }
+            }
+            return it.panic("net.localPort: not an open socket", sp)
+        case "peerAddress":
+            const c = conn(h)
+            if (c != null) {
+                try {
+                    return Value.Str(sock.peerAddress(c))
+                } catch (e) {
+                }
+            }
+            return it.panic("net.peerAddress: not a connection that is open", sp)
+        case "accept":
+            return Value.Int(netAccept(it, h, sp)?)
+        case "acceptWithin":
+            const l = listener(h)
+            if (l == null) { return it.panic("net.acceptWithin: not an open listener", sp) }
+            const deadline = deadlineIn(intOf(a[1]))
+            while (true) {
+                let c: integer || null = null
+                try {
+                    c = sock.acceptWithin(l, 0)
+                } catch (e) {
+                    return it.panic(e.message, sp)
+                }
+                if (c != null) { return Value.Int(add(Sock { kind: SockKind.Conn, h: c })) }
+                if (time.clock() >= deadline) {
+                    return Value.Null
+                }
+                netPause(it)?
+            }
+        case "writeWithin":
+            const data = bytesOf(a[1])
+            const c = conn(h)
+            if (c == null) { return it.panic("net.writeWithin: the connection is closed", sp) }
+            const deadline = deadlineIn(intOf(a[2]))
+            let off = 0
+            while (off < data.length) {
+                let n = 0
+                try {
+                    n = sock.writeWithin(c, data.slice(off, data.length), 0)
+                } catch (e) {
+                    return it.panic("net.writeWithin: the connection is closed", sp)
+                }
+                if (n > 0) {
+                    off += n
+                } else {
+                    if (time.clock() >= deadline) {
+                        break
+                    }
+                    netPause(it)?
+                }
+            }
+            return Value.Int(off)
+        case "write":
+            netSend(it, h, toBytes(textArg(a[1])), sp)?
+            return Value.Void
+        case "writeBytes":
+            netSend(it, h, bytesOf(a[1]), sp)?
+            return Value.Void
+        case "read": case "readBytes":
+            const max = intOf(a[1])
+            if (max <= 0) {
+                return it.panic("net.read: the most bytes to read must be at least 1", sp)
+            }
+            const b = netRecv(it, h, max, sp)?
+            if (op == "read") {
+                return Value.Str(fromBytes(b))
+            }
+            return bytesValue(b)
+        case "readWithin":
+            const max = intOf(a[1])
+            if (max <= 0) {
+                return it.panic("net.readWithin: the most bytes to read must be at least 1", sp)
+            }
+            const c = conn(h) ?? udp(h)
+            if (c == null) { return it.panic("net.readWithin: the connection failed", sp) }
+            const deadline = deadlineIn(intOf(a[2]))
+            while (true) {
+                let got: u8[] || null = null
+                try {
+                    got = sock.readWithin(c, max, 0)
+                } catch (e) {
+                    return it.panic("net.readWithin: the connection failed", sp)
+                }
+                if (got != null) { return bytesValue(got) }
+                if (time.clock() >= deadline) {
+                    return Value.Null
+                }
+                netPause(it)?
+            }
+        case "readLine":
+            const max = if (a.length > 1) { intOf(a[1]) } else { 1 << 20 }
+            const r = netLine(it, h, max, sp)
+            switch (r) {
+                case f: Flow: return f
+                case l: string: return Value.Str(l)
+                default: return Value.Null
+            }
+        case "close":
+            const s = SOCKS.get(h)
+            if (s != null) {
+                SOCKS.delete(h)
+                try {
+                    sock.close(s.h)
+                } catch (e) {
+                }
+            }
+            return Value.Void
+        default:
+            return udpCall(it, op, h, a, sp)
+    }
+}
+
+// What a failed call says: `fail`, with the reason for the two a program can do something about.
+function whyNot(fail: string, message: string): string {
+    if (message.endsWith("too many open files")) { return `${fail}: too many open files` }
+    if (message.startsWith("net: a host name or address")) { return message }
+    fail
+}
+
+// `netCall`'s `listen` / `connect` / `connectWithin` arm.
+function openCall(it: Interp, op: string, a: Value[], sp: Span): Value || Flow {
+    const host = textArg(a[0])
+    const port = intOf(a[1])
+    if (port < 0 || port > 65535) {
+        return it.panic(`the port must be from 0 to 65535, not \`:${port}\``, sp)
+    }
+    const what = if (op == "listen") { "net.listen: could not listen on" } else { "net.connect: could not connect to" }
+    const fail = `${what} \`${shown(host, port)}\``
+    if (op == "connectWithin") {
+        it.out.flush()
+        const ms = intOf(a[2])
+        try {
+            const c = sock.connectWithin(host, port, if (ms < 1) { 1 } else { ms })
+            if (c == null) { return Value.Null }
+            return Value.Int(add(Sock { kind: SockKind.Conn, h: c }))
+        } catch (e) {
+            return it.panic(whyNot(fail, e.message), sp)
+        }
+    } else if (op == "listen") {
+        try {
+            return Value.Int(add(Sock { kind: SockKind.Listen, h: sock.listen(host, port) }))
+        } catch (e) {
+            return it.panic(whyNot(fail, e.message), sp)
+        }
+    }
+    it.out.flush()
+    // Every address in turn: the first that connects
+    try {
+        return Value.Int(add(Sock { kind: SockKind.Conn, h: sock.connect(host, port) }))
+    } catch (e) {
+        return it.panic(whyNot(fail, e.message), sp)
+    }
+}
+
+// `netCall`'s `connectUnix` / `listenUnix` arm: the library's message as it is.
+function unixCall(it: Interp, op: string, path: string, sp: Span): Value || Flow {
+    it.out.flush()
+    try {
+        if (op == "listenUnix") {
+            return Value.Int(add(Sock { kind: SockKind.Listen, h: sock.listenUnix(path) }))
+        }
+        return Value.Int(add(Sock { kind: SockKind.Conn, h: sock.connectUnix(path) }))
+    } catch (e) {
+        const m: string = e.message
+        return it.panic(m, sp)
+    }
+}
+
+// `netCall`'s UDP arms, `waitAny` and the unknown name.
+function udpCall(it: Interp, op: string, h: integer, a: Value[], sp: Span): Value || Flow {
+    switch (op) {
+        case "udpBind":
+            const host = textArg(a[0])
+            const port = intOf(a[1])
+            if (port < 0 || port > 65535) {
+                return it.panic(`the port must be from 0 to 65535, not \`:${port}\``, sp)
+            }
+            const fail = `net.udpBind: could not bind \`${shown(host, port)}\``
+            try {
+                return Value.Int(add(Sock { kind: SockKind.Udp, h: sock.udpBind(host, port) }))
+            } catch (e) {
+                return it.panic(whyNot(fail, e.message), sp)
+            }
+        case "sendTo":
+            const host = textArg(a[1])
+            const port = intOf(a[2])
+            if (port < 0 || port > 65535) {
+                return it.panic(`the port must be from 0 to 65535, not \`:${port}\``, sp)
+            }
+            const fail = `net.sendTo: could not send to \`${shown(host, port)}\``
+            const data = bytesOf(a[3])
+            const u = udp(h)
+            if (u == null) { return it.panic(fail, sp) }
+            try {
+                sock.sendTo(u, host, port, data)
+            } catch (e) {
+                return it.panic(whyNot(fail, e.message), sp)
+            }
+            return Value.Void
+        case "receiveFrom": case "receiveWithin":
+            const max = intOf(a[1])
+            if (max <= 0) {
+                return it.panic(`net.${op}: the most bytes to read must be at least 1`, sp)
+            }
+            const fail = `net.${op}: not an open UDP socket`
+            const u = udp(h)
+            if (u == null) { return it.panic(fail, sp) }
+            const deadline: number || null = if (op == "receiveWithin") { deadlineIn(intOf(a[2])) } else { null }
+            // A whole datagram is read, then cut to `max`: the rest of a longer one is lost
+            while (true) {
+                let got: u8[] || null = null
+                try {
+                    got = sock.receiveWithin(u, max, 0)
+                } catch (e) {
+                    return it.panic(fail, sp)
+                }
+                if (got != null) {
+                    const s = SOCKS.get(h)
+                    if (s != null) { s.got = true }
+                    return bytesValue(got)
+                }
+                if (deadline != null && time.clock() >= deadline) {
+                    return Value.Null
+                }
+                netPause(it)?
+            }
+        case "setBroadcast":
+            const u = udp(h)
+            if (u == null) { return it.panic("net.setBroadcast: not an open UDP socket", sp) }
+            try {
+                sock.setBroadcast(u, boolArg(a[1]))
+            } catch (e) {
+                return it.panic("net.setBroadcast: the system refused", sp)
+            }
+            return Value.Void
+        case "joinGroup": case "leaveGroup": case "joinGroupOn": case "leaveGroupOn":
+            const group = textArg(a[1])
+            const iface = if (a.length > 2) { textArg(a[2]) } else { "" }
+            const join = op.startsWith("join")
+            let fail = `net.${op}: could not ${if (join) { "join" } else { "leave" }} \`${group}\``
+            if (iface != "") {
+                fail += ` on \`${iface}\``
+            }
+            const u = udp(h)
+            if (u == null) { return it.panic(`net.${op}: not an open UDP socket`, sp) }
+            try {
+                switch (op) {
+                    case "joinGroup": sock.joinGroup(u, group); break
+                    case "leaveGroup": sock.leaveGroup(u, group); break
+                    case "joinGroupOn": sock.joinGroupOn(u, group, iface); break
+                    default: sock.leaveGroupOn(u, group, iface); break
+                }
+            } catch (e) {
+                return it.panic(fail, sp)
+            }
+            return Value.Void
+        case "setMulticastTtl": case "setMulticastLoop": case "setMulticastInterface":
+            const u = udp(h)
+            if (u == null) { return it.panic(`net.${op}: not an open UDP socket`, sp) }
+            if (op == "setMulticastTtl") {
+                const hops = intOf(a[1])
+                if (hops < 0 || hops > 255) {
+                    return it.panic("net.setMulticastTtl: `hops` is 0 to 255", sp)
+                }
+            }
+            // A socket has one family: one of the two forms refuses, only both refusing is an error: the
+            // library's rule too
+            try {
+                switch (op) {
+                    case "setMulticastTtl": sock.setMulticastTtl(u, intOf(a[1])); break
+                    case "setMulticastLoop": sock.setMulticastLoop(u, boolArg(a[1])); break
+                    default: sock.setMulticastInterface(u, textArg(a[1])); break
+                }
+            } catch (e) {
+                const what = if (op == "setMulticastInterface") { `net.${op}: could not use \`${textArg(a[1])}\`` } else { `net.${op}: not an open UDP socket` }
+                return it.panic(what, sp)
+            }
+            return Value.Void
+        case "sender": case "senderPort":
+            const s = SOCKS.get(h)
+            if (s != null && s.kind == SockKind.Udp && s.got) {
+                if (op == "sender") { return Value.Str(sock.sender(s.h)) }
+                return Value.Int(sock.senderPort(s.h))
+            }
+            return it.panic(`net.${op}: no datagram has arrived on this socket`, sp)
+        case "waitAny":
+            const list: integer[] = []
+            if (a[0] is Value.Array(v)) {
+                for (const x of v.items) { list.push(intOf(x)) }
+            }
+            const deadline = deadlineIn(intOf(a[1]))
+            // A long list is looked at less often: every look is one system call over all of it
+            let step = list.length / 500
+            if (step < 1) { step = 1 }
+            if (step > 5) { step = 5 }
+            while (true) {
+                const ready = pollReady(list)
+                if (ready == null) {
+                    return it.panic("net.waitAny: not an open socket", sp)
+                }
+                const now = time.clock()
+                if (ready.length > 0 || now >= deadline) {
+                    const out: Value[] = []
+                    for (const r of ready) { out.push(Value.Int(r)) }
+                    return arr(out)
+                }
+                it.out.flush()
+                const next = now + number(step)
+                parkUntil(it, if (next < deadline) { next } else { deadline })?
+            }
+        default:
+            return it.panic(`internal error: no \`net.${op}\``, sp)
+    }
+}
+
+// The sockets of `list` (in order) that would not wait for a read; `null` when one is not an open socket.
+function pollReady(list: integer[]): integer[] || null {
+    const out: integer[] = []
+    if (list.length == 0) {
+        return out
+    }
+    const raws: integer[] = []
+    for (const h of list) {
+        const s = SOCKS.get(h)
+        if (s == null) { return null }
+        raws.push(s.h)
+    }
+    let ready: integer[] = []
+    try {
+        ready = sock.waitAny(raws, 0)
+    } catch (e) {
+        return null
+    }
+    for (let i = 0; i < list.length; i++) {
+        if (ready.includes(raws[i])) { out.push(list[i]) }
+    }
+    return out
+}

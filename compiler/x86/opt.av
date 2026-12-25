@@ -1,0 +1,879 @@
+// The optimizer's text part: small rewrites of the generator's 32-bit dialect, before `m64.lower`. `fold` is
+// asked by `peephole` (x86.av) for every line; `setJump` by `condJump`. Off with `AEVIUM_X86_NO_OPT=1` (as
+// x86/fexpr.av).
+
+import { Expr, ExprKind, Block, Arg, Arm, Pattern, InterpPart, FnDecl, Stmt, StmtKind, refPlace, OR_TYPE } from "../ast.av"
+import { Info, Ty, NumKind, CallKind, IdentRes, spanKey, sameTy, isNumKind } from "../check.av"
+import { Gen, Place, Var, Opnd, open } from "../x86.av"
+import { BinOp } from "../ast.av"
+import * as fexpr from "./fexpr.av"
+import * as m64 from "./m64.av"
+import * as dbg from "./dbg.av"
+import * as strings from internal.strings
+
+// The jump of `j<cc>` for the condition code of a `set<cc>`, turned around when `!when`.
+function jumpFor(cc: string, when: boolean): string || null {
+    const pairs: (string, string)[] = [("e", "ne"), ("z", "nz"), ("l", "ge"), ("g", "le"), ("b", "ae"), ("a", "be"), ("s", "ns"), ("o", "no"), ("p", "np"), ("c", "nc")]
+    let other: string || null = null
+    for (const (a, b) of pairs) {
+        if (a == cc) {
+            other = b
+            break
+        }
+        if (b == cc) {
+            other = a
+            break
+        }
+    }
+    if (other == null) { return null }
+    return `j${if (when) { cc } else { other! }}`
+}
+
+class Budget {
+    declare {
+        n: integer
+    }
+}
+
+// Whether a function body may be put in place of a call (`callInline`): only these kinds of expression, at
+// most `budget` of them, no call of `name` itself.
+function inlineBody(e: Expr, name: string, info: Info, budget: Budget): boolean {
+    budget.n -= 1
+    if (budget.n < 0) {
+        return false
+    }
+    switch (e.kind) {
+        case ExprKind.Int(_): return true
+        case ExprKind.Float(_): return true
+        case ExprKind.Bool(_): return true
+        case ExprKind.Ident(_):
+            const r = info.idents.get(e.id)
+            return (r == IdentRes.Local || r == IdentRes.Global) && !info.refIdents.has(e.id)
+        case ExprKind.Unary(_, x): return inlineBody(x, name, info, budget)
+        case ExprKind.Binary(_, a, b): return inlineBody(a, name, info, budget) && inlineBody(b, name, info, budget)
+        case ExprKind.If(cond, then, els):
+            return inlineBody(cond, name, info, budget) && inlineBlock(then, name, info, budget) && els != null && inlineBody(els!, name, info, budget)
+        case ExprKind.Block(b): return inlineBlock(b, name, info, budget)
+        case ExprKind.Call(_, args):
+            const ck = info.calls.get(e.id)
+            let ok = false
+            if (ck != null && ck! is CallKind.Fn(f)) {
+                ok = f != name && !info.externs.has(f)
+            } else if (ck != null && ck! is CallKind.Builtin(b)) {
+                ok = b == "float" || b == "int" || b == "abs" || b == "min" || b == "max"
+            }
+            if (!ok) { return false }
+            for (const a of args) {
+                if (a.name != null || !inlineBody(a.value, name, info, budget)) { return false }
+            }
+            return true
+        default: return false
+    }
+}
+
+function inlineBlock(b: Block, name: string, info: Info, budget: Budget): boolean {
+    return b.stmts.length == 0 && b.tail != null && inlineBody(b.tail!, name, info, budget)
+}
+
+function allQuiet(xs: Arg[], budget: Budget): boolean {
+    for (const a of xs) {
+        if (!quiet(a.value, budget)) { return false }
+    }
+    return true
+}
+
+// Whether `e` holds no statements (no block, `if`, `match` or lambda in it): then it cannot change a local
+// variable of the frame (`{ y = 5; 1 }` can), whatever it calls.
+export function noBlocks(e: Expr): boolean => quiet(e, Budget { n: 1000000 })
+
+// `noBlocks` with at most `budget` nodes (`callGuards`).
+function quiet(e: Expr, budget: Budget): boolean {
+    budget.n -= 1
+    if (budget.n < 0) {
+        return false
+    }
+    switch (e.kind) {
+        case ExprKind.Int(_): return true
+        case ExprKind.Float(_): return true
+        case ExprKind.Bool(_): return true
+        case ExprKind.Str(_): return true
+        case ExprKind.Null: return true
+        case ExprKind.Ident(_): return true
+        case ExprKind.Unary(_, x): return quiet(x, budget)
+        case ExprKind.Field(x, _): return quiet(x, budget)
+        case ExprKind.OptField(x, _): return quiet(x, budget)
+        case ExprKind.Await(x): return quiet(x, budget)
+        case ExprKind.Binary(_, a, b): return quiet(a, budget) && quiet(b, budget)
+        case ExprKind.Index(a, b): return quiet(a, budget) && quiet(b, budget)
+        case ExprKind.Call(callee, args): return quiet(callee, budget) && allQuiet(args, budget)
+        case ExprKind.MethodCall(recv, _, args): return quiet(recv, budget) && allQuiet(args, budget)
+        case ExprKind.OptMethodCall(recv, _, args): return quiet(recv, budget) && allQuiet(args, budget)
+        case ExprKind.New(_, args): return allQuiet(args, budget)
+        case ExprKind.Array(xs): return xs.every((x) => quiet(x, budget))
+        case ExprKind.Interp(parts):
+            for (const p of parts) {
+                if (p is InterpPart.Expr(x) && !quiet(x, budget)) { return false }
+            }
+            return true
+        default: return false
+    }
+}
+
+// How many calls deep `callInline` is.
+let INLINE_DEPTH = 0
+
+export class Inline {
+    declare {
+        f: FnDecl
+        tail: Expr
+    }
+}
+
+function inlineSimple(t: Ty): boolean {
+    return t is Ty.Int || t is Ty.Float || t is Ty.Bool || isNumKind(t, NumKind.F32)
+}
+
+// The one rule for putting a call of `name` in place, used by `callInline` and `fexpr.fxInline`.
+export function inlineFn(g: Gen, name: string, args: Arg[], depth: integer): Inline || null {
+    // Not with debug information: `av debug` stops in the function; x86/dbg.av
+    if (!fexpr.on() || g.inLib || dbg.on() || INLINE_DEPTH + depth >= 3) {
+        return null
+    }
+    const f0 = g.genericFns.get(name)
+    if (f0 == null) { return null }
+    const f = f0!
+    const sig0 = g.info.fns.get(name)
+    if (sig0 == null) { return null }
+    const sig = sig0!
+    if (f.external || f.tparams.length > 0 || f.hasSelf || f.body.stmts.length > 0 || g.libFiles.has(f.name.span.file) || sig.variadic || sig.refs.some((r) => r)) {
+        return null
+    }
+    if (f.params.length != args.length || sig.params.length != args.length || !inlineSimple(sig.ret) || !sig.params.every((p) => inlineSimple(p.1))) {
+        return null
+    }
+    if (f.params.some((p) => p.isRef || g.boxed.has(spanKey(p.name.span))) || args.some((a) => a.name != null || refPlace(a.value) != null)) {
+        return null
+    }
+    if (f.body.tail == null) { return null }
+    const tail = f.body.tail!
+    if (!inlineBody(tail, name, g.info, Budget { n: 24 })) { return null }
+    return Inline { f: f, tail: tail }
+}
+
+// A call of a small function of the program, put in place.
+export function callInline(g: Gen, name: string, args: Arg[], e: Expr): boolean {
+    const il = inlineFn(g, name, args, 0)
+    if (il == null) { return false }
+    const f = il!.f
+    const tail = il!.tail
+    const sig0 = g.info.fns.get(name)
+    if (sig0 == null) { return false }
+    const sig = sig0!
+    if (!sameTy(g.ty(e), sig.ret)) {
+        return false
+    }
+    // The arguments, in order
+    const savedFrame = g.frame
+    const scope: Map<string, Var> = new Map()
+    const n = if (f.params.length < args.length) { f.params.length } else { args.length }
+    for (let k = 0; k < n && k < sig.params.length; k++) {
+        const p = f.params[k]
+        const a = args[k]
+        const pt = sig.params[k].1
+        // A local used as it is only when no later argument holds statements: `{ y = 5; 1 }`
+        let laterQuiet = true
+        for (let j = k + 1; j < args.length; j++) {
+            if (!noBlocks(args[j].value)) { laterQuiet = false }
+        }
+        let direct: Var || null = null
+        if (a.value.kind is ExprKind.Ident(nm) && laterQuiet && sameTy(g.ty(a.value), pt) && !g.info.casts.has(a.value.id) && !g.info.refIdents.has(a.value.id) && g.recvOverride == null) {
+            const v = g.lookup(nm)
+            if (v != null && v!.place is Place.Frame && sameTy(v!.ty, pt)) {
+                direct = v
+            }
+        }
+        let variable: Var = Var { place: Place.Frame(0), ty: pt }
+        if (direct != null) {
+            variable = direct!
+        } else {
+            const w = g.words(pt, a.value.span)
+            g.expr(a.value)
+            g.convert(g.ty(a.value), pt)
+            const slot = g.alloc(w)
+            g.store(slot, w)
+            variable = Var { place: slot, ty: pt }
+        }
+        scope.set(p.name.name, variable)
+    }
+    // The body, with only the parameters in sight
+    const scopes = g.scopes
+    g.scopes = [scope]
+    INLINE_DEPTH += 1
+    g.expr(tail)
+    INLINE_DEPTH -= 1
+    g.scopes = scopes
+    const ret = sig.ret
+    g.convert(g.ty(tail), ret)
+    g.frame = savedFrame
+    return true
+}
+
+// The parts of a function body made of guards and one result.
+class Guards {
+    declare {
+        guards: (Expr, Expr)[]
+        result: Expr
+    }
+}
+
+function guardsOf(b: Block): Guards || null {
+    let n = b.stmts.length
+    let result: Expr || null = b.tail
+    if (result == null) {
+        if (n == 0) { return null }
+        result = returned(b.stmts[n - 1])
+        if (result == null) { return null }
+        n -= 1
+    }
+    const guards: (Expr, Expr)[] = []
+    for (let i = 0; i < n; i++) {
+        const g = guardOf(b.stmts[i])
+        if (g == null) { return null }
+        guards.push(g!)
+    }
+    return Guards { guards: guards, result: result! }
+}
+
+// The value of `return value`, or null.
+function returned(s: Stmt): Expr || null {
+    switch (s.kind) {
+        case StmtKind.Return(v, _): return v
+        default: return null
+    }
+}
+
+// `if (c) { return x }` (no `else`) as (c, x), or null.
+function guardOf(s: Stmt): (Expr, Expr) || null {
+    switch (s.kind) {
+        case StmtKind.Expr(x):
+            switch (x.kind) {
+                case ExprKind.If(c, then, els):
+                    if (els != null || then.tail != null || then.stmts.length != 1) { return null }
+                    const v = returned(then.stmts[0])
+                    if (v == null) { return null }
+                    return (c, v!)
+                default: return null
+            }
+        default: return null
+    }
+}
+
+// The checks of `callGuards`, and what they found: the function, its result and parameter types in the
+// generator's form, its guards.
+class GuardCall {
+    declare {
+        f: FnDecl
+        ret: Ty
+        params: Ty[]
+        gs: Guards
+    }
+}
+
+// Whether a call of `name` (the call `e`) may be put in place by `callGuards`, and its parts.
+function guardCall(g: Gen, name: string, args: Arg[], e: Expr): GuardCall || null {
+    if (!fexpr.on() || g.inLib || dbg.on() || INLINE_DEPTH >= 1) {
+        return null
+    }
+    const f0 = g.genericFns.get(name)
+    const sig0 = g.info.fns.get(name)
+    if (f0 == null || sig0 == null) { return null }
+    const f = f0!
+    const sig = sig0!
+    if (f.external || f.tparams.length > 0 || f.hasSelf || g.libFiles.has(f.name.span.file) || sig.variadic || sig.refs.some((r) => r)) {
+        return null
+    }
+    // `g.ty` gives the generator's form: instances of generic types as `Ty.Enum(key)`, `norm`
+    if (f.params.length != args.length || sig.params.length != args.length || !sameTy(g.ty(e), g.norm(sig.ret))) {
+        return null
+    }
+    if (f.params.some((p) => p.isRef || g.boxed.has(spanKey(p.name.span))) || args.some((a) => a.name != null || refPlace(a.value) != null)) {
+        return null
+    }
+    const ret = g.norm(sig.ret)
+    const params: Ty[] = []
+    for (const (_, t) of sig.params) { params.push(g.norm(t)) }
+    // Value types are copied at reads: not here
+    const all: Ty[] = [ret]
+    for (const t of params) { all.push(t) }
+    for (const t of all) {
+        if (t is Ty.Struct(s) && g.info.valueTypes.has(s)) { return null }
+        if (g.wordsOf(t) == null) { return null }
+        if (m64.on() && !g.realType(t)) { return null }
+    }
+    const gs0 = guardsOf(f.body)
+    if (gs0 == null) { return null }
+    const gs = gs0!
+    const budget = Budget { n: 40 }
+    for (const (c, v) of gs.guards) {
+        if (!quiet(c, budget) || !quiet(v, budget)) { return null }
+    }
+    if (!quiet(gs.result, budget)) { return null }
+    // An argument whose own type is not known yet, `[]` or a default `1.0`: as a call makes it
+    for (const a of args) {
+        const at = g.ty(a.value)
+        if (open(at) || ((a.value.kind is ExprKind.Int || a.value.kind is ExprKind.Float) && !at.isNumeric())) { return null }
+    }
+    return GuardCall { f: f, ret: ret, params: params, gs: gs }
+}
+
+// The arguments of a `guardCall`, worked out in order (as `callInline`): the scope of the parameters.
+function guardArgs(g: Gen, gc: GuardCall, args: Arg[]): Map<string, Var> {
+    const scope: Map<string, Var> = new Map()
+    for (let k = 0; k < args.length; k++) {
+        const p = gc.f.params[k]
+        const a = args[k]
+        const pt = gc.params[k]
+        let laterQuiet = true
+        for (let j = k + 1; j < args.length; j++) {
+            if (!noBlocks(args[j].value)) { laterQuiet = false }
+        }
+        let direct: Var || null = null
+        if (a.value.kind is ExprKind.Ident(nm) && laterQuiet && sameTy(g.ty(a.value), pt) && !g.info.casts.has(a.value.id) && !g.info.refIdents.has(a.value.id) && g.recvOverride == null) {
+            const v = g.lookup(nm)
+            if (v != null && v!.place is Place.Frame && sameTy(v!.ty, pt)) {
+                direct = v
+            }
+        }
+        if (direct != null) {
+            scope.set(p.name.name, direct!)
+        } else {
+            const w = g.words(pt, a.value.span)
+            g.expr(a.value)
+            g.convert(g.ty(a.value), pt)
+            const slot = g.alloc(w)
+            g.store(slot, w)
+            scope.set(p.name.name, Var { place: slot, ty: pt })
+        }
+    }
+    return scope
+}
+
+// A call of a small function of the program made of guards and one result (`guardsOf`), put in place.
+export function callGuards(g: Gen, name: string, args: Arg[], e: Expr): boolean {
+    const gc0 = guardCall(g, name, args, e)
+    if (gc0 == null) { return false }
+    const gc = gc0!
+    const ret = gc.ret
+    const savedFrame = g.frame
+    const scope = guardArgs(g, gc, args)
+    // The body, with only the parameters in sight
+    const scopes = g.scopes
+    g.scopes = [scope]
+    INLINE_DEPTH += 1
+    const end = g.label()
+    for (const (c, v) of gc.gs.guards) {
+        const next = g.label()
+        g.condJump(c, next, false)
+        g.expr(v)
+        g.convert(g.ty(v), ret)
+        g.emit(`jmp ${end}`)
+        g.placeLabel(next)
+    }
+    g.expr(gc.gs.result)
+    g.convert(g.ty(gc.gs.result), ret)
+    g.placeLabel(end)
+    INLINE_DEPTH -= 1
+    g.scopes = scopes
+    g.frame = savedFrame
+    return true
+}
+
+// What `matchGuards` would do for `match (scrut)`: the call and, for each of its values, the arm it goes to.
+export class GuardMatch {
+    declare {
+        gc: GuardCall
+        args: Arg[]
+        targets: integer[]
+    }
+}
+
+// A `match` on a call that `callGuards` puts in place, whose result is a `T || E`: each value of the function
+// says which variant it is, so it can go straight to the first arm that takes that variant, without the arms'
+// tests.
+export function matchGuardsPlan(g: Gen, scrut: Expr, arms: Arm[]): GuardMatch || null {
+    if (!(scrut.kind is ExprKind.Call)) { return null }
+    let args: Arg[] = []
+    if (scrut.kind is ExprKind.Call(_, xs)) { args = xs }
+    const ck = g.info.calls.get(scrut.id)
+    let name = ""
+    if (ck != null && ck! is CallKind.Fn(n)) { name = n } else { return null }
+    const st = g.ty(scrut)
+    let orResult = false
+    if (st is Ty.Enum(en) && g.baseOf(en) == OR_TYPE) { orResult = true }
+    if (!orResult) { return null }
+    // Arms of one pattern each: `_`, a name, or a variant whose parts are names or `_`
+    for (const arm of arms) {
+        if (arm.pats.length != 1) { return null }
+        const p = arm.pats[0]
+        if (p is Pattern.Variant(_, _, binds, _)) {
+            for (const b of binds) {
+                if (!(b is Pattern.Bind || b is Pattern.Wild)) { return null }
+            }
+        } else if (!(p is Pattern.Wild || p is Pattern.Bind)) {
+            return null
+        }
+    }
+    const gc0 = guardCall(g, name, args, scrut)
+    if (gc0 == null) { return null }
+    const gc = gc0!
+    const values: Expr[] = []
+    for (const (_, v) of gc.gs.guards) { values.push(v) }
+    values.push(gc.gs.result)
+    const targets: integer[] = []
+    let known = 0
+    for (const v of values) {
+        let target = -1
+        const vr = g.info.variants.get(v.id)
+        if (vr != null) {
+            const (ven, tag) = vr!
+            if (ven == OR_TYPE || g.baseOf(ven) == OR_TYPE) {
+                for (let k = 0; k < arms.length; k++) {
+                    const p = arms[k].pats[0]
+                    let takes = p is Pattern.Wild || p is Pattern.Bind
+                    if (p is Pattern.Variant(_, variant, _, _)) {
+                        const t = g.variantTag(st, variant.name)
+                        takes = t != null && t! == tag
+                    }
+                    if (takes) {
+                        target = k
+                        break
+                    }
+                }
+            }
+        }
+        if (target >= 0) { known += 1 }
+        targets.push(target)
+    }
+    if (known == 0) { return null }
+    return GuardMatch { gc: gc, args: args, targets: targets }
+}
+
+// `matchGuardsPlan`'s call put in place: each value stored into the match's `value` (`w` words) and sent to
+// the body of its arm (`bodies`), or on to the arms' tests after this code.
+export function matchGuards(g: Gen, plan: GuardMatch, value: Place, w: integer, bodies: string[]): boolean {
+    const gc = plan.gc
+    const ret = gc.ret
+    const savedFrame = g.frame
+    const scope = guardArgs(g, gc, plan.args)
+    const scopes = g.scopes
+    g.scopes = [scope]
+    INLINE_DEPTH += 1
+    const tests = g.label()
+    let all = true
+    let k = 0
+    for (const (c, v) of gc.gs.guards) {
+        const next = g.label()
+        g.condJump(c, next, false)
+        g.expr(v)
+        g.convert(g.ty(v), ret)
+        g.store(value, w)
+        const t = plan.targets[k]
+        if (t >= 0) {
+            g.emit(`jmp ${bodies[t]}`)
+        } else {
+            all = false
+            g.emit(`jmp ${tests}`)
+        }
+        g.placeLabel(next)
+        k += 1
+    }
+    g.expr(gc.gs.result)
+    g.convert(g.ty(gc.gs.result), ret)
+    g.store(value, w)
+    const t = plan.targets[k]
+    if (t >= 0) {
+        g.emit(`jmp ${bodies[t]}`)
+    } else {
+        all = false
+    }
+    INLINE_DEPTH -= 1
+    g.scopes = scopes
+    g.frame = savedFrame
+    g.placeLabel(tests)
+    return all
+}
+
+// `matchGuards` when every value goes to an arm without a guard (`x?`): each arm's body right after the first
+// value that goes to it, so the function's last value runs on into its arm.
+export function matchGuardsInline(g: Gen, plan: GuardMatch, value: Place, w: integer, bodies: string[], arm: (integer) => void): boolean[] {
+    const gc = plan.gc
+    const savedFrame = g.frame
+    const scope = guardArgs(g, gc, plan.args)
+    const outer = g.scopes
+    g.scopes = [scope]
+    INLINE_DEPTH += 1
+    const made: boolean[] = []
+    for (const _ of bodies) { made.push(false) }
+    let k = 0
+    for (const (c, v) of gc.gs.guards) {
+        const next = g.label()
+        g.condJump(c, next, false)
+        inlineValue(g, plan, v, k, value, w, bodies, made, outer, arm)
+        g.placeLabel(next)
+        k += 1
+    }
+    inlineValue(g, plan, gc.gs.result, k, value, w, bodies, made, outer, arm)
+    INLINE_DEPTH -= 1
+    g.scopes = outer
+    g.frame = savedFrame
+    return made
+}
+
+// One value of `matchGuardsInline`: stored as the match's value, then its arm, written here when it is the
+// first value to go there.
+function inlineValue(g: Gen, plan: GuardMatch, v: Expr, k: integer, value: Place, w: integer, bodies: string[], made: boolean[], outer: Map<string, Var>[], arm: (integer) => void) {
+    g.expr(v)
+    g.convert(g.ty(v), plan.gc.ret)
+    g.store(value, w)
+    const a = plan.targets[k]
+    if (made[a]) {
+        g.emit(`jmp ${bodies[a]}`)
+        return
+    }
+    made[a] = true
+    g.placeLabel(bodies[a])
+    const inner = g.scopes
+    g.scopes = outer
+    INLINE_DEPTH -= 1
+    arm(a)
+    INLINE_DEPTH += 1
+    g.scopes = inner
+}
+
+// `binopOpnd` for an `integer` in the real 64-bit model (one word, nothing to wrap): the operand used as it
+// is, and `/` or `%` by a positive constant without the routine. False: not done here.
+export function intOpnd(g: Gen, op: BinOp, t: Ty, o: Opnd): boolean {
+    if (!fexpr.on() || !(t is Ty.Int)) {
+        return false
+    }
+    if (!m64.on()) {
+        return intOpnd32(g, op, o)
+    }
+    if (op == BinOp.Add || op == BinOp.Sub || op == BinOp.BitAnd || op == BinOp.BitOr || op == BinOp.BitXor) {
+        let i = "xorl"
+        if (op == BinOp.Add) { i = "addl" } else if (op == BinOp.Sub) { i = "subl" } else if (op == BinOp.BitAnd) { i = "andl" } else if (op == BinOp.BitOr) { i = "orl" }
+        g.emit(`${i} ${o.lo()}, %eax`)
+        return true
+    }
+    if (op == BinOp.Mul && o is Opnd.Imm) {
+        g.emit(`imull ${o.lo()}, %eax, %eax`)
+        return true
+    }
+    if (op == BinOp.Mul && o is Opnd.Mem) {
+        g.emit(`imull ${o.lo()}, %eax`)
+        return true
+    }
+    if (op == BinOp.Div && o is Opnd.Imm(v1) && v1 == 1) {
+        return true
+    }
+    if (op == BinOp.Rem && o is Opnd.Imm(v2) && v2 == 1) {
+        g.emit("xorl %eax, %eax")
+        return true
+    }
+    if ((op == BinOp.Div || op == BinOp.Rem) && o is Opnd.Imm(v) && v > 1 && v <= 2147483647) {
+        // N / d = the high word of n * M, shifted, plus 1 when n < 0 (rounds to zero); n % d = n - (n / d) *
+        // d
+        const (m, s) = magic(v)
+        g.emit("m64 movq %rax, %rcx")
+        g.emit(`m64 movabsq $${m}, %rax`)
+        g.emit("m64 imulq %rcx")
+        if (m < 0) {
+            g.emit("m64 addq %rcx, %rdx")
+        }
+        if (s > 0) {
+            g.emit(`m64 sarq $${s}, %rdx`)
+        }
+        g.emit("m64 movq %rcx, %rax")
+        g.emit("m64 shrq $63, %rax")
+        g.emit("m64 addq %rdx, %rax")
+        if (op == BinOp.Rem) {
+            g.emit(`m64 imulq $${v}, %rax, %rax`)
+            g.emit("m64 subq %rax, %rcx")
+            g.emit("m64 movq %rcx, %rax")
+        }
+        return true
+    }
+    return false
+}
+
+// `intOpnd` in 32-bit code (`integer` in %edx:%eax): `/` and `%` by a constant from 2 to 2^31 - 1 without
+// `av_div64` / `av_rem64`. False: not done here.
+function intOpnd32(g: Gen, op: BinOp, o: Opnd): boolean {
+    if (!(o is Opnd.Imm)) { return false }
+    let d = 0
+    if (o is Opnd.Imm(x)) { d = x }
+    if (!(op == BinOp.Div || op == BinOp.Rem) || d < 2 || d > 2147483647) {
+        return false
+    }
+    // The usual case first: n below 2^32 and not negative, high word 0: no sign work
+    const neg = g.label()
+    const done = g.label()
+    g.emit("testl %edx, %edx")
+    g.emit(`jnz ${neg}`)
+    magic32Small(g, op, d)
+    g.emit(`jmp ${done}`)
+    // Negative or large: the size made positive, the sign put back at the end
+    g.placeLabel(neg)
+    for (const l of ["movl %edx, %ecx", "sarl $31, %ecx", "xorl %ecx, %eax", "xorl %ecx, %edx", "subl %ecx, %eax", "sbbl %ecx, %edx", "pushl %ecx"]) {
+        g.emit(l)
+    }
+    const slow = g.label()
+    const done2 = g.label()
+    g.emit("testl %edx, %edx")
+    g.emit(`jnz ${slow}`)
+    magic32Small(g, op, d)
+    g.emit(`jmp ${done2}`)
+    // larger: two `divl`, the high word first
+    g.placeLabel(slow)
+    g.emit("movl %eax, %ebx")
+    g.emit("movl %edx, %eax")
+    g.emit("xorl %edx, %edx")
+    g.emit(`movl $${d}, %ecx`)
+    g.emit("divl %ecx")
+    g.emit("pushl %eax")
+    g.emit("movl %ebx, %eax")
+    g.emit("divl %ecx")
+    if (op == BinOp.Rem) {
+        g.emit("movl %edx, %eax")
+        g.emit("xorl %edx, %edx")
+        g.emit("addl $4, %esp")
+    } else {
+        g.emit("popl %edx")
+    }
+    g.placeLabel(done2)
+    for (const l of ["popl %ecx", "xorl %ecx, %eax", "xorl %ecx, %edx", "subl %ecx, %eax", "sbbl %ecx, %edx"]) {
+        g.emit(l)
+    }
+    g.placeLabel(done)
+    return true
+}
+
+// The `/` or `%` of %eax (high word 0, so n < 2^32) by `d` (`magic32`).
+function magic32Small(g: Gen, op: BinOp, d: integer) {
+    const (lo, hi) = magic32(d)
+    g.emit("movl %eax, %ecx")
+    g.emit(`movl $${i32(lo)}, %eax`)
+    g.emit("mull %ecx")
+    g.emit("movl %edx, %ebx")
+    g.emit(`movl $${i32(hi)}, %eax`)
+    g.emit("mull %ecx")
+    g.emit("addl %ebx, %eax")
+    g.emit("adcl $0, %edx")
+    if (op == BinOp.Rem) {
+        g.emit(`imull $${d}, %edx, %edx`)
+        g.emit("movl %ecx, %eax")
+        g.emit("subl %edx, %eax")
+    } else {
+        g.emit("movl %edx, %eax")
+    }
+    g.emit("xorl %edx, %edx")
+}
+
+// The end of `condJump` for a value that a `set<cc> %al; movzbl %al, %eax` made: those two lines become the
+// jump itself.
+export function setJump(g: Gen, label: string, when: boolean): boolean {
+    const n = g.out.length
+    if (!fexpr.on() || n < 2 || g.opaque.some((i) => i + 2 >= n)) {
+        return false
+    }
+    if (g.out[n - 1] != "    movzbl %al, %eax") {
+        return false
+    }
+    const prev = g.out[n - 2]
+    if (!prev.startsWith("    set") || !prev.endsWith(" %al")) { return false }
+    const cc = prev.slice(7, prev.length - 4)
+    const j = jumpFor(cc, when)
+    if (j == null) { return false }
+    g.out.pop()
+    g.out.pop()
+    g.emit(`${j!} ${label}`)
+    return true
+}
+
+// M = ceil(2^64 / d) as (low word, high word), 2 <= d < 2^31.
+export function magic32(d: integer): (integer, integer) {
+    const all: u64 = 0xFFFFFFFFFFFFFFFF
+    const m: u64 = all / u64(d) + u64(1)
+    return (integer(m & u64(0xFFFFFFFF)), integer(m >> 32))
+}
+
+// The magic number and shift of the signed 64-bit division by `d` (2 <= d < 2^63): Hacker's Delight, figure
+// 10-1.
+export function magic(d: integer): (integer, integer) {
+    const two63: u64 = u64(1) << 63
+    const ad: u64 = u64(if (d < 0) { -d } else { d })
+    const t: u64 = two63 + (u64(d) >> 63)
+    const anc: u64 = t - u64(1) - t % ad
+    let p = 63
+    let q1: u64 = two63 / anc
+    let r1: u64 = two63 - q1 * anc
+    let q2: u64 = two63 / ad
+    let r2: u64 = two63 - q2 * ad
+    while (true) {
+        p += 1
+        q1 = q1 * u64(2)
+        r1 = r1 * u64(2)
+        if (r1 >= anc) {
+            q1 = q1 + u64(1)
+            r1 = r1 - anc
+        }
+        q2 = q2 * u64(2)
+        r2 = r2 * u64(2)
+        if (r2 >= ad) {
+            q2 = q2 + u64(1)
+            r2 = r2 - ad
+        }
+        const delta: u64 = ad - r2
+        if (!(q1 < delta || (q1 == delta && r1 == u64(0)))) {
+            break
+        }
+    }
+    return (integer(q2 + u64(1)), p - 64)
+}
+
+// ` [w ]movl X, reg` -> (marker, X).
+function movTo(l: string, reg: string): (string, string) || null {
+    let mark = ""
+    let rest = ""
+    if (l.startsWith("    w movl ")) {
+        mark = "w "
+        rest = l.slice(11)
+    } else if (l.startsWith("    movl ")) {
+        rest = l.slice(9)
+    } else {
+        return null
+    }
+    const suffix = `, ${reg}`
+    if (!rest.endsWith(suffix)) { return null }
+    const x = rest.slice(0, rest.length - suffix.length)
+    // Read at another moment: it must not name the stack, which the push and pop move
+    if (x.includes("%esp") || x.includes("%sp")) { return null }
+    const r: (string, string) = (mark, x)
+    return r
+}
+
+export class Fold {
+    declare {
+        back: integer
+        lines: string[]
+    }
+}
+
+// A rewrite of the code just written and the next `line`: how many lines of `tail` to take back and what to
+// write instead of them and `line`. Null: nothing to change.
+export function fold(tail: string[], line: string): Fold || null {
+    if (!fexpr.on()) {
+        return null
+    }
+    const k = tail.length
+    // Pushl %eax; movl X, %eax; movl %eax, %ebx; popl %eax -> movl X, %ebx
+    if (line == "    popl %eax" && k >= 3 && tail[k - 3] == "    pushl %eax" && tail[k - 1] == "    movl %eax, %ebx") {
+        const mt = movTo(tail[k - 2], "%eax")
+        if (mt != null) {
+            const (mark, x) = mt!
+            return Fold { back: 3, lines: [`    ${mark}movl ${x}, %ebx`] }
+        }
+    }
+    // Pushl %eax; movl X, %eax; popl %ecx -> movl %eax, %ecx; movl X, %eax (X does not read %ecx)
+    if (line == "    popl %ecx" && k >= 2 && tail[k - 2] == "    pushl %eax") {
+        const mt = movTo(tail[k - 1], "%eax")
+        if (mt != null) {
+            const (mark, x) = mt!
+            if (!x.includes("%ecx") && !x.includes("%cx")) {
+                return Fold { back: 2, lines: ["    movl %eax, %ecx", `    ${mark}movl ${x}, %eax`] }
+            }
+        }
+    }
+    // Movl Y, %eax; movl %eax, %ecx; movl X, %eax -> movl Y, %ecx; movl X, %eax (X does not read %eax)
+    if (k >= 2 && tail[k - 1] == "    movl %eax, %ecx") {
+        const my = movTo(tail[k - 2], "%eax")
+        const mx = movTo(line, "%eax")
+        if (my != null && mx != null) {
+            const (m1, y) = my!
+            const (_, x) = mx!
+            if (!x.includes("%eax") && !x.includes("%ax") && !x.includes("%al")) {
+                return Fold { back: 2, lines: [`    ${m1}movl ${y}, %ecx`, line] }
+            }
+        }
+    }
+    return null
+}
+
+// `j<cc> A` then `jmp B` and `A:` (only labels nobody names in between, as the arms of a `switch` leave them:
+// `je body; skip: jmp next; body:`) is one jump `j<!cc> B`.
+export function jumpPairs(lines: string[]): string[] {
+    if (!fexpr.on()) { return lines }
+    // The local labels the code lines name
+    const named: Set<string> = new Set()
+    let pairs = false
+    for (let i = 0; i < lines.length; i++) {
+        const l = lines[i]
+        if (!l.startsWith(" ")) { continue }
+        if (l.startsWith("    jmp ") && i > 0 && lines[i - 1].startsWith("    j") && !lines[i - 1].startsWith("    jmp ")) { pairs = true }
+        let at = l.indexOf(".L")
+        while (at >= 0) {
+            let e = at + 2
+            while (e < l.length) {
+                const c = l.codePointAt(e)
+                if (!((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95)) { break }
+                e += 1
+            }
+            named.add(l.slice(at, e))
+            at = strings.indexFrom(l, ".L", e)
+        }
+    }
+    if (!pairs) {
+        // A pair may still have labels in between: look for those too
+        let any = false
+        for (let i = 0; i + 1 < lines.length; i++) {
+            if (lines[i].startsWith("    j") && !lines[i].startsWith("    jmp ") && !lines[i + 1].startsWith(" ")) { any = true; break }
+        }
+        if (!any) { return lines }
+    }
+    const out: string[] = []
+    let i = 0
+    while (i < lines.length) {
+        const l = lines[i]
+        if (l.startsWith("    j") && !l.startsWith("    jmp ")) {
+            const sp = strings.indexFrom(l, " ", 4)
+            const cc = l.slice(5, sp)
+            const a = l.slice(sp + 1)
+            // Labels nobody names, then `jmp B`, then labels among which is `A:`
+            let k = i + 1
+            let quiet = true
+            while (k < lines.length && !lines[k].startsWith(" ")) {
+                const n = lines[k].slice(0, lines[k].length - 1)
+                if (!lines[k].endsWith(":") || named.has(n)) { quiet = false; break }
+                k += 1
+            }
+            if (quiet && k < lines.length && lines[k].startsWith("    jmp ") && !lines[k].slice(8).startsWith("*")) {
+                const b = lines[k].slice(8)
+                let m = k + 1
+                let found = false
+                while (m < lines.length && !lines[m].startsWith(" ")) {
+                    if (lines[m] == `${a}:`) { found = true }
+                    m += 1
+                }
+                const j = jumpFor(cc, false)
+                if (found && j != null && a.startsWith(".L")) {
+                    out.push(`    ${j!} ${b}`)
+                    i = k + 1
+                    continue
+                }
+            }
+        }
+        out.push(l)
+        i += 1
+    }
+    return out
+}

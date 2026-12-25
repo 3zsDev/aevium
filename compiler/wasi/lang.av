@@ -1,0 +1,859 @@
+// Function values and lambdas, the array methods that call one (map, filter, ...), the other array methods,
+// for the wasi target.
+
+import { Program, Item, Expr, ExprKind, Block, Arg, Param, BinOp } from "../ast.av"
+import { Ty, NumKind, Info, IdentRes, sameTy } from "../check.av"
+import { Span } from "../source.av"
+import { visitExprs, visitStmt, Visit, VisitFn } from "../cgen.av"
+import { Gen, Place, Var, vt, norm, signed, U32, spanKeyOf, pushWord } from "../wasi.av"
+import { I32 } from "./enc.av"
+import * as heap from "./heap.av"
+import * as refs from "./refs.av"
+import * as enums from "./enums.av"
+
+// Where the local variables are declared that a lambda uses from outside itself (span keys).
+export function capturedVariables(prog: Program, info: Info): Set<string> {
+    const out: Set<string> = new Set()
+    const onExpr = VisitFn {
+        f: (e: Expr) => {
+            if (e.kind is ExprKind.Lambda) {
+                visitExprs(e, VisitFn {
+                    f: (x: Expr) => {
+                        if (x.kind is ExprKind.Ident) {
+                            const decl = info.defs.get(x.id)
+                            if (decl != null) {
+                                const d = decl!
+                                const inside = d.file == e.span.file && d.lo >= e.span.lo && d.hi <= e.span.hi
+                                const res = info.idents.get(x.id)
+                                if (!inside && res != null && res! is IdentRes.Local) {
+                                    out.add(spanKeyOf(d))
+                                }
+                            }
+                        }
+                    }
+                })
+            }
+        }
+    }
+    const body = (b: Block, on: Visit) => {
+        for (const s of b.stmts) {
+            visitStmt(s, on)
+        }
+        if (b.tail != null) {
+            visitExprs(b.tail!, on)
+        }
+    }
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Fn(f):
+                body(f.body, onExpr)
+                break
+            case Item.Impl(im):
+                for (const m of im.methods) {
+                    body(m.body, onExpr)
+                }
+                break
+            case Item.Stmt(s):
+                visitStmt(s, onExpr)
+                break
+            default:
+                break
+        }
+    }
+    return out
+}
+
+// A new box for frame slot `slot` (its value is set after).
+export function newBox(g: Gen, slot: integer, t: Ty) {
+    const fp = g.f.fp
+    g.lget(fp)
+    g.i32c(8)
+    g.i32c(if (heap.holdsAddresses(t)) { 0 } else { 4 })
+    g.call(if (g.gcStress) { "rt_stress_alloc" } else { "rt_alloc" })
+    g.mem(0x36, 2, slot)
+}
+
+// The parameters of the function being compiled that a lambda shares: into boxes.
+export function boxParams(g: Gen, spans: (string, Span)[]) {
+    for (const (name, span) of spans) {
+        if (!g.captured.has(spanKeyOf(span))) {
+            continue
+        }
+        const v0 = g.f.scopes[0].get(name)
+        if (v0 == null) { continue }
+        const v = v0!
+        const slot = g.alloc(8)
+        newBox(g, slot, v.ty)
+        g.load(v.place, v.ty)
+        const nv = Var { place: Place.Boxed(slot), ty: v.ty }
+        g.store(nv.place, nv.ty)
+        g.f.scopes[0].set(name, nv)
+    }
+}
+
+// The signature (wasm type) of a function value's code: the record, then the parameters.
+function fnType(g: Gen, pts: Ty[], ret: Ty): integer {
+    const ps: integer[] = [I32]
+    for (const t of pts) {
+        const w = vt(t)
+        if (w != null) { ps.push(w!) }
+    }
+    const rs: integer[] = []
+    const rw = vt(ret)
+    if (rw != null) { rs.push(rw!) }
+    return g.m.ty(ps, rs)
+}
+
+// A top-level function as a value: a constant record whose code calls it.
+export function functionValue(g: Gen, name: string) {
+    const sig0 = g.info.fns.get(name)
+    if (sig0 == null) { return }
+    const sig = sig0!
+    const label = g.flabel(name)
+    const wrap = `fv_${label}`
+    const key = `\u{0}fv ${wrap}`
+    let rec = 0
+    const have = g.strings.get(key)
+    if (have != null) {
+        rec = have!
+    } else {
+        const params: (string, Ty)[] = [("__env", U32)]
+        const own: (string, Ty)[] = []
+        for (const (n, t) of sig.params) { own.push((n, norm(t))) }
+        for (const p of refs.passedParams(g, label, own)) { params.push(p) }
+        const ret = norm(sig.ret)
+        const saved = g.begin(params, ret)
+        let n = 0
+        for (const (_, t) of params) {
+            if (vt(t) != null) { n += 1 }
+        }
+        for (let k = 1; k < n; k++) {
+            g.lget(k)
+        }
+        g.call(label)
+        const rv = g.f.rv
+        if (rv != null) {
+            g.lset(rv!)
+        }
+        g.endFn(wrap, saved)
+        const idx = g.m.tableIndex(wrap)
+        const b: u8[] = []
+        pushWord(b, idx)
+        const a = g.m.addData(b, 4)
+        g.strings.set(key, a)
+        rec = a
+    }
+    g.i32c(rec)
+}
+
+// `(x) => ...`: its code becomes a function of its own; the value is its record.
+export function lambda(g: Gen, e: Expr, params: Param[], body: Expr) {
+    const lt = g.ty(e)
+    if (!(lt is Ty.Fn)) { return }
+    let ret = Ty.Void
+    const pts: Ty[] = []
+    if (lt is Ty.Fn(pts0, ret0)) {
+        ret = norm(ret0)
+        for (const t of pts0) { pts.push(norm(t)) }
+    }
+    // The variables of the code around it that it uses
+    const names: string[] = []
+    visitExprs(body, VisitFn {
+        f: (x: Expr) => {
+            if (x.kind is ExprKind.Ident(n)) {
+                let outside = false
+                const decl = g.info.defs.get(x.id)
+                if (decl != null) {
+                    const d = decl!
+                    outside = !(d.file == e.span.file && d.lo >= e.span.lo && d.hi <= e.span.hi)
+                } else {
+                    outside = n == "this"
+                }
+                if (outside && !names.includes(n)) {
+                    names.push(n)
+                }
+            }
+        }
+    })
+    const caps: (string, Var)[] = []
+    for (const n of names) {
+        const v = g.lookup(n)
+        if (v != null && !(v!.place is Place.Global)) {
+            caps.push((n, v!))
+        }
+    }
+    g.h.lambdas += 1
+    const label = `${if (g.rt) { "r" } else { "" }}lam_${g.h.lambdas}`
+    // The record: [code, box, box, ...]
+    g.i32c(4 * (1 + caps.length))
+    g.i32c(0)
+    g.call(if (g.gcStress) { "rt_stress_alloc" } else { "rt_alloc" })
+    const rec = g.keep(U32)
+    const idx = g.m.tableIndex(label)
+    g.load(Place.Frame(rec), U32)
+    g.i32c(idx)
+    g.mem(0x36, 2, 0)
+    for (let k = 0; k < caps.length; k++) {
+        const v = caps[k].1
+        const fp = g.f.fp
+        if (v.place is Place.Boxed(off)) {
+            g.load(Place.Frame(rec), U32)
+            g.lget(fp)
+            g.mem(0x28, 2, off)
+        } else {
+            // Not shared: a box with a copy of its value
+            const b = g.alloc(8)
+            newBox(g, b, v.ty)
+            g.load(v.place, v.ty)
+            g.store(Place.Boxed(b), v.ty)
+            g.load(Place.Frame(rec), U32)
+            g.lget(fp)
+            g.mem(0x28, 2, b)
+        }
+        g.mem(0x36, 2, 4 + 4 * k)
+    }
+    const ps: (string, Ty)[] = [("__env", U32)]
+    const spans: (string, Span)[] = []
+    for (let k = 0; k < params.length; k++) {
+        const p = params[k]
+        ps.push((p.name.name, if (k < pts.length) { pts[k] } else { Ty.Err }))
+        spans.push((p.name.name, p.name.span))
+    }
+    const saved = g.begin(ps, ret)
+    const env = g.lookup("__env")!
+    for (let k = 0; k < caps.length; k++) {
+        const (n, v) = caps[k]
+        const slot = g.alloc(8)
+        const fp = g.f.fp
+        g.lget(fp)
+        g.load(env.place, env.ty)
+        g.mem(0x28, 2, 4 + 4 * k)
+        g.mem(0x36, 2, slot)
+        const nv = Var { place: Place.Boxed(slot), ty: v.ty }
+        g.f.scopes[0].set(n, nv)
+    }
+    boxParams(g, spans)
+    g.expr(body)
+    const bt = g.ty(body)
+    g.convert(bt, ret)
+    const rv = g.f.rv
+    if (rv != null) {
+        if (!(bt is Ty.Never)) {
+            g.lset(rv!)
+        } else {
+            g.op(0x00)
+        }
+    } else {
+        if (vt(bt) != null && !g.noValue(body)) {
+            g.op(0x1A)
+        }
+    }
+    g.endFn(label, saved)
+    g.load(Place.Frame(rec), U32)
+}
+
+// `fnptr(f)` of a top-level function: its place in the module's table (the function itself, called with
+// `call_indirect`; a FnPtr is an i32).
+export function fnptrValue(g: Gen, name: string) {
+    const label = g.flabel(name)
+    if (!g.m.defined(label) && !g.todo.includes(label) && g.fnDecls.has(label)) {
+        g.todo.push(label)
+    }
+    const idx = g.m.tableIndex(label)
+    g.i32c(idx)
+}
+
+// `p(args)` where `p` is a `fnptr<...>`.
+export function callFnptr(g: Gen, e: Expr, callee: Expr, args: Arg[]) {
+    const ct = g.ty(callee)
+    if (ct is Ty.FnPtr(pts, ret0)) {
+        const params: (string, Ty)[] = []
+        for (let i = 0; i < pts.length; i++) { params.push((`a${i}`, norm(pts[i]))) }
+        const ret = norm(ret0)
+        const u = U32
+        const f = g.keepExpr(callee, u)
+        const none: (Expr || null)[] = []
+        if (!g.args(args, params, none, e.span)) {
+            return
+        }
+        const ps: integer[] = []
+        for (const (_, t) of params) {
+            const w = vt(t)
+            if (w != null) { ps.push(w!) }
+        }
+        const rs: integer[] = []
+        const rw = vt(ret)
+        if (rw != null) { rs.push(rw!) }
+        const ty = g.m.ty(ps, rs)
+        g.load(Place.Frame(f), u)
+        g.op(0x11)
+        g.uleb(ty)
+        g.op(0x00)
+        g.excCheck()
+        const t = g.ty(e)
+        g.convert(ret, t)
+    }
+}
+
+// Calls the function value at frame slot `f` with the arguments already on the stack (after the record, which
+// `call_value_head` put there).
+export function callValueTail(g: Gen, f: integer, pts: Ty[], ret: Ty) {
+    const ty = fnType(g, pts, ret)
+    g.load(Place.Frame(f), U32)
+    g.mem(0x28, 2, 0)
+    g.op(0x11)
+    g.uleb(ty)
+    g.op(0x00)
+    g.excCheck()
+}
+
+// A call of a function value (`f(x)` where `f` holds a lambda or a function).
+export function callValue(g: Gen, e: Expr, callee: Expr, args: Arg[]) {
+    const ct = g.ty(callee)
+    if (!(ct is Ty.Fn)) {
+        g.unsupported(e.span, "this kind of call")
+        return
+    }
+    const pts: Ty[] = []
+    let ret = Ty.Void
+    if (ct is Ty.Fn(pts0, ret0)) {
+        for (const t of pts0) { pts.push(norm(t)) }
+        ret = norm(ret0)
+    }
+    const f = g.keepExpr(callee, ct)
+    g.load(Place.Frame(f), U32)
+    const params: (string, Ty)[] = []
+    for (let i = 0; i < pts.length; i++) { params.push((`a${i}`, pts[i])) }
+    const none: (Expr || null)[] = []
+    if (g.args(args, params, none, e.span)) {
+        callValueTail(g, f, pts, ret)
+        const t = g.ty(e)
+        g.convert(ret, t)
+    }
+}
+
+// Element `i` (frame slot, a u32) of the array at frame slot `arr`.
+function elem(g: Gen, arr: integer, i: integer, et: Ty) {
+    const u = U32
+    g.load(Place.Frame(arr), u)
+    g.mem(0x28, 2, 8)
+    g.load(Place.Frame(i), u)
+    g.i32c(Gen.sizeOf(et))
+    g.op(0x6C)
+    g.op(0x6A)
+    g.loadAt(0, et)
+}
+
+// A loop over the array at `arr` with counter `i` (from 0): `body` runs for each place; `brk` is the label
+// that leaves.
+function each(g: Gen, arr: integer, i: integer, body: (Gen, integer) => void) {
+    const u = U32
+    g.i32c(0)
+    g.store(Place.Frame(i), u)
+    const brk = g.open(0x02, 0x40)
+    const top = g.open(0x03, 0x40)
+    g.load(Place.Frame(i), u)
+    g.load(Place.Frame(arr), u)
+    g.mem(0x28, 2, 0)
+    g.op(0x4F)
+    g.brIf(brk)
+    const next = g.open(0x02, 0x40)
+    body(g, next)
+    g.end()
+    g.load(Place.Frame(i), u)
+    g.i32c(1)
+    g.op(0x6A)
+    g.store(Place.Frame(i), u)
+    g.br(top)
+    g.end()
+    g.end()
+}
+
+// Adds the value at frame slot `x` (of type `et`) at the end of the array at slot `arr`.
+function pushSlot(g: Gen, arr: integer, x: integer, et: Ty) {
+    const u = U32
+    g.load(Place.Frame(arr), u)
+    g.i32c(Gen.sizeOf(et))
+    g.i32c(if (heap.holdsAddresses(et)) { 0 } else { 4 })
+    g.call("rt_arr_add")
+    g.load(Place.Frame(x), et)
+    g.storeAt(0, et)
+}
+
+// Methods of arrays that call a function for each element: map, filter, each, find, find_index, any, all,
+// count, reduce.
+export function arrayCallback(g: Gen, e: Expr, recv: Expr, m: string, args: Arg[]) {
+    const at = g.ty(recv)
+    if (!(at is Ty.Array)) { return }
+    let et = Ty.Void
+    if (at is Ty.Array(x)) { et = norm(x) }
+    const rt = g.ty(e)
+    const u = U32
+    const arr = g.keepExpr(recv, at)
+    const ft = g.ty(args[0].value)
+    if (!(ft is Ty.Fn)) { return }
+    const fpts: Ty[] = []
+    let fret = Ty.Void
+    if (ft is Ty.Fn(p0, r0)) {
+        for (const t of p0) { fpts.push(norm(t)) }
+        fret = norm(r0)
+    }
+    const f = g.keepExpr(args[0].value, ft)
+    const acc = g.alloc(8)
+    let outEt = et
+    if (rt is Ty.Array(t)) { outEt = norm(t) }
+    switch (m) {
+        case "map":
+        case "filter":
+            heap.newArray(g, 0, outEt)
+            g.store(Place.Frame(acc), u)
+            break
+        case "reduce":
+            const a0 = fpts[0]
+            const it = g.ty(args[1].value)
+            g.expr(args[1].value)
+            g.convert(it, a0)
+            g.store(Place.Frame(acc), a0)
+            break
+        case "count":
+            g.i64c(0)
+            g.store(Place.Frame(acc), Ty.Int)
+            break
+        default:
+            break
+    }
+    const i = g.alloc(8)
+    const item = g.alloc(8)
+    const res = g.alloc(8)
+    const done = g.open(0x02, 0x40)
+    const found = g.open(0x02, 0x40)
+    const pt = if (fpts.length > 0) { fpts[fpts.length - 1] } else { et }
+    each(g, arr, i, (g2: Gen, next: integer) => {
+        elem(g2, arr, i, et)
+        g2.store(Place.Frame(item), et)
+        g2.load(Place.Frame(f), u)
+        if (m == "reduce") {
+            g2.load(Place.Frame(acc), fpts[0])
+        }
+        g2.load(Place.Frame(item), et)
+        g2.convert(et, pt)
+        callValueTail(g2, f, fpts, fret)
+        if (m == "map") {
+            g2.convert(fret, outEt)
+            g2.store(Place.Frame(res), outEt)
+            pushSlot(g2, acc, res, outEt)
+        } else if (m == "filter") {
+            g2.op(0x45)
+            g2.brIf(next)
+            pushSlot(g2, acc, item, et)
+        } else if (m == "reduce") {
+            g2.convert(fret, fpts[0])
+            g2.store(Place.Frame(acc), fpts[0])
+        } else if (m == "find" || m == "findIndex" || m == "any") {
+            g2.brIf(found)
+        } else if (m == "all") {
+            g2.op(0x45)
+            g2.brIf(found)
+        } else if (m == "count") {
+            g2.op(0x45)
+            g2.brIf(next)
+            g2.load(Place.Frame(acc), Ty.Int)
+            g2.i64c(1)
+            g2.op(0x7C)
+            g2.store(Place.Frame(acc), Ty.Int)
+        } else {
+            if (vt(fret) != null) {
+                g2.op(0x1A)
+            }
+        }
+    })
+    // Every element went through
+    const w = vt(rt)
+    switch (m) {
+        case "map":
+        case "filter":
+            g.load(Place.Frame(acc), u)
+            break
+        case "reduce":
+            g.load(Place.Frame(acc), fpts[0])
+            g.convert(fpts[0], rt)
+            break
+        case "find":
+            if (w != null) {
+                g.zero(w!)
+            }
+            break
+        case "findIndex": g.i64c(-1); break
+        case "any": g.i32c(0); break
+        case "all": g.i32c(1); break
+        case "count": g.load(Place.Frame(acc), Ty.Int); break
+        default: break
+    }
+    if (w != null) {
+        lsetRes(g, res, w!)
+    }
+    g.br(done)
+    g.end()
+    // One element decided it
+    switch (m) {
+        case "find":
+            g.load(Place.Frame(item), et)
+            g.convert(et, rt)
+            break
+        case "findIndex":
+            g.load(Place.Frame(i), u)
+            g.op(0xAD)
+            break
+        case "any": g.i32c(1); break
+        case "all": g.i32c(0); break
+        default: break
+    }
+    if (w != null) {
+        if (m == "find" || m == "findIndex" || m == "any" || m == "all") {
+            lsetRes(g, res, w!)
+        }
+    }
+    g.end()
+    if (w != null) {
+        const fp = g.f.fp
+        g.lget(fp)
+        g.loadVt(w!, res)
+    }
+}
+
+// The value on the stack into frame slot `res` (as a wasm type).
+function lsetRes(g: Gen, res: integer, w: integer) {
+    const x = g.tmp(w)
+    g.lset(x)
+    const fp = g.f.fp
+    g.lget(fp)
+    g.lget(x)
+    g.storeVt(w, res)
+    g.free(x)
+}
+
+// The array methods that need no function: first, last, min, max, sum, slice, concat, insert, remove, sort,
+// index_of / contains of numbers.
+export function arrayMore(g: Gen, e: Expr, recv: Expr, m: string, args: Arg[]): boolean {
+    const at = g.ty(recv)
+    if (!(at is Ty.Array)) { return false }
+    let et = Ty.Void
+    if (at is Ty.Array(x0)) { et = norm(x0) }
+    const rt = g.ty(e)
+    const u = U32
+    const size = Gen.sizeOf(et)
+    const plain = !heap.holdsAddresses(et)
+    const isStr = et is Ty.Str
+    // Each element as `print` writes it, the separator between; "," without one
+    if (m == "join") {
+        const arr = g.keepExpr(recv, at)
+        let sep = 0
+        if (args.length > 0) {
+            sep = g.keepExpr(args[0].value, Ty.Str)
+        } else {
+            g.strConst(",")
+            sep = g.keep(Ty.Str)
+        }
+        if (isStr) {
+            g.load(Place.Frame(arr), u)
+            g.load(Place.Frame(sep), Ty.Str)
+            g.call("rt_arr_join")
+            return true
+        }
+        g.strConst("")
+        const acc = g.keep(Ty.Str)
+        const i = g.alloc(8)
+        each(g, arr, i, (g2: Gen, _n: integer) => {
+            g2.load(Place.Frame(i), u)
+            g2.i32c(0)
+            g2.op(0x47)
+            g2.open(0x04, 0x40)
+            g2.load(Place.Frame(acc), Ty.Str)
+            g2.load(Place.Frame(sep), Ty.Str)
+            g2.call("rt_concat")
+            g2.store(Place.Frame(acc), Ty.Str)
+            g2.end()
+            g2.load(Place.Frame(acc), Ty.Str)
+            g2.root(Ty.Str)
+            elem(g2, arr, i, et)
+            heap.toText(g2, et, e.span)
+            g2.call("rt_concat")
+            g2.store(Place.Frame(acc), Ty.Str)
+        })
+        g.load(Place.Frame(acc), Ty.Str)
+    } else if (m == "first" || m == "last") {
+        const arr = g.keepExpr(recv, at)
+        const i = g.alloc(8)
+        const w = vt(rt) ?? I32
+        g.load(Place.Frame(arr), u)
+        g.mem(0x28, 2, 0)
+        g.op(0x45)
+        g.open(0x04, w)
+        g.zero(w)
+        g.elseBranch()
+        if (m == "first") {
+            g.i32c(0)
+        } else {
+            g.load(Place.Frame(arr), u)
+            g.mem(0x28, 2, 0)
+            g.i32c(1)
+            g.op(0x6B)
+        }
+        g.store(Place.Frame(i), u)
+        elem(g, arr, i, et)
+        g.convert(et, rt)
+        g.end()
+    } else if (m == "min" || m == "max" || m == "sum") {
+        const arr = g.keepExpr(recv, at)
+        const i = g.alloc(8)
+        const best = g.alloc(8)
+        const any = g.alloc(8)
+        // A sum is worked out in the type of the result: f32 elements add up as a `number`
+        const st = if (m == "sum") { rt } else { et }
+        if (m == "sum") {
+            g.intConst(0, st)
+            g.store(Place.Frame(best), st)
+        }
+        g.i32c(0)
+        g.store(Place.Frame(any), u)
+        each(g, arr, i, (g2: Gen, next: integer) => {
+            if (m == "sum") {
+                g2.load(Place.Frame(best), st)
+                elem(g2, arr, i, et)
+                g2.convert(et, st)
+                g2.arith(BinOp.Add, st, e.span)
+                g2.store(Place.Frame(best), st)
+                return
+            }
+            // The first element, or one below / above the best so far
+            g2.load(Place.Frame(any), u)
+            g2.open(0x04, 0x40)
+            elem(g2, arr, i, et)
+            g2.load(Place.Frame(best), et)
+            // Only one strictly below / above replaces it: a NaN never does, as the interpreter
+            g2.compare(if (m == "min") { BinOp.Lt } else { BinOp.Gt }, et)
+            g2.op(0x45)
+            g2.brIf(next)
+            g2.end()
+            elem(g2, arr, i, et)
+            g2.store(Place.Frame(best), et)
+            g2.i32c(1)
+            g2.store(Place.Frame(any), u)
+        })
+        if (m == "sum") {
+            g.load(Place.Frame(best), st)
+        } else {
+            // Null for an empty array
+            const w = vt(rt) ?? I32
+            g.load(Place.Frame(any), u)
+            g.open(0x04, w)
+            g.load(Place.Frame(best), et)
+            g.convert(et, rt)
+            g.elseBranch()
+            g.zero(w)
+            g.end()
+        }
+    } else if (m == "slice" || m == "copy") {
+        g.expr(recv)
+        g.root(at)
+        if (m == "copy" || args.length == 0) {
+            g.i64c(0)
+        } else {
+            const t = g.ty(args[0].value)
+            g.expr(args[0].value)
+            g.convert(t, Ty.Int)
+        }
+        if (args.length > 1 && m == "slice") {
+            const a = args[1]
+            const t = g.ty(a.value)
+            g.expr(a.value)
+            g.convert(t, Ty.Int)
+        } else {
+            g.i64c(9223372036854775807)
+        }
+        g.i32c(size | (if (plain) { 0x100 } else { 0 }))
+        g.call("rt_arr_slice")
+    } else if (m == "concat" && args.length > 0) {
+        g.expr(recv)
+        g.root(at)
+        g.expr(args[0].value)
+        // An `any` argument: read as the receiver's array type, checked, as on x86
+        const other = g.ty(args[0].value)
+        g.convert(other, at)
+        g.i32c(size)
+        g.i32c(if (plain) { 4 } else { 0 })
+        g.call("rt_std_arr_concat")
+    } else if (m == "reserve" && args.length == 1) {
+        // Room for at least n elements: core.av `lang_arr_reserve`
+        g.expr(recv)
+        g.root(at)
+        g.expr(args[0].value)
+        const nt = g.ty(args[0].value)
+        g.convert(nt, Ty.Int)
+        g.i32c(size)
+        g.i32c(if (plain) { 4 } else { 0 })
+        const pos = g.position(e.span)
+        g.i32c(pos)
+        g.call("rt_lang_arr_reserve")
+    } else if (m == "insert" || m == "remove") {
+        const arr = g.keepExpr(recv, at)
+        const idx = g.keepExpr(args[0].value, Ty.Int)
+        // 0 <= i <= length for insert, < length for remove
+        g.load(Place.Frame(idx), Ty.Int)
+        g.load(Place.Frame(arr), u)
+        g.mem(0x28, 2, 0)
+        g.op(0xAD)
+        g.op(if (m == "insert") { 0x56 } else { 0x5A })
+        g.open(0x04, 0x40)
+        g.load(Place.Frame(idx), Ty.Int)
+        g.load(Place.Frame(arr), u)
+        g.mem(0x28, 2, 0)
+        g.call("rt_index_error")
+        const pos = g.position(args[0].value.span)
+        g.i32c(pos)
+        g.call("rt_wasi_panic")
+        const t = g.excTarget()
+        g.br(t)
+        g.end()
+        if (m == "insert") {
+            const x = g.keepExpr(args[1].value, et)
+            g.load(Place.Frame(arr), u)
+            g.load(Place.Frame(idx), Ty.Int)
+            g.op(0xA7)
+            g.i32c(size)
+            g.i32c(if (plain) { 4 } else { 0 })
+            g.call("rt_lang_arr_insert")
+            g.load(Place.Frame(x), et)
+            g.storeAt(0, et)
+        } else {
+            const i = g.alloc(8)
+            g.load(Place.Frame(idx), Ty.Int)
+            g.op(0xA7)
+            g.store(Place.Frame(i), u)
+            elem(g, arr, i, et)
+            const x = g.keep(et)
+            g.load(Place.Frame(arr), u)
+            g.load(Place.Frame(i), u)
+            g.i32c(size)
+            g.i32c(if (plain) { 4 } else { 0 })
+            g.call("rt_lang_arr_remove")
+            g.load(Place.Frame(x), et)
+            g.convert(et, rt)
+        }
+    } else if (m == "sort" && args.length == 0 && (et.isInteger() || isStr)) {
+        const kind = if (isStr) { 3 } else if (signed(et)) { 1 } else { 2 }
+        g.expr(recv)
+        g.i32c(kind | (size << 8))
+        g.call("rt_arr_sort")
+    } else if (m == "sort") {
+        // An insertion sort: stable, as the interpreter's
+        const arr = g.keepExpr(recv, at)
+        let fs: integer || null = null
+        let fty = Ty.Void
+        if (args.length > 0) {
+            fty = g.ty(args[0].value)
+            fs = g.keepExpr(args[0].value, fty)
+        }
+        const i = g.alloc(8)
+        const j = g.alloc(8)
+        const x = g.alloc(8)
+        const y = g.alloc(8)
+        g.i32c(1)
+        g.store(Place.Frame(i), u)
+        const brk = g.open(0x02, 0x40)
+        const top = g.open(0x03, 0x40)
+        g.load(Place.Frame(i), u)
+        g.load(Place.Frame(arr), u)
+        g.mem(0x28, 2, 0)
+        g.op(0x4F)
+        g.brIf(brk)
+        elem(g, arr, i, et)
+        g.store(Place.Frame(x), et)
+        g.load(Place.Frame(i), u)
+        g.store(Place.Frame(j), u)
+        // While j > 0 and x before a[j - 1]: a[j] = a[j - 1]
+        const stop = g.open(0x02, 0x40)
+        const inner = g.open(0x03, 0x40)
+        g.load(Place.Frame(j), u)
+        g.op(0x45)
+        g.brIf(stop)
+        g.load(Place.Frame(j), u)
+        g.i32c(1)
+        g.op(0x6B)
+        g.store(Place.Frame(y), u)
+        if (fs != null && fty is Ty.Fn(pts0, ret0)) {
+            const pts: Ty[] = []
+            for (const t of pts0) { pts.push(norm(t)) }
+            const ret = norm(ret0)
+            g.load(Place.Frame(fs!), u)
+            g.load(Place.Frame(x), et)
+            elem(g, arr, y, et)
+            callValueTail(g, fs!, pts, ret)
+            // X stays after a[j - 1] unless the function says it comes first
+            g.intConst(0, ret)
+            g.compare(BinOp.Ge, ret)
+        } else {
+            g.load(Place.Frame(x), et)
+            elem(g, arr, y, et)
+            g.compare(BinOp.Ge, et)
+        }
+        g.brIf(stop)
+        elemAddrOf(g, arr, j, et)
+        elem(g, arr, y, et)
+        g.storeAt(0, et)
+        g.load(Place.Frame(y), u)
+        g.store(Place.Frame(j), u)
+        g.br(inner)
+        g.end()
+        g.end()
+        elemAddrOf(g, arr, j, et)
+        g.load(Place.Frame(x), et)
+        g.storeAt(0, et)
+        g.load(Place.Frame(i), u)
+        g.i32c(1)
+        g.op(0x6A)
+        g.store(Place.Frame(i), u)
+        g.br(top)
+        g.end()
+        g.end()
+    } else if ((m == "contains" || m == "indexOf") && !isStr) {
+        const arr = g.keepExpr(recv, at)
+        const x = g.keepExpr(args[0].value, et)
+        const i = g.alloc(8)
+        const res = g.alloc(8)
+        g.i64c(-1)
+        g.store(Place.Frame(res), Ty.Int)
+        const done = g.open(0x02, 0x40)
+        each(g, arr, i, (g2: Gen, _next: integer) => {
+            elem(g2, arr, i, et)
+            g2.load(Place.Frame(x), et)
+            enums.equal(g2, et)
+            g2.open(0x04, 0x40)
+            g2.load(Place.Frame(i), u)
+            g2.op(0xAD)
+            g2.store(Place.Frame(res), Ty.Int)
+            g2.br(done)
+            g2.end()
+        })
+        g.end()
+        g.load(Place.Frame(res), Ty.Int)
+        if (m == "contains") {
+            g.i64c(-1)
+            g.op(0x52)
+        }
+    } else {
+        return false
+    }
+    return true
+}
+
+// The address of element [slot `i`, a u32] of the array at slot `arr`.
+function elemAddrOf(g: Gen, arr: integer, i: integer, et: Ty) {
+    const u = U32
+    g.load(Place.Frame(arr), u)
+    g.mem(0x28, 2, 8)
+    g.load(Place.Frame(i), u)
+    g.i32c(Gen.sizeOf(et))
+    g.op(0x6C)
+    g.op(0x6A)
+}

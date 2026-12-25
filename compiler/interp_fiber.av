@@ -1,0 +1,290 @@
+// `internal.fiber` in the interpreter (`docs/reference/internal-fiber.md`): a second call stack in the same
+// program.
+
+import { Interp, Value, Frame, Caught, Tables, Flow, FlowKind, intOf, sizeText } from "./interp.av"
+import * as tasks from "./interp_tasks.av"
+import * as dbg from "./interp_debug.av"
+import { FiberFrames } from "./interp_debug.av"
+import { Span } from "./source.av"
+import { Program, Item, UseKind, UseDecl } from "./ast.av"
+import { Info } from "./check.av"
+import { Sources } from "./source.av"
+import { Diagnostic } from "./diag.av"
+import { analyze, disabled, Roots } from "./check_reach.av"
+import * as process from internal.process
+import * as fiber from internal.fiber
+
+enum State {
+    NotStarted
+    Suspended
+    // Running, or waiting inside a `resume` of another fiber.
+    Running
+    Ended
+}
+
+// A call stack set aside: the interpreter's `stack`, `trace`, `caught`, tables, and the debugger's frames.
+class Saved {
+    declare {
+        stack: Frame[]
+        trace: Frame[]
+        caught: Caught[]
+        t: Tables
+        frames: FiberFrames
+    }
+}
+
+class Fiber {
+    declare {
+        // The function, until the fiber starts.
+        body: Value || null
+        state: State
+        // While the fiber runs: the resumer's call stack; while it is suspended: its own.
+        saved: Saved || null = null
+        // The host fiber it runs on.
+        host: integer
+        // It suspended to wait for its task's turn, not for `fiber.suspend`.
+        wantsTurn: boolean = false
+    }
+}
+
+export class Fibers {
+    declare {
+        // By task, then handle.
+        table: Map<integer, Map<integer, Fiber>> = new Map()
+        // The last handle given, per task.
+        last: Map<integer, integer> = new Map()
+        // The fibers each task is inside, innermost last.
+        inside: Map<integer, integer[]> = new Map()
+        // The interpreted fibers whose host fibers run now on each runner's stack, innermost last.
+        hostChain: Map<integer, Fiber[]> = new Map()
+    }
+}
+
+// The smallest stack a fiber may ask for (the room kept below for reporting an overflow is 64 KiB or more on
+// native code), and the unit sizes are rounded up to.
+const MIN_STACK = 256 << 10
+const STACK_UNIT = 64 << 10
+const HOST_MIN = 1 << 30
+const HOST_SCALE = 4
+const HOST_RESERVE = 64 << 20
+
+function fiberOf(it: Interp, task: integer, h: integer): Fiber || null {
+    const byTask = it.fibers.table.get(task)
+    if (byTask == null) {
+        return null
+    }
+    return byTask.get(h)
+}
+
+function insideOf(it: Interp, task: integer): integer[] {
+    const have = it.fibers.inside.get(task)
+    if (have != null) {
+        return have
+    }
+    const fresh: integer[] = []
+    it.fibers.inside.set(task, fresh)
+    return fresh
+}
+
+function chainOf(it: Interp, rid: integer): Fiber[] {
+    const have = it.fibers.hostChain.get(rid)
+    if (have != null) {
+        return have
+    }
+    const fresh: Fiber[] = []
+    it.fibers.hostChain.set(rid, fresh)
+    return fresh
+}
+
+// The host fiber starts at the first `resume` and ends when it returns.
+
+// `fiber.make`, `fiber.resume`, `fiber.suspend`.
+export function fiberCall(it: Interp, op: string, a: Value[], sp: Span): Value || Flow {
+    switch (op) {
+        case "make": return fiberMake(it, a[0], intOf(a[1]), sp)
+        case "resume": return fiberResume(it, intOf(a[0]), sp)
+        case "suspend": return fiberSuspend(it, sp)
+        default: return Value.Void
+    }
+}
+
+function fiberMake(it: Interp, body: Value, bytes0: integer, sp: Span): Value || Flow {
+    if (bytes0 < MIN_STACK) {
+        return it.panic(`fiber.make: the stack must be at least 256 KiB (${MIN_STACK} bytes), not ${bytes0}`, sp)
+    }
+    const bytes = (bytes0 + STACK_UNIT - 1) / STACK_UNIT * STACK_UNIT
+    const task = tasks.currentTask(it)
+    const prev = it.fibers.last.get(task)
+    const h = if (prev != null) { prev + 1 } else { 1 }
+    let hostBytes = bytes * HOST_SCALE + HOST_RESERVE
+    if (hostBytes < HOST_MIN) {
+        hostBytes = HOST_MIN
+    }
+    let host = 0
+    try {
+        host = fiber.make(() => fiberBody(it, task, h), hostBytes)
+    } catch (e) {
+        const why: string = e.message
+        return it.panic(`fiber.make: the system did not give the fiber a stack of ${sizeText(bytes)}: ${why}`, sp)
+    }
+    it.fibers.last.set(task, h)
+    let byTask = it.fibers.table.get(task)
+    if (byTask == null) {
+        const fresh: Map<integer, Fiber> = new Map()
+        it.fibers.table.set(task, fresh)
+        byTask = fresh
+    }
+    byTask.set(h, Fiber { body: body, state: State.NotStarted, host: host })
+    return Value.Int(h)
+}
+
+// The call stack that runs now, taken out (empty ones in its place).
+function fiberTake(it: Interp): Saved {
+    const frames = dbg.debugFiberFrames(it, FiberFrames {})
+    const s = Saved { stack: it.stack, trace: it.trace, caught: it.caught, t: it.t, frames: frames }
+    it.stack = []
+    it.trace = []
+    it.caught = []
+    return s
+}
+
+function fiberPut(it: Interp, s: Saved) {
+    it.stack = s.stack
+    it.trace = s.trace
+    it.caught = s.caught
+    it.swapTables(s.t)
+    dbg.debugFiberFrames(it, s.frames)
+}
+
+function fiberResume(it: Interp, h: integer, sp: Span): Value || Flow {
+    const task = tasks.currentTask(it)
+    const f = fiberOf(it, task, h)
+    if (f == null) {
+        return it.panic(`fiber.resume: no such fiber (${h})`, sp)
+    }
+    if (f.state == State.Ended) {
+        return it.panic("fiber.resume: the fiber has ended", sp)
+    }
+    if (f.state == State.Running) {
+        return it.panic("fiber.resume: the fiber is running", sp)
+    }
+    it.out.flush()
+    const mine = fiberTake(it)
+    let theirs = f.saved
+    f.saved = mine
+    if (theirs == null) {
+        // A fiber that starts: an empty call stack, as a task's
+        theirs = Saved { stack: [], trace: [], caught: [], t: it.t, frames: FiberFrames {} }
+    }
+    f.state = State.Running
+    fiberPut(it, theirs)
+    insideOf(it, task).push(h)
+    // Here the host fiber runs; when it comes back to wait for the task's turn, the wait happens on this
+    // stack, then it goes on.
+    const rid = tasks.taskRunner(it, task)
+    const chain = chainOf(it, rid)
+    let more = true
+    while (true) {
+        chain.push(f)
+        more = fiber.resume(f.host)
+        chain.pop()
+        if (!f.wantsTurn) {
+            break
+        }
+        f.wantsTurn = false
+        tasks.awaitTurn(it, rid)
+    }
+    // back: the fiber suspended or ended
+    const ended = !more
+    let back: Saved || null = null
+    if (ended) {
+        it.stack = []
+        it.caught = []
+    } else {
+        back = fiberTake(it)
+    }
+    const own = f.saved!
+    f.saved = back
+    if (ended) {
+        f.state = State.Ended
+        f.body = null
+    }
+    fiberPut(it, own)
+    return Value.Bool(!ended)
+}
+
+function fiberSuspend(it: Interp, sp: Span): Value || Flow {
+    const task = tasks.currentTask(it)
+    const inside = it.fibers.inside.get(task)
+    if (inside == null || inside.length == 0) {
+        return it.panic("fiber.suspend: not inside a fiber", sp)
+    }
+    const h = inside.pop()
+    it.out.flush()
+    const f = fiberOf(it, task, h)!
+    f.state = State.Suspended
+    fiber.suspend()
+    return Value.Void
+}
+
+// On the fiber's host stack: its function, then (on the way out) everything it held let go.
+function fiberBody(it: Interp, task: integer, h: integer) {
+    const f = fiberOf(it, task, h)!
+    const body = f.body!
+    f.body = null
+    const r = it.callValue(body, [])
+    switch (r) {
+        case fl: Flow:
+            if (fl.kind == FlowKind.Panic || fl.kind == FlowKind.Throw) {
+                it.out.flush()
+                if (it.dbg != null) {
+                    dbg.debugExit(it, 101)
+                }
+                const color = tasks.taskColor(it)
+                process.writeErr(it.flowReport(fl, color))
+                process.exit(101)
+            }
+            break
+        default:
+            break
+    }
+    it.stack = []
+    it.caught = []
+    it.trace = []
+    const inside = it.fibers.inside.get(task)
+    if (inside != null && inside.length > 0) {
+        inside.pop()
+    }
+}
+
+// A wait for the turn of runner `rid` inside an interpreted fiber: the fiber suspends to the `resume` that
+// runs it, which waits (`tasks.awaitTurn`) and resumes it again, until the turn is `rid`'s.
+export function waitTurnInFiber(it: Interp, rid: integer): boolean {
+    const chain = it.fibers.hostChain.get(rid)
+    if (chain == null || chain.length == 0) {
+        return false
+    }
+    const f = chain[chain.length - 1]
+    while (it.sched.turn != rid) {
+        f.wantsTurn = true
+        fiber.suspend()
+    }
+    return true
+}
+
+// The JS and wasm targets have no fibers (E0945): nothing there can set a call stack aside.
+export function jsRefusal(prog: Program, info: Info, sources: Sources): Diagnostic || null {
+    // Only what the program reaches, as for sockets: `net.jsRefusal`
+    const live = analyze(prog, info, sources, Roots {})
+    if (!(disabled() || live.stdModules.has("fiber"))) {
+        return null
+    }
+    for (const item of prog.items) {
+        if (item is Item.Use(u) && u.kind == UseKind.Std && u.module == "fiber") {
+            return Diagnostic.error("E0945", "`internal.fiber` is not available on the JS and wasm targets")
+                .primary(u.span, "needs the interpreter or native code")
+                .help("run it with `av <file>.av` or `-t native`; for work that runs at the same time, use tasks (`spawn`)")
+        }
+    }
+    return null
+}

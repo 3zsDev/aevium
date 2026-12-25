@@ -1,0 +1,1903 @@
+// Shaders written in Aevium (`docs/reference/shaders.md`): checks `shader vertex function`, `shader fragment
+// function` and `shader function`, and hands them to the shader writers.
+
+import { Span, demangle } from "./source.av"
+import { Diagnostic, Level } from "./diag.av"
+import * as diag from "./diag.av"
+import * as stdlib from "./stdlib.av"
+import {
+    Program, Arg, Item, Expr, ExprKind, Stmt, StmtKind, Block, TypeExpr, TypeKind, FnDecl, StructDecl, Param, Ident,
+    BinOp, UnOp, NodeId, VisitMut, walkProgramExprs, USIZE_MAX, SHADER_HELPER, SHADER_VERTEX, SHADER_FRAGMENT, SHADER_COMPUTE,
+} from "./ast.av"
+import { Checker, Info, Ty, NumKind, CallKind, MethodKind, IdentRes, FnSig, EXACT_DIV, BYTES, bytesText, pairKey, spanKey } from "./check.av"
+import { STy, BOp, UOp, Ex, ExK, St, SFn, Io, ParamSrc, Entry, Module, gpuName } from "./shader_ir.av"
+import * as glsl from "./shader_glsl.av"
+import * as wgsl from "./shader_wgsl.av"
+import * as spirv from "./shader_spirv.av"
+
+// `shaderSource(f, target)` gives text, `shaderBinary(f, target)` bytes.
+export const BUILTINS: string[] = ["shaderSource", "shaderBinary"]
+const TEXT_TARGETS: string[] = ["glsl330", "glsl300es", "wgsl"]
+const BINARY_TARGETS: string[] = ["spirv"]
+
+export class ShaderFail extends Error {
+    declare {
+        d: Diagnostic
+    }
+    constructor(d: Diagnostic) {
+        super(d.msg)
+        this.d = d
+    }
+}
+
+function bad(d: Diagnostic): ShaderFail => new ShaderFail(d)
+
+// Types `shaderSource(f, "glsl330")` / `shaderBinary(f, "spirv")`; `lowerShaders` replaces them.
+export function shaderBuiltin(c: Checker, b: string, args: Arg[], span: Span): Ty {
+    for (const a of args) {
+        c.expr(a.value, null)
+    }
+    const binary = b == "shaderBinary"
+    const result = if (binary) { Ty.Array(Ty.Num(NumKind.U8)) } else { Ty.Str }
+    const targets = if (binary) { BINARY_TARGETS } else { TEXT_TARGETS }
+    const usage = if (binary) { "shaderBinary(stage_function, \"spirv\")" } else { "shaderSource(stage_function, \"glsl330\")" }
+    if (args.length != 2 || args.some((a) => a.name != null)) {
+        c.err(
+            Diagnostic.error("E0315", `wrong number of arguments to \`${b}\``)
+                .primary(span, `got ${args.length} argument${if (args.length == 1) { "" } else { "s" }}`)
+                .help(`usage: \`${usage}\``),
+        )
+        return result
+    }
+    let named = false
+    if (args[0].value.kind is ExprKind.Ident(n)) {
+        named = c.info.fns.has(n)
+    }
+    if (!named) {
+        c.err(
+            Diagnostic.error("E0994", `\`${b}\` takes a \`shader vertex\`, \`fragment\` or \`compute\` function`)
+                .primary(args[0].value.span, "expected the name of a shader stage function")
+                .help(`usage: \`${usage}\``),
+        )
+    }
+    let known = false
+    if (args[1].value.kind is ExprKind.Str(t)) {
+        known = targets.includes(t)
+    }
+    if (!known) {
+        const quoted: string[] = []
+        for (const t of targets) { quoted.push(`"${t}"`) }
+        const list = quoted.join(", ")
+        c.err(
+            Diagnostic.error("E0994", `\`${b}\` needs the language to write, as text`)
+                .primary(args[1].value.span, `expected one of ${list}`)
+                .help(if (binary) { "for text (GLSL, WGSL), use `shaderSource`" } else { "for SPIR-V, use `shaderBinary(f, \"spirv\")`" }),
+        )
+    }
+    return result
+}
+
+// The calls: id -> (function, target, span of the function's name).
+class FindSites implements VisitMut {
+    declare {
+        info: Info
+        sites: (NodeId, string, string, Span)[] = []
+    }
+    function expr(e: Expr) {
+        if (e.kind is ExprKind.Call(_, args)) {
+            let builtin = false
+            const k = self.info.calls.get(e.id)
+            if (k != null) {
+                if (k is CallKind.Builtin(b)) { builtin = BUILTINS.includes(b) }
+            }
+            if (builtin && args.length == 2) {
+                if (args[0].value.kind is ExprKind.Ident(f)) {
+                    if (args[1].value.kind is ExprKind.Str(t)) {
+                        self.sites.push((e.id, f, t, args[0].value.span))
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Puts the made texts in place of the calls.
+class PutMade implements VisitMut {
+    declare {
+        replace: Map<NodeId, ExprKind>
+        binary: NodeId[]
+        made: (NodeId, NodeId, NodeId)[] = []
+        c: Checker
+    }
+    function expr(e: Expr) {
+        const k = self.replace.get(e.id)
+        if (k == null) { return }
+        self.replace.delete(e.id)
+        if (self.binary.includes(e.id)) {
+            self.c.nextId += 2
+            const callee = self.c.nextId - 1
+            const arg = self.c.nextId
+            const sp = e.span
+            const args: Arg[] = [Arg { name: null, value: Expr { id: arg, span: sp, kind: k } }]
+            e.kind = ExprKind.Call(Expr { id: callee, span: sp, kind: ExprKind.Ident(BYTES) }, args)
+            self.made.push((e.id, callee, arg))
+        } else {
+            e.kind = k
+        }
+    }
+}
+
+// Checks every `shader` function and replaces each `shaderSource` / `shaderBinary` call with what it gives
+// (see the top of this file).
+export function lowerShaders(c: Checker, prog: Program) {
+    const find = FindSites { info: c.info }
+    walkProgramExprs(prog, find)
+    const sites = find.sites
+    const declared: FnDecl[] = []
+    for (const it of prog.items) {
+        if (it is Item.Fn(f)) {
+            if (f.mods.shader != 0) { declared.push(f) }
+        }
+    }
+    if (declared.length == 0 && sites.length == 0) {
+        return
+    }
+    if (c.diags.some((d) => d.level == Level.Error)) {
+        return
+    }
+    const diags: Diagnostic[] = []
+    const seen: Set<string> = new Set()
+    const report = (d: Diagnostic) => {
+        const sp = d.primarySpan()
+        const key = `${d.code}\u{0}${if (sp == null) { "none" } else { spanKey(sp) }}`
+        if (!seen.has(key)) {
+            seen.add(key)
+            diags.push(d)
+        }
+    }
+    const replace: Map<NodeId, ExprKind> = new Map()
+    const world = World.create(c.info, prog, c.modules.paths)
+    for (const f of declared) {
+        const lw = Lower.create(world)
+        if (f.mods.shader == SHADER_HELPER) {
+            switch (lw.lowerFunction(f.name.name, null)) {
+                case d: ShaderFail:
+                    report(d.d)
+                    break
+                case _: string:
+                    break
+            }
+        } else {
+            switch (lw.module(f)) {
+                case d: ShaderFail:
+                    report(d.d)
+                    break
+                case _: Module:
+                    break
+            }
+        }
+    }
+    const modules: Map<string, Module> = new Map()
+    const tried: Set<string> = new Set()
+    for (const (id, fname, target, at) of sites) {
+        const f = world.fns.get(fname)
+        if (f == null) { continue }
+        if (f.mods.shader == SHADER_COMPUTE && target.startsWith("glsl")) {
+            report(
+                Diagnostic.error("E0994", `the compute shader \`${demangle(fname)}\` cannot be written as ${target}`)
+                    .primary(at, "compute shaders are written as WGSL (`shaderSource(f, \"wgsl\")`) and SPIR-V (`shaderBinary(f, \"spirv\")`)")
+                    .note("OpenGL 3.3 and WebGL 2 have no compute shaders"),
+            )
+            continue
+        }
+        if (f.mods.shader != SHADER_VERTEX && f.mods.shader != SHADER_FRAGMENT && f.mods.shader != SHADER_COMPUTE) {
+            const what = if (f.mods.shader == SHADER_HELPER) { "a `shader function` (a helper)" } else { "not a shader function" }
+            report(
+                Diagnostic.error("E0994", `\`${demangle(fname)}\` is not a shader stage`)
+                    .primary(at, `${what}: only a \`shader vertex\`, \`fragment\` or \`compute\` function is a whole stage`)
+                    .secondary(f.name.span, "declared here")
+                    .help("write `shader vertex function` or `shader fragment function` before it"),
+            )
+            continue
+        }
+        if (!tried.has(fname)) {
+            tried.add(fname)
+            switch (Lower.create(world).module(f)) {
+                case _: ShaderFail:
+                    break
+                case made: Module:
+                    modules.set(fname, made)
+                    break
+            }
+        }
+        const m = modules.get(fname)
+        if (m == null) { continue }
+        let made: ExprKind || null = null
+        let why: string || null = null
+        switch (target) {
+            case "glsl330":
+                made = ExprKind.Str(glsl.write(m, false))
+                break
+            case "glsl300es":
+                made = ExprKind.Str(glsl.write(m, true))
+                break
+            case "wgsl":
+                made = ExprKind.Str(wgsl.write(m))
+                break
+            case "spirv":
+                switch (spirv.write(m)) {
+                    case e: Error:
+                        why = e.message
+                        break
+                    case bytes: u8[]:
+                        made = ExprKind.Str(bytesText(bytes))
+                        break
+                }
+                break
+            default:
+                continue
+        }
+        if (made != null) {
+            replace.set(id, made)
+        } else {
+            report(Diagnostic.error("E0993", `\`${demangle(fname)}\` cannot be written as ${target} yet`).primary(at, why ?? ""))
+        }
+    }
+    if (world.unknown) {
+        return
+    }
+    for (const d of diags) {
+        c.err(d)
+    }
+    if (replace.size == 0) {
+        return
+    }
+    // `shaderBinary` becomes `__bytes("...")`: a `u8[]` every backend writes as one block.
+    const binary: NodeId[] = []
+    for (const (id, _, target, _) of sites) {
+        if (BINARY_TARGETS.includes(target) && replace.has(id)) {
+            binary.push(id)
+        }
+    }
+    const put = PutMade { replace: replace, binary: binary, c: c }
+    walkProgramExprs(prog, put)
+    const made = put.made
+    put.made = []
+    for (const (call, _, arg) of made) {
+        c.info.calls.set(call, CallKind.Builtin(BYTES))
+        c.info.types.set(arg, Ty.Str)
+    }
+}
+
+class BuiltinType {
+    declare {
+        ty: STy
+        // The `Err` text: not a GPU type
+        why: string || null
+    }
+}
+
+// What the lowering reads of the checked program.
+class World {
+    declare {
+        info: Info
+        paths: string[]
+        fns: Map<string, FnDecl> = new Map()
+        // key: `pairKey(type, method)`
+        methods: Map<string, FnDecl> = new Map()
+        structs: Map<string, StructDecl> = new Map()
+        // Top-level `const`s: name -> value.
+        consts: Map<string, Expr> = new Map()
+        // A fixed size was not known yet: nothing is reported or written then; the second check does it.
+        unknown: boolean = false
+    }
+
+    static function create(info: Info, prog: Program, paths: string[]): World {
+        const w = World { info: info, paths: paths }
+        for (const it of prog.items) {
+            switch (it) {
+                case Item.Fn(f):
+                    w.fns.set(f.name.name, f)
+                    break
+                case Item.Impl(im):
+                    for (const m of im.methods) {
+                        w.methods.set(pairKey(im.target.name, m.name.name), m)
+                    }
+                    break
+                case Item.Struct(s):
+                    w.structs.set(s.name.name, s)
+                    break
+                case Item.Stmt(s):
+                    if (s.kind is StmtKind.Let(_, mutable, name, _, value, _)) {
+                        if (!mutable) { w.consts.set(name.name, value) }
+                    }
+                    break
+                default:
+                    break
+            }
+        }
+        return w
+    }
+
+    // The library module (`vec`, `shader`, ...) a declaration is written in.
+    function module(span: Span): string || null {
+        if (span.file < 0 || span.file >= self.paths.length) { return null }
+        return stdlib.avModuleOf(self.paths[span.file])
+    }
+
+    // `Vec2` ... `Mat4` of `internal.vec`, `Sampler2D` of `internal.shader`.
+    function builtinType(name: string): BuiltinType || null {
+        const s = self.structs.get(name)
+        if (s == null) { return null }
+        const m = self.module(s.span)
+        if (m == null) { return null }
+        const short = demangle(name)
+        if (m == "vec") {
+            switch (short) {
+                case "Vec2": return BuiltinType { ty: STy.Vec(2), why: null }
+                case "Vec3": return BuiltinType { ty: STy.Vec(3), why: null }
+                case "Vec4": return BuiltinType { ty: STy.Vec(4), why: null }
+                case "Mat3": return BuiltinType { ty: STy.Mat(3), why: null }
+                case "Mat4": return BuiltinType { ty: STy.Mat(4), why: null }
+                default: return BuiltinType { ty: STy.Void, why: "a quaternion: turn it into a `Mat4` (`q.toMat4()`) before passing it to the shader" }
+            }
+        }
+        if (m == "shader" && short == "Sampler2D") { return BuiltinType { ty: STy.Sampler2D, why: null } }
+        return null
+    }
+}
+
+enum Sink {
+    // The value is the function's result.
+    Ret
+    // The value is not used.
+    Drop
+    // The value goes into this local.
+    Into(name: string)
+}
+
+class ArgIter {
+    declare {
+        xs: Ex[]
+        at: integer = 0
+    }
+}
+
+// Makes one shader stage (or one function and what it calls) into the IR.
+class Lower {
+    declare {
+        w: World
+        fns: SFn[] = []
+        // Function key (`name` or `Type.method`) -> GPU name.
+        done: Map<string, string> = new Map()
+        stack: string[] = []
+        structs: (string, (string, STy)[])[] = []
+        structDone: Set<string> = new Set()
+        helpers: string[] = []
+        // Locals and parameters of the function being lowered (innermost last).
+        scope: (string, STy)[] = []
+        tmp: integer = 0
+        // The function being lowered: its result type.
+        ret: STy = STy.Void
+        // The shader function the lowering started from (for messages).
+        root: string = ""
+        // While typing a compute stage's own parameters: an array without a size is a storage array.
+        storageOk: boolean = false
+    }
+
+    static function create(w: World): Lower => Lower { w: w }
+
+    // The GPU type of a checked type; `te` is the written type, which holds the size of a fixed-size array.
+    function ty(t: Ty, te: TypeExpr || null, span: Span): STy || ShaderFail {
+        switch (t) {
+            case Ty.Float: return STy.Float
+            case Ty.Int: return STy.Int
+            case Ty.Bool: return STy.Bool
+            case Ty.Void: return STy.Void
+            case Ty.Never: return STy.Void
+            case Ty.Struct(n):
+                const b = self.w.builtinType(n)
+                if (b != null) {
+                    const why = b.why
+                    if (why != null) { return bad(fail("E0991", span, "`Quat` is not a GPU type", why)) }
+                    return b.ty
+                }
+                if (!self.w.info.valueTypes.has(n)) {
+                    return bad(fail("E0991", span, `\`${demangle(n)}\` is not a value type`, "objects of a `class` are shared, which the GPU cannot do")
+                        .help(`declare it \`value class ${demangle(n)}\` (a value type is copied, as the GPU does)`))
+                }
+                self.needStruct(n, span)?
+                return STy.Struct(gpuName(n))
+            case Ty.Array(inner):
+                let ite: TypeExpr || null = null
+                let n = 0
+                let fixed = false
+                if (te != null) {
+                    if (te.kind is TypeKind.Fixed(i, k, _)) {
+                        // 0: a size named by a constant, not known before the compile-time values are
+                        if (k == 0) {
+                            self.w.unknown = true
+                        }
+                        ite = i
+                        n = if (k > 1) { k } else { 1 }
+                        fixed = true
+                    }
+                }
+                if (!fixed) {
+                    if (self.storageOk) {
+                        // A compute stage's storage array: numbers, vectors or value types
+                        self.storageOk = false
+                        const e0 = self.ty(inner, null, span)
+                        self.storageOk = true
+                        const e = e0?
+                        if (!(e is STy.Float || e is STy.Int || e is STy.UInt || e is STy.Vec || e is STy.Mat || e is STy.Struct)) {
+                            return bad(fail("E0991", span, `\`${t.show()}\` cannot be a storage array`, "a storage array holds numbers, vectors or `value class` types"))
+                        }
+                        return STy.Array(e, 0)
+                    }
+                    return bad(fail("E0991", span, `\`${t.show()}\` has no size the GPU knows`, "an array whose length can change")
+                        .help("use a fixed-size array: `number[4]`, `Vec3[LIGHTS]`"))
+                }
+                const e = self.ty(inner, ite, span)?
+                if (e is STy.Sampler2D) {
+                    return bad(fail("E0991", span, "arrays of samplers are not supported in shaders yet", "an array of `Sampler2D`"))
+                }
+                return STy.Array(e, n)
+            case Ty.Num(k):
+                if (k == NumKind.F32) { return STy.Float }
+                if (k == NumKind.I32) { return STy.Int }
+                if (k == NumKind.U32) { return STy.UInt }
+                return bad(fail("E0991", span, `\`${k.typeName()}\` is not a GPU number type`, "GPUs compute with 32-bit numbers")
+                    .help("use `number` or `f32` (a 32-bit float on the GPU), `integer` or `i32` (a 32-bit integer), `u32` or `boolean`"))
+            default:
+                let what = `\`${t.show()}\``
+                if (t is Ty.Str) {
+                    what = "text (`string`)"
+                } else if (t is Ty.Dyn) {
+                    what = "`any`"
+                } else if (t is Ty.Nullable || t is Ty.Null) {
+                    what = "a value that can be `null`"
+                } else if (t is Ty.Fn || t is Ty.FnPtr) {
+                    what = "a function value"
+                } else if (t is Ty.Enum) {
+                    what = "an enum"
+                }
+                return bad(fail("E0991", span, `${what} cannot be used on the GPU`, `of type \`${t.show()}\``)
+                    .help("a shader works with numbers, booleans, `internal.vec` types, `value class` types and fixed-size arrays of these"))
+        }
+    }
+
+    // Adds a `value class` type (after the types it contains) to the module.
+    function needStruct(name: string, span: Span): boolean || ShaderFail {
+        if (self.structDone.has(name)) {
+            return true
+        }
+        self.structDone.add(name)
+        const decl = self.w.structs.get(name)
+        if (decl == null) { return bad(unsupported(span, `\`${demangle(name)}\``)) }
+        const si = self.w.info.structs.get(name)
+        if (si == null) { return bad(unsupported(span, `\`${demangle(name)}\``)) }
+        if (si.tparams.length > 0) {
+            return bad(fail("E0991", decl.name.span, "a generic type cannot be used on the GPU", "has type parameters"))
+        }
+        const fields: (string, STy)[] = []
+        for (const (fname, te) of decl.fields) {
+            let t: Ty = Ty.Err
+            for (const (n, ft) of si.fields) {
+                if (n == fname.name) {
+                    t = ft
+                    break
+                }
+            }
+            const st = self.ty(t, te, fname.span)?
+            if (st is STy.Sampler2D) {
+                return bad(fail("E0991", fname.span, "a `Sampler2D` cannot be a field", "samplers are uniforms of their own")
+                    .help("pass the sampler as a parameter of its own: `uniform tex: Sampler2D`"))
+            }
+            fields.push((gpuName(fname.name), st))
+        }
+        self.structs.push((gpuName(name), fields))
+        return true
+    }
+
+    function fieldsOf(gname: string): (string, STy)[] || null {
+        for (const (n, f) of self.structs) {
+            if (n == gname) { return f }
+        }
+        return null
+    }
+
+    function fieldsOrNone(gname: string): (string, STy)[] {
+        const f = self.fieldsOf(gname)
+        if (f != null) { return f }
+        const none: (string, STy)[] = []
+        return none
+    }
+
+    // The whole stage `f` (a `shader vertex` / `shader fragment` function).
+    function module(f: FnDecl): Module || ShaderFail {
+        const name = f.name.name
+        self.root = name
+        const stage = f.mods.shader
+        self.storageOk = stage == SHADER_COMPUTE
+        const gname = self.lowerFunction(name, null)?
+        const sig = self.w.info.fns.get(name)!
+        const params: (string, STy, ParamSrc)[] = []
+        let loc = 0
+        let binding = 0
+        if (stage == SHADER_COMPUTE) {
+            // Uniforms and storage arrays (bindings in order), whole numbers: the invocation id
+            let component = 0
+            for (let i = 0; i < f.params.length; i++) {
+                const p = f.params[i]
+                self.storageOk = true
+                const t0 = self.ty(sig.params[i].1, written(f, i), p.name.span)
+                self.storageOk = false
+                const t = t0?
+                const pname = gpuName(p.name.name)
+                if (f.mods.uniforms.includes(i)) {
+                    if (t is STy.Sampler2D) {
+                        return bad(fail("E0991", p.name.span, "a compute shader cannot sample textures yet", "a `Sampler2D`"))
+                    }
+                    self.uniformNames(p.name.name, sig.params[i].1, p.name.span)?
+                    params.push((pname, t, ParamSrc.Uniform(binding)))
+                    binding += 1
+                } else if (isStorage(t)) {
+                    self.uniformNames(p.name.name, sig.params[i].1, p.name.span)?
+                    params.push((pname, t, ParamSrc.Storage(binding)))
+                    binding += 1
+                } else if (t.isInt() && component < 3) {
+                    params.push((pname, t, ParamSrc.Invocation(component)))
+                    component += 1
+                } else {
+                    return bad(fail("E0993", p.name.span, "this parameter of a compute shader is neither the invocation id nor a buffer", `of type \`${sig.params[i].1.show()}\``)
+                        .note("a compute shader takes the global invocation id (up to three `integer` or `u32` parameters: x, y, z), storage arrays (`data: number[]`, read and written) and `uniform` parameters")
+                        .help("make it `uniform`, an array, or an `integer`"))
+                }
+            }
+            const retSpan = retSpanOf(f)
+            const ret = self.ty(sig.ret, written(f, USIZE_MAX), retSpan)?
+            if (!(ret is STy.Void)) {
+                return bad(fail("E0993", retSpan, "a compute shader gives back nothing", "it writes its results into its storage arrays"))
+            }
+            const shown = `shader compute function ${demangle(name)}`
+            const noOutputs: Io[] = []
+            return Module {
+                structs: self.structs, fns: self.fns,
+                entry: Entry { stage: stage, name: gname, shown: shown, params: params, ret: ret, outputs: noOutputs, workgroup: f.mods.workgroup.copy() },
+                helpers: self.helpers,
+            }
+        }
+        const prefix = if (stage == SHADER_VERTEX) { "a_" } else { "v_" }
+        for (let i = 0; i < f.params.length; i++) {
+            const p = f.params[i]
+            const t = self.ty(sig.params[i].1, written(f, i), p.name.span)?
+            const pname = gpuName(p.name.name)
+            if (f.mods.uniforms.includes(i) || t is STy.Sampler2D) {
+                self.uniformNames(p.name.name, sig.params[i].1, p.name.span)?
+                // A `Sampler2D` takes two bindings: the texture, then its sampler
+                const at = binding
+                binding += if (t is STy.Sampler2D) { 2 } else { 1 }
+                params.push((pname, t, ParamSrc.Uniform(at)))
+                continue
+            }
+            const io: Io[] = []
+            let strukt: string || null = null
+            if (t is STy.Struct(s)) {
+                for (const (field, ft) of self.fieldsOrNone(s)) {
+                    const position = stage == SHADER_FRAGMENT && field == "position"
+                    self.ioType(ft, position, p.name.span, stage, field)?
+                    io.push(Io { variable: `${prefix}${field}`, location: if (position) { 0 } else { loc }, field: field, ty: ft, position: position })
+                    if (!position) {
+                        loc += 1
+                    }
+                }
+                strukt = s
+            } else {
+                const position = stage == SHADER_FRAGMENT && p.name.name == "position"
+                self.ioType(t, position, p.name.span, stage, p.name.name)?
+                io.push(Io { variable: `${prefix}${gpuName(p.name.name)}`, location: if (position) { 0 } else { loc }, field: null, ty: t, position: position })
+                if (!position) {
+                    loc += 1
+                }
+            }
+            params.push((pname, t, ParamSrc.Input(io, strukt)))
+        }
+        const retSpan = retSpanOf(f)
+        const ret = self.ty(sig.ret, written(f, USIZE_MAX), retSpan)?
+        const outputs: Io[] = []
+        let oloc = 0
+        let vec4Vertex = false
+        if (ret is STy.Vec(vn)) { vec4Vertex = vn == 4 && stage == SHADER_VERTEX }
+        if (vec4Vertex) {
+            outputs.push(Io { variable: "gl_Position", field: null, ty: ret, location: 0, position: true })
+        } else if (ret is STy.Struct(s)) {
+            const fields = self.fieldsOrNone(s)
+            let hasPosition = false
+            for (const (field, ft) of fields) {
+                const position = stage == SHADER_VERTEX && field == "position"
+                hasPosition = hasPosition || position
+                if (position && !ft.equals(STy.Vec(4))) {
+                    return bad(fail("E0993", retSpan, "the field `position` of a vertex shader's result must be a `Vec4`", "the clip-space position of the vertex"))
+                }
+                if (!position) {
+                    self.ioType(ft, false, retSpan, if (stage == SHADER_VERTEX) { SHADER_FRAGMENT } else { 0 }, field)?
+                }
+                const variable = if (position) { "gl_Position" } else if (stage == SHADER_VERTEX) { `v_${field}` } else { `o_${field}` }
+                outputs.push(Io { variable: variable, field: field, ty: ft, location: if (position) { 0 } else { oloc }, position: position })
+                if (!position) {
+                    oloc += 1
+                }
+            }
+            if (stage == SHADER_VERTEX && !hasPosition) {
+                return bad(fail("E0993", retSpan, "a vertex shader's result needs a field `position: Vec4`", "no field `position`")
+                    .note("`position` is where the vertex lands on the screen (in clip space: `projection * view * model` times the point); the other fields go to the fragment shader")
+                    .help("add `position: Vec4` to the type, or return just a `Vec4`"))
+            }
+        } else if ((ret is STy.Float || ret is STy.Vec || ret is STy.Int || ret is STy.UInt) && stage == SHADER_FRAGMENT) {
+            outputs.push(Io { variable: "o_color", field: null, ty: ret, location: 0, position: false })
+        } else if (ret is STy.Void && stage == SHADER_FRAGMENT) {
+            // Nothing to write
+        } else {
+            const want = if (stage == SHADER_VERTEX) { "a `Vec4` (the position) or a `value class` type with `position: Vec4`" } else { "a `Vec4` (the color), a number or vector, or a `value class` type of those" }
+            return bad(fail("E0993", retSpan, `a ${if (stage == SHADER_VERTEX) { "vertex" } else { "fragment" }} shader cannot give back this type`, `expected ${want}`))
+        }
+        const shown = `shader ${if (stage == SHADER_VERTEX) { "vertex" } else { "fragment" }} function ${demangle(name)}`
+        return Module {
+            structs: self.structs, fns: self.fns,
+            entry: Entry { stage: stage, name: gname, shown: shown, params: params, ret: ret, outputs: outputs, workgroup: [1, 1, 1] },
+            helpers: self.helpers,
+        }
+    }
+
+    // The program sets a uniform by its name (and the names of its fields), so they must be names the GPU
+    // languages take as they are.
+    function uniformNames(name: string, t: Ty, span: Span): boolean || ShaderFail {
+        if (gpuName(name) != name) {
+            return bad(fail("E0993", span, `\`${demangle(name)}\` cannot be the name of a uniform`, "a word of GLSL or WGSL, or a name the generated code uses")
+                .note("the program sets a uniform by its name, so the GPU code must keep it as written")
+                .help("pick another name"))
+        }
+        if (t is Ty.Array(inner)) {
+            return self.uniformNames("x", inner, span)
+        }
+        if (t is Ty.Struct(n)) {
+            if (self.w.builtinType(n) == null) {
+                const decl = self.w.structs.get(n)
+                if (decl == null) { return true }
+                for (const (field, _) of decl.fields) {
+                    if (gpuName(field.name) != field.name) {
+                        return bad(fail("E0993", field.span, `\`${field.name}\` cannot be the name of a field of a uniform`, "a word of GLSL or WGSL, or a name the generated code uses")
+                            .note(`the program sets the field by its name (\`${demangle(name)}.${field.name}\`), so the GPU code must keep it as written`)
+                            .secondary(span, "the uniform")
+                            .help("pick another name"))
+                    }
+                    let ft: Ty = Ty.Err
+                    const si = self.w.info.structs.get(n)
+                    if (si != null) {
+                        for (const (fn0, fty) of si.fields) {
+                            if (fn0 == field.name) {
+                                ft = fty
+                                break
+                            }
+                        }
+                    }
+                    self.uniformNames(name, ft, span)?
+                }
+                return true
+            }
+        }
+        return true
+    }
+
+    // Can this type go between the stages (or into a vertex attribute / fragment output)?
+    function ioType(t: STy, position: boolean, span: Span, stage: integer, name: string): boolean || ShaderFail {
+        if (position) {
+            if (t.equals(STy.Vec(4))) { return true }
+            return bad(fail("E0993", span, "`position` of a fragment shader's input must be a `Vec4`", "the pixel's window position"))
+        }
+        if (t is STy.Float || t is STy.Int || t is STy.UInt || t is STy.Vec) {
+            return true
+        }
+        const what = if (stage == SHADER_VERTEX) { "a vertex input" } else { "a value passed between the shaders" }
+        return bad(fail("E0993", span, `\`${name}\` cannot be ${what}`, "the GPU passes only numbers and vectors here")
+            .help("use `number`, `integer`, `u32` or a vector; pass other values as a `uniform` parameter"))
+    }
+
+    // Lowers a function of the program (or a method: `owner`) and what it calls; its GPU name.
+    function lowerFunction(name: string, owner: string || null): string || ShaderFail {
+        const key = if (owner != null) { `${owner}.${name}` } else { name }
+        const g = self.done.get(key)
+        if (g != null) {
+            return g
+        }
+        const decl = if (owner != null) { self.w.methods.get(pairKey(owner, name)) } else { self.w.fns.get(name) }
+        if (decl == null) { return bad(unsupported(Span { file: 0, lo: 0, hi: 0 }, `\`${demangle(key)}\``)) }
+        if (self.stack.includes(key)) {
+            const shownStack: string[] = []
+            for (const k of self.stack) { shownStack.push(demangle(k)) }
+            return bad(fail("E0992", decl.name.span, `\`${demangle(key)}\` calls itself, which the GPU cannot do`, "part of a cycle of calls")
+                .note(`the calls: ${shownStack.join(" -> ")} -> ${demangle(key)}`)
+                .help("write it with a loop"))
+        }
+        if (self.root == "") {
+            self.root = key
+        }
+        if (decl.external) {
+            return bad(unsupported(decl.name.span, "an `extern` function"))
+        }
+        if (decl.tparams.length > 0) {
+            return bad(fail("E0990", decl.name.span, "a generic function cannot run on the GPU", "has type parameters"))
+        }
+        const gname = if (owner != null) { gpuName(`${demangle(owner)}_${name}`) } else { gpuName(name) }
+        self.stack.push(key)
+        let sig: FnSig || null = null
+        if (owner != null) {
+            const si = self.w.info.structs.get(owner)
+            if (si != null) {
+                const m = si.methods.get(name)
+                if (m != null) { sig = m.0.copy() }
+            }
+        } else {
+            sig = self.w.info.fns.get(name)?.copy()
+        }
+        if (sig == null) { return bad(unsupported(decl.name.span, `\`${demangle(key)}\``)) }
+        const savedScope = self.scope
+        self.scope = []
+        const savedRet = self.ret
+        self.ret = STy.Void
+        const params: (string, STy)[] = []
+        if (owner != null && !decl.isStatic) {
+            const t = self.ty(Ty.Struct(owner), null, decl.name.span)?
+            params.push(("self_", t))
+            self.scope.push(("this", t))
+        }
+        // Only the compute stage itself takes storage arrays
+        const was = self.storageOk
+        self.storageOk = false
+        const storage = was && self.stack.length == 1
+        for (let i = 0; i < decl.params.length; i++) {
+            const p = decl.params[i]
+            if (p.isRef) {
+                return bad(unsupported(p.name.span, "a `ref` parameter"))
+            }
+            self.storageOk = storage
+            const t0 = self.ty(sig.params[i].1, written(decl, i), p.name.span)
+            self.storageOk = false
+            const t = t0?
+            params.push((gpuName(p.name.name), t))
+            self.scope.push((p.name.name, t))
+        }
+        const retSpan = retSpanOf(decl)
+        const ret = self.ty(sig.ret, written(decl, USIZE_MAX), retSpan)?
+        if (ret is STy.Sampler2D) {
+            return bad(fail("E0991", retSpan, "a function cannot give back a `Sampler2D` on the GPU", "a sampler is a uniform"))
+        }
+        self.ret = ret
+        const body: St[] = []
+        self.blockInto(decl.body, Sink.Ret, body)?
+        self.scope = savedScope
+        self.ret = savedRet
+        self.stack.pop()
+        self.done.set(key, gname)
+        self.fns.push(SFn { name: gname, params: params, ret: ret, body: body })
+        return gname
+    }
+
+    function truncateScope(mark: integer) {
+        while (self.scope.length > mark) { self.scope.pop() }
+    }
+
+    function blockInto(b: Block, sink: Sink, out: St[]): boolean || ShaderFail {
+        const mark = self.scope.length
+        for (const s of b.stmts) {
+            self.stmt(s, out)?
+        }
+        const t = b.tail
+        if (t != null) {
+            self.exprInto(t, sink, out)?
+        }
+        self.truncateScope(mark)
+        return true
+    }
+
+    // Lowers `e` and gives its value to `sink`; an `if` or a block becomes statements.
+    function exprInto(e: Expr, sink: Sink, out: St[]): boolean || ShaderFail {
+        switch (e.kind) {
+            case ExprKind.If(cond, then, els):
+                let asStatements = !(sink is Sink.Into)
+                if (!asStatements) {
+                    asStatements = self.needsStatements(e)?
+                }
+                if (asStatements) {
+                    const c = self.ex(cond, out)?
+                    const t: St[] = []
+                    self.blockInto(then, sink, t)?
+                    const f: St[] = []
+                    if (els != null) {
+                        self.exprInto(els, sink, f)?
+                    }
+                    out.push(St.If(c, t, f))
+                    return true
+                }
+                break
+            case ExprKind.Block(b):
+                const inner: St[] = []
+                self.blockInto(b, sink, inner)?
+                if (sink is Sink.Drop || b.stmts.length > 0) {
+                    out.push(St.Block(inner))
+                } else {
+                    for (const s of inner) { out.push(s) }
+                }
+                return true
+            default:
+                break
+        }
+        const v = self.ex(e, out)?
+        if (v.t is STy.Void && v.k is ExK.Bool) {
+            return true // (`discard()`: already a statement)
+        }
+        switch (sink) {
+            case Sink.Ret:
+                if (self.ret is STy.Void) {
+                    if (v.k is ExK.Call || v.k is ExK.Builtin) {
+                        out.push(St.Expr(v))
+                    }
+                } else {
+                    out.push(St.Return(v))
+                }
+                break
+            case Sink.Drop:
+                if (v.k is ExK.Call) {
+                    out.push(St.Expr(v))
+                }
+                break
+            case Sink.Into(n):
+                const t = v.t
+                out.push(St.Assign(Ex.create(ExK.Var(n), t), null, v))
+                break
+        }
+        return true
+    }
+
+    // Does this `if` used as a value need statements (a branch with statements of its own)?
+    function needsStatements(e: Expr): boolean || ShaderFail {
+        const pre: St[] = []
+        const tmp = self.tmp
+        const r = self.ex(e, pre)
+        self.tmp = tmp
+        r?
+        return pre.length > 0
+    }
+
+    function stmt(s: Stmt, out: St[]): boolean || ShaderFail {
+        switch (s.kind) {
+            case StmtKind.Let(id, mutable, name, te, value, span):
+                return self.letStmt(id, mutable, name, te, value, span, out)
+            case StmtKind.Assign(op, target, value, span):
+                return self.assignStmt(op, target, value, span, out)
+            case StmtKind.Expr(e):
+                return self.exprInto(e, Sink.Drop, out)
+            case StmtKind.Return(v, _):
+                if (v != null) {
+                    return self.exprInto(v, Sink.Ret, out)
+                }
+                out.push(St.Return(null))
+                return true
+            case StmtKind.Break(_):
+                out.push(St.Break)
+                return true
+            case StmtKind.Continue(_):
+                out.push(St.Continue)
+                return true
+            case StmtKind.While(cond, body, _):
+                const pre: St[] = []
+                const c = self.ex(cond, pre)?
+                const b: St[] = []
+                self.blockInto(body, Sink.Drop, b)?
+                if (pre.length == 0) {
+                    out.push(St.While(c, b))
+                } else {
+                    // A condition that needs statements: `while (true) { ...; if (!c) break; ... }`
+                    pre.push(St.If(Ex.create(ExK.Unary(UOp.Not, c), STy.Bool), [St.Break], noStatements()))
+                    for (const x of b) { pre.push(x) }
+                    out.push(St.While(Ex.create(ExK.Bool(true), STy.Bool), pre))
+                }
+                return true
+            case StmtKind.For(id, _, variable, iter, body, span):
+                return self.forLoop(id, variable, iter, body, span, out)
+            case StmtKind.CFor(init, cond, update, body, span):
+                return self.cFor(init, cond, update, body, span, out)
+            case StmtKind.Throw(_, sp):
+                return bad(unsupported(sp, "`throw`"))
+            case StmtKind.Try(_, _, _, span):
+                return bad(unsupported(span, "`try`"))
+        }
+    }
+
+    function letStmt(id: NodeId, mutable: boolean, name: Ident, te: TypeExpr || null, value: Expr, span: Span, out: St[]): boolean || ShaderFail {
+        const t = self.w.info.locals.get(id) ?? Ty.Err
+        let literal = t is Ty.Array && value.kind is ExprKind.Array
+        if (literal && te != null) {
+            literal = te.kind is TypeKind.Array
+        }
+        let st: STy = STy.Void
+        if (literal) {
+            const scratch: St[] = []
+            const elem = self.ex(value, scratch)?
+            st = elem.t
+        } else {
+            st = self.ty(t, te, name.span)?
+        }
+        if (st is STy.Sampler2D) {
+            return bad(fail("E0991", span, "a `Sampler2D` cannot be put into a variable on the GPU", "use the parameter itself"))
+        }
+        const gname = gpuName(name.name)
+        let statements = false
+        if (value.kind is ExprKind.If || value.kind is ExprKind.Block) {
+            statements = self.needsStatements(value)?
+        }
+        if (statements) {
+            out.push(St.Let(gname, st, true, null))
+            self.exprInto(value, Sink.Into(gname), out)?
+        } else {
+            const v = self.ex(value, out)?
+            out.push(St.Let(gname, st, mutable, v))
+        }
+        self.scope.push((name.name, st))
+        return true
+    }
+
+    function assignStmt(op: BinOp || null, target: Expr, value: Expr, span: Span, out: St[]): boolean || ShaderFail {
+        const t = self.ex(target, out)?
+        if (!(t.k is ExK.Var || t.k is ExK.Field || t.k is ExK.Index || t.k is ExK.Column)) {
+            return bad(unsupported(span, "this assignment"))
+        }
+        const v = self.ex(value, out)?
+        if (op == null) {
+            out.push(St.Assign(t, null, v))
+        } else if (op == BinOp.Pow) {
+            const ty = t.t
+            out.push(St.Assign(t, null, Ex.create(ExK.Builtin("pow", [t, v]), ty)))
+        } else {
+            const bo = binop(op)
+            if (bo == null) { return bad(unsupported(span, `\`${op.symbol()}=\``)) }
+            if (bo == BOp.Rem || bo == BOp.UShr || (bo == BOp.Div && t.t.isInt())) {
+                // Written out: `%` on floats and `>>>` are not GLSL operators
+                const ty = t.t
+                const whole = self.binary(bo, t, v, ty, span)?
+                out.push(St.Assign(t, null, whole))
+            } else {
+                out.push(St.Assign(t, bo, v))
+            }
+        }
+        return true
+    }
+
+    function cFor(init: Stmt || null, cond: Expr || null, update: Stmt || null, body: Block, span: Span, out: St[]): boolean || ShaderFail {
+        const mark = self.scope.length
+        const i: St[] = []
+        if (init != null) {
+            self.stmt(init, i)?
+        }
+        let c: Ex || null = null
+        if (cond != null) {
+            const pre: St[] = []
+            const v = self.ex(cond, pre)?
+            if (pre.length > 0) {
+                return bad(unsupported(cond.span, "a loop condition this complex"))
+            }
+            c = v
+        }
+        const u: St[] = []
+        if (update != null) {
+            self.stmt(update, u)?
+        }
+        // `{ i++; j-- }` as the update: one statement each in GLSL's `for` is not possible, so more than one
+        // is an error
+        if (!simpleFor(i) || !simpleFor(u) || (u.length > 0 && u[0] is St.Let)) {
+            return bad(unsupported(span, "a `for` loop with more than one variable or update"))
+        }
+        const b: St[] = []
+        self.blockInto(body, Sink.Drop, b)?
+        self.truncateScope(mark)
+        out.push(St.For(i, c, u, b))
+        return true
+    }
+
+    function forLoop(id: NodeId, variable: Ident, iter: Expr, body: Block, span: Span, out: St[]): boolean || ShaderFail {
+        const mark = self.scope.length
+        const vname = gpuName(variable.name)
+        let st: St = St.Break
+        if (iter.kind is ExprKind.Range(lo, hi, inclusive)) {
+            const t = self.ty(self.w.info.locals.get(id) ?? Ty.Int, null, variable.span)?
+            if (!t.isInt()) {
+                return bad(unsupported(iter.span, "a range of this type"))
+            }
+            const lov = self.ex(lo, out)?
+            let hiv = self.ex(hi, out)?
+            if (!(hiv.k is ExK.Int || hiv.k is ExK.UInt || hiv.k is ExK.Var)) {
+                self.tmp += 1
+                const end = `av_end${self.tmp}`
+                out.push(St.Let(end, hiv.t, false, hiv))
+                hiv = Ex.create(ExK.Var(end), hiv.t)
+            }
+            self.scope.push((variable.name, t))
+            const b: St[] = []
+            self.blockInto(body, Sink.Drop, b)?
+            const v = Ex.create(ExK.Var(vname), t)
+            st = St.For(
+                [St.Let(vname, t, true, lov)],
+                Ex.create(ExK.Binary(if (inclusive) { BOp.Le } else { BOp.Lt }, v, hiv), STy.Bool),
+                [St.Assign(v, BOp.Add, one(t))],
+                b,
+            )
+        } else {
+            const arr0 = self.ex(iter, out)?
+            if (arr0.t is STy.Array(elem, n)) {
+                if (n == 0) {
+                    return bad(unsupported(span, "a `for (... of ...)` loop over a storage array (loop over `0..data.length`)"))
+                }
+                // `for (const x of xs)`: by position, `xs` a variable
+                let arr = arr0
+                if (!(arr0.k is ExK.Var)) {
+                    self.tmp += 1
+                    const a = `av_items${self.tmp}`
+                    out.push(St.Let(a, arr0.t, false, arr0))
+                    arr = Ex.create(ExK.Var(a), arr0.t)
+                }
+                self.tmp += 1
+                const i = `av_i${self.tmp}`
+                const iv = Ex.create(ExK.Var(i), STy.Int)
+                self.scope.push((variable.name, elem))
+                const b: St[] = [St.Let(vname, elem, false, Ex.create(ExK.Index(arr, iv), elem))]
+                self.blockInto(body, Sink.Drop, b)?
+                st = St.For(
+                    [St.Let(i, STy.Int, true, Ex.create(ExK.Int(0), STy.Int))],
+                    Ex.create(ExK.Binary(BOp.Lt, iv, Ex.create(ExK.Int(n), STy.Int)), STy.Bool),
+                    [St.Assign(iv, BOp.Add, Ex.create(ExK.Int(1), STy.Int))],
+                    b,
+                )
+            } else {
+                return bad(unsupported(span, "a `for` loop over this"))
+            }
+        }
+        self.truncateScope(mark)
+        out.push(st)
+        return true
+    }
+
+    function ety(e: Expr): STy || ShaderFail {
+        const t = self.w.info.ty(e.id)
+        return self.ty(t, null, e.span)
+    }
+
+    function local(name: string): STy || null {
+        for (let i = self.scope.length - 1; i >= 0; i--) {
+            if (self.scope[i].0 == name) { return self.scope[i].1 }
+        }
+        return null
+    }
+
+    function ex(e: Expr, pre: St[]): Ex || ShaderFail {
+        switch (e.kind) {
+            case ExprKind.Int(v):
+                const t = self.ety(e)?
+                if (t is STy.Float) { return Ex.create(ExK.Float(number(v)), t) }
+                if (t is STy.UInt) { return Ex.create(ExK.UInt(u64(v)), t) }
+                return Ex.create(ExK.Int(v), STy.Int)
+            case ExprKind.Float(v): return Ex.create(ExK.Float(v), STy.Float)
+            case ExprKind.Bool(b): return Ex.create(ExK.Bool(b), STy.Bool)
+            case ExprKind.Ident(n): return self.ident(e, n, pre)
+            case ExprKind.Unary(op, x):
+                const v = self.ex(x, pre)?
+                const t = v.t
+                const uop = if (op == UnOp.Neg) { UOp.Neg } else if (op == UnOp.Not) { UOp.Not } else { UOp.BitNot }
+                return Ex.create(ExK.Unary(uop, v), t)
+            case ExprKind.Binary(op, a, b): return self.binaryExpr(e, op, a, b, pre)
+            case ExprKind.Call(callee, args): return self.call(e, callee, args, pre)
+            case ExprKind.MethodCall(recv, method, args): return self.method(e, recv, method, args, pre)
+            case ExprKind.Field(obj, f):
+                const o = self.ex(obj, pre)?
+                return self.field(o, f.name, e.span)
+            case ExprKind.Index(a, i):
+                const av = self.ex(a, pre)?
+                const iv = self.ex(i, pre)?
+                if (!iv.t.isInt()) {
+                    return bad(unsupported(i.span, "an index that is not a whole number"))
+                }
+                if (av.t is STy.Array(el, _)) {
+                    return Ex.create(ExK.Index(av, iv), el)
+                }
+                return bad(unsupported(e.span, "indexing this value"))
+            case ExprKind.If(cond, then, els): return self.ifValue(e, cond, then, els, pre)
+            case ExprKind.Block(b):
+                const mark = self.scope.length
+                const inner: St[] = []
+                for (const s of b.stmts) {
+                    self.stmt(s, inner)?
+                }
+                let v = Ex.create(ExK.Bool(false), STy.Void)
+                const tail = b.tail
+                if (tail != null) {
+                    v = self.ex(tail, inner)?
+                }
+                self.truncateScope(mark)
+                if (inner.length == 0) {
+                    return v
+                }
+                if (v.t is STy.Void) {
+                    pre.push(St.Block(inner))
+                    return v
+                }
+                const tmp = self.temp(v.t, null, pre)
+                inner.push(St.Assign(tmp, null, v))
+                pre.push(St.Block(inner))
+                return tmp
+            case ExprKind.StructLit(_, fields): return self.structLit(e, fields, pre)
+            case ExprKind.Array(items):
+                const parts: Ex[] = []
+                for (const x of items) {
+                    parts.push(self.ex(x, pre)?)
+                }
+                if (parts.length == 0) { return bad(unsupported(e.span, "an empty array, or a range with `step`,")) }
+                const t = STy.Array(parts[0].t, parts.length)
+                return Ex.create(ExK.Construct(parts), t)
+            case ExprKind.Str(_): return bad(unsupported(e.span, "text"))
+            case ExprKind.Interp(_): return bad(unsupported(e.span, "text"))
+            case ExprKind.Null: return bad(unsupported(e.span, "`null`"))
+            case ExprKind.Lambda(_, _, _): return bad(unsupported(e.span, "a lambda"))
+            case ExprKind.New(_, _): return bad(unsupported(e.span, "`new` (an object)"))
+            case ExprKind.Await(_): return bad(unsupported(e.span, "`await`"))
+            case ExprKind.Match(_, _): return bad(unsupported(e.span, "`switch`"))
+            case ExprKind.Is(_, _, _): return bad(unsupported(e.span, "`is`"))
+            case ExprKind.OptField(_, _): return bad(unsupported(e.span, "`?.`"))
+            case ExprKind.OptMethodCall(_, _, _): return bad(unsupported(e.span, "`?.`"))
+            case ExprKind.Range(_, _, _): return bad(unsupported(e.span, "a range outside a `for` loop"))
+        }
+    }
+
+    function binaryExpr(e: Expr, op: BinOp, a: Expr, b: Expr, pre: St[]): Ex || ShaderFail {
+        if (op == BinOp.And || op == BinOp.Or) {
+            const l = self.ex(a, pre)?
+            const rp: St[] = []
+            const r = self.ex(b, rp)?
+            if (rp.length == 0) {
+                return Ex.create(ExK.Binary(if (op == BinOp.And) { BOp.And } else { BOp.Or }, l, r), STy.Bool)
+            }
+            // The right side needs statements: they run only when it is evaluated
+            const t = self.temp(STy.Bool, l, pre)
+            const test = if (op == BinOp.And) { t } else { Ex.create(ExK.Unary(UOp.Not, t), STy.Bool) }
+            rp.push(St.Assign(t, null, r))
+            pre.push(St.If(test, rp, noStatements()))
+            return t
+        }
+        if (op == BinOp.Coalesce) {
+            return bad(unsupported(e.span, "`??`"))
+        }
+        const l = self.ex(a, pre)?
+        const r = self.ex(b, pre)?
+        const t = self.ety(e)?
+        if (op == BinOp.Pow) {
+            if (!l.t.isFloatLike()) {
+                return bad(unsupported(e.span, "`**` on whole numbers"))
+            }
+            return Ex.create(ExK.Builtin("pow", [l, r]), t)
+        }
+        const bo = binop(op)
+        if (bo == null) { return bad(unsupported(e.span, `\`${op.symbol()}\``)) }
+        return self.binary(bo, l, r, t, e.span)
+    }
+
+    function ifValue(e: Expr, cond: Expr, then: Block, els0: Expr || null, pre: St[]): Ex || ShaderFail {
+        const t = self.ety(e)?
+        const c = self.ex(cond, pre)?
+        if (els0 == null) { return bad(unsupported(e.span, "an `if` without `else` used as a value")) }
+        const els = els0
+        const tp: St[] = []
+        const mark = self.scope.length
+        for (const s of then.stmts) {
+            self.stmt(s, tp)?
+        }
+        const tail = then.tail
+        if (tail == null) { return bad(unsupported(e.span, "an `if` branch without a value")) }
+        const tv = self.ex(tail, tp)?
+        self.truncateScope(mark)
+        const fp: St[] = []
+        const fv = self.ex(els, fp)?
+        if (tp.length == 0 && fp.length == 0 && !(tv.t is STy.Void) && !(fv.t is STy.Void)) {
+            return Ex.create(ExK.Select(c, tv, fv), t)
+        }
+        const tmp = self.temp(t, null, pre)
+        if (!(tv.t is STy.Void) || !(tv.k is ExK.Bool)) {
+            tp.push(St.Assign(tmp, null, tv))
+        }
+        if (!(fv.t is STy.Void) || !(fv.k is ExK.Bool)) {
+            fp.push(St.Assign(tmp, null, fv))
+        }
+        pre.push(St.If(c, tp, fp))
+        return tmp
+    }
+
+    function structLit(e: Expr, fields: (Ident, Expr)[], pre: St[]): Ex || ShaderFail {
+        const t = self.ety(e)?
+        const order: string[] = []
+        switch (t) {
+            case STy.Vec(n):
+                for (let i = 0; i < n; i++) { order.push(COMPONENTS[i]) }
+                break
+            case STy.Mat(n):
+                for (let i = 0; i < n; i++) { order.push(COLUMNS[i]) }
+                break
+            case STy.Struct(_):
+                const it = self.w.info.ty(e.id)
+                if (it is Ty.Struct(n)) {
+                    const d = self.w.structs.get(n)
+                    if (d != null) {
+                        for (const (f, _) of d.fields) { order.push(f.name) }
+                    }
+                } else {
+                    return bad(unsupported(e.span, "this value"))
+                }
+                break
+            default:
+                return bad(unsupported(e.span, "this value"))
+        }
+        const parts: Ex[] = []
+        for (const f of order) {
+            let v: Expr || null = null
+            for (const (n, x) of fields) {
+                if (n.name == f) {
+                    v = x
+                    break
+                }
+            }
+            if (v == null) { return bad(unsupported(e.span, `a value without its field \`${f}\``)) }
+            parts.push(self.ex(v, pre)?)
+        }
+        return Ex.create(ExK.Construct(parts), t)
+    }
+
+    // A new local for a value made by statements.
+    function temp(t: STy, init: Ex || null, pre: St[]): Ex {
+        self.tmp += 1
+        const name = `av_t${self.tmp}`
+        pre.push(St.Let(name, t, true, init))
+        return Ex.create(ExK.Var(name), t)
+    }
+
+    function binary(op: BOp, l: Ex, r: Ex, t0: STy, span: Span): Ex || ShaderFail {
+        if ((op == BOp.Lt || op == BOp.Le || op == BOp.Gt || op == BOp.Ge) && !(l.t is STy.Float || l.t is STy.Int || l.t is STy.UInt)) {
+            return bad(unsupported(span, "this comparison"))
+        }
+        const t = if (op.isCompare()) { STy.Bool } else { t0 }
+        return Ex.create(ExK.Binary(op, l, r), t)
+    }
+
+    function ident(e: Expr, n: string, pre: St[]): Ex || ShaderFail {
+        if (n == "this") {
+            const t = self.local(n)
+            if (t == null) { return bad(unsupported(e.span, "`this`")) }
+            return Ex.create(ExK.Var("self_"), t)
+        }
+        const res = self.w.info.idents.get(e.id)
+        if (res == null || res == IdentRes.Local) {
+            let t: STy = STy.Void
+            const have = self.local(n)
+            if (have != null) {
+                t = have
+            } else {
+                t = self.ety(e)?
+            }
+            if (t is STy.Sampler2D || self.local(n) != null) {
+                return Ex.create(ExK.Var(gpuName(n)), t)
+            }
+            return bad(unsupported(e.span, `\`${demangle(n)}\` (a variable from outside the function)`))
+        }
+        if (res == IdentRes.Std) {
+            let v = 0.0
+            switch (n) {
+                case "math::PI":
+                    v = 3.141592653589793
+                    break
+                case "math::TAU":
+                    v = 6.283185307179586
+                    break
+                case "math::E":
+                    v = 2.718281828459045
+                    break
+                default:
+                    return bad(unsupported(e.span, `\`${n.replaceAll("::", ".")}\``))
+            }
+            return Ex.create(ExK.Float(v), STy.Float)
+        }
+        if (res == IdentRes.Global) {
+            // A top-level `const`: its value, when it is made of literals and constants
+            const v = self.w.consts.get(n)
+            if (v == null) {
+                return bad(fail("E0990", e.span, `the variable \`${demangle(n)}\` of the program cannot be read on the GPU`, "a `let` of the program")
+                    .help("pass it to the shader as a `uniform` parameter"))
+            }
+            if (!constantExpr(v)) {
+                return bad(fail("E0990", e.span, `the constant \`${demangle(n)}\` is not known while compiling`, "computed while the program runs")
+                    .help("pass it to the shader as a `uniform` parameter, or make it a `comptime const`"))
+            }
+            return self.ex(v, pre)
+        }
+        if (res == IdentRes.Fn) {
+            return bad(unsupported(e.span, "a function used as a value"))
+        }
+        return bad(unsupported(e.span, "an imported value"))
+    }
+
+    function field(o: Ex, f: string, span: Span): Ex || ShaderFail {
+        switch (o.t) {
+            case STy.Vec(n):
+                for (let i = 0; i < n; i++) {
+                    if (COMPONENTS[i] == f) { return Ex.create(ExK.Field(o, COMPONENTS[i]), STy.Float) }
+                }
+                return bad(unsupported(span, `\`.${f}\``))
+            case STy.Mat(n):
+                for (let i = 0; i < n; i++) {
+                    if (COLUMNS[i] == f) { return Ex.create(ExK.Column(o, i), STy.Vec(n)) }
+                }
+                return bad(unsupported(span, `\`.${f}\``))
+            case STy.Struct(s):
+                const g = gpuName(f)
+                const fs = self.fieldsOf(s)
+                if (fs != null) {
+                    for (const (n, ft) of fs) {
+                        if (n == g) { return Ex.create(ExK.Field(o, g), ft) }
+                    }
+                }
+                return bad(unsupported(span, `\`.${f}\``))
+            case STy.Sampler2D:
+                return bad(fail("E0990", span, `\`.${f}\` of a \`Sampler2D\` cannot be read on the GPU`, "the GPU's texture has no such field").help("read the texture with `texture(sampler, uv)`"))
+            default:
+                return bad(unsupported(span, `\`.${f}\``))
+        }
+    }
+
+    // The arguments of a call in parameter order (named ones moved into place, defaults filled).
+    function args(params: Param[], args: Arg[], skipSelf: boolean, span: Span, pre: St[]): Ex[] || ShaderFail {
+        const slots: (Expr || null)[] = []
+        for (let i = 0; i < params.length; i++) { slots.push(null) }
+        let next = 0
+        for (const a of args) {
+            let i = -1
+            const an = a.name
+            if (an != null) {
+                for (let k = 0; k < params.length; k++) {
+                    if (params[k].name.name == an.name) {
+                        i = k
+                        break
+                    }
+                }
+            } else {
+                i = next
+                next += 1
+            }
+            if (i >= 0 && i < slots.length) {
+                slots[i] = a.value
+            } else {
+                return bad(unsupported(a.value.span, "this argument"))
+            }
+        }
+        const out: Ex[] = []
+        for (let i = 0; i < slots.length; i++) {
+            const x = slots[i] ?? params[i].default
+            if (x == null) { return bad(unsupported(span, "this call")) }
+            const v = self.ex(x, pre)?
+            if (isStorage(v.t)) {
+                return bad(fail("E0991", x.span, "a storage array can only be used in its compute shader", "passed to another function")
+                    .help("pass the element (`data[i]`) or the index instead"))
+            }
+            out.push(v)
+        }
+        return out
+    }
+
+    function plainArgs(args: Arg[], pre: St[]): Ex[] || ShaderFail {
+        const out: Ex[] = []
+        for (const a of args) {
+            out.push(self.ex(a.value, pre)?)
+        }
+        return out
+    }
+
+    function call(e: Expr, callee: Expr, args: Arg[], pre: St[]): Ex || ShaderFail {
+        const t = self.ety(e)
+        const ck = self.w.info.calls.get(e.id)
+        if (ck == null) {
+            return bad(unsupported(e.span, "calling this"))
+        }
+        switch (ck) {
+            case CallKind.Fn(name): return self.callFn(e, callee, args, name, t, pre)
+            case CallKind.Builtin(b): return self.callBuiltin(e, args, b, t, pre)
+            case CallKind.Std(f):
+                if (f.module == "math") { return self.callMath(e, args, f.name, t, pre) }
+                return bad(unsupported(e.span, `\`${f.module}.${f.name}\``))
+            default:
+                return bad(unsupported(e.span, "calling this"))
+        }
+    }
+
+    function callFn(e: Expr, callee: Expr, args: Arg[], name: string, t: STy || ShaderFail, pre: St[]): Ex || ShaderFail {
+        if (name.startsWith("__default")) {
+            // A field left out of a literal: its default value, written in place
+            const d = self.w.fns.get(name)
+            if (d == null) { return bad(unsupported(e.span, "a default value")) }
+            const v = d.body.tail
+            if (v == null) { return bad(unsupported(e.span, "a default value")) }
+            if (d.body.stmts.length > 0) {
+                return bad(unsupported(v.span, "a default value made by statements"))
+            }
+            return self.ex(v, pre)
+        }
+        if (name.startsWith("__eq") && args.length == 2) {
+            const a = self.ex(args[0].value, pre)?
+            const b = self.ex(args[1].value, pre)?
+            return Ex.create(ExK.Binary(BOp.Eq, a, b), STy.Bool)
+        }
+        // `Math.min` / `Math.max` of numbers: the checker made them `__fmin` / `__fmax`, which the shading
+        // language has as `min` / `max`
+        if ((name == "__fmin" || name == "__fmax") && args.length == 2) {
+            const parts0 = self.plainArgs(args, pre)?
+            const parts: Ex[] = []
+            for (const x of parts0) {
+                if (x.k is ExK.Int(v)) {
+                    parts.push(Ex.create(ExK.Float(number(v)), STy.Float))
+                } else if (x.t is STy.Float) {
+                    parts.push(x)
+                } else {
+                    parts.push(Ex.create(ExK.Construct([x]), STy.Float))
+                }
+            }
+            return Ex.create(ExK.Builtin(if (name == "__fmin") { "min" } else { "max" }, parts), STy.Float)
+        }
+        const decl = self.w.fns.get(name)
+        const module = if (decl != null) { self.w.module(decl.span) } else { null }
+        const short = demangle(name)
+        if (module != null) {
+            if (module == "vec" && (short == "vec2" || short == "vec3" || short == "vec4")) {
+                const parts = self.plainArgs(args, pre)?
+                return Ex.create(ExK.Construct(parts), t?)
+            }
+            if (module == "vec" && short == "radians") {
+                const parts = self.plainArgs(args, pre)?
+                return Ex.create(ExK.Builtin("radians", parts), STy.Float)
+            }
+            if (module == "shader" && short == "discard") {
+                pre.push(St.Discard)
+                return Ex.create(ExK.Bool(false), STy.Void)
+            }
+            if (module == "shader" && ["texture", "mix", "fract", "step", "smoothstep", "reflect"].includes(short)) {
+                const parts = self.args(decl!.params, args, false, e.span, pre)?
+                return Ex.create(ExK.Builtin(short, parts), t?)
+            }
+            return bad(unsupported(e.span, `\`${short}\` of \`internal.${module}\``))
+        }
+        if (decl == null) { return bad(unsupported(callee.span, "this call")) }
+        const parts = self.args(decl.params, args, false, e.span, pre)?
+        let g = ""
+        switch (self.lowerFunction(name, null)) {
+            case d: ShaderFail: return bad(self.calledFrom(d.d, e.span))
+            case s: string:
+                g = s
+                break
+        }
+        return Ex.create(ExK.Call(g, parts), t?)
+    }
+
+    function callBuiltin(e: Expr, args: Arg[], b: string, t0: STy || ShaderFail, pre: St[]): Ex || ShaderFail {
+        if (!["float", "f32", "int", "i32", "u32", "sqrt", "floor", "ceil", "abs", "min", "max", "pow", "round", EXACT_DIV].includes(b)) {
+            return bad(unsupported(e.span, `\`${b}\``))
+        }
+        const parts = self.plainArgs(args, pre)?
+        const t = t0?
+        if (["float", "f32", "int", "i32", "u32"].includes(b) && parts.length == 1) {
+            return conv(parts[0], t)
+        }
+        if (["sqrt", "floor", "ceil", "abs", "min", "max", "pow"].includes(b)) {
+            const ps: Ex[] = []
+            for (const x of parts) {
+                ps.push(if (t is STy.Float) { conv(x, STy.Float) } else { x })
+            }
+            const innerT = if (ps.length > 0) { ps[0].t } else { STy.Float }
+            return conv(Ex.create(ExK.Builtin(b, ps), innerT), t)
+        }
+        if (b == "round") {
+            const x = conv(parts[0], STy.Float)
+            return conv(round(x), t)
+        }
+        if (b == EXACT_DIV) {
+            const a = conv(parts[0], STy.Float)
+            const d = conv(parts[1], STy.Float)
+            return Ex.create(ExK.Binary(BOp.Div, a, d), STy.Float)
+        }
+        return bad(unsupported(e.span, `\`${b}\``))
+    }
+
+    function callMath(e: Expr, args: Arg[], fname: string, t0: STy || ShaderFail, pre: St[]): Ex || ShaderFail {
+        const parts = self.plainArgs(args, pre)?
+        const t = t0?
+        let g = ""
+        switch (fname) {
+            case "sin":
+            case "cos":
+            case "tan":
+            case "asin":
+            case "acos":
+            case "exp":
+            case "log":
+            case "log2":
+            case "sqrt":
+            case "floor":
+            case "ceil":
+            case "trunc":
+            case "sign":
+            case "clamp":
+            case "abs":
+            case "pow":
+            case "min":
+            case "max":
+            case "sinh":
+            case "cosh":
+            case "tanh":
+            case "asinh":
+            case "acosh":
+            case "atanh":
+                g = fname
+                break
+            case "atan":
+            case "atan2":
+                g = "atan"
+                break
+            case "round":
+                return round(fl(parts[0]))
+            case "log10":
+                const l = same("log2", flt(parts))
+                return Ex.create(ExK.Binary(BOp.Mul, l, Ex.create(ExK.Float(0.3010299956639812), STy.Float)), STy.Float)
+            case "hypot":
+                const v = Ex.create(ExK.Construct(flt(parts)), STy.Vec(2))
+                return Ex.create(ExK.Builtin("length", [v]), STy.Float)
+            case "cbrt":
+                const x = fl(parts[0])
+                const s = Ex.create(ExK.Builtin("sign", [x]), STy.Float)
+                const p = Ex.create(ExK.Builtin("pow", [Ex.create(ExK.Builtin("abs", [x]), STy.Float), Ex.create(ExK.Float(1.0 / 3.0), STy.Float)]), STy.Float)
+                return Ex.create(ExK.Binary(BOp.Mul, s, p), STy.Float)
+            default:
+                return bad(unsupported(e.span, `\`Math.${fname}\``))
+        }
+        const ps = if (t is STy.Float) { flt(parts) } else { parts }
+        return same(g, ps)
+    }
+
+    // An error inside a function the shader calls: say where it is called from.
+    function calledFrom(d: Diagnostic, at: Span): Diagnostic {
+        if (d.code == "E0992" || d.notes.some((n) => n.startsWith("called from"))) {
+            return d
+        }
+        return d.note(`called from the shader function \`${demangle(self.root)}\` at ${diag.place(at)}`)
+    }
+
+    function method(e: Expr, recv: Expr, m: Ident, args: Arg[], pre: St[]): Ex || ShaderFail {
+        const kind = self.w.info.methods.get(e.id)
+        if (kind == null) {
+            return bad(unsupported(e.span, `the method \`${m.name}\``))
+        }
+        switch (kind) {
+            case MethodKind.Struct(tn): return self.structMethod(e, recv, m, args, tn, pre)
+            case MethodKind.Static(tn): return self.staticMethod(e, m, args, tn, pre)
+            case MethodKind.Array(n):
+                if (n == "len") {
+                    const r = self.ex(recv, pre)?
+                    if (r.t is STy.Array(_, k)) {
+                        if (k == 0) { return Ex.create(ExK.Builtin("arrayLength", [r]), STy.Int) }
+                        return Ex.create(ExK.Int(k), STy.Int)
+                    }
+                    return bad(unsupported(e.span, "`length` of this"))
+                }
+                return bad(unsupported(m.span, `the array method \`${n}\``))
+            default:
+                return bad(unsupported(e.span, `the method \`${m.name}\``))
+        }
+    }
+
+    function structMethod(e: Expr, recv: Expr, m: Ident, args: Arg[], tn: string, pre: St[]): Ex || ShaderFail {
+        const b = self.w.builtinType(tn)
+        if (b != null && b.why == null) {
+            const r = self.ex(recv, pre)?
+            const a = self.plainArgs(args, pre)?
+            return self.intrinsic(b.ty, r, m.name, a, e)
+        }
+        if (!self.w.info.valueTypes.has(tn)) {
+            switch (self.ty(Ty.Struct(tn), null, recv.span)) {
+                case f: ShaderFail: return f
+                case _: STy: return bad(unsupported(e.span, "this method"))
+            }
+        }
+        const decl = self.w.methods.get(pairKey(tn, m.name))
+        if (decl == null) { return bad(unsupported(m.span, `\`${m.name}\``)) }
+        const r = self.ex(recv, pre)?
+        const parts: Ex[] = [r]
+        for (const x of self.args(decl.params, args, true, e.span, pre)?) { parts.push(x) }
+        let g = ""
+        switch (self.lowerFunction(m.name, tn)) {
+            case d: ShaderFail: return bad(self.calledFrom(d.d, e.span))
+            case s: string:
+                g = s
+                break
+        }
+        const t = self.ety(e)?
+        return Ex.create(ExK.Call(g, parts), t)
+    }
+
+    function staticMethod(e: Expr, m: Ident, args: Arg[], tn: string, pre: St[]): Ex || ShaderFail {
+        const b = self.w.builtinType(tn)
+        if (b != null && b.why == null) {
+            const k = b.ty
+            const a = self.plainArgs(args, pre)?
+            if (k is STy.Mat && m.name == "identity") {
+                return Ex.create(ExK.Construct([Ex.create(ExK.Float(1.0), STy.Float)]), k)
+            }
+            if (k.equals(STy.Mat(3)) && m.name == "fromMat4") {
+                return Ex.create(ExK.Construct(a), k)
+            }
+            return bad(unsupported(e.span, `\`${demangle(tn)}.${m.name}\``))
+        }
+        const decl = self.w.methods.get(pairKey(tn, m.name))
+        if (decl == null) { return bad(unsupported(m.span, `\`${m.name}\``)) }
+        const parts = self.args(decl.params, args, false, e.span, pre)?
+        let g = ""
+        switch (self.lowerFunction(m.name, tn)) {
+            case d: ShaderFail: return bad(self.calledFrom(d.d, e.span))
+            case s: string:
+                g = s
+                break
+        }
+        const t = self.ety(e)?
+        return Ex.create(ExK.Call(g, parts), t)
+    }
+
+    // `arg()` of `intrinsic`: the next argument, a whole-number literal made a float.
+    function nextArg(it: ArgIter, m: string, e: Expr): Ex || ShaderFail {
+        if (it.at >= it.xs.length) {
+            return bad(unsupported(e.span, `\`${m}\``))
+        }
+        const x = it.xs[it.at]
+        it.at += 1
+        if (x.k is ExK.Int(v)) {
+            return Ex.create(ExK.Float(number(v)), STy.Float)
+        }
+        return x
+    }
+
+    // The methods and operators of `internal.vec` types, as GPU operations.
+    function intrinsic(k: STy, r: Ex, m: string, a: Ex[], e: Expr): Ex || ShaderFail {
+        const n = r.t.width()
+        const it = ArgIter { xs: a }
+        const rt = k
+        const isVec = k is STy.Vec
+        const isMat = k is STy.Mat
+        let c = 0
+        if (k is STy.Vec(vn)) { c = vn }
+        if (k is STy.Mat(mn)) { c = mn }
+        if (m == "__op_add") { return bin(BOp.Add, r, self.nextArg(it, m, e)?, rt) }
+        if (m == "__op_sub") { return bin(BOp.Sub, r, self.nextArg(it, m, e)?, rt) }
+        if (m == "__op_neg") { return Ex.create(ExK.Unary(UOp.Neg, r), rt) }
+        if (isVec && (m == "__op_mul" || m == "mul")) { return bin(BOp.Mul, r, self.nextArg(it, m, e)?, rt) }
+        if (isVec && m == "__op_div") { return bin(BOp.Div, r, self.nextArg(it, m, e)?, rt) }
+        if (isMat && m == "__op_mul") { return bin(BOp.Mul, r, self.nextArg(it, m, e)?, rt) }
+        if (isVec && m == "dot") { return Ex.create(ExK.Builtin("dot", [r, self.nextArg(it, m, e)?]), STy.Float) }
+        if (isVec && c == 3 && m == "cross") { return Ex.create(ExK.Builtin("cross", [r, self.nextArg(it, m, e)?]), STy.Vec(3)) }
+        if (isVec && c == 2 && m == "cross") {
+            const o = self.nextArg(it, m, e)?
+            return bin(BOp.Sub, bin(BOp.Mul, comp(r, "x"), comp(o, "y"), STy.Float), bin(BOp.Mul, comp(r, "y"), comp(o, "x"), STy.Float), STy.Float)
+        }
+        if (isVec && m == "length") { return Ex.create(ExK.Builtin("length", [r]), STy.Float) }
+        if (isVec && m == "lengthSquared") { return Ex.create(ExK.Builtin("dot", [r, r]), STy.Float) }
+        if (isVec && m == "normalized") { return Ex.create(ExK.Builtin("normalize", [r]), rt) }
+        if (isVec && m == "distance") { return Ex.create(ExK.Builtin("distance", [r, self.nextArg(it, m, e)?]), STy.Float) }
+        if (isVec && m == "lerp") {
+            const x = self.nextArg(it, m, e)?
+            const y = self.nextArg(it, m, e)?
+            return Ex.create(ExK.Builtin("mix", [r, x, y]), rt)
+        }
+        if (isVec && c == 2 && m == "perpendicular") {
+            return Ex.create(ExK.Construct([Ex.create(ExK.Unary(UOp.Neg, comp(r, "y")), STy.Float), comp(r, "x")]), STy.Vec(2))
+        }
+        if (isVec && c == 2 && m == "angle") {
+            return Ex.create(ExK.Builtin("atan", [comp(r, "y"), comp(r, "x")]), STy.Float)
+        }
+        if (isVec && c == 3 && m == "extend") { return Ex.create(ExK.Construct([r, self.nextArg(it, m, e)?]), STy.Vec(4)) }
+        if (isVec && c == 4 && m == "xyz") { return Ex.create(ExK.Swizzle(r, "xyz"), STy.Vec(3)) }
+        if (isVec && m == "get") {
+            const i = self.nextArg(it, m, e)?
+            if (i.k is ExK.Int(ci)) {
+                if (ci >= 0 && ci < n) { return Ex.create(ExK.Field(r, COMPONENTS[ci]), STy.Float) }
+            }
+            return Ex.create(ExK.Index(r, i), STy.Float)
+        }
+        if (isMat && m == "transform") { return bin(BOp.Mul, r, self.nextArg(it, m, e)?, STy.Vec(c)) }
+        if (isMat && c == 4 && m == "transformPoint") {
+            self.helper("av_transform_point4")
+            return Ex.create(ExK.Call("av_transform_point4", [r, self.nextArg(it, m, e)?]), STy.Vec(3))
+        }
+        if (isMat && c == 3 && m == "transformPoint") {
+            self.helper("av_transform_point3")
+            return Ex.create(ExK.Call("av_transform_point3", [r, self.nextArg(it, m, e)?]), STy.Vec(2))
+        }
+        if (isMat && m == "transformDirection") {
+            const d = self.nextArg(it, m, e)?
+            const ext = Ex.create(ExK.Construct([d, Ex.create(ExK.Float(0.0), STy.Float)]), STy.Vec(c))
+            return Ex.create(ExK.Swizzle(bin(BOp.Mul, r, ext, STy.Vec(c)), if (c == 4) { "xyz" } else { "xy" }), STy.Vec(c - 1))
+        }
+        if (isMat && m == "column") {
+            const i = self.nextArg(it, m, e)?
+            if (i.k is ExK.Int(v)) {
+                if (v >= 0 && v < c) { return Ex.create(ExK.Column(r, v), STy.Vec(c)) }
+            }
+            return Ex.create(ExK.Index(r, i), STy.Vec(c))
+        }
+        if (isMat && m == "get") {
+            const row = self.nextArg(it, m, e)?
+            const col = self.nextArg(it, m, e)?
+            const column = Ex.create(ExK.Index(r, col), STy.Vec(c))
+            return Ex.create(ExK.Index(column, row), STy.Float)
+        }
+        if (isMat && m == "transposed") { return Ex.create(ExK.Builtin("transpose", [r]), rt) }
+        if (isMat && m == "determinant") { return Ex.create(ExK.Builtin("determinant", [r]), STy.Float) }
+        const shown = if (isVec) { `Vec${c}` } else if (isMat) { `Mat${c}` } else { "this type" }
+        return bad(fail("E0990", e.span, `\`${m}\` of \`${shown}\` cannot run on the GPU`, "not available in a shader function")
+            .note("in shaders: the operators, `dot`, `cross`, `length`, `length_squared`, `normalized`, `distance`, `lerp`, `mul`, `extend`, `xyz`, `get`; for matrices `transform`, `transform_point`, `transform_direction`, `column`, `get`, `transposed`, `determinant`"))
+    }
+
+    function helper(h: string) {
+        if (!self.helpers.includes(h)) {
+            self.helpers.push(h)
+        }
+    }
+}
+
+function fail(code: string, span: Span, msg: string, label: string): Diagnostic => Diagnostic.error(code, msg).primary(span, label)
+
+function unsupported(span: Span, what: string): Diagnostic {
+    return fail("E0990", span, `${what} cannot run on the GPU`, "not available in a shader function")
+        .note("a shader function may use numbers, booleans, `internal.vec` vectors and matrices, `value class` types and fixed-size arrays of these, `Math` functions, `internal.shader`, and other functions that do the same")
+}
+
+const COMPONENTS: string[] = ["x", "y", "z", "w"]
+const COLUMNS: string[] = ["c0", "c1", "c2", "c3"]
+
+function isStorage(t: STy): boolean {
+    if (t is STy.Array(_, n)) { return n == 0 }
+    return false
+}
+
+// The span of the written result type, else of the name.
+function retSpanOf(d: FnDecl): Span {
+    const r = d.ret
+    if (r != null) { return r.span() }
+    return d.name.span
+}
+
+function noStatements(): St[] {
+    const none: St[] = []
+    return none
+}
+
+// At most one statement, a `let` with a value or an assignment.
+function simpleFor(v: St[]): boolean {
+    if (v.length > 1) { return false }
+    for (const s of v) {
+        if (s is St.Let(_, _, _, init)) {
+            if (init == null) { return false }
+        } else if (!(s is St.Assign)) {
+            return false
+        }
+    }
+    return true
+}
+
+function one(t: STy): Ex {
+    if (t is STy.UInt) { return Ex.create(ExK.UInt(u64(1)), STy.UInt) }
+    return Ex.create(ExK.Int(1), STy.Int)
+}
+
+function conv(x: Ex, to: STy): Ex {
+    if (x.k is ExK.Int(v)) {
+        if (to is STy.Float) { return Ex.create(ExK.Float(number(v)), to) }
+        if (to is STy.UInt && v >= 0) { return Ex.create(ExK.UInt(u64(v)), to) }
+    }
+    if (x.t.equals(to)) { return x }
+    return Ex.create(ExK.Construct([x]), to)
+}
+
+function fl(x: Ex): Ex {
+    if (x.k is ExK.Int(v)) { return Ex.create(ExK.Float(number(v)), STy.Float) }
+    if (x.t is STy.Float) { return x }
+    return Ex.create(ExK.Construct([x]), STy.Float)
+}
+
+function flt(parts: Ex[]): Ex[] {
+    const out: Ex[] = []
+    for (const x of parts) { out.push(fl(x)) }
+    return out
+}
+
+function same(g: string, parts: Ex[]): Ex {
+    const pt = if (parts.length > 0) { parts[0].t } else { STy.Float }
+    return Ex.create(ExK.Builtin(g, parts), pt)
+}
+
+function bin(op: BOp, l: Ex, r: Ex, t: STy): Ex => Ex.create(ExK.Binary(op, l, r), t)
+
+// A component of a vector.
+function comp(v: Ex, c: string): Ex => Ex.create(ExK.Field(v, c), STy.Float)
+
+// `Math.round` (halves away from zero, as on every Aevium target): `sign(x) * floor(abs(x) + 0.5)`.
+function round(x: Ex): Ex {
+    const s = Ex.create(ExK.Builtin("sign", [x]), STy.Float)
+    const a = Ex.create(ExK.Builtin("abs", [x]), STy.Float)
+    const f = Ex.create(ExK.Builtin("floor", [Ex.create(ExK.Binary(BOp.Add, a, Ex.create(ExK.Float(0.5), STy.Float)), STy.Float)]), STy.Float)
+    return Ex.create(ExK.Binary(BOp.Mul, s, f), STy.Float)
+}
+
+function binop(op: BinOp): BOp || null {
+    switch (op) {
+        case BinOp.Add: return BOp.Add
+        case BinOp.Sub: return BOp.Sub
+        case BinOp.Mul: return BOp.Mul
+        case BinOp.Div: return BOp.Div
+        case BinOp.Rem: return BOp.Rem
+        case BinOp.Eq: return BOp.Eq
+        case BinOp.Ne: return BOp.Ne
+        case BinOp.Lt: return BOp.Lt
+        case BinOp.Le: return BOp.Le
+        case BinOp.Gt: return BOp.Gt
+        case BinOp.Ge: return BOp.Ge
+        case BinOp.And: return BOp.And
+        case BinOp.Or: return BOp.Or
+        case BinOp.BitAnd: return BOp.BitAnd
+        case BinOp.BitOr: return BOp.BitOr
+        case BinOp.BitXor: return BOp.BitXor
+        case BinOp.Shl: return BOp.Shl
+        case BinOp.Shr: return BOp.Shr
+        case BinOp.UShr: return BOp.UShr
+        default: return null
+    }
+}
+
+// A top-level constant whose value is known while compiling: literals, operators, other names (themselves
+// checked when they are lowered) and struct literals of those.
+function constantExpr(e: Expr): boolean {
+    switch (e.kind) {
+        case ExprKind.Int(_): return true
+        case ExprKind.Float(_): return true
+        case ExprKind.Bool(_): return true
+        case ExprKind.Ident(_): return true
+        case ExprKind.Unary(_, x): return constantExpr(x)
+        case ExprKind.Binary(_, a, b): return constantExpr(a) && constantExpr(b)
+        case ExprKind.StructLit(_, fields):
+            for (const (_, v) of fields) {
+                if (!constantExpr(v)) { return false }
+            }
+            return true
+        case ExprKind.Array(xs): return xs.every((x) => constantExpr(x))
+        case ExprKind.Call(callee, args): return callee.kind is ExprKind.Ident && args.every((a) => constantExpr(a.value))
+        case ExprKind.MethodCall(recv, _, args): return constantExpr(recv) && args.every((a) => constantExpr(a.value))
+        default: return false
+    }
+}
+
+// The written type of parameter `i` (`USIZE_MAX`: the result), with the size of a fixed-size array
+// (`Mods.fixed`).
+function written(d: FnDecl, i: integer): TypeExpr || null {
+    for (const (j, t) of d.mods.fixed) {
+        if (j == i) { return t }
+    }
+    if (i == USIZE_MAX) { return d.ret }
+    if (i < d.params.length) { return d.params[i].ty }
+    return null
+}

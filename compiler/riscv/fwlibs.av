@@ -1,0 +1,455 @@
+// The library of the built-in modules on the firmware targets: the OS-free files of runtime/x86/*.av loaded
+// as hidden modules with the program, their pieces for other systems adapted here, only the functions the
+// program reaches compiled.
+import { Gen, Options, RtUnit, Place, Var, LValue, Loc, Piece, ThumbFail, UNSUPPORTED, normParams, isNoSpan, setFwUserAny, FW_USER_ANY } from "../riscv.av"
+import { Program, Item, Expr, ExprKind, Stmt, StmtKind, Block, InterpPart, Pattern, Ident, Arm, Arg, FnDecl, BinOp, UnOp, NodeId, Param, exprAny, blockAny } from "../ast.av"
+import { Info, Ty, NumKind, FnSig, CallKind, MethodKind, hasParams, pairKey } from "../check.av"
+import { isTuple, randomUse } from "../modules.av"
+import { Diagnostic } from "../diag.av"
+import { Sources, Span } from "../source.av"
+import { avModuleOf, X86_MODULES } from "../stdlib.av"
+import * as fw from "../firmware.av"
+import { Request } from "./enums.av"
+import { TryCtx } from "./heap.av"
+import * as enums from "./enums.av"
+import * as float from "./float.av"
+import * as anys from "./anys.av"
+
+class State {
+    declare {
+        fns: Set<string> = new Set()
+        plain: Map<string, string> = new Map()
+        requested: Set<string> = new Set()
+        queue: string[] = []
+    }
+}
+
+let STATE = State {}
+
+// The modules whose functions come from the files of runtime/x86.
+const MODULES: string[] = ["text", "regex", "random", "bits", "math", "json", "path"]
+
+// The modules that need an operating system: firmware refuses them with a message naming the function (as the
+// C route's `internal.<module> in a freestanding program`).
+const OS_MODULES: string[] = ["fs", "process", "time", "net"]
+
+// (old, new, how many times old must be found) in json.av (the file is shared with x86).
+export const JSON_REPLACE: (string, string, integer)[] = [
+    ("av_alloc(", "av_dyn_alloc(", 7),
+    ("os_load(arr_block(v) + 8)", "os_load(arr_block(v) + 2 * W)", 1),
+    ("const slot = os_load(a + 8) + i * size", "const slot = os_load(a + 2 * W) + i * size", 1),
+    ("os_load(record + 4 * W), os_load(record + 5 * W)", "os_load(record + 7 * W), os_load(record + 8 * W)", 1),
+    // Value types, anys.av `valueFields`: a value block has no record, so its fields come from the table in
+    // the record of the `any` (word 7)
+    ("8 * os_load(f + 3 * W)", "fbytes(f)", 5),
+    ("8 * os_load(fd + 3 * W)", "fbytes(fd)", 4),
+    ("usize(bytes & 255))", "usize(bytes))", 1),
+    // 32-bit code: a field of a value type is read and written by its bytes: `fw_read`, `fw_write`
+    ("let raw = os_load(p)\n            if (os_load(f + 3 * W) == 2) { raw = raw | (os_load(p + 4) << 32) }", "let raw = fw_read(p, os_load(f + 3 * W))", 3),
+    ("os_store(p, raw)\n            if (os_load(f + 3 * W) == 2) { os_store(p + 4, raw >> 32) }", "fw_write(p, os_load(f + 3 * W), raw)", 1),
+    (
+        "os_store(obj + os_load(fd + 2 * W), raw)\n        if (os_load(fd + 3 * W) == 2) { os_store(obj + os_load(fd + 2 * W) + 4, raw >> 32) }",
+        "fw_write(obj + os_load(fd + 2 * W), os_load(fd + 3 * W), raw)",
+        1,
+    ),
+    // A missing field of a value in an `any`: the name is in the `any`'s own record, words 4 and 5
+    ("const record = os_load(obj)\n    rt_lm_panic(", "const record = if (vrow != 0) { rec(o) - 3 * W } else { os_load(obj) }\n    rt_lm_panic(", 1),
+    ("const obj = first_word(o)", "const obj = first_word(o)\n    const vrow = os_load(rec(o) + 7 * W)", 1),
+    ("const obj = first_word(v)", "const obj = first_word(v)\n        const vrow = os_load(rec(v) + 7 * W)", 1),
+    ("const row = dyn_fields(obj)", "const row = if (vrow != 0) { vrow } else { dyn_fields(obj) }", 2),
+    ("os_store(obj, os_load(s + 2 * W))", "if (os_load(s + 2 * W) != 0) { os_store(obj, os_load(s + 2 * W)) }", 2),
+]
+
+// JSON_FW: after the functions, from texts/fwlibs.av
+
+// Does the program use `any` values (what is done on them is json.av's `dyn_*`, anys.av; a `catch` that reads
+// what it caught)? The built-in `Error` class's own `self.cause = cause` does not count: every program has
+// it.
+export function wantsAny(prog: Program, info: Info): boolean {
+    for (const m of info.methods.values()) {
+        if (m is MethodKind.Dyn) { return true }
+    }
+    const builtin: Set<NodeId> = new Set()
+    for (const it of prog.items) {
+        if (it is Item.Impl(im)) {
+            if (im.target.name != "Error" || !isNoSpan(im.target.span)) {
+                continue
+            }
+            for (const m of im.methods) {
+                for (const s of m.body.stmts) {
+                    if (s.kind is StmtKind.Assign(_, target, value, _)) {
+                        builtin.add(target.id)
+                        builtin.add(value.id)
+                    }
+                }
+            }
+        }
+    }
+    for (const (id, t) of info.types) {
+        if (t is Ty.Dyn && !builtin.has(id)) { return true }
+    }
+    return genericContainerEq(prog, info) || valueWithContainer(info)
+}
+
+// Does a `value class` hold an array, a Map, a Set or a tuple in a field (not a fixed-size array, compared by
+// its bytes)?
+function valueWithContainer(info: Info): boolean {
+    for (const s of info.valueTypes.values()) {
+        const si = info.structs.get(s)
+        if (si == null) { continue }
+        for (const (n, t) of si!.fields) {
+            if (fieldContainer(t) && !info.fixedFields.has(pairKey(s, n))) { return true }
+        }
+    }
+    return false
+}
+
+function fieldContainer(t: Ty): boolean {
+    if (t is Ty.Nullable(x)) { return fieldContainer(x) }
+    if (t is Ty.Array) { return true }
+    if (t is Ty.App(n, _)) { return n == "Map" || n == "Set" || isTuple(n) }
+    if (t is Ty.Struct(n)) { return isTuple(n) }
+    return false
+}
+
+// Does generic code compare (`==`, `!=`) values of an array, map, set or tuple type that holds a type
+// parameter (`a: T[]`)?
+function genericContainerEq(prog: Program, info: Info): boolean {
+    for (const it of prog.items) {
+        if (it is Item.Fn(d)) {
+            if (blockAny(d.body, (x) => containerEqNode(x, info))) { return true }
+        } else if (it is Item.Impl(im)) {
+            for (const d of im.methods) {
+                if (blockAny(d.body, (x) => containerEqNode(x, info))) { return true }
+            }
+        }
+    }
+    return false
+}
+
+// A lambda's body too: `includes` in generic code is `any((e) => e == x)`, check_decided.av.
+function containerEqNode(x: Expr, info: Info): boolean {
+    if (x.kind is ExprKind.Binary(op, a, b)) {
+        if (op == BinOp.Eq || op == BinOp.Ne) { return containerTy(info.types.get(a.id)) || containerTy(info.types.get(b.id)) }
+        return false
+    }
+    if (x.kind is ExprKind.Lambda(_, _, body)) { return exprAny(body, (y) => containerEqNode(y, info)) }
+    return false
+}
+
+function containerTy(t0: Ty || null): boolean {
+    if (t0 == null) { return false }
+    const t = t0!
+    if (t is Ty.Nullable(x)) { return containerTy(x) }
+    if (t is Ty.Param) { return true }
+    if (t is Ty.Array) { return hasParams(t) }
+    if (t is Ty.App(n, _)) { return (n == "Map" || n == "Set" || isTuple(n)) && hasParams(t) }
+    return false
+}
+
+// The functions of runtime/thumb/libm.av (`lm_<name>`).
+const LIBM: string[] = ["sin", "cos", "tan", "atan", "asin", "acos", "atan2", "exp", "log", "log2", "log10", "cbrt", "hypot", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "sign", "clamp", "gcd", "lcm"]
+
+// Does the program call a function of the library written in Aevium for the other targets?
+export function wantsLibs(prog: Program, info: Info): boolean {
+    const any = userAnyOf(prog, info)
+    setFwUserAny(any)
+    for (const c of info.calls.values()) {
+        if (c is CallKind.Std(f) && servedByLib(f.module)) { return true }
+    }
+    return any
+}
+
+// What `wantsLibs` keeps for `userAny`: does the program use `any` values, or `internal.json` (json.av reads
+// the longer class records, anys.av `classRecordMore`)?
+export function userAnyOf(prog: Program, info: Info): boolean {
+    let json = false
+    for (const c of info.calls.values()) {
+        if (c is CallKind.Std(f) && f.module == "json") { json = true }
+    }
+    return wantsAny(prog, info) || json
+}
+
+// Are the functions of `module` in the files of runtime/x86 (main.av `earlyLib`, `callsLibrary`)?
+export function servedByLib(module: string): boolean => MODULES.includes(module)
+
+// Does the program itself (not the hidden modules) use `any` values (anys.av `on`)?
+export function userAny(prog: Program, info: Info): boolean {
+    const libs = STATE.fns.size > 0
+    return if (libs) { FW_USER_ANY } else { wantsAny(prog, info) }
+}
+
+export function init(prog: Program, sources: Sources) {
+    STATE = State {}
+    for (const it of prog.items) {
+        if (!(it is Item.Fn)) { continue }
+        if (it is Item.Fn(f)) {
+            if (!isLibFile(sources, f.name.span.file)) {
+                continue
+            }
+            STATE.fns.add(f.name.name)
+            const plain = f.name.name.split("$")[0]
+            if (!STATE.plain.has(plain)) {
+                STATE.plain.set(plain, f.name.name)
+            }
+        }
+    }
+}
+
+function isLibFile(sources: Sources, file: integer): boolean {
+    if (file < 0 || file >= sources.files.length) { return false }
+    const f = sources.files[file]
+    const m = avModuleOf(f.path)
+    return m != null && X86_MODULES.includes(m!)
+}
+
+export function isLib(name: string): boolean => STATE.fns.has(name)
+
+export function reach(name: string) {
+    if (STATE.fns.has(name) && !STATE.requested.has(name)) {
+        STATE.requested.add(name)
+        STATE.queue.push(name)
+    }
+}
+
+export function next(): string || null {
+    if (STATE.queue.length == 0) { return null }
+    return STATE.queue.pop()
+}
+
+export function idle(): boolean => STATE.queue.length == 0
+
+function plainToInternal(plain: string): string || null => STATE.plain.get(plain)
+
+// The internal name of the library function `plain` (json.av's `dyn_index`, ...: anys.av).
+export function internal(plain: string): string || null => plainToInternal(plain)
+
+// Has the library function `plain` been reached (it is compiled)?
+export function reached(plain: string): boolean {
+    const n = STATE.plain.get(plain)
+    return n != null && STATE.requested.has(n!)
+}
+
+function countOf(s: string, x: string): integer => s.split(x).length - 1
+
+// The adapted text of a hidden module: `mem.alloc/free` become `fw_alloc/fw_free` (defined at the end of the
+// file).
+export function adaptLib(module: string, text0: string): string {
+    let text = literalPanics(text0)
+    if (module == "x86_json") {
+        // anys.av: av_alloc takes the flags too here
+        for (const (old, nw, count) of JSON_REPLACE) {
+            const found = countOf(text, old)
+            if (found != count) {
+                return `${text}\n// firmware libs: \`${old}\` was found ${found} times, not ${count}\nlet fw_libs_replace_failed: integer = "${old}"\n`
+            }
+            text = text.replaceAll(old, nw)
+        }
+        text += JSON_FW
+    }
+    if (module == "x86_text" || module == "x86_math" || module == "x86_regex" || module == "x86_json") {
+        text = text.replaceAll("mem.alloc(", "fw_alloc(").replaceAll("mem.free(", "fw_free(")
+        text = text.replaceAll("mem.stringAt(", "fw_string_at(")
+        // Firmware has no tasks: regex.av's caches are the main task's
+        text = text.replaceAll("__main_task()", "true")
+        text += FW_ALLOC_TEXT
+    } else if (module == "x86_path") {
+        // Pure text; the current folder, which `path.relative` uses for a relative path that climbs, is the
+        // root: firmware has no folders.
+        const old = "function cwd(): string {"
+        if (countOf(text, old) != 1) {
+            return `${text}\nlet fw_libs_replace_failed: integer = "path.av changed"\n`
+        }
+        text = text.replaceAll(old, "function cwd(): string => \"/\"\n\nfunction cwd_os(): string {")
+        text = text.replaceAll("mem.alloc(", "fw_alloc(").replaceAll("mem.free(", "fw_free(").replaceAll("mem.stringAt(", "fw_string_at(")
+        text += FW_ALLOC_TEXT
+    }
+    return text
+}
+
+// The text appended to text, math, regex, json and path in `adaptLib`.
+const FW_ALLOC_TEXT = "\nextern function av_fw_alloc(n: usize): usize\nextern function av_mkstr(p: usize, n: usize): string\nfunction fw_alloc(n: integer): integer => integer(av_fw_alloc(usize(n)))\nfunction fw_free(p: integer) {\n}\nfunction fw_string_at(p: integer, n: integer): string {\n    if (n <= 0) { return \"\" }\n    const q = fw_alloc(n)\n    mem.copy(q, p, n)\n    return av_mkstr(usize(q), usize(n))\n}\n"
+
+function rtCall(g: Gen, e: Expr, args: Arg[], label: string, ps: Ty[]) {
+    const params: (string, Ty)[] = []
+    for (let k = 0; k < ps.length; k++) {
+        params.push((`a${k}`, ps[k]))
+    }
+    g.callWith(label, 0, null, args, params, [], e.span)
+}
+
+// `module.name(args)` that the library works out (false: not one of them).
+export function libStd(g: Gen, e: Expr, module: string, name: string, args: Arg[]): boolean {
+    if (module == "math" && LIBM.includes(name)) {
+        const t = if (name == "gcd" || name == "lcm") { Ty.Int } else { Ty.Float }
+        const ps: Ty[] = []
+        for (let k = 0; k < args.length; k++) { ps.push(t) }
+        rtCall(g, e, args, `rt_lm_${name}`, ps)
+        return true
+    }
+    if (module == "bits" && ["band", "bor", "bxor", "bnot", "shl", "shr", "ushr"].includes(name)) {
+        const ps: Ty[] = []
+        for (let k = 0; k < args.length; k++) { ps.push(Ty.Int) }
+        rtCall(g, e, args, `rt_lm_b_${name}`, ps)
+        return true
+    }
+    // `random.bytes` and `Math.random()` need the system's random source, which firmware does not have
+    if (OS_MODULES.includes(module) || (module == "path" && name == "absolute") || module == "random" || (module == "math" && name == "random")) {
+        // A function of lib/crypto/random.av: the program's own use of it, when there is one
+        const own = randomUse(e.span)
+        const what = if (own != null) { `random.${own!.0}` } else if (module == "math") { "Math.random" } else { `${module}.${name}` }
+        const at = if (own != null) { own!.1 } else { e.span }
+        const why = if (module == "path") { "needs a current folder, and firmware has no operating system" } else if (module == "random" || module == "math") { "needs the random source of an operating system, which firmware does not have (for repeatable numbers use `random.seeded(n)`, e.g. with a value read from the board)" } else { "needs an operating system" }
+        g.diags.push(
+            Diagnostic.error(UNSUPPORTED, `not supported by firmware: \`${what}\` ${why}`)
+                .primary(at, "firmware (`--board`) has no operating system")
+                .help(if (module == "random" || module == "math") { "built through C (`-t native --board ...`) a program can give the board's random number generator to `random.setSource`" } else { "the C route refuses `internal.fs`, `internal.process`, `internal.time` in firmware too; run this program on a host instead" }),
+        )
+        return true
+    }
+    // `json.parse` where a type is expected: `json_parse_as` with its schema, anys.av
+    if (module == "json" && name == "parse" && args.length == 1) {
+        const t = g.info.jsonTargets.get(e.id)
+        if (t != null) {
+            return anys.jsonParseTyped(g, e, args[0].value, t!)
+        }
+    }
+    const internal0 = plainToInternal(`${module}_${name}`)
+    if (internal0 == null) { return false }
+    const internalName = internal0!
+    const sig0 = g.info.fns.get(internalName)
+    if (sig0 == null) { return false }
+    const sig = sig0!
+    if (sig.tparams.length > 0) {
+        enums.genericCall(g, e, internalName, args)
+        return true
+    }
+    if (sig.variadic) {
+        return false
+    }
+    const params = normParams(sig.params)
+    const label = g.flabel(internalName)
+    g.callWith(label, 0, null, args, params, sig.defaults, e.span)
+    return true
+}
+
+// `math.PI` and the other constants of the built-in library.
+export function stdConst(g: Gen, e: Expr, n: string, t: Ty) {
+    const cut = if (n.lastIndexOf(".") > n.lastIndexOf(":")) { n.lastIndexOf(".") } else { n.lastIndexOf(":") }
+    const last = n.slice(cut + 1)
+    let v = 0.0
+    if (last == "PI") {
+        v = 3.141592653589793
+    } else if (last == "TAU") {
+        v = 6.283185307179586
+    } else if (last == "E") {
+        v = 2.718281828459045
+    } else if (last == "INFINITY") {
+        v = 1.0 / 0.0
+    } else if (last == "NAN") {
+        v = Math.NAN
+    } else {
+        g.unsupported(e.span, `\`${n}\``)
+        return
+    }
+    float.floatConst(g, v, Ty.Float, false)
+    g.convert(Ty.Float, t)
+}
+
+// The firmware's `panic` takes a message written in the program as text, so a message built at run time goes
+// to `rt_lm_panic`.
+function literalPanics(text: string): string {
+    const out: string[] = []
+    let rest = text
+    while (true) {
+        const at = rest.indexOf("panic(`")
+        if (at < 0) { break }
+        const bodyStart = at + 7
+        const end = rest.slice(bodyStart).indexOf("`)")
+        if (end < 0) { break }
+        const body = rest.slice(bodyStart, bodyStart + end)
+        out.push(rest.slice(0, at))
+        out.push(if (body.includes("$" + "{")) { "rt_lm_panic(`" } else { "panic(`" })
+        out.push(body)
+        out.push("`)")
+        rest = rest.slice(bodyStart + end + 2)
+    }
+    out.push(rest)
+    const o = out.join("").replaceAll("panic(\"invalid regular expression `\" + pat + \"`\")", "rt_lm_panic(\"invalid regular expression `\" + pat + \"`\")")
+    return if (o.includes("rt_lm_panic(")) { o + "\nextern function rt_lm_panic(msg: string)\n" } else { o }
+}
+
+// An expression whose evaluation cannot change a variable or call anything: `t op= e` may read the target
+// before it.
+export function effectFree(e: Expr, callsOk: boolean): boolean {
+    switch (e.kind) {
+        case ExprKind.Int(_): return true
+        case ExprKind.Float(_): return true
+        case ExprKind.Bool(_): return true
+        case ExprKind.Str(_): return true
+        case ExprKind.Ident(_): return true
+        case ExprKind.Unary(_, x): return effectFree(x, callsOk)
+        case ExprKind.Field(x, _): return effectFree(x, callsOk)
+        case ExprKind.Binary(_, a, b): return effectFree(a, callsOk) && effectFree(b, callsOk)
+        case ExprKind.Index(a, b): return effectFree(a, callsOk) && effectFree(b, callsOk)
+        case ExprKind.Call(callee, args):
+            if (!callsOk) { return false }
+            return effectFree(callee, true) && args.every((a) => effectFree(a.value, true))
+        case ExprKind.MethodCall(recv, _, args):
+            if (!callsOk) { return false }
+            return effectFree(recv, true) && args.every((a) => effectFree(a.value, true))
+        case ExprKind.New(_, args):
+            if (!callsOk) { return false }
+            return args.every((a) => effectFree(a.value, true))
+        default: return false
+    }
+}
+
+// Appended to json.av: the bytes of a field of a value type, read and written by the 32-bit code; `fbytes`
+// for the 64-bit code.
+export const JSON_FW: string = [
+    `\n`,
+    `function fbytes(f: integer): integer {\n`,
+    `    const w = os_load(f + 3 * W)\n`,
+    `    if (w >= 65536) { return w - 65536 }\n`,
+    `    return 8 * w\n`,
+    `}\n`,
+    `\n`,
+    `function fw_read(p: integer, code: integer): integer {\n`,
+    `    if (code < 65536) {\n`,
+    `        let raw = os_load(p)\n`,
+    `        if (code == 2) { raw = raw | (os_load(p + 4) << 32) }\n`,
+    `        return raw\n`,
+    `    }\n`,
+    `    const bytes = code - 65536\n`,
+    `    if ((bytes & 1024) != 0) { return p }\n`,
+    `    const n = bytes & 255\n`,
+    `    const signed = (bytes & 512) != 0\n`,
+    `    if (n == 1) { return if (signed) { integer(mem.readI8(p)) } else { integer(mem.readU8(p)) } }\n`,
+    `    if (n == 2) { return if (signed) { integer(mem.readI16(p)) } else { integer(mem.readU16(p)) } }\n`,
+    `    if (n == 4) { return if (signed) { integer(mem.readI32(p)) } else { os_load(p) } }\n`,
+    `    return os_load(p) | (os_load(p + 4) << 32)\n`,
+    `}\n`,
+    `\n`,
+    `function fw_write(p: integer, code: integer, raw: integer) {\n`,
+    `    if (code < 65536) {\n`,
+    `        os_store(p, raw)\n`,
+    `        if (code == 2) { os_store(p + 4, raw >> 32) }\n`,
+    `        return\n`,
+    `    }\n`,
+    `    const bytes = code - 65536\n`,
+    `    if ((bytes & 1024) != 0) {\n`,
+    `        mem.copy(p, raw, bytes >> 12)\n`,
+    `        return\n`,
+    `    }\n`,
+    `    const n = bytes & 255\n`,
+    `    if (n == 1) {\n`,
+    `        mem.writeU8(p, u8(raw & 0xFF))\n`,
+    `    } else if (n == 2) {\n`,
+    `        mem.writeU16(p, u16(raw & 0xFFFF))\n`,
+    `    } else {\n`,
+    `        os_store(p, raw)\n`,
+    `        if (n == 8) { os_store(p + 4, raw >> 32) }\n`,
+    `    }\n`,
+    `}\n`,
+].join("")

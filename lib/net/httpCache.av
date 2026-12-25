@@ -1,0 +1,1009 @@
+//! A private HTTP cache in memory (RFC 9111): which answers are kept, how long they are fresh, how to ask again.
+//!
+//! `http.send` uses it through its `cache` option. By hand, around one request:
+//!
+//! ```text
+//! const d = cache.prepare("GET", url, requestHeaders)
+//! if (d.action == "use") { return d.response }
+//! // "validate": send with d.conditional added to the headers; "miss": send as it is; "unsatisfiable": answer 504
+//! const sentAt = time.now()
+//! const answer = ... // a `Stored` made from the network answer
+//! return cache.handle("GET", url, requestHeaders, answer, sentAt)
+//! ```
+import * as ck from internal.cookies
+import * as time from internal.time
+import * as text from internal.text
+import * as digest from internal.digest
+
+const SECOND = 1000
+
+/**
+ * An answer as the cache keeps and gives it (the same parts as `http.Response`; `http.send` converts, so this
+ * module does not import `internal.http`). `headers` have lower case names.
+ */
+export class Stored {
+    declare {
+        status: integer
+        reason: string
+        headers: Map<string, string>
+        body: string
+        data: u8[]
+    }
+}
+
+/**
+ * What to do with a request: `action` is `"use"` (give `response`), `"validate"`, `"miss"` (send it as it is)
+ * or `"unsatisfiable"`. `age` is the stored answer's age in seconds (0 for a miss), `stale` whether a "use"
+ * answer is past its freshness (allowed by `max-stale`).
+ */
+export class Decision {
+    declare {
+        action: string
+        response?: Stored
+        conditional: Map<string, string>
+        age: integer
+        stale: boolean
+        /**
+         * A "use" answer that is stale within its `stale-while-revalidate` (RFC 5861): give it, and
+         * revalidate it soon (`conditional` holds the headers; the cache lists it in `takeDue`).
+         */
+        revalidate: boolean
+    }
+
+    constructor(action: string) {
+        this.action = action
+        this.conditional = new Map()
+        this.age = 0
+        this.stale = false
+        this.revalidate = false
+    }
+}
+
+class Entry {
+    declare {
+        key: string
+        vary: Map<string, string>
+        // Whose answer it is: `Cache.userOf`
+        user: string
+        status: integer
+        reason: string
+        headers: Map<string, string>
+        body: string
+        data: u8[]
+        requestTime: integer
+        responseTime: integer
+        lastUsed: integer
+        seq: integer
+        size: integer
+        // A 206 kept for later: `data` has `total` bytes, of which the inclusive ranges `have` came
+        partial: boolean
+        total: integer
+        have: (integer, integer)[]
+    }
+
+    constructor(key: string, status: integer, reason: string, headers: Map<string, string>, body: string, data: u8[]) {
+        this.partial = false
+        this.total = 0
+        this.have = []
+        this.key = key
+        this.vary = new Map()
+        this.user = ""
+        this.status = status
+        this.reason = reason
+        this.headers = headers
+        this.body = body
+        this.data = data
+        this.requestTime = 0
+        this.responseTime = 0
+        this.lastUsed = 0
+        this.seq = 0
+        this.size = 0
+    }
+}
+
+/**
+ * The directives of a `Cache-Control` value, names in lower case, each with its argument (`""` when it has
+ * none; quotes removed). A `max-age` or `s-maxage` given twice with different values counts as 0 (err toward
+ * stale, RFC 9111 section 4.2.1).
+ */
+export function parseCacheControl(value: string): Map<string, string> {
+    const out: Map<string, string> = new Map()
+    // Split at commas outside quotes
+    const parts: string[] = []
+    let cur = ""
+    let quoted = false
+    for (const ch of value) {
+        if (ch == "\"") {
+            quoted = !quoted
+            cur += ch
+        } else if (ch == "," && !quoted) {
+            parts.push(cur)
+            cur = ""
+        } else {
+            cur += ch
+        }
+    }
+    parts.push(cur)
+    for (const p of parts) {
+        const t = p.trim()
+        if (t == "") {
+            continue
+        }
+        let name = t
+        let arg = ""
+        const eq = t.indexOf("=")
+        if (eq >= 0) {
+            name = t.slice(0, eq).trim()
+            arg = t.slice(eq + 1).trim()
+            if (arg.length >= 2 && arg.startsWith("\"") && arg.endsWith("\"")) {
+                arg = arg.slice(1, arg.length - 1)
+            }
+        }
+        name = name.toLowerCase()
+        const before = out.get(name)
+        if (before != null && before != arg && (name == "max-age" || name == "s-maxage")) {
+            arg = "0"
+        }
+        if (before == null || name == "max-age" || name == "s-maxage") {
+            out.set(name, arg)
+        }
+    }
+    return out
+}
+
+// delta-seconds: digits only (huge numbers are capped), else -1.
+function deltaSeconds(s: string): integer {
+    if (s == "") {
+        return -1
+    }
+    for (const ch of s) {
+        const c = ch.codePointAt(0)
+        if (c < 48 || c > 57) {
+            return -1
+        }
+    }
+    if (s.length > 10) {
+        return 2147483648
+    }
+    return integer(s)
+}
+
+function lowerHeaders(h: Map<string, string>): Map<string, string> {
+    const out: Map<string, string> = new Map()
+    for (const k of h.keys()) {
+        out.set(k.toLowerCase(), h.get(k) ?? "")
+    }
+    return out
+}
+
+function normValue(v: string): string {
+    const words: string[] = []
+    for (const w of v.split(" ")) {
+        const t = w.trim()
+        if (t != "") {
+            words.push(t)
+        }
+    }
+    return words.join(" ")
+}
+
+function copyResponse(r: Stored): Stored {
+    const hs: Map<string, string> = new Map()
+    for (const k of r.headers.keys()) {
+        hs.set(k, r.headers.get(k) ?? "")
+    }
+    return Stored { status: r.status, reason: r.reason, headers: hs, body: r.body, data: r.data.slice(0) }
+}
+
+function cutFragment(url: string): string {
+    const h = url.indexOf("#")
+    return if (h >= 0) { url.slice(0, h) } else { url }
+}
+
+// Statuses that may be kept with only a heuristic lifetime (RFC 9110 section 15.1).
+const HEURISTIC_STATUSES = [200, 203, 204, 300, 301, 308, 404, 405, 410, 414, 501]
+
+function inList(xs: integer[], x: integer): boolean {
+    for (const v of xs) {
+        if (v == x) {
+            return true
+        }
+    }
+    return false
+}
+
+// The parts of a header-value list ("a, b") in lower case.
+function listOf(v: string): string[] {
+    const out: string[] = []
+    for (const p of v.split(",")) {
+        const t = p.trim().toLowerCase()
+        if (t != "") {
+            out.push(t)
+        }
+    }
+    return out
+}
+
+// A `Range` header of one byte range: (first, last) with last -1 for "to the end", or (-1, n) for the last n
+// bytes; null for anything else.
+function parseRange(v: string): (integer, integer) || null {
+    const t = v.trim()
+    if (!t.toLowerCase().startsWith("bytes=")) {
+        return null
+    }
+    const spec = t.slice(6).trim()
+    if (spec.includes(",")) {
+        return null
+    }
+    const dash = spec.indexOf("-")
+    if (dash < 0) {
+        return null
+    }
+    const a = spec.slice(0, dash).trim()
+    const b = spec.slice(dash + 1).trim()
+    if (a == "") {
+        const n = deltaSeconds(b)
+        return if (n <= 0) { null } else { (-1, n) }
+    }
+    const first = deltaSeconds(a)
+    if (first < 0) {
+        return null
+    }
+    if (b == "") {
+        return (first, -1)
+    }
+    const last = deltaSeconds(b)
+    if (last < first) {
+        return null
+    }
+    return (first, last)
+}
+
+// A `Content-Range` of a 206 (`bytes first-last/total`): null unless all three numbers are there.
+function parseContentRange(v: string): (integer, integer, integer) || null {
+    const t = v.trim()
+    if (!t.toLowerCase().startsWith("bytes ")) {
+        return null
+    }
+    const rest = t.slice(6).trim()
+    const slash = rest.indexOf("/")
+    const dash = rest.indexOf("-")
+    if (slash < 0 || dash < 0 || dash > slash) {
+        return null
+    }
+    const first = deltaSeconds(rest.slice(0, dash))
+    const last = deltaSeconds(rest.slice(dash + 1, slash))
+    const total = deltaSeconds(rest.slice(slash + 1))
+    if (first < 0 || last < first || total <= last) {
+        return null
+    }
+    return (first, last, total)
+}
+
+// A strong entity tag: not `W/`.
+function strongTag(v: string || null): boolean => v != null && v.startsWith("\"")
+
+// The bytes of an answer: `data`, or the text of `body`.
+function bytesOf(data: u8[], body: string): u8[] => if (data.length > 0 || body == "") { data } else { text.toBytes(body) }
+
+/**
+ * An answer handed out stale under `stale-while-revalidate`, whose revalidation is owed: the address and the
+ * request's headers. `http.revalidate(cache)` sends them; by hand, send a `GET` with these headers and
+ * `Cache-Control: max-age=0` and give the answer to `handle`.
+ */
+export class Due {
+    declare {
+        url: string
+        headers: Map<string, string>
+    }
+}
+
+/** The cache. */
+export class Cache {
+    declare {
+        maxBytes: integer
+        maxEntryBytes: integer
+        heuristicPercent: integer
+        heuristicMaxMs: integer
+        shared: boolean
+        oneUser: boolean
+        entries: Entry[]
+        bytes: integer
+        counter: integer
+        private due: Due[]
+    }
+
+    constructor(maxBytes: integer = 33554432) {
+        this.due = []
+        this.maxBytes = maxBytes
+        this.maxEntryBytes = maxBytes / 4
+        this.heuristicPercent = 10
+        this.heuristicMaxMs = 86400000
+        this.shared = false
+        this.oneUser = false
+        this.entries = []
+        this.bytes = 0
+        this.counter = 0
+    }
+
+    /** The number of stored answers (a URL with several `Vary` variants counts each). */
+    get size(): integer => this.entries.length
+
+    /** The bytes the stored answers take (as the cap counts them). */
+    get usedBytes(): integer => this.bytes
+
+    function clear() {
+        this.entries = []
+        this.bytes = 0
+        this.due = []
+    }
+
+    // The numbers of RFC 9111 section 4.2.
+
+    function dateValue(e: Entry): integer {
+        const d = e.headers.get("date")
+        if (d != null) {
+            const t = ck.parseCookieDate(d)
+            if (t != null) {
+                return t
+            }
+        }
+        return e.responseTime
+    }
+
+    /** Seconds of age of a stored answer now (RFC 9111 section 4.2.3), as milliseconds. */
+    function currentAgeMs(e: Entry, now: integer): integer {
+        const date = this.dateValue(e)
+        let apparent = e.responseTime - date
+        if (apparent < 0) {
+            apparent = 0
+        }
+        const ageHeader = deltaSeconds(e.headers.get("age") ?? "")
+        const ageValue = if (ageHeader < 0) { 0 } else { ageHeader * SECOND }
+        const corrected = ageValue + (e.responseTime - e.requestTime)
+        const initial = if (apparent > corrected) { apparent } else { corrected }
+        return initial + (now - e.responseTime)
+    }
+
+    /**
+     * How long the answer is fresh, in milliseconds (RFC 9111 section 4.2.1): `s-maxage` (shared only),
+     * `max-age`, `Expires` less `Date`, else a heuristic from `Last-Modified`, else 0.
+     */
+    function lifetimeMs(e: Entry): integer {
+        const cc = parseCacheControl(e.headers.get("cache-control") ?? "")
+        if (this.shared) {
+            const s = cc.get("s-maxage")
+            if (s != null) {
+                const n = deltaSeconds(s)
+                return if (n < 0) { 0 } else { n * SECOND }
+            }
+        }
+        const m = cc.get("max-age")
+        if (m != null) {
+            const n = deltaSeconds(m)
+            return if (n < 0) { 0 } else { n * SECOND }
+        }
+        const ex = e.headers.get("expires")
+        if (ex != null) {
+            const t = ck.parseCookieDate(ex)
+            if (t == null) {
+                return 0
+            }
+            const life = t - this.dateValue(e)
+            return if (life < 0) { 0 } else { life }
+        }
+        const lm = e.headers.get("last-modified")
+        if (lm != null && inList(HEURISTIC_STATUSES, e.status)) {
+            const t = ck.parseCookieDate(lm)
+            const d = this.dateValue(e)
+            if (t != null && d > t) {
+                const guess = (d - t) * this.heuristicPercent / 100
+                return if (guess > this.heuristicMaxMs) { this.heuristicMaxMs } else { guess }
+            }
+        }
+        return 0
+    }
+
+    /**
+     * Whether an answer to this request may be kept (RFC 9111 section 3): a `GET`, a status that may be
+     * cached, no `no-store` on either side, no `Vary: *`, something to reuse, no `private` in a shared cache,
+     * and no 206 or 304.
+     */
+    function storable(method: string, requestHeaders: Map<string, string>, response: Stored): boolean {
+        if (method.toUpperCase() != "GET") {
+            return false
+        }
+        const rq = lowerHeaders(requestHeaders)
+        const rs = lowerHeaders(response.headers)
+        const rcc = parseCacheControl(rq.get("cache-control") ?? "")
+        const cc = parseCacheControl(rs.get("cache-control") ?? "")
+        if (rcc.has("no-store") || cc.has("no-store")) {
+            return false
+        }
+        if (response.status < 200 || response.status > 599 || response.status == 206 || response.status == 304) {
+            return false
+        }
+        if (this.shared && cc.has("private")) {
+            return false
+        }
+        if (this.shared && rq.has("authorization") && !(cc.has("public") || cc.has("s-maxage") || cc.has("must-revalidate"))) {
+            return false
+        }
+        if (listOf(rs.get("vary") ?? "").includes("*")) {
+            return false
+        }
+        if (rs.has("content-range")) {
+            return false
+        }
+        const explicit = cc.has("max-age") || rs.has("expires") || (this.shared && cc.has("s-maxage"))
+        if (!explicit && !cc.has("public") && !inList(HEURISTIC_STATUSES, response.status)) {
+            return false
+        }
+        // Something to reuse: a lifetime above 0, or a validator to ask with
+        const probe = new Entry("", response.status, response.reason, rs, "", [])
+        probe.requestTime = 0
+        probe.responseTime = 0
+        const validator = rs.has("etag") || rs.has("last-modified")
+        if (cc.has("no-cache")) {
+            return validator
+        }
+        return this.lifetimeMs(probe) > 0 || validator
+    }
+
+    // Whose answer a request gets: a digest of its `Authorization` and `Cookie` ("" without them, and in a
+    // cache with other rules). Not the values themselves: what is stored should not hold secrets.
+    function userOf(rq: Map<string, string>): string {
+        const auth = rq.get("authorization")
+        const cookie = rq.get("cookie")
+        if (this.shared || this.oneUser || (auth == null && cookie == null)) {
+            return ""
+        }
+        const a = auth ?? ""
+        return digest.hex(digest.sha256(text.toBytes(`${a.length} ${a} ${cookie ?? ""}`)))
+    }
+
+    // The entry for this url and user whose Vary headers match the request, or -1.
+    function findEntry(key: string, rq: Map<string, string>): integer {
+        const user = this.userOf(rq)
+        for (let i = 0; i < this.entries.length; i += 1) {
+            const e = this.entries[i]
+            if (e.key != key || e.user != user) {
+                continue
+            }
+            // Not `match`: a project for language 0.6 reads the library too, and there it is a keyword
+            let varyAgrees = true
+            for (const name of e.vary.keys()) {
+                if (normValue(rq.get(name) ?? "") != (e.vary.get(name) ?? "")) {
+                    varyAgrees = false
+                }
+            }
+            if (varyAgrees) {
+                return i
+            }
+        }
+        return -1
+    }
+
+    function entrySize(e: Entry): integer {
+        let n = e.data.length + e.body.length + 256
+        for (const k of e.headers.keys()) {
+            n += k.length + (e.headers.get(k) ?? "").length + 4
+        }
+        return n
+    }
+
+    function removeAt(i: integer) {
+        this.bytes -= this.entries[i].size
+        this.entries.remove(i)
+    }
+
+    // Drops the least recently used answers until the cap holds (never the one at `keep`).
+    function trim(keep: Entry) {
+        while (this.bytes > this.maxBytes) {
+            let at = -1
+            for (let i = 0; i < this.entries.length; i += 1) {
+                if (this.entries[i] === keep) {
+                    continue
+                }
+                if (at < 0 || this.entries[i].lastUsed < this.entries[at].lastUsed || (this.entries[i].lastUsed == this.entries[at].lastUsed && this.entries[i].seq < this.entries[at].seq)) {
+                    at = i
+                }
+            }
+            if (at < 0) {
+                break
+            }
+            this.removeAt(at)
+        }
+    }
+
+    function put(key: string, rq: Map<string, string>, response: Stored, requestTime: integer, responseTime: integer): boolean {
+        const rs = lowerHeaders(response.headers)
+        const e = new Entry(key, response.status, response.reason, rs, response.body, response.data.slice(0))
+        e.user = this.userOf(rq)
+        for (const name of listOf(rs.get("vary") ?? "")) {
+            e.vary.set(name, normValue(rq.get(name) ?? ""))
+        }
+        e.requestTime = requestTime
+        e.responseTime = responseTime
+        e.lastUsed = responseTime
+        e.size = this.entrySize(e)
+        if (e.size > this.maxEntryBytes || e.size > this.maxBytes) {
+            // Too big to keep: and the older answer for the same request is out of date
+            const old = this.findEntry(key, rq)
+            if (old >= 0) {
+                this.removeAt(old)
+            }
+            return false
+        }
+        const old = this.findEntry(key, rq)
+        if (old >= 0) {
+            this.removeAt(old)
+        }
+        this.counter += 1
+        e.seq = this.counter
+        this.entries.push(e)
+        this.bytes += e.size
+        this.trim(e)
+        return true
+    }
+
+    function build(e: Entry, method: string, now: integer): Stored {
+        const hs: Map<string, string> = new Map()
+        for (const k of e.headers.keys()) {
+            hs.set(k, e.headers.get(k) ?? "")
+        }
+        hs.set("age", `${this.currentAgeMs(e, now) / SECOND}`)
+        const head = method.toUpperCase() == "HEAD"
+        return Stored { status: e.status, reason: e.reason, headers: hs, body: if (head) { "" } else { e.body }, data: if (head) { [] } else { e.data.slice(0) } }
+    }
+
+    /**
+     * The part of a stored answer a request asks for: (-1, -1) for all of it, (first, last) for one byte
+     * range of a `Range` header (RFC 9110 section 14), or null when this entry cannot answer it. An
+     * `If-Range` that does not name the stored answer (its strong `ETag`, or its `Last-Modified` as written)
+     * asks for all of it.
+     */
+    function rangeFor(e: Entry, rq: Map<string, string>): (integer, integer) || null {
+        const rv = rq.get("range")
+        let whole = rv == null
+        if (!whole) {
+            const ir = rq.get("if-range")
+            if (ir != null) {
+                const tag = e.headers.get("etag")
+                const lm = e.headers.get("last-modified")
+                const named = if (ir.startsWith("\"")) { strongTag(tag) && tag == ir } else { lm != null && lm == ir }
+                if (!named) {
+                    whole = true
+                }
+            }
+        }
+        if (whole) {
+            return if (e.partial) { null } else { (-1, -1) }
+        }
+        if (e.status != 200 && !e.partial) {
+            return null
+        }
+        const parsed = parseRange(rv ?? "")
+        if (parsed == null) {
+            return null
+        }
+        const r: (integer, integer) = parsed
+        const total = if (e.partial) { e.total } else { bytesOf(e.data, e.body).length }
+        let first = r.0
+        let last = r.1
+        if (first < 0) {
+            first = if (last >= total) { 0 } else { total - last }
+            last = total - 1
+        } else if (last < 0 || last >= total) {
+            last = total - 1
+        }
+        if (first >= total || total == 0) {
+            return null
+        }
+        if (e.partial) {
+            let held = false
+            for (const (a, b) of e.have) {
+                if (a <= first && last <= b) {
+                    held = true
+                }
+            }
+            if (!held) {
+                return null
+            }
+        }
+        return (first, last)
+    }
+
+    // The stored answer as given to a request: all of it, or one range as a 206.
+    function answerFor(e: Entry, method: string, now: integer, range: (integer, integer)): Stored {
+        const s = this.build(e, method, now)
+        if (range.0 < 0) {
+            return s
+        }
+        const all = bytesOf(e.data, e.body)
+        const total = if (e.partial) { e.total } else { all.length }
+        const part = all.slice(range.0, range.1 + 1)
+        s.headers.set("content-range", `bytes ${range.0}-${range.1}/${total}`)
+        s.headers.set("content-length", `${part.length}`)
+        return Stored { status: 206, reason: "Partial Content", headers: s.headers, body: text.fromBytes(part), data: part }
+    }
+
+    /**
+     * Decides what a request needs (RFC 9111 sections 4 and 5.2): serve the stored answer, ask the server to
+     * confirm it, or just send the request.
+     */
+    function prepare(method: string, url: string, requestHeaders: Map<string, string>, now: integer = -1): Decision {
+        const t = if (now < 0) { time.now() } else { now }
+        const m = method.toUpperCase()
+        const rq = lowerHeaders(requestHeaders)
+        const rcc = parseCacheControl(rq.get("cache-control") ?? "")
+        const onlyIfCached = rcc.has("only-if-cached")
+        const miss = (): Decision => new Decision(if (onlyIfCached) { "unsatisfiable" } else { "miss" })
+        if ((m != "GET" && m != "HEAD") || (m == "HEAD" && rq.has("range"))) {
+            return new Decision("miss")
+        }
+        const key = cutFragment(url)
+        const i = this.findEntry(key, rq)
+        if (i < 0) {
+            return miss()
+        }
+        const e = this.entries[i]
+        const wanted = this.rangeFor(e, rq)
+        if (wanted == null) {
+            return miss()
+        }
+        const range: (integer, integer) = wanted
+        const cc = parseCacheControl(e.headers.get("cache-control") ?? "")
+        const ageMs = this.currentAgeMs(e, t)
+        const life = this.lifetimeMs(e)
+        const fresh = life > ageMs
+        let allowed = fresh
+        let stale = false
+        // Request directives
+        let force = rcc.has("no-cache") || (!rq.has("cache-control") && listOf(rq.get("pragma") ?? "").includes("no-cache"))
+        const rmax = rcc.get("max-age")
+        if (rmax != null) {
+            const n = deltaSeconds(rmax)
+            if (n < 0 || ageMs > n * SECOND) {
+                force = true
+            }
+        }
+        const minFresh = rcc.get("min-fresh")
+        if (minFresh != null && fresh) {
+            const n = deltaSeconds(minFresh)
+            if (n > 0 && life - ageMs < n * SECOND) {
+                allowed = false
+            }
+        }
+        const mustRevalidate = cc.has("no-cache") || cc.has("must-revalidate") || (this.shared && cc.has("proxy-revalidate"))
+        if (!fresh && !mustRevalidate && rcc.has("max-stale")) {
+            const arg = rcc.get("max-stale") ?? ""
+            const n = deltaSeconds(arg)
+            if (arg == "" || (n >= 0 && ageMs - life <= n * SECOND)) {
+                allowed = true
+                stale = true
+            }
+        }
+        if (cc.has("no-cache")) {
+            allowed = false
+        }
+        if (force) {
+            allowed = false
+        }
+        // stale-while-revalidate: served at once, revalidated soon
+        let revalidate = false
+        if (!allowed && !fresh && !mustRevalidate && !force && minFresh == null) {
+            const swr = cc.get("stale-while-revalidate")
+            if (swr != null) {
+                const n = deltaSeconds(swr)
+                if (n >= 0 && ageMs - life <= n * SECOND) {
+                    allowed = true
+                    stale = true
+                    revalidate = true
+                }
+            }
+        }
+        // The headers that ask the server whether the stored answer still holds
+        const conditional: Map<string, string> = new Map()
+        if (!rq.has("if-none-match") && !rq.has("if-modified-since") && !rq.has("if-match") && !rq.has("if-unmodified-since") && !rq.has("if-range")) {
+            const et = e.headers.get("etag")
+            if (et != null) {
+                conditional.set("If-None-Match", et)
+            }
+            const lm = e.headers.get("last-modified")
+            if (lm != null) {
+                conditional.set("If-Modified-Since", lm)
+            }
+        }
+        if (allowed) {
+            e.lastUsed = t
+            const d = new Decision("use")
+            d.response = this.answerFor(e, m, t, range)
+            d.age = ageMs / SECOND
+            d.stale = stale
+            if (revalidate) {
+                d.revalidate = true
+                d.conditional = conditional
+                let listed = false
+                for (const x of this.due) {
+                    if (x.url == key) {
+                        listed = true
+                    }
+                }
+                if (!listed) {
+                    const hs: Map<string, string> = new Map()
+                    for (const k of rq.keys()) {
+                        if (k != "range" && k != "if-range") {
+                            hs.set(k, rq.get(k) ?? "")
+                        }
+                    }
+                    this.due.push(Due { url: key, headers: hs })
+                }
+            }
+            return d
+        }
+        if (onlyIfCached && !force) {
+            return new Decision("unsatisfiable")
+        }
+        const d = new Decision("validate")
+        d.age = ageMs / SECOND
+        d.response = this.answerFor(e, m, t, range)
+        d.conditional = conditional
+        if (d.conditional.size == 0 && onlyIfCached) {
+            return new Decision("unsatisfiable")
+        }
+        return d
+    }
+
+    /**
+     * The revalidations owed for answers served under `stale-while-revalidate` (each address once), taken off
+     * the list: send each (see `Due`) when there is time.
+     */
+    function takeDue(): Due[] {
+        const out = this.due
+        this.due = []
+        return out
+    }
+
+    /**
+     * Keeps the bytes of a 206 answer: one byte range with its total length and a strong `ETag`, for an
+     * answer that could be kept whole. Anything else is not kept.
+     */
+    function putPart(key: string, rq: Map<string, string>, requestHeaders: Map<string, string>, response: Stored, requestTime: integer, responseTime: integer) {
+        const rs = lowerHeaders(response.headers)
+        const cr = parseContentRange(rs.get("content-range") ?? "")
+        const tag = rs.get("etag")
+        const part = bytesOf(response.data, response.body)
+        if (cr == null || !strongTag(tag)) {
+            return
+        }
+        const range: (integer, integer, integer) = cr
+        const total = range.2
+        if (part.length != range.1 - range.0 + 1 || total + 256 > this.maxEntryBytes || total + 256 > this.maxBytes) {
+            return
+        }
+        const hs: Map<string, string> = new Map()
+        for (const k of rs.keys()) {
+            if (k != "content-range" && k != "content-length") {
+                hs.set(k, rs.get(k) ?? "")
+            }
+        }
+        if (!this.storable("GET", requestHeaders, Stored { status: 200, reason: "OK", headers: hs, body: "", data: [] })) {
+            return
+        }
+        const i = this.findEntry(key, rq)
+        let found: Entry || null = null
+        if (i >= 0) {
+            const old = this.entries[i]
+            if (old.partial && old.headers.get("etag") == tag && old.total == total) {
+                found = old
+            } else if (!old.partial && old.headers.get("etag") == tag) {
+                // The whole answer is kept already
+                return
+            } else {
+                this.removeAt(i)
+            }
+        }
+        if (found == null) {
+            const buffer: u8[] = []
+            for (const k of 0..total) {
+                buffer.push(0)
+            }
+            const fresh = new Entry(key, 200, "OK", hs, "", buffer)
+            for (const name of listOf(hs.get("vary") ?? "")) {
+                fresh.vary.set(name, normValue(rq.get(name) ?? ""))
+            }
+            fresh.user = this.userOf(rq)
+            fresh.partial = true
+            fresh.total = total
+            this.counter += 1
+            fresh.seq = this.counter
+            fresh.size = this.entrySize(fresh)
+            this.entries.push(fresh)
+            this.bytes += fresh.size
+            found = fresh
+        }
+        const e: Entry = found
+        for (const k of 0..part.length) {
+            e.data[range.0 + k] = part[k]
+        }
+        // The ranges held, in order, joined where they touch
+        const ranges = e.have.concat([(range.0, range.1)])
+        ranges.sort((x: (integer, integer), y: (integer, integer)): integer => x.0 - y.0)
+        const merged: (integer, integer)[] = []
+        for (const (a, b) of ranges) {
+            if (merged.length > 0 && a <= merged[merged.length - 1].1 + 1) {
+                const last = merged[merged.length - 1]
+                merged[merged.length - 1] = (last.0, if (b > last.1) { b } else { last.1 })
+            } else {
+                merged.push((a, b))
+            }
+        }
+        e.have = merged
+        e.headers = hs
+        e.requestTime = requestTime
+        e.responseTime = responseTime
+        e.lastUsed = responseTime
+        if (merged.length == 1 && merged[0].0 == 0 && merged[0].1 == total - 1) {
+            e.partial = false
+            e.have = []
+            e.headers.set("content-length", `${total}`)
+            e.body = text.fromBytes(e.data)
+        }
+        this.bytes -= e.size
+        e.size = this.entrySize(e)
+        this.bytes += e.size
+        this.trim(e)
+    }
+
+    /**
+     * Processes the answer the network gave to a request and gives the answer for the caller: a `304` for a
+     * stored answer becomes that stored answer with the new headers. `sentAt` is when the request was sent
+     * (default: now), and `now` when the answer arrived.
+     */
+    function handle(method: string, url: string, requestHeaders: Map<string, string>, response: Stored, sentAt: integer = -1, now: integer = -1): Stored {
+        const t = if (now < 0) { time.now() } else { now }
+        const sent = if (sentAt < 0) { t } else { sentAt }
+        const m = method.toUpperCase()
+        const key = cutFragment(url)
+        const rq = lowerHeaders(requestHeaders)
+        if (m != "GET" && m != "HEAD" && m != "OPTIONS" && m != "TRACE") {
+            if (response.status >= 200 && response.status < 400) {
+                this.invalidate(url)
+                const rs = lowerHeaders(response.headers)
+                for (const name of ["location", "content-location"]) {
+                    const v = rs.get(name)
+                    if (v != null) {
+                        const target = sameHost(key, v)
+                        if (target != "") {
+                            this.invalidate(target)
+                        }
+                    }
+                }
+            }
+            return response
+        }
+        if (response.status == 304) {
+            const i = this.findEntry(key, rq)
+            if (i < 0) {
+                return response
+            }
+            const e = this.entries[i]
+            const fresh = lowerHeaders(response.headers)
+            const newTag = fresh.get("etag")
+            const oldTag = e.headers.get("etag")
+            if (newTag != null && oldTag != null && newTag != oldTag) {
+                this.removeAt(i)
+                return response
+            }
+            for (const k of fresh.keys()) {
+                if (k == "content-length" || k == "content-encoding" || k == "content-range" || k == "transfer-encoding" || k == "connection" || k == "keep-alive") {
+                    continue
+                }
+                e.headers.set(k, fresh.get(k) ?? "")
+            }
+            e.requestTime = sent
+            e.responseTime = t
+            e.lastUsed = t
+            this.bytes -= e.size
+            e.size = this.entrySize(e)
+            this.bytes += e.size
+            const range = this.rangeFor(e, rq)
+            if (range == null) {
+                return response
+            }
+            return this.answerFor(e, m, t, range)
+        }
+        if (m == "GET" && response.status == 206) {
+            this.putPart(key, rq, requestHeaders, response, sent, t)
+            return response
+        }
+        if (m == "GET") {
+            if (this.storable(m, requestHeaders, response)) {
+                this.put(key, rq, response, sent, t)
+            } else {
+                // An answer that may not be kept replaces what was kept (a newer representation)
+                const old = this.findEntry(key, rq)
+                if (old >= 0 && response.status >= 200 && response.status < 500) {
+                    this.removeAt(old)
+                }
+            }
+        }
+        return response
+    }
+
+    /**
+     * A stored answer to hand out when the network failed or answered with an error (a 5xx), by
+     * `stale-if-error` (RFC 5861): of the answer's own `Cache-Control` or of the request, within that many
+     * seconds past freshness. `null` when there is none or the answer says `must-revalidate`.
+     */
+    function staleOnError(method: string, url: string, requestHeaders: Map<string, string>, now: integer = -1): Stored || null {
+        const t = if (now < 0) { time.now() } else { now }
+        const rq = lowerHeaders(requestHeaders)
+        const i = this.findEntry(cutFragment(url), rq)
+        if (i < 0) {
+            return null
+        }
+        const e = this.entries[i]
+        if (e.partial) {
+            return null
+        }
+        const cc = parseCacheControl(e.headers.get("cache-control") ?? "")
+        if (cc.has("must-revalidate") || cc.has("no-cache") || (this.shared && cc.has("proxy-revalidate"))) {
+            return null
+        }
+        const rcc = parseCacheControl(rq.get("cache-control") ?? "")
+        let window = -1
+        for (const src of [rcc, cc]) {
+            const v = src.get("stale-if-error")
+            if (v != null) {
+                const n = deltaSeconds(v)
+                if (n > window) {
+                    window = n
+                }
+            }
+        }
+        if (window < 0) {
+            return null
+        }
+        const over = this.currentAgeMs(e, t) - this.lifetimeMs(e)
+        if (over > window * SECOND) {
+            return null
+        }
+        return this.build(e, method, t)
+    }
+
+    /** Removes every stored answer for an address (all its `Vary` variants). Gives how many. */
+    function invalidate(url: string): integer {
+        const key = cutFragment(url)
+        let n = 0
+        let i = 0
+        while (i < this.entries.length) {
+            if (this.entries[i].key == key) {
+                this.removeAt(i)
+                n += 1
+            } else {
+                i += 1
+            }
+        }
+        return n
+    }
+}
+
+// The absolute address `value` names when it is on the same host as `base` (an absolute address, or a path),
+// else "".
+function sameHost(base: string, value: string): string {
+    const b = ck.urlParts(base)
+    if (b == null) {
+        return ""
+    }
+    const origin = `${b.scheme}://${base.slice(b.scheme.length + 3).split("/")[0]}`
+    if (value.startsWith("/")) {
+        return origin + value
+    }
+    const v = ck.urlParts(value)
+    if (v == null) {
+        return ""
+    }
+    return if (v.scheme == b.scheme && v.host == b.host && v.port == b.port) { cutFragment(value) } else { "" }
+}

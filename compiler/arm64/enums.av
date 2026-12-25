@@ -1,0 +1,523 @@
+// Enums and generic functions on the arm64 target.
+
+import { Gen, Place, norm, sym } from "../arm64.av"
+import { Expr, Arg, Ident, Pattern, FnDecl, BinOp } from "../ast.av"
+import { Ty, NumKind, unify } from "../check.av"
+import { substIface } from "../check_genifaces.av"
+import { Span, demangle } from "../source.av"
+import * as heap from "./heap.av"
+import * as generics from "./generics.av"
+import * as float from "./float.av"
+import * as lang from "./lang.av"
+import * as anys from "./anys.av"
+import * as libs from "./libs.av"
+
+// A generic function to compile for a choice of types.
+export class Request {
+    declare {
+        label: string
+        name: string
+        map: Map<string, Ty>
+        // A method of an instance of a generic class (generics.av): the instance.
+        owner: string || null
+    }
+}
+
+// A type with the type parameters replaced by what they stand for.
+export function subst(t: Ty, map: Map<string, Ty>): Ty {
+    switch (t) {
+        case Ty.Param(n, _): return map.get(n) ?? t
+        case Ty.Array(x): return Ty.Array(subst(x, map))
+        case Ty.Nullable(x): return Ty.Nullable(subst(x, map))
+        case Ty.Fn(ps, r):
+            const nps: Ty[] = []
+            for (const p of ps) { nps.push(subst(p, map)) }
+            return Ty.Fn(nps, subst(r, map))
+        case Ty.App(n, args):
+            const nargs: Ty[] = []
+            for (const a of args) { nargs.push(subst(a, map)) }
+            return Ty.App(n, nargs)
+        // `Container<T>`: the copy with the types put in, check_genifaces.av
+        case Ty.Interface(n):
+            const c = substIface(n, map, true)
+            if (c != null) { return Ty.Interface(c!) }
+            return t
+        default: return t
+    }
+}
+
+// Is this the name of an enum (not generic)?
+export function isEnum(g: Gen, s: string): boolean {
+    // An instance of a generic enum, `Opt<integer>`, is an enum of its own, generics.av
+    const i = generics.instance(s)
+    if (i != null) {
+        const si = g.info.structs.get(i!.0)
+        return si != null && si!.variants != null
+    }
+    const si = g.info.structs.get(s)
+    return si != null && si!.variants != null && si!.tparams.length == 0
+}
+
+export function ifaceMoreCases(g: Gen, i: string, m: string): ((integer, string)[], string) => lang.ifaceMoreCases(g, i, m)
+
+// The data of variant `tag` of an enum: (name, [(field, type, offset, words)], size).
+export function variantFields(g: Gen, en: string, tag: integer, span: Span): (string, (string, Ty, integer, integer)[], integer) {
+    const vs = generics.variantsOf(g, en)
+    let name = ""
+    const fields: (string, Ty)[] = []
+    if (tag < vs.length) {
+        name = vs[tag].0
+        for (const f of vs[tag].1) { fields.push(f) }
+    }
+    let at = 8
+    const out: (string, Ty, integer, integer)[] = []
+    for (const (n, t0) of fields) {
+        const t = norm(t0)
+        const w0 = g.words(t, span)
+        const w = if (w0 > 1) { w0 } else { 1 }
+        out.push((n, t, at, w))
+        at += w * 8
+    }
+    return (name, out, at)
+}
+
+// `Color.Red` (a variant without data): the address of its constant record.
+export function variantValue(g: Gen, en: string, tag: integer) {
+    const label = variantRecord(g, en, tag)
+    g.addressOf("x0", label)
+}
+
+// The label of the constant record of variant `tag` (one without data), made once.
+export function variantRecord(g: Gen, en: string, tag: integer): string {
+    const label = `av_enum_${sym(en)}_${tag}`
+    const line = `.p2align 3\n${label}:\n    .quad ${tag}`
+    if (!g.rodata.includes(line)) {
+        g.rodata.push(line)
+    }
+    return label
+}
+
+// `Shape.Circle(5)`: a new value with the variant's number and data.
+export function variantNew(g: Gen, e: Expr, en: string, tag: integer, args: Arg[]) {
+    const (_, fields, size) = variantFields(g, en, tag, e.span)
+    if (fields.length == 0) {
+        variantValue(g, en, tag)
+        return
+    }
+    const saved = g.frame
+    const plain = !fields.some((f) => heap.holdsAddresses(f.1))
+    heap.heapBlock(g, size, plain)
+    g.loadImm("x1", tag)
+    g.emit("str x1, [x0]")
+    const obj = heap.keep(g, 1)
+    let pos = 0
+    for (const a of args) {
+        let k: integer || null = null
+        if (a.name != null) {
+            const n = a.name!
+            for (let j = 0; j < fields.length; j++) {
+                if (fields[j].0 == n.name) {
+                    k = j
+                    break
+                }
+            }
+        } else {
+            pos += 1
+            k = pos - 1
+        }
+        if (k == null || k! >= fields.length) { continue }
+        const (_, ft, at, _) = fields[k!]
+        g.expr(a.value)
+        g.convert(g.ty(a.value), ft)
+        g.frameOp("ldr", "x2", obj)
+        g.storeAt("x2", at, ft)
+    }
+    g.frameOp("ldr", "x0", obj)
+    g.frame = saved
+}
+
+// Branches to `next` when the variant number of the enum value at slot(x29) is not `tag`.
+function tagIsNot(g: Gen, slot: integer, tag: integer, next: string) {
+    g.frameOp("ldr", "x0", slot)
+    g.emit("ldr x0, [x0]")
+    g.loadImm("x2", tag)
+    g.emit("cmp x0, x2")
+    g.emit(`b.ne ${next}`)
+}
+
+// One arm's pattern `E.V(a, b)` against the value at slot(x29): branches to `next` when it is another
+// variant; binds the names to copies of the data.
+export function variantPattern(g: Gen, en: string, variant: Ident, binds: Pattern[], slot: integer, next: string) {
+    const vs = generics.variantsOf(g, en)
+    let tag = -1
+    for (let k = 0; k < vs.length; k++) {
+        if (vs[k].0 == variant.name) {
+            tag = k
+            break
+        }
+    }
+    if (tag < 0) {
+        g.unsupported(variant.span, "this variant")
+        return
+    }
+    tagIsNot(g, slot, tag, next)
+    const (_, fields, _) = variantFields(g, en, tag, variant.span)
+    for (let k = 0; k < binds.length; k++) {
+        if (k >= fields.length) { continue }
+        const (_, ft, at, w) = fields[k]
+        const b = binds[k]
+        switch (b) {
+            case Pattern.Wild(_):
+                break
+            case Pattern.Bind(id):
+                g.frameOp("ldr", "x2", slot)
+                g.loadAt("x2", at, ft)
+                const v = g.declare(id.name, ft, id.span)
+                g.store(v.place, w)
+                break
+            default:
+                g.unsupported(b.span(), "this pattern inside a variant (only names and `_`)")
+                break
+        }
+    }
+}
+
+// The text routine of an enum (`Color.Red`, `Shape.Circle(radius: 5)`), by the number.
+export function enumTextRoutine(g: Gen, en: string): string {
+    const label = `tx_enum_${sym(en)}`
+    if (!g.h.textFns.has(label)) {
+        g.h.textFns.set(label, label)
+        const count = generics.variantsOf(g, en).length
+        const variants: (string, (string, Ty, integer, integer)[])[] = []
+        for (let k = 0; k < count; k++) {
+            const (n, f, _) = variantFields(g, en, k, Span { file: 0, lo: 0, hi: 0 })
+            variants.push((n, f))
+        }
+        const inst = generics.instance(en)
+        const ename = demangle(if (inst != null) { inst!.0 } else { en })
+        heap.makeFunction(g, label, [1], (g: Gen, params: integer[]) => {
+            const v = params[0]
+            const s = g.alloc(2)
+            const done = g.label()
+            for (let tag = 0; tag < variants.length; tag++) {
+                const (vname, fields) = variants[tag]
+                const next = g.label()
+                tagIsNot(g, v, tag, next)
+                const head = if (fields.length == 0) { `${ename}.${vname}` } else { `${ename}.${vname}(` }
+                g.loadText(0, head)
+                g.store(Place.Frame(s), 2)
+                for (let k = 0; k < fields.length; k++) {
+                    const (f, t, at, _) = fields[k]
+                    const piece = if (k == 0) { `${f}: ` } else { `, ${f}: ` }
+                    heap.concatText(g, s, piece)
+                    g.frameOp("ldr", "x2", v)
+                    g.loadAt("x2", at, t)
+                    heap.toText(g, t, Span { file: 0, lo: 0, hi: 0 }, true)
+                    heap.concatValue(g, s)
+                }
+                if (fields.length > 0) {
+                    heap.concatText(g, s, ")")
+                }
+                g.emit(`b ${done}`)
+                g.placeLabel(next)
+            }
+            g.placeLabel(done)
+            g.load(Place.Frame(s), 2)
+        })
+    }
+    return label
+}
+
+// A type the map gives for a type parameter that is known: not a parameter, `null`, unknown or an error.
+function knownTy(map: Map<string, Ty>, p: string): boolean {
+    const t = map.get(p)
+    if (t == null) { return false }
+    return !(t! is Ty.Param || t! is Ty.Null || t! is Ty.Infer || t! is Ty.Err)
+}
+
+// A call of a generic function: the version for these types (compiled at the end).
+export function genericCall(g: Gen, e: Expr, name: string, args: Arg[]) {
+    const sig0 = g.info.fns.get(name)
+    if (sig0 == null) { return }
+    const sig = sig0!
+    const map: Map<string, Ty> = new Map()
+    for (let i = 0; i < sig.params.length; i++) {
+        const (pn, pt) = sig.params[i]
+        let arg: Arg || null = null
+        for (const a of args) {
+            if (a.name != null && a.name!.name == pn) {
+                arg = a
+                break
+            }
+        }
+        if (arg == null) {
+            let n = 0
+            for (const a of args) {
+                if (a.name == null) {
+                    if (n == i) {
+                        arg = a
+                        break
+                    }
+                    n += 1
+                }
+            }
+        }
+        if (arg != null) {
+            unify(pt, generics.denorm(g.ty(arg!.value)), map)
+        }
+    }
+    unify(sig.ret, generics.denorm(g.ty(e)), map)
+    const tparams: string[] = []
+    for (const (p, _) of sig.tparams) { tparams.push(p) }
+    // A field's default of a generic class, called from its constructor: the instance's types
+    for (const p of tparams) {
+        if (!knownTy(map, p)) {
+            const t = g.h.subst.get(p)
+            if (t != null) {
+                map.set(p, generics.denorm(t!))
+            }
+        }
+    }
+    if (!tparams.every((p) => knownTy(map, p))) {
+        g.unsupported(e.span, `this call of the generic function \`${demangle(name)}\` (its types are not all known here)`)
+        return
+    }
+    const codes: string[] = []
+    for (const p of tparams) { codes.push(sym(norm(map.get(p)!).show())) }
+    const label = `${g.flabel(name)}__${codes.join("__")}`
+    const params: (string, Ty)[] = []
+    for (const (n, t) of sig.params) { params.push((n, norm(subst(t, map)))) }
+    const saved = g.frame
+    const values = heap.argValues(g, args, params, sig.defaults, e.span)
+    if (values != null) {
+        heap.callSlots(g, label, values!)
+    }
+    g.frame = saved
+    if (!g.h.requested.includes(label) && !generics.tooDeep(g, map)) {
+        g.h.requested.push(label)
+        g.h.requests.push(Request { label: label, name: name, map: map, owner: null })
+    }
+}
+
+// Compiles the versions of generic functions asked for (and those they ask for).
+export function genericFunctions(g: Gen, fns: Map<string, FnDecl>): string {
+    let text = ""
+    while (true) {
+        while (g.h.requests.length > 0) {
+            const r = g.h.requests.pop()!
+            if (r.owner != null) {
+                text += generics.instanceMethodCode(g, r, r.owner!)
+                continue
+            }
+            const f = fns.get(r.name)
+            if (f == null) { continue }
+            const sig0 = g.info.fns.get(r.name)
+            if (sig0 == null) { continue }
+            const sig = sig0!
+            const saved = g.h.subst
+            g.h.subst = copyTyMap(r.map)
+            const params: (string, Ty)[] = []
+            for (const (n, t) of sig.params) { params.push((n, norm(subst(t, r.map)))) }
+            const ret = norm(subst(sig.ret, r.map))
+            text += g.function(r.label, f!, params, ret, null)
+            g.h.subst = saved
+        }
+        // The library of runtime/x86/*.av that was reached, libs.av
+        while (true) {
+            const name0 = libs.next()
+            if (name0 == null) { break }
+            const name = name0!
+            const f = fns.get(name)
+            const sig0 = g.info.fns.get(name)
+            if (f == null || sig0 == null) { continue }
+            const sig = sig0!
+            if (sig.tparams.length > 0) {
+                continue
+            }
+            const params: (string, Ty)[] = []
+            for (const (n, t) of sig.params) { params.push((n, norm(t))) }
+            const label = g.flabel(name)
+            text += g.function(label, f!, params, norm(sig.ret), null)
+        }
+        // The routines for calls through interfaces: they may ask for more methods of generic classes
+        const r1 = generics.ifaceRoutines(g)
+        const r2 = heap.vdRoutines(g)
+        const r3 = generics.vdgRoutines(g)
+        const routines = r1 + r2 + r3
+        // The routines of `any` values made at the end, anys.av
+        const more = anys.anysLate(g)
+        if (!more && g.h.requests.length == 0 && libs.idle()) {
+            text += routines
+            break
+        }
+    }
+    return text
+}
+
+function copyTyMap(m: Map<string, Ty>): Map<string, Ty> {
+    const out: Map<string, Ty> = new Map()
+    for (const (k, v) of m) { out.set(k, v) }
+    return out
+}
+
+// The routine that compares two values of an enum (x0, x1): 1 when they are the same variant with equal data.
+export function enumEqRoutine(g: Gen, en: string, span: Span): string {
+    return enumEqMade(g, en, span, false)
+}
+
+// A payload type the typed routine (`enumEqRoutine`) compares; it refuses the others.
+function eqFieldOk(g: Gen, t: Ty): boolean {
+    // A `value class` value: by its parts
+    let ok = t is Ty.Int || t is Ty.Num || t is Ty.Bool || t is Ty.Str || t is Ty.Float || t is Ty.Enum
+    if (t is Ty.Nullable(inner) && inner is Ty.Str) { ok = true }
+    if (t is Ty.Struct(c) && (heap.isClass(g, c) || g.info.valueTypes.has(c))) { ok = true }
+    return ok
+}
+
+// The `==` of an enum held in an `any` or inside such a value: the typed routine when it takes every payload
+// (nested enums too), else `eqd_enum_*`.
+export function enumAnyEq(g: Gen, en: string): string {
+    const seen: string[] = []
+    if (enumEqPlain(g, en, seen)) {
+        return enumEqRoutine(g, en, Span { file: 0, lo: 0, hi: 0 })
+    }
+    return enumEqMade(g, en, Span { file: 0, lo: 0, hi: 0 }, true)
+}
+
+// Does the typed routine take every payload of `en` and of the enums inside it?
+function enumEqPlain(g: Gen, en: string, seen: string[]): boolean {
+    if (seen.includes(en)) {
+        return true
+    }
+    seen.push(en)
+    const count = generics.variantsOf(g, en).length
+    for (let k = 0; k < count; k++) {
+        for (const (_, t, _, _) of variantFields(g, en, k, Span { file: 0, lo: 0, hi: 0 }).1) {
+            if (!eqFieldOk(g, t) || lang.byAnyRule(g, t)) {
+                return false
+            }
+            if (t is Ty.Enum(inner)) {
+                if (!enumEqPlain(g, inner, seen)) {
+                    return false
+                }
+            }
+        }
+    }
+    return true
+}
+
+// `enumEqRoutine` or the routine of `enumAnyEq`.
+function enumEqMade(g: Gen, en: string, span: Span, anyRule: boolean): string {
+    const label = `${if (anyRule) { "eqd" } else { "eq" }}_enum_${sym(en)}`
+    if (g.h.textFns.has(label)) {
+        return label
+    }
+    g.h.textFns.set(label, label)
+    const count = generics.variantsOf(g, en).length
+    const variants: (string, Ty, integer, integer)[][] = []
+    for (let k = 0; k < count; k++) {
+        variants.push(variantFields(g, en, k, span).1)
+    }
+    for (const fields of variants) {
+        for (const (_, t, _, _) of fields) {
+            if (!anyRule && !eqFieldOk(g, t) && !lang.byAnyRule(g, t)) {
+                const what = `comparing values of \`${demangle(en)}\` (a variant holds a \`${demangle(t.show())}\`)`
+                g.unsupported(span, what)
+            }
+        }
+    }
+    heap.makeFunction(g, label, [1, 1], (g: Gen, params: integer[]) => {
+        const a = params[0]
+        const b = params[1]
+        const yes = g.label()
+        const no = g.label()
+        const done = g.label()
+        g.frameOp("ldr", "x0", a)
+        g.frameOp("ldr", "x2", b)
+        g.emit("cmp x0, x2")
+        g.emit(`b.eq ${yes}`)
+        g.emit("ldr x0, [x0]")
+        g.emit("ldr x2, [x2]")
+        g.emit("cmp x0, x2")
+        g.emit(`b.ne ${no}`)
+        for (let tag = 0; tag < variants.length; tag++) {
+            const fields = variants[tag]
+            if (fields.length == 0) {
+                continue
+            }
+            const next = g.label()
+            tagIsNot(g, a, tag, next)
+            for (const (_, t, at, w) of fields) {
+                g.frameOp("ldr", "x2", a)
+                g.loadAt("x2", at, t)
+                const x = heap.keep(g, w)
+                g.frameOp("ldr", "x2", b)
+                g.loadAt("x2", at, t)
+                // Arrays, tuples, objects of a class with `operator ==`: as `any`s, lang.av `byAnyRule`
+                if ((anyRule && !eqFieldOk(g, t)) || lang.byAnyRule(g, t)) {
+                    // B's value (x0) kept too: both by the rule of `valueEq`, lang.av
+                    const y = heap.keep(g, w)
+                    const same = g.label()
+                    lang.anyRuleBranch(g, t, x, y, same)
+                    g.emit(`b ${no}`)
+                    g.placeLabel(same)
+                    continue
+                }
+                g.emit("mov x2, x0")
+                g.emit("mov x3, x1")
+                g.load(Place.Frame(x), w)
+                eqField(g, t, no, anyRule)
+            }
+            g.emit(`b ${yes}`)
+            g.placeLabel(next)
+        }
+        g.emit(`b ${yes}`)
+        g.placeLabel(no)
+        g.emit("mov w0, #0")
+        g.emit(`b ${done}`)
+        g.placeLabel(yes)
+        g.emit("mov w0, #1")
+        g.placeLabel(done)
+    })
+    return label
+}
+
+// The `match t` of `enumEqMade`'s routine: a's value in x0 (:x1), b's in x2 (:x3); to `no` when they
+// differ.
+function eqField(g: Gen, t: Ty, no: string, anyRule: boolean) {
+    if (t is Ty.Str) {
+        g.emit("bl rt_str_eq")
+        g.emit(`cbz w0, ${no}`)
+        return
+    }
+    if (t is Ty.Enum(inner)) {
+        const l = if (anyRule) { enumAnyEq(g, inner) } else { enumEqRoutine(g, inner, Span { file: 0, lo: 0, hi: 0 }) }
+        g.emit("mov x1, x2")
+        g.emit(`bl ${l}`)
+        g.emit(`cbz w0, ${no}`)
+        return
+    }
+    // `string | null`: equal when both are null, or neither is and the texts are
+    if (t is Ty.Nullable) {
+        const same = g.label()
+        g.emit("orr x4, x0, x2")
+        g.emit(`cbz x4, ${same}`)
+        g.emit(`cbz x0, ${no}`)
+        g.emit(`cbz x2, ${no}`)
+        g.emit("bl rt_str_eq")
+        g.emit(`cbz w0, ${no}`)
+        g.placeLabel(same)
+        return
+    }
+    if (float.fkind(t) != null) {
+        float.floatCompareBranch(g, BinOp.Eq, t, no, false)
+        return
+    }
+    // A `value class` value (x0 a's, x2 b's) has no identity: by its parts, as `==` on values
+    if (t is Ty.Struct(s) && g.info.valueTypes.has(s)) {
+        heap.valueCompareBranch(g, s, BinOp.Eq, no, false)
+        return
+    }
+    const ct = if (t is Ty.Struct) { Ty.Num(NumKind.U64) } else { t }
+    g.compareBranch(BinOp.Ne, ct, no)
+}

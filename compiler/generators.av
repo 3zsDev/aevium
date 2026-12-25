@@ -1,0 +1,1638 @@
+// Generators and the iterator protocol: the checker's part.
+
+import { Span, span, demangle } from "./source.av"
+import { Diagnostic, Level } from "./diag.av"
+import { YIELD } from "./parse_generators.av"
+import {
+    Expr, ExprKind, Stmt, StmtKind, Block, Ident, Arg, Arm, Pattern, Param, TypeExpr, TypeKind, FnDecl, InterpPart,
+    BinOp, UnOp, NodeId, VisitMut, exprAny, blockAny, walkExpr, walkBody, UNSET, REF, NON_NULL_MESSAGE, CAUGHT_PREFIX, IS_VARIANT,
+} from "./ast.av"
+import { Checker, Ty, FnSig, sameTy, currentTarget, spanKey } from "./check.av"
+import { typeExpr, deferSlot } from "./check_decided.av"
+
+// The generators being checked, innermost last: (type of the values, `fns.length` inside the body, the result
+// type's place).
+export class GenState {
+    declare {
+        stack: (Ty, integer, Span)[] = []
+        count: integer = 0
+        // The place given to the types the lowering writes (`Lower.writeType`): such a type may name a class
+        // of another file that this one does not import.
+        written: Set<string> = new Set()
+    }
+    function writtenType(sp: Span): boolean {
+        return self.written.size > 0 && self.written.has(spanKey(sp))
+    }
+}
+
+// Is `e` the hidden call `__yield(v)`?
+function isYield(e: Expr): boolean {
+    if (e.kind is ExprKind.Call(callee, args)) {
+        if (args.length == 1 && callee.kind is ExprKind.Ident(n)) { return n == YIELD }
+    }
+    return false
+}
+
+function exprYields(e: Expr): boolean => exprAny(e, (x) => isYield(x))
+
+function blockYields(b: Block): boolean => blockAny(b, (x) => isYield(x))
+
+function stmtYields(s: Stmt): boolean {
+    switch (s.kind) {
+        case StmtKind.Let(_, _, _, _, e, _): return exprYields(e)
+        case StmtKind.Expr(e): return exprYields(e)
+        case StmtKind.Throw(e, _): return exprYields(e)
+        case StmtKind.Assign(_, target, value, _): return exprYields(target) || exprYields(value)
+        case StmtKind.Return(e, _): return e != null && exprYields(e)
+        case StmtKind.Break(_): return false
+        case StmtKind.Continue(_): return false
+        case StmtKind.While(cond, body, _): return exprYields(cond) || blockYields(body)
+        case StmtKind.For(_, _, _, iter, body, _): return exprYields(iter) || blockYields(body)
+        case StmtKind.CFor(init, cond, update, body, _):
+            return (init != null && stmtYields(init)) || (cond != null && exprYields(cond)) || (update != null && stmtYields(update)) || blockYields(body)
+        case StmtKind.Try(body, handler, finallyBlock, _):
+            return blockYields(body) || (handler != null && blockYields(handler.1)) || (finallyBlock != null && blockYields(finallyBlock))
+    }
+}
+
+// The element type of `Iterator<T>`.
+export function iteratorElem(t: Ty): Ty || null {
+    if (t is Ty.App(n, xs)) {
+        if (n == "Iterator" && xs.length == 1) { return xs[0] }
+    }
+    return null
+}
+
+// Can a variable of this type be declared with the type written out (`typeExpr`)?
+function writable(t: Ty): boolean {
+    switch (t) {
+        case Ty.Int: return true
+        case Ty.Float: return true
+        case Ty.Num(_): return true
+        case Ty.Bool: return true
+        case Ty.Str: return true
+        case Ty.Dyn: return true
+        case Ty.Struct(_): return true
+        case Ty.Enum(_): return true
+        case Ty.Interface(_): return true
+        case Ty.Param(_, _): return true
+        case Ty.Lit(_): return true
+        case Ty.Array(x): return writable(x)
+        case Ty.Nullable(x): return writable(x)
+        case Ty.App(_, xs): return xs.every((x) => writable(x))
+        case Ty.Union(xs): return xs.every((x) => writable(x))
+        case Ty.Fn(ps, r): return ps.every((x) => writable(x)) && (writable(r) || r == Ty.Void)
+        default: return false
+    }
+}
+
+const CATCH_LIMIT = "inside `catch`"
+const FINALLY_LIMIT = "inside `finally` (or a `defer` block)"
+const SWITCH_LIMIT = "inside a `switch`"
+// `if (x is Shape.Circle(r)) { yield r }`: the `if` is a `match`, `Parser.lowerBindIf`.
+const IS_LIMIT = "inside the block of an `if` whose `is` gives names"
+const EXPR_LIMIT = "inside an expression"
+
+// Is `s` the statement `holder.push(x)` (one argument)?
+function isHolderPush(s: Stmt, holder: string): boolean {
+    if (s.kind is StmtKind.Expr(e)) {
+        if (e.kind is ExprKind.MethodCall(recv, method, args)) {
+            if (method.name == "push" && args.length == 1 && recv.kind is ExprKind.Ident(n)) { return n == holder }
+        }
+    }
+    return false
+}
+
+// The `__dvN.push(value)` at the end of the innermost `try` that `lowerDefers` wrote for a plain block's last
+// line (see `untail`).
+function holderPush(s: Stmt, holder: string): Stmt || null {
+    if (!(s.kind is StmtKind.Try)) { return null }
+    if (s.kind is StmtKind.Try(body, _, _, _)) {
+        if (body.stmts.length == 0) { return null }
+        const last = body.stmts[body.stmts.length - 1]
+        if (isHolderPush(last, holder)) { return last }
+        return holderPush(last, holder)
+    }
+    return null
+}
+
+// The parser makes the last line of a block after a `defer` / `using` into a value of the block:
+// `return line` in a function's body, `__dvN.push(__yield(v))` in a plain block (`Parser.lowerDefers`).
+function untail(b: Block) {
+    let i = 0
+    while (i < b.stmts.length) {
+        const st = b.stmts[i]
+        if (st.kind is StmtKind.Return(e, sp)) {
+            if (e != null && (isYield(e) || e.span == sp)) {
+                b.stmts[i] = Stmt { kind: StmtKind.Return(null, sp) }
+                b.stmts.insert(i, Stmt { kind: StmtKind.Expr(e) })
+                i += 1
+            }
+        }
+        i += 1
+    }
+    let at = -1
+    for (let k = 0; k < b.stmts.length; k++) {
+        if (deferSlot(b.stmts[k])) {
+            at = k
+            break
+        }
+    }
+    if (at < 0) { return }
+    let holder = ""
+    if (b.stmts[at].kind is StmtKind.Let(_, _, name, _, _, _)) {
+        holder = name.name
+    } else {
+        return
+    }
+    if (at + 1 >= b.stmts.length) { return }
+    const slot = holderPush(b.stmts[at + 1], holder)
+    if (slot == null) { return }
+    if (slot.kind is StmtKind.Expr(call)) {
+        if (call.kind is ExprKind.MethodCall(_, _, args)) {
+            if (!isYield(args[0].value)) { return }
+            const y = args.remove(0).value
+            slot.kind = StmtKind.Expr(y)
+            b.stmts.remove(at)
+            const t = b.tail
+            if (t != null && t.kind is ExprKind.Index(h, _)) {
+                if (h.kind is ExprKind.Ident(n)) {
+                    if (n == holder) { b.tail = null }
+                }
+            }
+        }
+    }
+}
+
+function exitsExpr(e: Expr, inLoop: boolean, out: (Span, string)[]) {
+    switch (e.kind) {
+        case ExprKind.If(_, then, els):
+            exits(then, inLoop, out)
+            if (els != null) { exitsExpr(els, inLoop, out) }
+            break
+        case ExprKind.Block(b):
+            exits(b, inLoop, out)
+            break
+        case ExprKind.Match(_, arms):
+            for (const a of arms) { exitsExpr(a.body, inLoop, out) }
+            break
+        default:
+            break
+    }
+}
+
+// The `return` / `break` / `continue` statements that leave the block `b` (not those of a loop inside it, nor
+// of a lambda).
+function exits(b: Block, inLoop: boolean, out: (Span, string)[]) {
+    for (const s of b.stmts) {
+        switch (s.kind) {
+            case StmtKind.Return(_, sp):
+                out.push((sp, "return"))
+                break
+            case StmtKind.Break(sp):
+                if (!inLoop) { out.push((sp, "break")) }
+                break
+            case StmtKind.Continue(sp):
+                if (!inLoop) { out.push((sp, "continue")) }
+                break
+            case StmtKind.Expr(e):
+                exitsExpr(e, inLoop, out)
+                break
+            case StmtKind.While(_, body, _):
+                exits(body, true, out)
+                break
+            case StmtKind.For(_, _, _, _, body, _):
+                exits(body, true, out)
+                break
+            case StmtKind.CFor(_, _, _, body, _):
+                exits(body, true, out)
+                break
+            case StmtKind.Try(body, handler, finallyBlock, _):
+                exits(body, inLoop, out)
+                if (handler != null) { exits(handler.1, inLoop, out) }
+                if (finallyBlock != null) { exits(finallyBlock, inLoop, out) }
+                break
+            default:
+                break
+        }
+    }
+    if (b.tail != null) { exitsExpr(b.tail, inLoop, out) }
+}
+
+// Checks where each `yield` stands, and `return value`.
+class Shape {
+    declare {
+        errs: Diagnostic[] = []
+    }
+
+    function block(b: Block, limit: string || null) {
+        untail(b)
+        for (const s of b.stmts) { self.stmt(s, limit) }
+        if (b.tail != null) { self.stmtExpr(b.tail, limit) }
+    }
+
+    function limit(sp: Span, limit: string) {
+        let d = Diagnostic.error("E0492", `a generator cannot \`yield\` ${limit}`).primary(sp, "not supported here")
+        if (limit == CATCH_LIMIT) {
+            d = d.note("a `yield` may stand in the `try` block (and after a `defer` or `using`), not in its `catch`")
+                .help("keep what the `catch` found in a variable and `yield` after the `try`")
+        } else if (limit == FINALLY_LIMIT) {
+            d = d.note("a `finally` (and what `defer` and `using` run) also runs when a loop over the generator stops early, and then no one takes values")
+                .help("clean up without `yield`; give the values before the `finally`")
+        } else if (limit == SWITCH_LIMIT) {
+            d = d.note("a `yield` stands as a statement in a block, an `if`/`else`, a `while` or a `for` / `for of` loop, or a `try` block")
+                .help("write the cases as `if` / `else if`")
+        } else if (limit == IS_LIMIT) {
+            d = d.note("`x is Enum.Variant(a)` with names makes a `switch` of the `if` (or `while`), and a `yield` cannot stand in one yet")
+                .help("keep the value in a variable declared before the `if` (`let r: number || null = null`, `r = ...` inside) and `yield` after it")
+        } else {
+            d = d.note("a `yield` stands as a statement in a block, an `if`/`else`, a `while` or a `for` / `for of` loop, or a `try` block")
+                .help("put the `yield` on a line of its own: `yield value`")
+        }
+        self.errs.push(d)
+    }
+
+    function refuse(e: Expr, limit: string) {
+        const spans: Span[] = []
+        exprAny(e, (x) => {
+            if (isYield(x)) { spans.push(x.span) }
+            return false
+        })
+        for (const sp of spans) { self.limit(sp, limit) }
+    }
+
+    function stmtExpr(e: Expr, limit: string || null) {
+        if (isYield(e)) {
+            if (limit != null) { self.limit(e.span, limit) }
+            if (e.kind is ExprKind.Call(_, args)) { self.refuse(args[0].value, EXPR_LIMIT) }
+            return
+        }
+        switch (e.kind) {
+            case ExprKind.If(cond, then, els):
+                self.refuse(cond, EXPR_LIMIT)
+                self.block(then, limit)
+                if (els != null) { self.stmtExpr(els, limit) }
+                break
+            case ExprKind.Block(b):
+                self.block(b, limit)
+                break
+            case ExprKind.Match(scrut, arms):
+                self.refuse(scrut, EXPR_LIMIT)
+                let isNames = false
+                if (scrut.kind is ExprKind.Ident(n)) { isNames = n.startsWith(IS_VARIANT) }
+                for (const a of arms) {
+                    if (a.guard != null) { self.refuse(a.guard, EXPR_LIMIT) }
+                    const inner = if (limit != null) { limit } else if (isNames) { IS_LIMIT } else { SWITCH_LIMIT }
+                    self.stmtExpr(a.body, inner)
+                }
+                break
+            default:
+                self.refuse(e, EXPR_LIMIT)
+                break
+        }
+    }
+
+    function stmt(s: Stmt, limit: string || null) {
+        switch (s.kind) {
+            case StmtKind.Expr(e):
+                self.stmtExpr(e, limit)
+                break
+            case StmtKind.Let(_, _, _, _, e, _):
+                self.refuse(e, EXPR_LIMIT)
+                break
+            case StmtKind.Throw(e, _):
+                self.refuse(e, EXPR_LIMIT)
+                break
+            case StmtKind.Assign(_, target, value, _):
+                self.refuse(target, EXPR_LIMIT)
+                self.refuse(value, EXPR_LIMIT)
+                break
+            case StmtKind.Return(e, sp):
+                if (e != null) {
+                    self.refuse(e, EXPR_LIMIT)
+                    self.errs.push(
+                        Diagnostic.error("E0491", "a `function*` gives its values with `yield`, not with `return`")
+                            .primary(sp, "`return` with a value")
+                            .note("`return` without a value ends the generator: its `next()` gives `null` from then on")
+                            .help("write `yield value` and then `return`"),
+                    )
+                    s.kind = StmtKind.Return(null, sp)
+                }
+                break
+            case StmtKind.Break(_): break
+            case StmtKind.Continue(_): break
+            case StmtKind.While(cond, body, _):
+                self.refuse(cond, EXPR_LIMIT)
+                self.block(body, limit)
+                break
+            case StmtKind.For(_, _, _, iter, body, _):
+                self.refuse(iter, EXPR_LIMIT)
+                self.block(body, limit)
+                break
+            case StmtKind.CFor(init, cond, update, body, _):
+                if (init != null) { self.stmt(init, EXPR_LIMIT) }
+                if (update != null) { self.stmt(update, EXPR_LIMIT) }
+                if (cond != null) { self.refuse(cond, EXPR_LIMIT) }
+                self.block(body, limit)
+                break
+            case StmtKind.Try(body, handler, finallyBlock, _):
+                self.block(body, limit)
+                const yields = blockYields(body)
+                if (handler != null) { self.block(handler.1, CATCH_LIMIT) }
+                if (finallyBlock != null) {
+                    self.block(finallyBlock, FINALLY_LIMIT)
+                    // The cleanup runs inside the generator's own `finally`, also when it is closed
+                    const out: (Span, string)[] = []
+                    exits(finallyBlock, false, out)
+                    if (yields) {
+                        for (const (sp, word) of out) {
+                            self.errs.push(
+                                Diagnostic.error("E0492", `a generator cannot leave a \`finally\` with \`${word}\` when its \`try\` holds a \`yield\``)
+                                    .primary(sp, "leaves the `finally`")
+                                    .note("the `finally` also runs when a loop over the generator stops early (the iterator is closed), and it cannot jump away from there")
+                                    .help("set a variable in the `finally` and test it after the `try`"),
+                            )
+                        }
+                    }
+                }
+                break
+        }
+    }
+}
+
+// `__yield(v)`: `v` must be a value of the generator's type.
+export function yieldCall(c: Checker, e: Expr): Ty {
+    const sp = e.span
+    const top: (Ty, integer, Span) || null = if (c.gens.stack.length > 0) { c.gens.stack[c.gens.stack.length - 1] } else { null }
+    if (!(e.kind is ExprKind.Call)) { return Ty.Void }
+    if (e.kind is ExprKind.Call(_, args)) {
+        if (args.length == 0) { return Ty.Void }
+        const arg = args[0]
+        if (top != null && top.1 == c.fns.length) {
+            const elem = top.0
+            const t = c.expr(arg.value, elem)
+            c.expect(elem, t, arg.value.span, (top.2, `the generator gives \`${elem.show()}\` values`))
+            c.castSite(arg.value, elem, t)
+        } else if (top != null) {
+            c.err(
+                Diagnostic.error("E0490", "a lambda cannot `yield`")
+                    .primary(sp, "this `yield` is inside a lambda (or a `spawn` block, or a `try` that gives a value)")
+                    .note("`yield` gives a value from the `function*` it is written in, and a lambda is a function of its own")
+                    .help("loop in the generator itself, or make the lambda's work a `function*` and write `yield* other(...)`"),
+            )
+            c.expr(arg.value, null)
+        } else {
+            // Outside a generator: the parser said so, E0490
+            c.expr(arg.value, null)
+        }
+    }
+    return Ty.Void
+}
+
+// `fnBody` of a `function*` (steps 1-3 of this file).
+export function generatorBody(c: Checker, f: FnDecl, sig: FnSig, selfStruct: string || null) {
+    const retSp = if (f.ret != null) { f.ret.span() } else { f.name.span }
+    let ok = true
+    let elem = Ty.Err
+    const found = iteratorElem(sig.ret)
+    if (found != null && (found is Ty.Nullable || found == Ty.Null || found == Ty.Dyn)) {
+        c.err(
+            Diagnostic.error("E0491", `a generator cannot give \`${found.show()}\` values`)
+                .primary(retSp, "`next()` gives `null` when the generator is done, so a value cannot be null")
+                .help("give values of a type without `null` (for example a class with a field that may be null)"),
+        )
+        ok = false
+        elem = found
+    } else if (found != null) {
+        elem = found
+    } else {
+        // No result type written: the parser said so
+        if (f.ret != null && sig.ret != Ty.Err) {
+            c.err(
+                Diagnostic.error("E0491", `the generator \`${f.name.name}\` gives back \`Iterator<T>\`, not \`${sig.ret.show()}\``)
+                    .primary(retSp, "a `function*` makes an iterator")
+                    .help("write the type of its values: `function* name(): Iterator<integer>`"),
+            )
+        }
+        ok = false
+        elem = Ty.Err
+    }
+    for (const p of f.params) {
+        if (p.isRef) {
+            c.err(
+                Diagnostic.error("E0491", `the generator \`${f.name.name}\` cannot take \`ref\` parameters`)
+                    .primary(p.name.span, "the iterator may run after the call has ended")
+                    .help("pass the value, or an object that holds it"),
+            )
+            ok = false
+            break
+        }
+    }
+    const shape = Shape {}
+    shape.block(f.body, null)
+    ok = ok && shape.errs.length == 0
+    for (const d of shape.errs) { c.diags.push(d) }
+    // The body as written: its errors name the program's own code
+    const asWritten = sig.copy()
+    asWritten.ret = Ty.Void
+    let mark = c.diags.length
+    c.gens.stack.push((elem, c.fns.length + 1, retSp))
+    c.fnBodyInner(f, asWritten, selfStruct)
+    c.gens.stack.pop()
+    let failed = !ok
+    for (let i = mark; i < c.diags.length; i++) {
+        if (c.diags[i].level == Level.Error) { failed = true }
+    }
+    if (failed) { return }
+    // Then the body as a state machine
+    const body = lowerGenerator(c, f, sig, elem)
+    if (body == null) { return }
+    f.body = body
+    f.mods.generator = false
+    mark = c.diags.length
+    c.fnBodyInner(f, sig, selfStruct)
+    // The warnings were given for the code as written
+    const again = c.diags.slice(mark)
+    while (c.diags.length > mark) { c.diags.pop() }
+    for (const d of again) {
+        if (d.level == Level.Error) { c.diags.push(d) }
+    }
+}
+
+class InLambdas implements VisitMut {
+    declare {
+        names: Set<string>
+    }
+    function expr(e: Expr) {
+        if (e.kind is ExprKind.Lambda) {
+            walkExpr(e, Names { names: self.names })
+        }
+    }
+}
+
+function lowerGenerator(c: Checker, f: FnDecl, sig: FnSig, elem: Ty): Block || null {
+    c.gens.count += 1
+    const n = c.gens.count
+    const body = f.body.copy()
+    const bspan = body.span
+    const at = span(bspan.file, bspan.lo, bspan.lo)
+    // The place of the types written here: zero-width at the function's first word
+    const mark = span(bspan.file, f.span.lo, f.span.lo)
+    c.gens.written.add(spanKey(mark))
+    // The written element type, else the checker's
+    let elemTe = typeExpr(elem, mark)
+    const r = f.ret
+    if (r != null && r.kind is TypeKind.Applied(i, xs, _)) {
+        if (i.name == "Iterator" && xs.length == 1) { elemTe = xs[0].copy() }
+    }
+    const vars: Map<string, Ty> = new Map()
+    for (const (p, t) of sig.params) { vars.set(p, t) }
+    // The names that lambdas of the body read: such a variable made in each round of a loop must stay one per
+    // round, `Lower.capture`
+    const captured: Set<string> = new Set()
+    walkBody(body, InLambdas { names: captured })
+    const l = Lower {
+        c: c,
+        states: [[]],
+        cur: 0,
+        hoisted: [],
+        loops: [],
+        scopes: [new Map()],
+        vars: vars,
+        gs: `__gs${n}`,
+        head: (bspan.file, f.span.lo, bspan.lo, bspan.hi),
+        next: (0, 1),
+        at: at,
+        failed: false,
+        n: 0,
+        elem: (elem, elemTe.copy()),
+        yielded: null,
+        keep: null,
+        regions: [],
+        captured: captured,
+        perRound: new Set(),
+        boxed: new Set(),
+        inCforInit: false,
+        madeBoxes: [],
+        locals: 1,
+    }
+    l.sBlock(body)
+    if (l.failed) { return null }
+    return l.finish(n, elemTe, bspan)
+}
+
+// What `iteratorLoop` made.
+export enum IterLoop {
+    // The loop written as a `while` over `next()`.
+    Made(stmt: Stmt)
+    // The type has a `next` of another shape (E0493 given).
+    Refused
+}
+
+// The `next` method of an object type, if it has one (instance methods of classes, interface methods).
+function nextSig(c: Checker, it: Ty, name: string): FnSig || null {
+    let n = ""
+    if (it is Ty.Struct(x)) {
+        n = x
+    } else if (it is Ty.App(x, _)) {
+        n = x
+    } else if (it is Ty.Interface(x)) {
+        const i = c.info.interfaces.get(x)
+        if (i == null) { return null }
+        for (const (m, s) of i.methods) {
+            if (m == name) { return s }
+        }
+        return null
+    } else {
+        return null
+    }
+    const si = c.info.structs.get(n)
+    if (si == null) { return null }
+    const m = si.methods.get(name)
+    if (m == null || !m.1) { return null }
+    return m.0
+}
+
+// `for (const x of it)` where the type of `it` has `next(): T || null`:
+export function iteratorLoop(c: Checker, it: Ty, mutable: boolean, variable: Ident, iter: Expr, body: Block, sp: Span): IterLoop || null {
+    const sig = nextSig(c, it, "next")
+    if (sig == null) { return null }
+    const ie = iteratorElem(it)
+    const elemNull = ie != null && (ie is Ty.Nullable || ie == Ty.Null || ie == Ty.Dyn)
+    if (sig.params.length > 0 || !(sig.ret is Ty.Nullable) || elemNull) {
+        const shown = demangle(it.show())
+        const label = if (elemNull) { "its values may be `null`, which ends the loop" } else { `\`next\` here takes ${sig.params.length} and gives \`${sig.ret.show()}\`` }
+        c.err(
+            Diagnostic.error("E0493", `\`${shown}\` cannot be looped over: its \`next()\` must take nothing and give \`T || null\``)
+                .primary(iter.span, label)
+                .note("`for of` calls `next()` until it gives `null`")
+                .help("write the method as `function next(): T || null`"),
+        )
+        return IterLoop.Refused
+    }
+    const at = span(sp.file, sp.lo, sp.lo)
+    const n = c.stmtId()
+    const itv = `__it${n}`
+    const got = `__next${n}`
+    // Each hidden name gets a declaration place of its own: the backends tell variables apart by them
+    const gotAt = span(iter.span.file, iter.span.lo, iter.span.lo)
+    const recv = c.node(at, ExprKind.Ident(itv))
+    const take = c.node(iter.span, ExprKind.MethodCall(recv, Ident { name: "next", span: gotAt }, []))
+    const read = c.node(at, ExprKind.Ident(got))
+    const nul = c.node(at, ExprKind.Null)
+    const cond = c.node(at, ExprKind.Binary(BinOp.Eq, read, nul))
+    const stop = Block { stmts: [Stmt { kind: StmtKind.Break(at) }], tail: null, span: at }
+    const test = c.node(at, ExprKind.If(cond, stop, null))
+    // After the `break`, the checker knows that the value is not null
+    const value = c.node(variable.span, ExprKind.Ident(got))
+    const stmts: Stmt[] = []
+    stmts.push(Stmt { kind: StmtKind.Let(c.stmtId(), false, Ident { name: got, span: gotAt }, null, take, gotAt) })
+    stmts.push(Stmt { kind: StmtKind.Expr(test) })
+    stmts.push(Stmt { kind: StmtKind.Let(c.stmtId(), mutable, variable.copy(), null, value, variable.span) })
+    const lbody = Block { stmts: body.stmts, tail: body.tail, span: body.span }
+    body.stmts = []
+    body.tail = null
+    body.span = at
+    // With a `close()`: `__openN` is true while the body runs.
+    const tg = currentTarget()
+    const noTry = tg.os == "wasi" && tg.name != "wasi"
+    const closer = closes(c, it) && !noTry
+    const open = `__open${n}`
+    const openAt = span(sp.file, sp.lo + 1, sp.lo + 1)
+    const set = (v: boolean): Stmt => {
+        const target = c.node(at, ExprKind.Ident(open))
+        const val = c.node(at, ExprKind.Bool(v))
+        return Stmt { kind: StmtKind.Assign(null, target, val, at) }
+    }
+    if (closer) {
+        const off = set(false)
+        const on = set(true)
+        stmts.insert(0, off)
+        stmts.insert(3, on)
+    }
+    for (const s of lbody.stmts) { stmts.push(s) }
+    lbody.stmts = stmts
+    const yes = c.node(at, ExprKind.Bool(true))
+    const lp = Stmt { kind: StmtKind.While(yes, lbody, sp) }
+    const dummy = c.node(at, ExprKind.Null)
+    const iterNow = Expr { id: iter.id, span: iter.span, kind: iter.kind }
+    iter.set(dummy)
+    const first = Stmt { kind: StmtKind.Let(c.stmtId(), false, Ident { name: itv, span: at }, null, iterNow, at) }
+    const all: Stmt[] = [first]
+    if (closer) {
+        const no = c.node(at, ExprKind.Bool(false))
+        all.push(Stmt { kind: StmtKind.Let(c.stmtId(), true, Ident { name: open, span: openAt }, null, no, openAt) })
+        const recv2 = c.node(at, ExprKind.Ident(itv))
+        const call = c.node(at, ExprKind.MethodCall(recv2, Ident { name: "close", span: at }, []))
+        const flag = c.node(at, ExprKind.Ident(open))
+        const shut = c.node(at, ExprKind.If(flag, Block { stmts: [Stmt { kind: StmtKind.Expr(call) }], tail: null, span: at }, null))
+        const fin = Block { stmts: [Stmt { kind: StmtKind.Expr(shut) }], tail: null, span: at }
+        // The `try` starts after the place of `__openN`
+        const tryLo = if (sp.lo + 2 < sp.hi) { sp.lo + 2 } else { sp.hi }
+        const tryAt = span(sp.file, tryLo, sp.hi)
+        all.push(Stmt { kind: StmtKind.Try(Block { stmts: [lp], tail: null, span: sp }, null, fin, tryAt) })
+    } else {
+        all.push(lp)
+    }
+    return IterLoop.Made(Stmt { kind: StmtKind.Expr(c.node(sp, ExprKind.Block(Block { stmts: all, tail: null, span: sp }))) })
+}
+
+// Does a value of this type have `close()` (no parameters), for `for of` to call?
+function closes(c: Checker, it: Ty): boolean {
+    const s = nextSig(c, it, "close")
+    return s != null && s.params.length == 0
+}
+
+// Collects every name read or written (`walkExpr`).
+class Names implements VisitMut {
+    declare {
+        names: Set<string>
+    }
+    function expr(e: Expr) {
+        if (e.kind is ExprKind.Ident(n)) { self.names.add(n) }
+    }
+}
+
+// A `try` whose block holds a `yield`: its pieces are the numbers `lo..hi` (the block's own pieces and those
+// of everything inside it).
+class Region {
+    declare {
+        lo: integer
+        hi: integer
+        // The piece after the whole `try` (where a `catch` that took the error goes on).
+        after: integer
+        handler: (Ident || null, Block) || null
+        finallyBlock: Block || null
+    }
+}
+
+function isRefCall(e: Expr): boolean {
+    if (e.kind is ExprKind.Call(callee, _)) {
+        if (callee.kind is ExprKind.Ident(n)) { return n == REF }
+    }
+    return false
+}
+
+// Turns the body into a state machine: a class whose `next` goes on from the last `yield`.
+class Lower {
+    declare {
+        c: Checker
+        // The pieces of the body, by number (0 runs first).
+        states: Stmt[][]
+        // The piece being written.
+        cur: integer
+        // `let x: T` of the variables that live across a `yield`.
+        hoisted: Stmt[]
+        // The loops taken apart around the code being written: (piece after it, piece of `continue`).
+        loops: (integer, integer)[]
+        // Names in scope -> the name they have now (a hoisted variable gets a new name; others keep theirs).
+        scopes: Map<string, string>[]
+        // Hoisted variables and parameters -> their declared type.
+        vars: Map<string, Ty>
+        // The name of the piece number.
+        gs: string
+        // File, start of the function, start of the body, end of the body.
+        head: (integer, integer, integer, integer)
+        // The next hidden declaration place: (offset into the head, width).
+        next: (integer, integer)
+        at: Span
+        failed: boolean
+        n: integer
+        // The type of the values (and as written).
+        elem: (Ty, TypeExpr)
+        // The hoisted variable that holds a value while the piece number changes.
+        yielded: string || null
+        // The hoisted variable that keeps the piece number while a `finally` runs.
+        keep: string || null
+        regions: Region[]
+        // Names that a lambda of the body uses.
+        captured: Set<string>
+        // Hoisted constants made again in each round of a loop: a lambda takes a copy of the value where it
+        // is made (`capture`)
+        perRound: Set<string>
+        // Hoisted variables made in each round of a loop that a lambda uses and that can change.
+        boxed: Set<string>
+        // The first part of a counting `for` is being written (its variables are made per round).
+        inCforInit: boolean
+        // The holders made by the first part of a counting `for` (copied for each round).
+        madeBoxes: string[]
+        // The widths given so far to hidden locals of the step lambda (`localSpan`).
+        locals: integer
+    }
+
+    function node(sp: Span, kind: ExprKind): Expr => self.c.node(sp, kind)
+
+    // The place of the types written here (`GenState.written`).
+    function mark(): Span => span(self.head.0, self.head.1, self.head.1)
+
+    function ident(name: string): Expr => self.node(self.at, ExprKind.Ident(name))
+
+    function int(v: integer): Expr => self.node(self.at, ExprKind.Int(v))
+
+    // A place to declare a hidden variable: outside the body (so the lambda captures it), never the place of
+    // another declaration (it starts inside the function's first word).
+    function freshSpan(): Span {
+        const file = self.head.0
+        const lo = self.head.1
+        const end = self.head.3
+        while (true) {
+            const off = self.next.0
+            const width = self.next.1
+            if (lo + off + width <= end) {
+                self.next = (off, width + 1)
+                return span(file, lo + off, lo + off + width)
+            }
+            self.next = (off + 1, 1)
+        }
+    }
+
+    // A place to declare a hidden local of the step lambda: inside the body's span but before any lambda
+    // written in it, and never another declaration's place.
+    function localSpan(): Span {
+        const file = self.head.0
+        const lo = self.head.2
+        const end = self.head.3
+        self.locals += 1
+        if (lo + self.locals > end) {
+            self.fail(
+                Diagnostic.error("E0492", "this generator is too long for its body")
+                    .primary(self.at, "too many values are kept here")
+                    .help("split the generator: `yield* part(...)`"),
+            )
+        }
+        const hi = if (lo + self.locals < end) { lo + self.locals } else { end }
+        return span(file, lo, hi)
+    }
+
+    function keepVar(): string {
+        const k = self.keep
+        if (k != null) { return k }
+        const n = self.hoist("", Ty.Int, null, self.at)
+        self.keep = n
+        return n
+    }
+
+    function yieldVar(): string {
+        const y = self.yielded
+        if (y != null) { return y }
+        // `T || null`, what the step gives: its first value is `null`, also for a type parameter, which has
+        // no placeholder of its own on every target
+        const at = self.at
+        const t = self.elem.0
+        const te = self.elem.1.copy()
+        const n = self.hoist("", Ty.Nullable(t), TypeExpr { kind: TypeKind.Nullable(te, at) }, at)
+        self.yielded = n
+        return n
+    }
+
+    function assign(name: string, value: Expr): Stmt {
+        const sp = value.span
+        const target = self.node(sp, ExprKind.Ident(name))
+        return Stmt { kind: StmtKind.Assign(null, target, value, sp) }
+    }
+
+    function setState(k: integer): Stmt {
+        const v = self.int(k)
+        return self.assign(self.gs, v)
+    }
+
+    function push(s: Stmt) {
+        self.states[self.cur].push(s)
+    }
+
+    function goto(k: integer) {
+        const s = self.setState(k)
+        self.push(s)
+    }
+
+    function newState(): integer {
+        self.states.push([])
+        return self.states.length - 1
+    }
+
+    // `if (cond) { gs = a } else { gs = b }`.
+    function branch(cond: Expr, a: integer, b: integer) {
+        const at = self.at
+        const sa = self.setState(a)
+        const sb = self.setState(b)
+        const els = self.node(at, ExprKind.Block(Block { stmts: [sb], tail: null, span: at }))
+        const e = self.node(cond.span, ExprKind.If(cond, Block { stmts: [sa], tail: null, span: at }, els))
+        self.push(Stmt { kind: StmtKind.Expr(e) })
+    }
+
+    // `{ gs = k; continue }`: a jump from inside code that is copied as it is.
+    function jump(k: integer, sp: Span): Stmt {
+        const s = self.setState(k)
+        const b = Block { stmts: [s, Stmt { kind: StmtKind.Continue(sp) }], tail: null, span: sp }
+        return Stmt { kind: StmtKind.Expr(self.node(sp, ExprKind.Block(b))) }
+    }
+
+    function fail(d: Diagnostic) {
+        self.c.err(d)
+        self.failed = true
+    }
+
+    function unsupported(at: Span) {
+        self.fail(
+            Diagnostic.error("E0492", "a generator cannot `yield` inside this statement (yet)")
+                .primary(at, "it holds a `yield`")
+                .note("a `yield` stands as a statement in a block, an `if`/`else`, a `while` or a `for` / `for of` loop")
+                .help("move the `yield` into a plain loop or `if`"),
+        )
+    }
+
+    // Declares a variable that lives across a `yield` (`shown`: its name in the program, or "" for a hidden
+    // one); gives its new name.
+    function hoist(shown: string, t0: Ty, written: TypeExpr || null, at: Span): string {
+        self.n += 1
+        const cnt = self.c.gens.count
+        const name = if (shown == "") { `__g${cnt}_${self.n}` } else { `__g${cnt}_${self.n}_${shown}` }
+        if (written == null && !writable(t0)) {
+            const what = if (shown == "") { "a value" } else { `\`${shown}\`` }
+            self.fail(
+                Diagnostic.error("E0492", `${what} cannot be kept across a \`yield\`: its type \`${t0.show()}\` cannot be written down`)
+                    .primary(at, "it lives across a `yield`")
+                    .help("give the variable a type, or compute it again after the `yield`"),
+            )
+        }
+        const mark = self.mark()
+        let te = if (written != null) { written } else { typeExpr(t0, mark) }
+        // A type parameter has no placeholder that fits every type on every target: it is kept as
+        // `T || null`, and read as `x ?? panic` (`narrowed`)
+        let t = t0
+        if (t is Ty.Param) {
+            t = Ty.Nullable(t)
+            te = TypeExpr { kind: TypeKind.Nullable(te, mark) }
+        }
+        const sp = self.freshSpan()
+        const unset = self.node(sp, ExprKind.Ident(UNSET))
+        const id = self.c.stmtId()
+        self.hoisted.push(Stmt { kind: StmtKind.Let(id, true, Ident { name: name, span: sp }, te, unset, sp) })
+        self.vars.set(name, t)
+        return name
+    }
+
+    // Hoists a variable of the program (`let` / `const`, a `for of` variable) and puts its new name in scope.
+    function declare(name: Ident, mutable: boolean, t: Ty, written: TypeExpr || null): string {
+        const eachRound = (self.loops.length > 0 || self.inCforInit) && self.captured.has(name.name)
+        let made = ""
+        if (eachRound && mutable) {
+            const sp = if (written != null) { written.span() } else { name.span }
+            const held: TypeExpr || null = if (written != null) { TypeExpr { kind: TypeKind.Array(written, sp) } } else { null }
+            made = self.hoist(name.name, Ty.Array(t), held, name.span)
+            self.vars.set(made, t)
+            self.boxed.add(made)
+            if (self.inCforInit) { self.madeBoxes.push(made) }
+        } else {
+            made = self.hoist(name.name, t, written, name.span)
+            if (eachRound) { self.perRound.add(made) }
+        }
+        self.scopes[self.scopes.length - 1].set(name.name, made)
+        return made
+    }
+
+    // The first value of a hoisted variable (`x = v`, or a new holder `x = [v]`).
+    function init(made: string, value: Expr): Stmt {
+        if (self.boxed.has(made)) {
+            const sp = value.span
+            const held = self.node(sp, ExprKind.Array([value]))
+            return self.assign(made, held)
+        }
+        return self.assign(made, value)
+    }
+
+    // `x[0]`: the value in a holder (`boxed`).
+    function held(name: string, sp: Span): Expr {
+        const base = self.node(sp, ExprKind.Ident(name))
+        const zero = self.node(sp, ExprKind.Int(0))
+        return self.node(sp, ExprKind.Index(base, zero))
+    }
+
+    function lookup(name: string): string || null {
+        for (let i = self.scopes.length - 1; i >= 0; i--) {
+            const v = self.scopes[i].get(name)
+            if (v != null) { return v }
+        }
+        return null
+    }
+
+    function keepName(name: string) {
+        self.scopes[self.scopes.length - 1].set(name, name)
+    }
+
+    // Statements that hold a `yield` are taken apart.
+
+    function sBlock(b: Block) {
+        self.scopes.push(new Map())
+        for (const s of b.stmts) { self.sStmt(s) }
+        if (b.tail != null) { self.sStmt(Stmt { kind: StmtKind.Expr(b.tail) }) }
+        self.scopes.pop()
+    }
+
+    function sStmt(s: Stmt) {
+        if (!stmtYields(s)) {
+            if (s.kind is StmtKind.Let(id, mutable, name, ty, value, _)) {
+                self.vExpr(value, false, false)
+                if (isRefCall(value)) {
+                    self.fail(
+                        Diagnostic.error("E0492", `the reference \`${name.name}\` cannot be kept across a \`yield\``)
+                            .primary(name.span, "it lives across a `yield`")
+                            .help("use the place itself after the `yield`"),
+                    )
+                    return
+                }
+                const t = self.c.info.locals.get(id) ?? Ty.Err
+                const unset = self.c.unsetLets.has(id)
+                const made = self.declare(name, mutable && !unset, t, ty)
+                // `let p: Point` without a value: its placeholder is not assigned
+                if (!unset) {
+                    const a = self.init(made, value)
+                    self.push(a)
+                }
+                return
+            }
+            self.vStmt(s, false, false)
+            self.push(s)
+            return
+        }
+        switch (s.kind) {
+            case StmtKind.Expr(e):
+                self.sExpr(e)
+                break
+            case StmtKind.While(cond, body, _):
+                const c = self.newState()
+                const b = self.newState()
+                const x = self.newState()
+                self.goto(c)
+                self.cur = c
+                self.vExpr(cond, false, false)
+                self.branch(cond, b, x)
+                self.cur = b
+                self.loops.push((x, c))
+                self.sBlock(body)
+                self.loops.pop()
+                self.goto(c)
+                self.cur = x
+                break
+            case StmtKind.CFor(init, cond, update, body, _):
+                self.sCFor(init, cond, update, body)
+                break
+            case StmtKind.For(id, mutable, variable, iter, body, sp):
+                self.sFor(id, mutable, variable, iter, body, sp)
+                break
+            case StmtKind.Try(body, handler, finallyBlock, _):
+                self.sTry(body, handler, finallyBlock)
+                break
+            // `Shape` let it through, but the checker made it into something else
+            default:
+                self.unsupported(s.span())
+                break
+        }
+    }
+
+    function sCFor(init: Stmt || null, cond: Expr || null, update: Stmt || null, body: Block) {
+        self.scopes.push(new Map())
+        const outerBoxes = self.madeBoxes
+        self.madeBoxes = []
+        if (init != null) {
+            self.inCforInit = true
+            self.sStmt(init)
+            self.inCforInit = false
+        }
+        const boxes = self.madeBoxes
+        self.madeBoxes = outerBoxes
+        const c = self.newState()
+        const b = self.newState()
+        const u = self.newState()
+        const x = self.newState()
+        self.goto(c)
+        self.cur = c
+        if (cond != null) {
+            self.vExpr(cond, false, false)
+            self.branch(cond, b, x)
+        } else {
+            self.goto(b)
+        }
+        self.cur = b
+        self.loops.push((x, u))
+        self.sBlock(body)
+        self.loops.pop()
+        self.goto(u)
+        self.cur = u
+        // Each round has its own variables, which start as the last round left them: a lambda made in a round
+        // keeps that round's `i`, as in JavaScript
+        for (const h of boxes) {
+            const at = self.at
+            const now = self.held(h, at)
+            const fresh = self.node(at, ExprKind.Array([now]))
+            const a = self.assign(h, fresh)
+            self.push(a)
+        }
+        if (update != null) { self.sStmt(update) }
+        self.goto(c)
+        self.cur = x
+        self.scopes.pop()
+    }
+
+    // A `try` whose block holds a `yield` (Shape refused one in its `catch` or `finally`).
+    function sTry(body: Block, handler: (Ident || null, Block) || null, finallyBlock: Block || null) {
+        const after = self.newState()
+        let h: (Ident || null, Block) || null = null
+        if (handler != null) {
+            self.scopes.push(new Map())
+            const v = handler.0
+            if (v != null) { self.keepName(v.name) }
+            self.vBlock(handler.1, false, false)
+            self.scopes.pop()
+            h = handler
+        }
+        if (finallyBlock != null) { self.vBlock(finallyBlock, false, false) }
+        const lo = self.newState()
+        self.goto(lo)
+        self.cur = lo
+        const r = self.regions.length
+        self.regions.push(Region { lo: lo, hi: lo, after: after, handler: h, finallyBlock: finallyBlock })
+        self.sBlock(body)
+        self.goto(after)
+        self.regions[r].hi = self.states.length
+        self.cur = after
+    }
+
+    function sExpr(e: Expr) {
+        if (isYield(e)) {
+            if (e.kind is ExprKind.Call(_, args)) {
+                const v = args[0].value
+                self.vExpr(v, false, false)
+                // The value first: if it throws, the piece number is still -1 and the generator has ended,
+                // and a `finally` around it runs
+                const y = self.yieldVar()
+                const sp = v.span
+                const a = self.assign(y, v)
+                self.push(a)
+                const k = self.newState()
+                self.goto(k)
+                const read = self.node(sp, ExprKind.Ident(y))
+                self.push(Stmt { kind: StmtKind.Return(read, sp) })
+                self.cur = k
+            }
+            return
+        }
+        switch (e.kind) {
+            case ExprKind.If(cond, then, els):
+                self.vExpr(cond, false, false)
+                const t = self.newState()
+                const j = self.newState()
+                const el = if (els != null) { self.newState() } else { j }
+                self.branch(cond, t, el)
+                self.cur = t
+                self.sBlock(then)
+                self.goto(j)
+                if (els != null) {
+                    self.cur = el
+                    if (els.kind is ExprKind.Block(b)) {
+                        self.sBlock(b)
+                    } else {
+                        self.sStmt(Stmt { kind: StmtKind.Expr(els) })
+                    }
+                    self.goto(j)
+                }
+                self.cur = j
+                break
+            case ExprKind.Block(b):
+                self.sBlock(b)
+                break
+            default:
+                self.unsupported(e.span)
+                break
+        }
+    }
+
+    // A `for of` that holds a `yield`: over a range, an array or a string (a map, a channel and an iterator
+    // are `while` loops by now).
+    function sFor(id: NodeId, mutable: boolean, variable: Ident, iter0: Expr, body: Block, sp: Span) {
+        const et = self.c.info.locals.get(id) ?? Ty.Err
+        const c = self.newState()
+        const b = self.newState()
+        const u = self.newState()
+        const x = self.newState()
+        const at = self.at
+        let nextValue: Expr || null = null
+        if (iter0.kind is ExprKind.Range(lo, hi, inclusive)) {
+            self.vExpr(lo, false, false)
+            self.vExpr(hi, false, false)
+            const i = self.hoist("", Ty.Int, null, at)
+            const end = self.hoist("", Ty.Int, null, at)
+            const a1 = self.assign(i, lo)
+            self.push(a1)
+            const a2 = self.assign(end, hi)
+            self.push(a2)
+            self.goto(c)
+            self.cur = c
+            const ri = self.ident(i)
+            const re = self.ident(end)
+            const cond = self.node(at, ExprKind.Binary(if (inclusive) { BinOp.Le } else { BinOp.Lt }, ri, re))
+            self.branch(cond, b, x)
+            self.cur = b
+            nextValue = self.ident(i)
+            // The step: `..=` up to the largest integer stops there instead of wrapping around
+            const ri2 = self.ident(i)
+            const one = self.int(1)
+            const plus = self.node(at, ExprKind.Binary(BinOp.Add, ri2, one))
+            const step = self.assign(i, plus)
+            const again = self.setState(c)
+            if (inclusive) {
+                const ri3 = self.ident(i)
+                const re3 = self.ident(end)
+                const last = self.node(at, ExprKind.Binary(BinOp.Eq, ri3, re3))
+                const done = self.setState(x)
+                const els = self.node(at, ExprKind.Block(Block { stmts: [step, again], tail: null, span: at }))
+                self.states[u] = [Stmt { kind: StmtKind.Expr(self.node(at, ExprKind.If(last, Block { stmts: [done], tail: null, span: at }, els))) }]
+            } else {
+                self.states[u] = [step, again]
+            }
+        } else {
+            const it = self.c.info.types.get(iter0.id) ?? Ty.Err
+            let arr = it
+            let chars = false
+            if (it is Ty.Array) {
+                arr = it
+            } else if (it == Ty.Str) {
+                arr = Ty.Array(Ty.Str)
+                chars = true
+            } else {
+                self.fail(
+                    Diagnostic.error("E0492", `a \`for of\` over a value of type \`${it.show()}\` cannot hold a \`yield\``)
+                        .primary(iter0.span, "the loop holds a `yield`")
+                        .help("convert it first: `const items: T[] = ...`, then loop over `items`"),
+                )
+                return
+            }
+            let iter = iter0
+            self.vExpr(iter, false, false)
+            if (chars) {
+                iter = self.node(iter.span, ExprKind.MethodCall(iter, Ident { name: "chars", span: at }, []))
+            }
+            const xs = self.hoist("", arr, null, at)
+            const k = self.hoist("", Ty.Int, null, at)
+            const a1 = self.assign(xs, iter)
+            self.push(a1)
+            const zero = self.int(0)
+            const a2 = self.assign(k, zero)
+            self.push(a2)
+            self.goto(c)
+            self.cur = c
+            const rk = self.ident(k)
+            const rxs = self.ident(xs)
+            const len = self.node(at, ExprKind.MethodCall(rxs, Ident { name: "len", span: at }, []))
+            const cond = self.node(at, ExprKind.Binary(BinOp.Lt, rk, len))
+            self.branch(cond, b, x)
+            self.cur = b
+            const rxs2 = self.ident(xs)
+            const rk2 = self.ident(k)
+            nextValue = self.node(at, ExprKind.Index(rxs2, rk2))
+            const rk3 = self.ident(k)
+            const one = self.int(1)
+            const plus = self.node(at, ExprKind.Binary(BinOp.Add, rk3, one))
+            const step = self.assign(k, plus)
+            const again = self.setState(c)
+            self.states[u] = [step, again]
+        }
+        self.scopes.push(new Map())
+        // The variable of a round: `loops` has the loop already for `declare`
+        self.loops.push((x, u))
+        const v = self.declare(variable, mutable, et, null)
+        const a = self.init(v, nextValue!)
+        self.push(a)
+        self.sBlock(body)
+        self.loops.pop()
+        self.goto(u)
+        self.scopes.pop()
+        self.cur = x
+    }
+
+    // Statements without a `yield` are copied as written.
+
+    // `lp`: inside a loop of the copied code (its `break` / `continue` stay); `lam`: inside a lambda (its
+    // `return` stays).
+    function vBlock(b: Block, lp: boolean, lam: boolean) {
+        self.scopes.push(new Map())
+        for (const s of b.stmts) { self.vStmt(s, lp, lam) }
+        if (b.tail != null) { self.vExpr(b.tail, lp, lam) }
+        self.scopes.pop()
+    }
+
+    function vStmt(s: Stmt, lp: boolean, lam: boolean) {
+        switch (s.kind) {
+            case StmtKind.Let(id, _, name, _, value, _):
+                // `let p: Point` without a value: unset again, as the parser wrote it
+                if (self.c.unsetLets.has(id)) { value.kind = ExprKind.Ident(UNSET) }
+                self.vExpr(value, lp, lam)
+                self.keepName(name.name)
+                break
+            case StmtKind.Assign(_, target, value, _):
+                self.vTarget(target, lp, lam)
+                self.vExpr(value, lp, lam)
+                break
+            case StmtKind.Expr(e):
+                self.vExpr(e, lp, lam)
+                break
+            case StmtKind.Throw(e, _):
+                self.vExpr(e, lp, lam)
+                break
+            case StmtKind.Return(e, sp):
+                if (e != null) { self.vExpr(e, lp, lam) }
+                if (!lam) {
+                    // The end of the generator: the piece number is already -1
+                    const nul = self.node(sp, ExprKind.Null)
+                    s.kind = StmtKind.Return(nul, sp)
+                }
+                break
+            case StmtKind.Break(sp):
+                if (!lp && !lam && self.loops.length > 0) {
+                    const target = self.loops[self.loops.length - 1]
+                    s.set(self.jump(target.0, sp))
+                }
+                break
+            case StmtKind.Continue(sp):
+                if (!lp && !lam && self.loops.length > 0) {
+                    const target = self.loops[self.loops.length - 1]
+                    s.set(self.jump(target.1, sp))
+                }
+                break
+            case StmtKind.While(cond, body, _):
+                self.vExpr(cond, lp, lam)
+                self.vBlock(body, true, lam)
+                break
+            case StmtKind.For(_, _, variable, iter, body, _):
+                self.vExpr(iter, lp, lam)
+                self.scopes.push(new Map())
+                self.keepName(variable.name)
+                self.vBlock(body, true, lam)
+                self.scopes.pop()
+                break
+            case StmtKind.CFor(init, cond, update, body, _):
+                self.scopes.push(new Map())
+                if (init != null) { self.vStmt(init, lp, lam) }
+                if (cond != null) { self.vExpr(cond, true, lam) }
+                if (update != null) { self.vStmt(update, true, lam) }
+                self.vBlock(body, true, lam)
+                self.scopes.pop()
+                break
+            case StmtKind.Try(body, handler, finallyBlock, _):
+                self.vBlock(body, lp, lam)
+                if (handler != null) {
+                    self.scopes.push(new Map())
+                    const v = handler.0
+                    if (v != null) { self.keepName(v.name) }
+                    self.vBlock(handler.1, lp, lam)
+                    self.scopes.pop()
+                }
+                if (finallyBlock != null) { self.vBlock(finallyBlock, lp, lam) }
+                break
+        }
+    }
+
+    // The target of an assignment: a name is renamed only (it is written, not read).
+    function vTarget(e: Expr, lp: boolean, lam: boolean) {
+        if (e.kind is ExprKind.Ident(n0)) {
+            let n = n0
+            const made = self.lookup(n)
+            if (made != null) {
+                e.kind = ExprKind.Ident(made)
+                n = made
+            }
+            if (self.boxed.has(n)) { e.set(self.held(n, e.span)) }
+            return
+        }
+        self.vExpr(e, lp, lam)
+    }
+
+    // A lambda that uses variables made in each round of a loop: `{ const c = x; () => ... c ... }`, so that
+    // it keeps this round's one.
+    function capture(e: Expr): boolean {
+        const found: Set<string> = new Set()
+        walkExpr(e, Names { names: found })
+        const names: string[] = []
+        for (const n of found.values()) { names.push(n) }
+        names.sort()
+        const caps: (string, string)[] = []
+        for (const n of names) {
+            const h = self.lookup(n)
+            if (h != null && (self.perRound.has(h) || self.boxed.has(h))) { caps.push((n, h)) }
+        }
+        if (caps.length == 0) { return false }
+        self.scopes.push(new Map())
+        const lets: Stmt[] = []
+        for (const (n, h) of caps) {
+            self.n += 1
+            const copy = `__g${self.c.gens.count}_${self.n}_${n}`
+            const sp = self.localSpan()
+            const read = self.node(sp, ExprKind.Ident(h))
+            const id = self.c.stmtId()
+            lets.push(Stmt { kind: StmtKind.Let(id, false, Ident { name: copy, span: sp }, null, read, sp) })
+            self.scopes[self.scopes.length - 1].set(n, copy)
+            if (self.boxed.has(h)) { self.boxed.add(copy) }
+            const t = self.vars.get(h)
+            if (t != null) { self.vars.set(copy, t) }
+        }
+        self.vExpr(e, false, true)
+        self.scopes.pop()
+        const sp = e.span
+        const lambda = Expr { id: e.id, span: e.span, kind: e.kind }
+        e.set(self.node(sp, ExprKind.Block(Block { stmts: lets, tail: lambda, span: sp })))
+        return true
+    }
+
+    function vArgs(args: Arg[], lp: boolean, lam: boolean) {
+        for (const a of args) { self.vExpr(a.value, lp, lam) }
+    }
+
+    function bind(p: Pattern) {
+        switch (p) {
+            case Pattern.Bind(i):
+                self.keepName(i.name)
+                break
+            case Pattern.Variant(_, _, binds, _):
+                for (const b of binds) { self.bind(b) }
+                break
+            default:
+                break
+        }
+    }
+
+    function vExpr(e: Expr, lp: boolean, lam: boolean) {
+        if (!lam && e.kind is ExprKind.Lambda && self.capture(e)) { return }
+        switch (e.kind) {
+            case ExprKind.Ident(n0):
+                let n = n0
+                const made = self.lookup(n)
+                if (made != null) {
+                    // A variable of the copied code itself
+                    if (made == n) { return }
+                    e.kind = ExprKind.Ident(made)
+                    n = made
+                }
+                if (self.boxed.has(n)) {
+                    const declared = self.vars.get(n)
+                    const read = self.c.info.types.get(e.id)
+                    e.set(self.held(n, e.span))
+                    // A check made in another piece: `x != null`
+                    if (declared != null && read != null && declared is Ty.Nullable(x)) {
+                        if (sameTy(x, read)) { self.notNull(e) }
+                    }
+                    return
+                }
+                self.narrowed(e)
+                break
+            case ExprKind.Interp(parts):
+                for (const p of parts) {
+                    if (p is InterpPart.Expr(x)) { self.vExpr(x, lp, lam) }
+                }
+                break
+            case ExprKind.Array(xs):
+                for (const x of xs) { self.vExpr(x, lp, lam) }
+                break
+            case ExprKind.Unary(_, x):
+                self.vExpr(x, lp, lam)
+                break
+            case ExprKind.Await(x):
+                self.vExpr(x, lp, lam)
+                break
+            case ExprKind.Field(x, _):
+                self.vExpr(x, lp, lam)
+                break
+            case ExprKind.OptField(x, _):
+                self.vExpr(x, lp, lam)
+                break
+            case ExprKind.Is(x, _, _):
+                self.vExpr(x, lp, lam)
+                break
+            case ExprKind.Binary(_, a, b):
+                self.vExpr(a, lp, lam)
+                self.vExpr(b, lp, lam)
+                break
+            case ExprKind.Index(a, b):
+                self.vExpr(a, lp, lam)
+                self.vExpr(b, lp, lam)
+                break
+            case ExprKind.Range(lo, hi, _):
+                self.vExpr(lo, lp, lam)
+                self.vExpr(hi, lp, lam)
+                break
+            case ExprKind.Call(callee, args):
+                self.vExpr(callee, lp, lam)
+                self.vArgs(args, lp, lam)
+                break
+            case ExprKind.MethodCall(recv, _, args):
+                self.vExpr(recv, lp, lam)
+                self.vArgs(args, lp, lam)
+                break
+            case ExprKind.OptMethodCall(recv, _, args):
+                self.vExpr(recv, lp, lam)
+                self.vArgs(args, lp, lam)
+                break
+            case ExprKind.New(_, args):
+                self.vArgs(args, lp, lam)
+                break
+            case ExprKind.StructLit(_, fields):
+                for (const (_, x) of fields) { self.vExpr(x, lp, lam) }
+                break
+            case ExprKind.If(cond, then, els):
+                self.vExpr(cond, lp, lam)
+                self.vBlock(then, lp, lam)
+                if (els != null) { self.vExpr(els, lp, lam) }
+                break
+            case ExprKind.Block(b):
+                self.vBlock(b, lp, lam)
+                break
+            case ExprKind.Match(scrut, arms):
+                self.vExpr(scrut, lp, lam)
+                for (const a of arms) {
+                    self.scopes.push(new Map())
+                    for (const p of a.pats) { self.bind(p) }
+                    if (a.guard != null) { self.vExpr(a.guard, lp, lam) }
+                    self.vExpr(a.body, lp, lam)
+                    self.scopes.pop()
+                }
+                break
+            case ExprKind.Lambda(params, _, body):
+                self.scopes.push(new Map())
+                for (const p of params) {
+                    if (p.default != null) { self.vExpr(p.default, false, true) }
+                    self.keepName(p.name.name)
+                }
+                self.vExpr(body, false, true)
+                self.scopes.pop()
+                break
+            default:
+                break
+        }
+    }
+
+    // `lo <= v && v < hi` of the variable `v`.
+    function inRange(v: string, lo: integer, hi: integer): Expr {
+        const at = self.at
+        const a = self.ident(v)
+        const b = self.ident(v)
+        const l = self.int(lo)
+        const h = self.int(hi)
+        const ge = self.node(at, ExprKind.Binary(BinOp.Ge, a, l))
+        const lt = self.node(at, ExprKind.Binary(BinOp.Lt, b, h))
+        return self.node(at, ExprKind.Binary(BinOp.And, ge, lt))
+    }
+
+    // `e ?? panic(...)`: a read that a check in another piece found not null.
+    function notNull(e: Expr) {
+        const at = e.span
+        const inner = Expr { id: e.id, span: e.span, kind: e.kind }
+        const callee = self.node(at, ExprKind.Ident("panic"))
+        const msg = self.node(at, ExprKind.Str(NON_NULL_MESSAGE))
+        const stop = self.node(at, ExprKind.Call(callee, [Arg { name: null, value: msg }]))
+        e.set(self.node(at, ExprKind.Binary(BinOp.Coalesce, inner, stop)))
+    }
+
+    // A read of a variable that a check made in another piece had narrowed (`x != null`, `x is T`): the read
+    // says so again (`x!`, or `if (x is T) { x } else { panic }`).
+    function narrowed(e: Expr) {
+        if (!(e.kind is ExprKind.Ident)) { return }
+        let name = ""
+        if (e.kind is ExprKind.Ident(n)) { name = n }
+        const declared = self.vars.get(name)
+        if (declared == null) { return }
+        const read = self.c.info.types.get(e.id)
+        if (read == null) { return }
+        // An `any` needs nothing: it is checked again where it is used as a type
+        if (sameTy(read, declared) || declared == Ty.Dyn || read == Ty.Err || read == Ty.Null || read == Ty.Never || read == Ty.Dyn) { return }
+        const at = e.span
+        const simple = read is Ty.Struct || read is Ty.Enum || read == Ty.Int || read == Ty.Float || read == Ty.Bool || read == Ty.Str
+        let nullOf = false
+        if (declared is Ty.Nullable(x)) { nullOf = sameTy(x, read) }
+        if (nullOf) {
+            self.notNull(e)
+        } else if (simple) {
+            // `x is T` of a union, an interface or a parent class
+            const inner = Expr { id: e.id, span: e.span, kind: e.kind }
+            const te = typeExpr(read, self.mark())
+            const test = self.node(at, ExprKind.Is(inner, te, false))
+            const again = self.node(at, ExprKind.Ident(name))
+            const callee = self.node(at, ExprKind.Ident("panic"))
+            const msg = self.node(at, ExprKind.Str(`expected \`${read.show()}\``))
+            const stop = self.node(at, ExprKind.Call(callee, [Arg { name: null, value: msg }]))
+            const els = self.node(at, ExprKind.Block(Block { stmts: [], tail: stop, span: at }))
+            e.set(self.node(at, ExprKind.If(test, Block { stmts: [], tail: again, span: at }, els)))
+        }
+    }
+
+    // The end of the body (`return null`), then the dispatch loop, the lambda and the iterator.
+    function finish(n: integer, elemTe: TypeExpr, bspan: Span): Block {
+        const at = self.at
+        const end = self.node(at, ExprKind.Null)
+        self.push(Stmt { kind: StmtKind.Return(end, at) })
+        const gs = self.gs
+        const gat = `__gat${n}`
+        const arms: Arm[] = []
+        const states = self.states
+        self.states = []
+        for (let k = 0; k < states.length; k++) {
+            const body = self.node(at, ExprKind.Block(Block { stmts: states[k], tail: null, span: at }))
+            arms.push(Arm { pats: [Pattern.Int(k, at)], guard: null, body: body, span: at })
+        }
+        const nul = self.node(at, ExprKind.Null)
+        const done = self.node(at, ExprKind.Block(Block { stmts: [Stmt { kind: StmtKind.Return(nul, at) }], tail: null, span: at }))
+        arms.push(Arm { pats: [Pattern.Wild(at)], guard: null, body: done, span: at })
+        const read = self.ident(gs)
+        const id = self.c.stmtId()
+        const take = Stmt { kind: StmtKind.Let(id, false, Ident { name: gat, span: at }, null, read, at) }
+        const off = self.setState(-1)
+        const scrut = self.ident(gat)
+        const dispatch = self.node(at, ExprKind.Match(scrut, arms))
+        // `close()`: the step is called with `true` and runs no piece, only the `finally` blocks around the
+        // `yield` it stopped at
+        const closing = `__gclose${n}`
+        const closingAt = span(bspan.file, bspan.lo, bspan.lo + 1)
+        const flag = self.ident(closing)
+        const nul2 = self.node(at, ExprKind.Null)
+        const stop = self.node(at, ExprKind.If(flag, Block { stmts: [Stmt { kind: StmtKind.Return(nul2, at) }], tail: null, span: at }, null))
+        let code: Stmt[] = [Stmt { kind: StmtKind.Expr(stop) }, Stmt { kind: StmtKind.Expr(dispatch) }]
+        // Each `try` with a `yield`, the inner ones (made later) inside the outer ones.
+        const regions = self.regions
+        self.regions = []
+        for (let ri = regions.length - 1; ri >= 0; ri--) {
+            const r = regions[ri]
+            let handler: (Ident || null, Block) || null = null
+            if (r.handler != null) {
+                const variable = r.handler.0
+                const b = r.handler.1
+                const t = b.tail
+                if (t != null) {
+                    b.tail = null
+                    b.stmts.push(Stmt { kind: StmtKind.Expr(t) })
+                }
+                const next = self.setState(r.after)
+                b.stmts.push(next)
+                // The catch's own name is a `__caught` one, as for `catch (e: T)` clauses: `__rethrow()`
+                // needs it on the interpreter
+                self.n += 1
+                const heldName = `${CAUGHT_PREFIX}_g${self.c.gens.count}_${self.n}`
+                const held = Ident { name: heldName, span: self.localSpan() }
+                if (variable != null) {
+                    const value = self.node(at, ExprKind.Ident(held.name))
+                    const lid = self.c.stmtId()
+                    b.stmts.insert(0, Stmt { kind: StmtKind.Let(lid, false, variable.copy(), null, value, variable.span) })
+                }
+                const mine = self.inRange(gat, r.lo, r.hi)
+                const callee = self.node(at, ExprKind.Ident("__rethrow"))
+                const again = self.node(at, ExprKind.Call(callee, []))
+                const els = self.node(at, ExprKind.Block(Block { stmts: [Stmt { kind: StmtKind.Expr(again) }], tail: null, span: at }))
+                const test = self.node(at, ExprKind.If(mine, b, els))
+                const made: (Ident || null, Block) = (held, Block { stmts: [Stmt { kind: StmtKind.Expr(test) }], tail: null, span: at })
+                handler = made
+            }
+            let fin: Block || null = null
+            const fb = r.finallyBlock
+            if (fb != null) {
+                const t = fb.tail
+                if (t != null) {
+                    fb.tail = null
+                    fb.stmts.push(Stmt { kind: StmtKind.Expr(t) })
+                }
+                // `keep = gs; gs = -1; ...; gs = keep`: an error in it ends the generator
+                const keep = self.keepVar()
+                const now = self.ident(gs)
+                const stmts: Stmt[] = [self.assign(keep, now), self.setState(-1)]
+                for (const s of fb.stmts) { stmts.push(s) }
+                fb.stmts = []
+                const back = self.ident(keep)
+                stmts.push(self.assign(gs, back))
+                const mine = self.inRange(gat, r.lo, r.hi)
+                const stays = self.inRange(gs, r.lo, r.hi)
+                const left = self.node(at, ExprKind.Unary(UnOp.Not, stays))
+                const cond = self.node(at, ExprKind.Binary(BinOp.And, mine, left))
+                const run = self.node(at, ExprKind.If(cond, Block { stmts: stmts, tail: null, span: at }, null))
+                fin = Block { stmts: [Stmt { kind: StmtKind.Expr(run) }], tail: null, span: at }
+            }
+            code = [Stmt { kind: StmtKind.Try(Block { stmts: code, tail: null, span: at }, handler, fin, at) }]
+        }
+        const stmts: Stmt[] = [take, off]
+        for (const s of code) { stmts.push(s) }
+        const yes = self.node(at, ExprKind.Bool(true))
+        const lp = Stmt { kind: StmtKind.While(yes, Block { stmts: stmts, tail: null, span: at }, bspan) }
+        const lbody = self.node(bspan, ExprKind.Block(Block { stmts: [lp], tail: null, span: bspan }))
+        const ret = TypeExpr { kind: TypeKind.Nullable(elemTe, at) }
+        const param = Param { name: Ident { name: closing, span: closingAt }, ty: TypeExpr { kind: TypeKind.Named(Ident { name: "boolean", span: at }) }, default: null, isRef: false }
+        const lambda = self.node(bspan, ExprKind.Lambda([param], ret, lbody))
+        const out = self.hoisted
+        self.hoisted = []
+        const spGs = self.freshSpan()
+        const spStep = self.freshSpan()
+        const zero = self.int(0)
+        const int = TypeExpr { kind: TypeKind.Named(Ident { name: "integer", span: at }) }
+        out.push(Stmt { kind: StmtKind.Let(self.c.stmtId(), true, Ident { name: gs, span: spGs }, int, zero, spGs) })
+        const step = `__gstep${n}`
+        out.push(Stmt { kind: StmtKind.Let(self.c.stmtId(), false, Ident { name: step, span: spStep }, null, lambda, spStep) })
+        const read2 = self.ident(step)
+        const made = self.node(at, ExprKind.StructLit(Ident { name: "Iterator", span: at }, [(Ident { name: "__step", span: at }, read2)]))
+        out.push(Stmt { kind: StmtKind.Return(made, at) })
+        return Block { stmts: out, tail: null, span: bspan }
+    }
+}

@@ -1,0 +1,1693 @@
+//! The x86 target's library code for tasks and channels (see core.av for how these files work): the scheduler
+//! of `runtime/aevium_tasks.h`, written over the routines of `src/x86/tasks_*.S`.
+"use manual memory"
+import * as mem from internal.mem
+import { os_load, os_store, W } from internal.x86_core
+import { time_sleep } from internal.x86_time
+
+extern function av_is_windows(): boolean
+extern function av_sys(n: u32, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize): i32
+extern function av_str_ptr(s: string): usize
+extern function av_str_size(s: string): u32
+extern function av_w_GetProcessHeap(): usize
+extern function av_w_HeapAlloc(heap: usize, flags: u32, size: usize): usize
+extern function av_w_HeapFree(heap: usize, flags: u32, at: usize): u32
+extern function av_w_InitializeCriticalSection(at: usize): u32
+extern function av_w_EnterCriticalSection(at: usize): u32
+extern function av_w_LeaveCriticalSection(at: usize): u32
+extern function av_w_CreateEventW(security: usize, manual: u32, state: u32, name: usize): u32
+extern function av_w_SetEvent(handle: u32): u32
+extern function av_w_WaitForSingleObject(handle: u32, ms: u32): u32
+extern function av_w_CloseHandle(handle: u32): u32
+extern function av_w_CreateThread(security: usize, stack: usize, entry: usize, arg: usize, flags: u32, id: usize): u32
+extern function av_w_GetTickCount(): u32
+extern function av_w_Sleep(ms: u32): u32
+extern function av_w_GetSystemInfo(at: usize): u32
+extern function av_tk_call(code: u32, args: u32, words: u32): integer
+extern function av_tk_clone(task: usize): u32
+// The real 64-bit model: a result of two words goes to `out`; memory from the system.
+extern function av_tk_call_into(code: usize, args: usize, words: usize, out: usize): integer
+extern function av_os_map(n: usize): usize
+
+// arm64 takes the rest of this file from here (compiler/arm64/tasks.av).
+
+function st(): integer => asm("movl $av_tk_state, %eax")
+function me(): integer {
+    const t = asm("movl av_tk_me, %eax")
+    if (t != 0) {
+        return t
+    }
+    foreign_me()
+}
+
+/**
+ * The record of a callback on a thread C made (`av_tk_fenter` / `av_tk_fsetup` gave it a block of its own,
+ * with no record), made the first time it uses a task or a channel.
+ */
+function foreign_me(): integer {
+    const t = sh_alloc(37 * W)
+    os_store(t, 1)
+    os_store(t + W, 1)
+    os_store(t + 5 * W, event_new())
+    os_store(t + 36 * W, 1)
+    asm("movl %eax, av_tk_me", a: t)
+    t
+}
+
+/**
+ * The end of a callback on a thread C made that used tasks (called by `av_tk_fleave` / `av_tk_fend` through
+ * `av_tk_fdone`): its record is given back.
+ */
+export function tasks_foreign_done() {
+    const t = asm("movl av_tk_me, %eax")
+    asm("movl %eax, av_tk_me", a: 0)
+    task_free(t)
+}
+function lo32(v: integer): integer => v & 0xFFFFFFFF
+function hi32(v: integer): integer => (v >> 32) & 0xFFFFFFFF
+function pair(lo: integer, hi: integer): integer => (lo & 0xFFFFFFFF) | (hi << 32)
+function add_to(at: integer, by: integer): integer {
+    const v = os_load(at) + by
+    os_store(at, v)
+    v
+}
+
+/** The thread's line of output so far is written. */
+function flush() {
+    asm("call av_line_flush")
+}
+
+function write_err(s: string) {
+    flush()
+    asm("pushl $1; pushl %ecx; pushl %eax; call av_write_fd; addl $12, %esp", a: integer(av_str_ptr(s)), c: integer(av_str_size(s)))
+}
+
+/** Milliseconds on a steady clock (Windows: since the system started, modulo 2^32). */
+function mono_ms(): integer {
+    if (av_is_windows()) {
+        return integer(av_w_GetTickCount())
+    } else {
+        return l_mono_ms()
+    }
+}
+
+function l_mono_ms(): integer {
+    const t = sh_alloc(4 * W)
+    av_sys(265, 1, usize(t), 0, 0, 0, 0)
+    const ms = os_load(t) * 1000 + os_load(t + W) / 1000000
+    sh_free(t)
+    ms
+}
+
+// Windows: the heap of the process.
+
+function l_spin(at: integer) {
+    while (asm("movl $1, %eax; xchgl %eax, (%ecx)", c: at) != 0) {
+        av_sys(158, 0, 0, 0, 0, 0, 0)
+    }
+}
+
+function l_map(n: integer): integer {
+    if (comptime target.pointerBits == 64) {
+        return integer(av_os_map(usize(n)))
+    }
+    const p = integer(av_sys(192, 0, usize(n), 3, 0x22, 0xFFFFFFFF, 0))
+    if (p < 0 && p > -4096) {
+        return 0
+    }
+    p & 0xFFFFFFFF
+}
+
+/** `n` zeroed bytes (0: there is no more memory). */
+function sh_try(n: integer): integer {
+    if (av_is_windows()) {
+        return integer(av_w_HeapAlloc(usize(os_load(st() + 6 * W)), 8, usize(n < 1 ? 1 : n)))
+    } else {
+        return l_alloc(n)
+    }
+}
+
+function l_alloc(n: integer): integer {
+    let size = 32
+    let k = 0
+    while (size < n + 2 * W) {
+        size *= 2
+        k += 1
+    }
+    if (size > 0x20000) {
+        const whole = (n + 2 * W + 4095) & ~4095
+        const p = l_map(whole)
+        if (p == 0) {
+            return 0
+        }
+        os_store(p, 0xFFFFFFFF)
+        os_store(p + W, whole)
+        return p + 2 * W
+    }
+    const s = st()
+    busy(1)
+    l_spin(s + 7 * W)
+    let p = os_load(s + 16 * W + k * W)
+    if (p != 0) {
+        os_store(s + 16 * W + k * W, os_load(p))
+    } else {
+        if (os_load(s + 8 * W) + size > os_load(s + 9 * W)) {
+            const piece = l_map(0x100000)
+            if (piece == 0) {
+                os_store(s + 7 * W, 0)
+                busy(-1)
+                return 0
+            }
+            os_store(s + 8 * W, piece)
+            os_store(s + 9 * W, piece + 0x100000)
+        }
+        p = os_load(s + 8 * W) + 2 * W
+        os_store(s + 8 * W, p - 2 * W + size)
+    }
+    os_store(s + 7 * W, 0)
+    busy(-1)
+    mem.fill(p, 0, size - 2 * W)
+    os_store(p - 2 * W, k)
+    p
+}
+
+function sh_alloc(n: integer): integer {
+    const p = sh_try(n)
+    if (p == 0) {
+        panic("out of memory")
+    }
+    p
+}
+
+function sh_free(p: integer) {
+    if (p == 0) {
+        return
+    }
+    if (av_is_windows()) {
+        const freed = av_w_HeapFree(usize(os_load(st() + 6 * W)), 0, usize(p))
+    } else {
+        l_free(p)
+    }
+    return
+}
+
+function l_free(p: integer) {
+    const k = os_load(p - 2 * W)
+    if (k == 0xFFFFFFFF) {
+        av_sys(91, usize(p - 2 * W), usize(os_load(p - W)), 0, 0, 0, 0)
+        return
+    }
+    const s = st()
+    busy(1)
+    l_spin(s + 7 * W)
+    os_store(p, os_load(s + 16 * W + k * W))
+    os_store(s + 16 * W + k * W, p)
+    os_store(s + 7 * W, 0)
+    busy(-1)
+}
+
+/** Called by the allocator, `av_os_more`, for a message's heap. */
+export function tasks_shared_get(n: usize): usize => usize(sh_try(integer(n)))
+
+export function tasks_shared_free(p: usize, size: usize) {
+    sh_free(integer(p))
+}
+
+function lock() {
+    busy(1)
+    if (av_is_windows()) {
+        const got = av_w_EnterCriticalSection(usize(asm("movl $av_tk_cs, %eax")))
+    } else {
+        const a = st()
+        if (asm("movl $1, %eax; xchgl %eax, (%ecx)", c: a) != 0) {
+            while (asm("movl $2, %eax; xchgl %eax, (%ecx)", c: a) != 0) {
+                av_sys(240, usize(a), 0, 2, 0, 0, 0)
+            }
+        }
+    }
+    return
+}
+
+/**
+ * The count of the runtime's locks this thread holds or waits for, up or down by `d`. Not on arm64, which
+ * compiles this file through its own table of the asm texts.
+ */
+function busy(d: integer) {
+    if (comptime target.arch != "arm64") {
+        if (d > 0) {
+            asm("incl av_tk_busy")
+        } else {
+            asm("decl av_tk_busy")
+        }
+    }
+    return
+}
+
+function unlock() {
+    if (av_is_windows()) {
+        const left = av_w_LeaveCriticalSection(usize(asm("movl $av_tk_cs, %eax")))
+    } else {
+        const a = st()
+        if (asm("xorl %eax, %eax; xchgl %eax, (%ecx)", c: a) == 2) {
+            av_sys(240, usize(a), 1, 1, 0, 0, 0)
+        }
+    }
+    busy(-1)
+    return
+}
+
+/**
+ * The thread of task `t` sleeps until `wake_thread(t)`, or for `ms` milliseconds (negative: no limit); the
+ * lock is let go meanwhile.
+ */
+function wait_thread(t: integer, ms: integer) {
+    unlock()
+    if (av_is_windows()) {
+        av_w_WaitForSingleObject(u32(os_load(t + 5 * W)), u32(ms < 0 ? 0xFFFFFFFF : (ms > 0x7FFFFFFF ? 0x7FFFFFFF : ms)))
+    } else {
+        if (os_load(t + 5 * W) == 0) {
+            if (ms < 0) {
+                av_sys(240, usize(t + 5 * W), 0, 0, 0, 0, 0)
+            } else {
+                const ts = sh_alloc(2 * W)
+                os_store(ts, ms / 1000)
+                os_store(ts + W, ms % 1000 * 1000000)
+                av_sys(240, usize(t + 5 * W), 0, 0, usize(ts), 0, 0)
+                sh_free(ts)
+            }
+        }
+        os_store(t + 5 * W, 0)
+    }
+    lock()
+}
+
+function wake_thread(t: integer) {
+    if (av_is_windows()) {
+        const set = av_w_SetEvent(u32(os_load(t + 5 * W)))
+    } else {
+        os_store(t + 5 * W, 1)
+        const woke = av_sys(240, usize(t + 5 * W), 1, 1, 0, 0, 0)
+    }
+    return
+}
+
+/** Lets a parked task go on. */
+function wake(t: integer) {
+    const parked = os_load(t + 3 * W)
+    if (parked == 0) {
+        return
+    }
+    if (parked == 1) {
+        add_to(st() + W, 1)
+    }
+    os_store(t + 3 * W, 0)
+    wake_thread(t)
+}
+
+/** The running task waits until `wake`, or until `deadline` (a time of `mono_ms`; negative: no limit). */
+function park(deadline: integer): boolean {
+    const t = me()
+    const pool = os_load(t + 22 * W)
+    let woken = true
+    if (pool != 0) {
+        par_parked(pool, 1)
+    }
+    if (deadline < 0) {
+        // A callback on a thread C made is not counted as running: `foreign_me`
+        const counted = os_load(t + 36 * W) == 1 ? 2 : 1
+        os_store(t + 3 * W, counted)
+        if (counted == 1 && add_to(st() + W, -1) == 0) {
+            stuck()
+        }
+        while (os_load(t + 3 * W) != 0) {
+            wait_thread(t, -1)
+        }
+    } else {
+        os_store(t + 3 * W, 2)
+        while (os_load(t + 3 * W) != 0) {
+            const left = deadline - mono_ms()
+            if (left <= 0) {
+                os_store(t + 3 * W, 0)
+                woken = false
+                break
+            }
+            wait_thread(t, left)
+        }
+    }
+    if (pool != 0) {
+        par_parked(pool, -1)
+    }
+    woken
+}
+
+/** `park` in a wait that `task.cancel()` ends early. */
+function park_cancellable(deadline: integer): boolean {
+    const t = me()
+    os_store(t + 31 * W, 1)
+    const woken = park(deadline)
+    os_store(t + 31 * W, 0)
+    woken
+}
+
+/** At every wait: `task.cancel()` asked task `t` to stop and it has not been told yet. */
+function cancel_due(t: integer): boolean {
+    if (os_load(t + 29 * W) == 0 || os_load(t + 30 * W) != 0) {
+        return false
+    }
+    os_store(t + 30 * W, 1)
+    true
+}
+
+/** Raises the `Cancelled` error in this task. */
+function cancel_raise() {
+    asm("call av_tk_cancel_raise")
+}
+
+// The tasks in a `select` that waits for channel `c`, among others: a task is in one queue at a time, so they
+// are kept in a list of their own.
+function sel_add(c: integer, t: integer) {
+    const n = os_load(c + 14 * W)
+    if (n == os_load(c + 15 * W)) {
+        const room = n == 0 ? 4 : n * 2
+        const list = sh_alloc(room * W)
+        if (n > 0) {
+            mem.copy(list, os_load(c + 13 * W), n * W)
+        }
+        sh_free(os_load(c + 13 * W))
+        os_store(c + 13 * W, list)
+        os_store(c + 15 * W, room)
+    }
+    os_store(os_load(c + 13 * W) + n * W, t)
+    os_store(c + 14 * W, n + 1)
+}
+
+function sel_remove(c: integer, t: integer) {
+    const n = os_load(c + 14 * W)
+    const list = os_load(c + 13 * W)
+    let i = 0
+    while (i < n) {
+        if (os_load(list + i * W) == t) {
+            os_store(list + i * W, os_load(list + (n - 1) * W))
+            os_store(c + 14 * W, n - 1)
+            return
+        }
+        i += 1
+    }
+}
+
+function sel_wake(c: integer) {
+    let i = 0
+    while (i < os_load(c + 14 * W)) {
+        wake(os_load(os_load(c + 13 * W) + i * W))
+        i += 1
+    }
+    os_store(c + 14 * W, 0)
+}
+
+// Queues of tasks: (head, tail) at `q`, linked through 16.
+function q_push(q: integer, t: integer) {
+    os_store(t + 4 * W, 0)
+    if (os_load(q + W) != 0) {
+        os_store(os_load(q + W) + 4 * W, t)
+    } else {
+        os_store(q, t)
+    }
+    os_store(q + W, t)
+}
+
+function q_pop(q: integer): integer {
+    const t = os_load(q)
+    if (t != 0) {
+        os_store(q, os_load(t + 4 * W))
+        if (os_load(q) == 0) {
+            os_store(q + W, 0)
+        }
+        os_store(t + 4 * W, 0)
+    }
+    t
+}
+
+function q_remove(q: integer, t: integer) {
+    let prev = 0
+    let x = os_load(q)
+    while (x != 0) {
+        if (x == t) {
+            if (prev != 0) {
+                os_store(prev + 4 * W, os_load(x + 4 * W))
+            } else {
+                os_store(q, os_load(x + 4 * W))
+            }
+            if (os_load(q + W) == x) {
+                os_store(q + W, prev)
+            }
+            os_store(x + 4 * W, 0)
+            return
+        }
+        prev = x
+        x = os_load(x + 4 * W)
+    }
+}
+
+// The copies of one message: (table, room, entries) at `memo`
+
+function memo_slot(table: integer, cap: integer, from: integer): integer {
+    let i = ((from >> 4) * 2654435761) & (cap - 1)
+    while (os_load(table + i * (2 * W)) != 0 && os_load(table + i * (2 * W)) != from) {
+        i = (i + 1) & (cap - 1)
+    }
+    i
+}
+
+function memo_get(memo: integer, from: integer): integer {
+    const cap = os_load(memo + W)
+    if (cap == 0) {
+        return 0
+    }
+    const table = os_load(memo)
+    os_load(table + memo_slot(table, cap, from) * (2 * W) + W)
+}
+
+function memo_put(memo: integer, from: integer, to: integer) {
+    let cap = os_load(memo + W)
+    let table = os_load(memo)
+    if ((os_load(memo + 2 * W) + 1) * 2 > cap) {
+        const room = cap == 0 ? 64 : cap * 2
+        const t = sh_alloc(room * (2 * W))
+        let i = 0
+        while (i < cap) {
+            const f = os_load(table + i * (2 * W))
+            if (f != 0) {
+                const at = t + memo_slot(t, room, f) * (2 * W)
+                os_store(at, f)
+                os_store(at + W, os_load(table + i * (2 * W) + W))
+            }
+            i += 1
+        }
+        sh_free(table)
+        table = t
+        cap = room
+        os_store(memo, table)
+        os_store(memo + W, cap)
+    }
+    const at = table + memo_slot(table, cap, from) * (2 * W)
+    if (os_load(at) == 0) {
+        add_to(memo + 2 * W, 1)
+    }
+    os_store(at, from)
+    os_store(at + W, to)
+}
+
+function alloc_scan(n: integer): integer => asm("pushl %eax; call av_alloc; addl $4, %esp", a: n)
+function alloc_data(n: integer): integer => asm("pushl %eax; call av_alloc_bytes; addl $4, %esp", a: n)
+
+/** Two words for the kinds that take two (see the top of the file). */
+function wide(desc: integer): boolean {
+    const k = os_load(desc)
+    k == 1 || k == 2
+}
+
+// The real 64-bit model: a value of two words, a string, is carried as the address of its two words (a cell,
+// or its place where it is); one of one word as itself.
+function read_as(desc: integer, at: integer): integer => if (comptime target.pointerBits == 64) { wide(desc) ? at : os_load(at) } else { wide(desc) ? pair(os_load(at), os_load(at + W)) : os_load(at) }
+
+function write_as(desc: integer, at: integer, v: integer) {
+    if (comptime target.pointerBits == 64) {
+        if (wide(desc)) {
+            os_store(at, os_load(v))
+            os_store(at + W, os_load(v + W))
+        } else {
+            os_store(at, v)
+        }
+        return
+    }
+    os_store(at, lo32(v))
+    if (wide(desc)) {
+        os_store(at + W, hi32(v))
+    }
+}
+
+/** An element of an array: `code` is its bytes (1, 2, 4 or 8), + 512 for a signed 1- or 2-byte number. */
+function read_elem(desc: integer, at: integer, code: integer): integer {
+    const size = code & 255
+    if (comptime target.pointerBits == 64) {
+        const signed = (code & 512) != 0
+        if (size == 1) {
+            const b = integer(mem.readU8(at))
+            return signed && b >= 0x80 ? b - 0x100 : b
+        }
+        if (size == 2) {
+            const h = integer(mem.readU16(at))
+            return signed && h >= 0x8000 ? h - 0x10000 : h
+        }
+        if (size == 4) {
+            const w = integer(mem.readU32(at))
+            return signed && w >= 0x80000000 ? w - 0x100000000 : w
+        }
+        return read_as(desc, at)
+    }
+    if (size == 1) {
+        const b = integer(mem.readU8(at))
+        return (code & 512) != 0 && b >= 0x80 ? b + 0xFFFFFF00 : b
+    }
+    if (size == 2) {
+        const h = integer(mem.readU16(at))
+        return (code & 512) != 0 && h >= 0x8000 ? h + 0xFFFF0000 : h
+    }
+    return read_as(desc, at)
+}
+
+function write_elem(desc: integer, at: integer, v: integer, size: integer) {
+    if (comptime target.pointerBits == 64) {
+        if (size == 4) {
+            mem.writeU32(at, u32(v & 0xFFFFFFFF))
+            return
+        }
+    }
+    if (size == 1) {
+        mem.writeU8(at, u8(v & 0xFF))
+    } else if (size == 2) {
+        mem.writeU16(at, u16(v & 0xFFFF))
+    } else {
+        write_as(desc, at, v)
+    }
+}
+
+/** A copy of the block at `src`, as its info says, in the heap that is active. */
+function copy_block(memo: integer, info: integer, src: integer): integer {
+    const size = os_load(info)
+    const p = alloc_scan(size)
+    memo_put(memo, src, p)
+    mem.copy(p, src, size)
+    const n = os_load(info + W)
+    let i = 0
+    while (i < n) {
+        const off = os_load(info + 2 * W + i * (2 * W))
+        const d = os_load(info + 3 * W + i * (2 * W))
+        write_as(d, p + off, copy(memo, d, read_as(d, src + off)))
+        i += 1
+    }
+    p
+}
+
+/** The class info among the `count` at `list` for an object whose first word is `cls` (0: none). */
+function class_info(list: integer, count: integer, cls: integer): integer {
+    let i = 0
+    while (i < count) {
+        const info = os_load(list + i * W)
+        if (os_load(info) == cls) {
+            return info
+        }
+        i += 1
+    }
+    0
+}
+
+/**
+ * A copy of the function value whose block is at `at`: the table `av_tk_fns` says, by its code, why it cannot
+ * be sent or what those variables are, or (0, 1, record) for a top-level function.
+ */
+function copy_fn(memo: integer, at: integer): integer {
+    const code = os_load(at)
+    const table = asm("movl $av_tk_fns, %eax")
+    const n = os_load(table)
+    let info = 0
+    let i = 0
+    while (i < n) {
+        if (os_load(table + W + i * (2 * W)) == code) {
+            info = os_load(table + 2 * W + i * (2 * W))
+            break
+        }
+        i += 1
+    }
+    if (info != 0 && os_load(info) != 0) {
+        copy_abort(memo)
+        panic(mem.stringAt(os_load(info), os_load(info + W)))
+    }
+    if (info != 0 && os_load(info + W) == 1) {
+        return os_load(info + 2 * W)
+    }
+    const caps = info == 0 ? 0 : os_load(info + 2 * W)
+    const p = alloc_scan(W + caps * W)
+    memo_put(memo, at, p)
+    os_store(p, code)
+    let j = 0
+    while (j < caps) {
+        const d = os_load(info + 3 * W + j * W)
+        const b = alloc_scan(2 * W)
+        write_as(d, b, copy(memo, d, read_as(d, os_load(at + W + j * W))))
+        os_store(p + W + j * W, b)
+        j += 1
+    }
+    p
+}
+
+/**
+ * Before a panic in the middle of a copy into a message: the message is dropped, the task's heap is active
+ * again.
+ */
+function copy_abort(memo: integer) {
+    const m = os_load(memo + 4 * W)
+    if (m == 0) {
+        return
+    }
+    sh_free(os_load(memo))
+    heap_swap(os_load(memo + 3 * W))
+    asm("decl av_gc_off")
+    sh_free(memo)
+    msg_free(m)
+}
+
+/** A copy of the value `v` (its one or two words), with everything it reaches, in the heap that is active. */
+function copy(memo: integer, desc: integer, v: integer): integer {
+    const k = os_load(desc)
+    if (k <= 1) {
+        return v
+    }
+    if (comptime target.pointerBits == 64) {
+        if (k == 2) {
+            const s = os_load(v)
+            if (s == 0) {
+                return v
+            }
+            const n = os_load(v + W)
+            const p = alloc_data(n == 0 ? 1 : n)
+            mem.copy(p, s, n)
+            const c = alloc_scan(2 * W)
+            os_store(c, p)
+            os_store(c + W, n)
+            return c
+        }
+    }
+    const at = if (comptime target.pointerBits == 64) { v } else { lo32(v) }
+    if (at == 0) {
+        return v
+    }
+    if (k == 2) {
+        const n = hi32(v)
+        const p = alloc_data(n == 0 ? 1 : n)
+        mem.copy(p, at, n)
+        return pair(p, n)
+    }
+    if (k == 6) {
+        const p = alloc_data(8)
+        mem.copy(p, at, 8)
+        return p
+    }
+    if (k == 8) {
+        const record = os_load(at)
+        asm("lock incl (%eax)", a: record)
+        return asm("pushl %eax; call av_handle_new; addl $4, %esp", a: record)
+    }
+    const seen = memo_get(memo, at)
+    if (seen != 0) {
+        return seen
+    }
+    if (k == 10) {
+        return copy_fn(memo, at)
+    }
+    if (k == 11) {
+        // A `T || Error` held without a box: an `Err` block has the marker in its first word, anything else
+        // is the `T` itself
+        if (os_load(at) == os_load(desc + W)) {
+            return copy_block(memo, os_load(desc + 3 * W), at)
+        }
+        return copy(memo, os_load(desc + 2 * W), v)
+    }
+    if (k == 3) {
+        const ed = os_load(desc + W)
+        const size = os_load(desc + 2 * W)
+        const n = os_load(at)
+        const deep = os_load(ed) >= 2
+        const a = asm("pushl %edx; pushl %ecx; pushl %eax; call av_arr_new; addl $12, %esp", a: n, c: size, d: deep ? 1 : 0)
+        memo_put(memo, at, a)
+        const src = os_load(at + 8)
+        const dst = os_load(a + 8)
+        if (!deep) {
+            mem.copy(dst, src, n * size)
+        } else {
+            let i = 0
+            while (i < n) {
+                write_as(ed, dst + i * size, copy(memo, ed, read_as(ed, src + i * size)))
+                i += 1
+            }
+        }
+        return a
+    }
+    if (k == 4) {
+        const info = class_info(desc + 2 * W, os_load(desc + W), os_load(at))
+        if (info == 0) {
+            return v
+        }
+        return copy_block(memo, info + W, at)
+    }
+    if (k == 5) {
+        const info = os_load(desc + 2 * W + os_load(at) * W)
+        if (os_load(info) <= W) {
+            // A variant without data: one constant for all its values
+            return v
+        }
+        return copy_block(memo, info, at)
+    }
+    if (k == 7) {
+        const kd = os_load(desc + W)
+        const vd = os_load(desc + 2 * W)
+        // Seven words; the entries used, holes included (four words 0), are copied as they are, and the index
+        // with them
+        const m = alloc_scan(7 * W)
+        memo_put(memo, at, m)
+        mem.copy(m, at, 7 * W)
+        const n = os_load(at + 6 * W)
+        const room = os_load(at + W)
+        if (os_load(at + 2 * W) != 0) {
+            const entries = alloc_scan(room * (4 * W))
+            os_store(m + 2 * W, entries)
+            mem.copy(entries, os_load(at + 2 * W), n * (4 * W))
+            let i = 0
+            while (i < n) {
+                const e = entries + i * (4 * W)
+                if (os_load(kd) >= 2) {
+                    write_as(kd, e, copy(memo, kd, read_as(kd, e)))
+                }
+                if (os_load(vd) >= 2) {
+                    write_as(vd, e + 2 * W, copy(memo, vd, read_as(vd, e + 2 * W)))
+                }
+                i += 1
+            }
+        }
+        if (os_load(at + 3 * W) != 0) {
+            const slots = os_load(at + 4 * W)
+            const index = alloc_data(slots * W)
+            os_store(m + 3 * W, index)
+            mem.copy(index, os_load(at + 3 * W), slots * W)
+        }
+        return m
+    }
+    // An `any`: the record of its type, then the value
+    const p = alloc_scan(3 * W)
+    memo_put(memo, at, p)
+    mem.copy(p, at, 3 * W)
+    const kind = os_load(os_load(at))
+    if (kind == 1) {
+        const obj = os_load(at + W)
+        const info = class_info(desc + 2 * W, os_load(desc + W), os_load(obj))
+        if (info != 0) {
+            os_store(p + W, copy_block(memo, info + W, obj))
+        }
+    } else if (kind == 8) {
+        const n = os_load(at + 2 * W)
+        const text = alloc_data(n == 0 ? 1 : n)
+        mem.copy(text, os_load(at + W), n)
+        os_store(p + W, text)
+    }
+    p
+}
+
+function copy_whole(desc: integer, v: integer): integer {
+    if (os_load(desc) <= 1) {
+        return v
+    }
+    const memo = sh_alloc(5 * W)
+    const out = copy(memo, desc, v)
+    sh_free(os_load(memo))
+    sh_free(memo)
+    out
+}
+
+// A message is the state of a heap in shared memory.
+
+function heap_swap(h: integer): integer {
+    const old = asm("movl av_ctx_heap, %eax")
+    asm("movl %eax, av_ctx_heap", a: h)
+    old
+}
+
+/** Writes (message, low, high) at `out`: the value `v` packed for another task. */
+function pack(out: integer, desc: integer, v: integer) {
+    if (os_load(desc) <= 1) {
+        os_store(out, 0)
+        if (comptime target.pointerBits == 64) {
+            os_store(out + W, v)
+            return
+        }
+        os_store(out + W, lo32(v))
+        os_store(out + 2 * W, hi32(v))
+        return
+    }
+    const m = sh_alloc(asm("call av_tk_heap_bytes"))
+    asm("incl av_gc_off")
+    const old = heap_swap(m)
+    asm("movl $1, av_heap_kind")
+    const memo = sh_alloc(5 * W)
+    os_store(memo + 3 * W, old)
+    os_store(memo + 4 * W, m)
+    const copied = copy(memo, desc, v)
+    sh_free(os_load(memo))
+    sh_free(memo)
+    heap_swap(old)
+    asm("decl av_gc_off")
+    os_store(out, m)
+    if (comptime target.pointerBits == 64) {
+        write_as(desc, out + W, copied)
+        return
+    }
+    os_store(out + W, lo32(copied))
+    os_store(out + 2 * W, hi32(copied))
+}
+
+function msg_free(m: integer) {
+    if (m == 0) {
+        return
+    }
+    const old = heap_swap(m)
+    asm("call av_heap_free")
+    heap_swap(old)
+    sh_free(m)
+}
+
+/** The value at `at` (message, low, high) copied into this task's heap. */
+function unpack(desc: integer, at: integer): integer => if (comptime target.pointerBits == 64) { copy_whole(desc, read_as(desc, at + W)) } else { copy_whole(desc, pair(os_load(at + W), os_load(at + 2 * W))) }
+
+// A failure is five words: set, panic, the place it was thrown, and the thrown value packed.
+
+function any_desc(): integer => asm("movl $av_tk_any, %eax")
+
+/** The error this thread just caught, kept for other tasks. */
+function fail_capture(f: integer) {
+    os_store(f, 1)
+    os_store(f + W, asm("movl av_thrown_panic, %eax"))
+    os_store(f + 2 * W, asm("movl av_thrown_pos, %eax"))
+    const out = sh_alloc(3 * W)
+    pack(out, any_desc(), asm("movl av_thrown, %eax"))
+    os_store(f + 3 * W, os_load(out))
+    os_store(f + 4 * W, os_load(out + W))
+    sh_free(out)
+}
+
+/** Raises the error in this thread, as if it had happened here. */
+function fail_raise(panic_flag: integer, place: integer, packed: integer, top: boolean) {
+    const thrown = copy_whole(any_desc(), packed)
+    if (top) {
+        asm("movl $0, av_handler")
+    }
+    asm("movl %eax, av_thrown; movl %ecx, av_thrown_pos; movl %edx, av_thrown_panic; jmp av_rethrow", a: thrown, c: place, d: panic_flag)
+}
+
+function path_before(a: integer, b: integer): boolean {
+    const na = os_load(a + 20 * W)
+    const nb = os_load(b + 20 * W)
+    let i = 0
+    while (i < na && i < nb) {
+        const x = os_load(os_load(a + 19 * W) + i * W)
+        const y = os_load(os_load(b + 19 * W) + i * W)
+        if (x != y) {
+            return x < y
+        }
+        i += 1
+    }
+    na < nb
+}
+
+/**
+ * The task whose error nobody waited for: the first one in the order of the tasks' places in the program, so
+ * that the choice does not depend on timing.
+ */
+function unobserved(): integer {
+    let best = 0
+    let t = os_load(st() + 4 * W)
+    while (t != 0) {
+        if (os_load(t + 7 * W) == 0 && (best == 0 || path_before(t, best))) {
+            best = t
+        }
+        t = os_load(t + 18 * W)
+    }
+    best
+}
+
+/** No task can go on. */
+function stuck() {
+    // A program whose callbacks C may call on threads it made: such a thread may still send or end a wait
+    if (os_load(asm("movl $av_tk_fok, %eax")) != 0) {
+        return
+    }
+    const t = unobserved()
+    if (t != 0) {
+        fail_raise(os_load(t + 11 * W + W), os_load(t + 11 * W + 2 * W), os_load(t + 11 * W + 4 * W), true)
+    }
+    write_err("\nerror: all tasks are waiting\n = note: every task waits for a channel or for another task, so none of them can go on\n")
+    asm("pushl $101; call av_exit")
+}
+
+function event_new(): integer {
+    if (av_is_windows()) {
+        return integer(av_w_CreateEventW(0, 0, 0, 0))
+    } else {
+        return 0
+    }
+}
+
+function task_make(parent: integer): integer {
+    const t = sh_alloc(37 * W)
+    os_store(t + W, 1)
+    os_store(t + 5 * W, event_new())
+    const n = os_load(parent + 20 * W)
+    const path = sh_alloc((n + 1) * W)
+    mem.copy(path, os_load(parent + 19 * W), n * W)
+    os_store(path + n * W, os_load(parent + 21 * W))
+    add_to(parent + 21 * W, 1)
+    os_store(t + 19 * W, path)
+    os_store(t + 20 * W, n + 1)
+    t
+}
+
+function task_free(t: integer) {
+    msg_free(os_load(t + 8 * W))
+    msg_free(os_load(t + 24 * W))
+    msg_free(os_load(t + 33 * W))
+    if (av_is_windows()) {
+        av_w_CloseHandle(u32(os_load(t + 5 * W)))
+    }
+    sh_free(os_load(t + 19 * W))
+    sh_free(t)
+}
+
+function chan_free(c: integer) {
+    sh_free(os_load(c + 13 * W))
+    const buf = os_load(c + 5 * W)
+    const room = os_load(c + 8 * W)
+    let i = 0
+    while (i < os_load(c + 6 * W)) {
+        msg_free(os_load(buf + (os_load(c + 7 * W) + i) % room * (3 * W)))
+        i += 1
+    }
+    sh_free(buf)
+    sh_free(c)
+}
+
+/** Frees the records that no handle points to any more (the collector found them). */
+export function tasks_reap() {
+    while (true) {
+        const r = asm("call av_dead_take")
+        if (r == 0) {
+            return
+        }
+        if (os_load(r + W) == 2) {
+            chan_free(r)
+        } else {
+            task_free(r)
+        }
+    }
+}
+
+function drop(record: integer) {
+    asm("pushl %eax; call av_shared_drop; addl $4, %esp", a: record)
+}
+
+function start_thread(t: integer): boolean {
+    if (av_is_windows()) {
+        // When the system has no room for another stack just now, tasks that are ending give theirs back:
+        // tried again for two seconds.
+        let tries = 0
+        while (true) {
+            const h = av_w_CreateThread(0, usize(asm("call av_tk_stack_bytes")), usize(asm("movl $av_tk_thread, %eax")), usize(t), 0x10000, 0)
+            if (h != 0) {
+                av_w_CloseHandle(h)
+                return true
+            }
+            if (tries >= 200) {
+                return false
+            }
+            tries += 1
+            av_w_Sleep(10)
+        }
+        return false
+    } else {
+        return av_tk_clone(usize(t)) != 0
+    }
+}
+
+/**
+ * `spawn { ... }`: a task that calls `code` with copies of the `words` words at `block` (which `info`
+ * describes).
+ */
+export function tasks_spawn(code: usize, block: usize, words: usize, info: usize, result_desc: usize): usize {
+    tasks_reap()
+    // The arguments' block, copied into a message: first, so that a value that cannot be sent stops it before
+    // the task exists
+    const m = sh_alloc(asm("call av_tk_heap_bytes"))
+    asm("incl av_gc_off")
+    const old = heap_swap(m)
+    asm("movl $1, av_heap_kind")
+    const memo = sh_alloc(5 * W)
+    os_store(memo + 3 * W, old)
+    os_store(memo + 4 * W, m)
+    const copied = copy_block(memo, integer(info), integer(block))
+    sh_free(os_load(memo))
+    sh_free(memo)
+    heap_swap(old)
+    asm("decl av_gc_off")
+    const t = task_make(me())
+    os_store(t + 23 * W, integer(code))
+    os_store(t + 26 * W, integer(words))
+    os_store(t + 27 * W, integer(result_desc))
+    os_store(t + 24 * W, m)
+    os_store(t + 25 * W, copied)
+    os_store(t + 28 * W, integer(info))
+    os_store(t, 2)
+    lock()
+    add_to(st() + 2 * W, 1)
+    add_to(st() + W, 1)
+    unlock()
+    if (!start_thread(t)) {
+        panic("could not start a thread for a task")
+    }
+    usize(asm("pushl %eax; call av_handle_new; addl $4, %esp", a: t))
+}
+
+function run_task(t: integer) {
+    // The arguments: out of their message, into this task's heap
+    const memo = sh_alloc(5 * W)
+    const block = copy_block(memo, os_load(t + 28 * W), os_load(t + 25 * W))
+    sh_free(os_load(memo))
+    sh_free(memo)
+    const m = os_load(t + 24 * W)
+    os_store(t + 24 * W, 0)
+    msg_free(m)
+    if (comptime target.pointerBits == 64) {
+        const cell = alloc_scan(2 * W)
+        av_tk_call_into(usize(os_load(t + 23 * W)), usize(block), usize(os_load(t + 26 * W)), usize(cell))
+        pack(t + 8 * W, os_load(t + 27 * W), read_as(os_load(t + 27 * W), cell))
+        return
+    }
+    const result = av_tk_call(u32(os_load(t + 23 * W)), u32(block), u32(os_load(t + 26 * W)))
+    pack(t + 8 * W, os_load(t + 27 * W), result)
+}
+
+/** What the thread of a task does (called by `av_tk_thread`). */
+export function tasks_thread(task: usize) {
+    const t = integer(task)
+    asm("movl %eax, av_tk_me", a: t)
+    const pool = os_load(t + 22 * W)
+    if (pool != 0) {
+        par_worker(t, pool)
+        return
+    }
+    try {
+        run_task(t)
+    } catch (e) {
+        fail_capture(t + 11 * W)
+        // Ended by the `Cancelled` error of its own `cancel()`: not reported at the end
+        if (os_load(t + 30 * W) != 0 && asm("movl av_thrown, %eax") == os_load(t + 32 * W)) {
+            os_store(t + 7 * W, 1)
+        }
+    }
+    lock()
+    os_store(t + 6 * W, 1)
+    const s = st()
+    if (os_load(t + 11 * W) != 0) {
+        os_store(t + 18 * W, os_load(s + 4 * W))
+        os_store(s + 4 * W, t)
+        asm("lock incl (%eax)", a: t)
+    }
+    let w = os_load(t + 16 * W)
+    while (w != 0) {
+        const next = os_load(w + 17 * W)
+        wake(w)
+        w = next
+    }
+    os_store(t + 16 * W, 0)
+    if (add_to(s + 2 * W, -1) == 0 && os_load(s + 3 * W) != 0) {
+        wake(os_load(s + 5 * W))
+    }
+    drop(t)
+    if (add_to(s + W, -1) == 0) {
+        stuck()
+    }
+    unlock()
+}
+
+/**
+ * Takes `w` off the list of tasks that wait for `t` (after a time limit or a cancel; when `t` ends, the list
+ * is emptied).
+ */
+function unwait(t: integer, w: integer) {
+    let prev = 0
+    let x = os_load(t + 16 * W)
+    while (x != 0) {
+        if (x == w) {
+            if (prev != 0) {
+                os_store(prev + 17 * W, os_load(x + 17 * W))
+            } else {
+                os_store(t + 16 * W, os_load(x + 17 * W))
+            }
+            os_store(x + 17 * W, 0)
+            return
+        }
+        prev = x
+        x = os_load(x + 17 * W)
+    }
+}
+
+/**
+ * `task.wait()` (`ms` negative) and `task.wait_within(ms)`: waits until the task has ended, and puts its
+ * result, copied into this task's heap, at `out` (two words).
+ */
+export function tasks_wait_ms(handle: usize, desc: usize, ms: integer, out: usize): integer {
+    tasks_reap()
+    const t = os_load(integer(handle))
+    const self = me()
+    const deadline = ms < 0 ? -1 : mono_ms() + ms
+    lock()
+    while (true) {
+        if (cancel_due(self)) {
+            unlock()
+            cancel_raise()
+        }
+        if (os_load(t + 6 * W) != 0) {
+            break
+        }
+        if (deadline >= 0 && mono_ms() >= deadline) {
+            unlock()
+            return 0
+        }
+        os_store(self + 17 * W, os_load(t + 16 * W))
+        os_store(t + 16 * W, self)
+        flush()
+        park_cancellable(deadline)
+        unwait(t, self)
+    }
+    os_store(t + 7 * W, 1)
+    unlock()
+    if (os_load(t + 11 * W) != 0) {
+        fail_raise(os_load(t + 11 * W + W), os_load(t + 11 * W + 2 * W), os_load(t + 11 * W + 4 * W), false)
+    }
+    const v = unpack(integer(desc), t + 8 * W)
+    if (comptime target.pointerBits == 64) {
+        write_as(integer(desc), integer(out), v)
+        return 1
+    }
+    os_store(integer(out), lo32(v))
+    os_store(integer(out) + W, hi32(v))
+    1
+}
+
+/** `task.cancel()`: the task gets the `Cancelled` error at its next wait (now, if it waits). */
+export function tasks_cancel(handle: usize) {
+    const t = os_load(integer(handle))
+    lock()
+    if (os_load(t + 6 * W) == 0) {
+        os_store(t + 29 * W, 1)
+        if (os_load(t + 3 * W) != 0 && os_load(t + 31 * W) != 0) {
+            wake(t)
+        }
+    }
+    unlock()
+}
+
+/** `cancelled()`: has this task been asked to stop? */
+export function tasks_cancelled(): boolean => os_load(me() + 29 * W) != 0
+
+/**
+ * `sleep(ms)`: in a task, a wait that `task.cancel()` ends early (the main task cannot be cancelled: the
+ * system's sleep, which keeps to the time more closely).
+ */
+export function tasks_sleep(ms: integer) {
+    flush()
+    const t = me()
+    if (t == os_load(st() + 5 * W)) {
+        if (ms > 0) {
+            time_sleep(ms)
+        }
+        return
+    }
+    const deadline = mono_ms() + (ms > 0 ? ms : 0)
+    lock()
+    while (true) {
+        if (cancel_due(t)) {
+            unlock()
+            cancel_raise()
+        }
+        if (deadline - mono_ms() <= 0) {
+            break
+        }
+        // As `park` with a time limit, but not counted as a waiting worker of `parallel`
+        os_store(t + 3 * W, 2)
+        os_store(t + 31 * W, 1)
+        while (os_load(t + 3 * W) != 0) {
+            const left = deadline - mono_ms()
+            if (left <= 0) {
+                os_store(t + 3 * W, 0)
+                break
+            }
+            wait_thread(t, left)
+        }
+        os_store(t + 31 * W, 0)
+    }
+    unlock()
+}
+
+/** Before the program's own code: the main task. */
+export function tasks_start() {
+    const s = st()
+    if (av_is_windows()) {
+        os_store(s + 6 * W, integer(av_w_GetProcessHeap()))
+        av_w_InitializeCriticalSection(usize(asm("movl $av_tk_cs, %eax")))
+    }
+    const t = sh_alloc(37 * W)
+    os_store(t, 1)
+    os_store(t + W, 1)
+    os_store(t + 5 * W, event_new())
+    os_store(s + 5 * W, t)
+    os_store(s + W, 1)
+    asm("movl %eax, av_tk_me", a: t)
+}
+
+/** The end of the program: waits for the tasks that still run, then reports an error that nobody waited for. */
+export function tasks_finish() {
+    const s = st()
+    lock()
+    while (os_load(s + 2 * W) > 0) {
+        os_store(s + 3 * W, 1)
+        flush()
+        park(-1)
+    }
+    os_store(s + 3 * W, 0)
+    const t = unobserved()
+    unlock()
+    if (t != 0) {
+        fail_raise(os_load(t + 11 * W + W), os_load(t + 11 * W + 2 * W), os_load(t + 11 * W + 4 * W), true)
+    }
+}
+
+export function tasks_channel(cap: integer, has_cap: usize): usize {
+    if (has_cap != 0 && cap < 1) {
+        panic(`a channel's capacity must be at least 1, not ${cap}`)
+    }
+    const c = sh_alloc(16 * W)
+    os_store(c, 1)
+    os_store(c + W, 2)
+    os_store(c + 4 * W, has_cap != 0 ? cap : 0xFFFFFFFF)
+    usize(asm("pushl %eax; call av_handle_new; addl $4, %esp", a: c))
+}
+
+export function tasks_send(handle: usize, desc: usize, v: integer) {
+    tasks_reap()
+    const c = os_load(integer(handle))
+    const self = me()
+    const packed = sh_alloc(3 * W)
+    pack(packed, integer(desc), v)
+    lock()
+    while (true) {
+        if (cancel_due(self)) {
+            unlock()
+            msg_free(os_load(packed))
+            sh_free(packed)
+            cancel_raise()
+        }
+        if (os_load(c + 3 * W) != 0) {
+            unlock()
+            msg_free(os_load(packed))
+            sh_free(packed)
+            panic("send on a closed channel")
+        }
+        const cap = os_load(c + 4 * W)
+        if (cap == 0xFFFFFFFF || os_load(c + 6 * W) < cap) {
+            break
+        }
+        flush()
+        q_push(c + 11 * W, self)
+        park_cancellable(-1)
+        q_remove(c + 11 * W, self)
+    }
+    const len = os_load(c + 6 * W)
+    const room = os_load(c + 8 * W)
+    if (len == room) {
+        const more = room == 0 ? 8 : room * 2
+        const buf = sh_alloc(more * (3 * W))
+        let i = 0
+        while (i < len) {
+            mem.copy(buf + i * (3 * W), os_load(c + 5 * W) + (os_load(c + 7 * W) + i) % room * (3 * W), 3 * W)
+            i += 1
+        }
+        sh_free(os_load(c + 5 * W))
+        os_store(c + 5 * W, buf)
+        os_store(c + 8 * W, more)
+        os_store(c + 7 * W, 0)
+    }
+    mem.copy(os_load(c + 5 * W) + (os_load(c + 7 * W) + len) % os_load(c + 8 * W) * (3 * W), packed, 3 * W)
+    os_store(c + 6 * W, len + 1)
+    const r = q_pop(c + 9 * W)
+    if (r != 0) {
+        wake(r)
+    }
+    sel_wake(c)
+    unlock()
+    sh_free(packed)
+}
+
+/** Takes the next value into `out` (two words). */
+export function tasks_take(handle: usize, desc: usize, wait_ms: integer, must: usize, out: usize): integer {
+    tasks_reap()
+    const c = os_load(integer(handle))
+    const self = me()
+    const deadline = wait_ms < 0 ? -1 : mono_ms() + wait_ms
+    lock()
+    while (true) {
+        if (cancel_due(self)) {
+            unlock()
+            cancel_raise()
+        }
+        if (os_load(c + 6 * W) != 0) {
+            break
+        }
+        if (os_load(c + 3 * W) != 0) {
+            unlock()
+            if (must != 0) {
+                panic("receive on a closed channel")
+            }
+            return 0
+        }
+        if (deadline >= 0 && mono_ms() >= deadline) {
+            unlock()
+            return -1
+        }
+        flush()
+        q_push(c + 9 * W, self)
+        park_cancellable(deadline)
+        q_remove(c + 9 * W, self)
+    }
+    const packed = sh_alloc(3 * W)
+    mem.copy(packed, os_load(c + 5 * W) + os_load(c + 7 * W) * (3 * W), 3 * W)
+    os_store(c + 7 * W, (os_load(c + 7 * W) + 1) % os_load(c + 8 * W))
+    add_to(c + 6 * W, -1)
+    const s = q_pop(c + 11 * W)
+    if (s != 0) {
+        wake(s)
+    }
+    unlock()
+    const v = unpack(integer(desc), packed)
+    msg_free(os_load(packed))
+    sh_free(packed)
+    if (comptime target.pointerBits == 64) {
+        write_as(integer(desc), integer(out), v)
+        return 1
+    }
+    os_store(integer(out), lo32(v))
+    os_store(integer(out) + W, hi32(v))
+    1
+}
+
+export function tasks_close(handle: usize) {
+    const c = os_load(integer(handle))
+    lock()
+    os_store(c + 3 * W, 1)
+    while (true) {
+        const t = q_pop(c + 9 * W)
+        if (t == 0) {
+            break
+        }
+        wake(t)
+    }
+    while (true) {
+        const t = q_pop(c + 11 * W)
+        if (t == 0) {
+            break
+        }
+        wake(t)
+    }
+    sel_wake(c)
+    unlock()
+}
+
+/** `select { ... }`: waits until one of the `n` channels whose handles are at `hs` has a value and takes it. */
+export function tasks_select(hs: usize, n: usize, ms: integer, which: usize): integer {
+    tasks_reap()
+    const self = me()
+    const count = integer(n)
+    const deadline = (integer(which) & 1) != 0 ? mono_ms() + (ms > 0 ? ms : 0) : -1
+    lock()
+    while (true) {
+        if (cancel_due(self)) {
+            unlock()
+            cancel_raise()
+        }
+        let open = false
+        let i = 0
+        while (i < count) {
+            const c = os_load(os_load(integer(hs) + i * W))
+            if (os_load(c + 6 * W) != 0) {
+                mem.copy(self + 33 * W, os_load(c + 5 * W) + os_load(c + 7 * W) * (3 * W), 3 * W)
+                os_store(c + 7 * W, (os_load(c + 7 * W) + 1) % os_load(c + 8 * W))
+                add_to(c + 6 * W, -1)
+                const s = q_pop(c + 11 * W)
+                if (s != 0) {
+                    wake(s)
+                }
+                unlock()
+                return 2 + i
+            }
+            if (os_load(c + 3 * W) == 0) {
+                open = true
+            }
+            i += 1
+        }
+        if (!open) {
+            unlock()
+            if (which == 0) {
+                panic("select on closed channels")
+            }
+            return 1
+        }
+        if (deadline >= 0 && mono_ms() >= deadline) {
+            unlock()
+            return 0
+        }
+        flush()
+        i = 0
+        while (i < count) {
+            sel_add(os_load(os_load(integer(hs) + i * W)), self)
+            i += 1
+        }
+        park_cancellable(deadline)
+        i = 0
+        while (i < count) {
+            sel_remove(os_load(os_load(integer(hs) + i * W)), self)
+            i += 1
+        }
+    }
+    0
+}
+
+/** An arm of `select`: the value `tasks_select` took, copied into this task's heap, at `out`. */
+export function tasks_selected(desc: usize, out: usize) {
+    const t = me()
+    const v = unpack(integer(desc), t + 33 * W)
+    msg_free(os_load(t + 33 * W))
+    os_store(t + 33 * W, 0)
+    if (comptime target.pointerBits == 64) {
+        write_as(integer(desc), integer(out), v)
+        return
+    }
+    os_store(integer(out), lo32(v))
+    os_store(integer(out) + W, hi32(v))
+}
+
+// `parallel(xs, f)`: every item is handled as a task of its own (with its own copies), on as many threads as
+// the computer has processors.
+
+function cpu_count(): integer {
+    let n = 1
+    if (av_is_windows()) {
+        const info = sh_alloc(48)
+        av_w_GetSystemInfo(usize(info))
+        // `dwNumberOfProcessors`, a 4-byte field: after two 8-byte addresses and a mask in 64-bit code
+        if (comptime target.pointerBits == 64) { n = integer(mem.readU32(info + 32)) } else { n = os_load(info + 5 * W) }
+        sh_free(info)
+    } else {
+        // `sched_getaffinity`: one bit per processor this program may use
+        const mask = sh_alloc(128)
+        const got = integer(av_sys(242, 0, 128, usize(mask), 0, 0, 0))
+        if (got > 0) {
+            n = 0
+            let i = 0
+            while (i < got) {
+                let b = integer(mem.readU8(mask + i))
+                while (b != 0) {
+                    n += b & 1
+                    b = b >> 1
+                }
+                i += 1
+            }
+        }
+        sh_free(mask)
+    }
+    n < 1 ? 1 : n
+}
+
+/** One more worker. */
+function par_grow(p: integer) {
+    const parent = os_load(p + 11 * W)
+    const t = task_make(parent)
+    add_to(parent + 21 * W, -1)
+    os_store(t + 22 * W, p)
+    os_store(t, 1)
+    add_to(p + 9 * W, 1)
+    add_to(st() + W, 1)
+    if (!start_thread(t)) {
+        add_to(p + 9 * W, -1)
+        add_to(st() + W, -1)
+    }
+}
+
+/** (the lock held) A worker starts or stops waiting. */
+function par_parked(p: integer, change: integer) {
+    const parked = add_to(p + 10 * W, change)
+    if (change > 0 && parked >= os_load(p + 9 * W) && os_load(p + 6 * W) < os_load(p + 5 * W)) {
+        par_grow(p)
+    }
+}
+
+function par_item(p: integer, i: integer) {
+    // The arguments' block: what the lambda uses from outside, then the item in front
+    const memo = sh_alloc(5 * W)
+    const block = copy_block(memo, os_load(p + 3 * W), os_load(p + 2 * W))
+    const d = os_load(p + 13 * W)
+    const code = os_load(p + 14 * W)
+    const item = copy(memo, d, read_elem(d, os_load(os_load(p) + 8) + i * (code & 255), code))
+    write_as(d, block, item)
+    sh_free(os_load(memo))
+    sh_free(memo)
+    if (comptime target.pointerBits == 64) {
+        const cell = alloc_scan(2 * W)
+        av_tk_call_into(usize(os_load(p + W)), usize(block), usize(os_load(p + 4 * W)), usize(cell))
+        pack(os_load(p + 7 * W) + i * (3 * W), os_load(p + 12 * W), read_as(os_load(p + 12 * W), cell))
+        return
+    }
+    const result = av_tk_call(u32(os_load(p + W)), u32(block), u32(os_load(p + 4 * W)))
+    pack(os_load(p + 7 * W) + i * (3 * W), os_load(p + 12 * W), result)
+}
+
+function par_one(p: integer, i: integer) {
+    try {
+        par_item(p, i)
+    } catch (e) {
+        fail_capture(os_load(p + 8 * W) + i * (5 * W))
+    }
+}
+
+function par_worker(t: integer, p: integer) {
+    const parent = os_load(p + 11 * W)
+    while (true) {
+        lock()
+        let i = -1
+        if (os_load(p + 6 * W) < os_load(p + 5 * W)) {
+            i = os_load(p + 6 * W)
+            os_store(p + 6 * W, i + 1)
+        }
+        unlock()
+        if (i < 0) {
+            break
+        }
+        // Each item is a task of its own for the order of errors: the path ends in its position
+        os_store(os_load(t + 19 * W) + (os_load(t + 20 * W) - 1) * W, os_load(parent + 21 * W) + i)
+        par_one(p, i)
+    }
+    lock()
+    if (add_to(p + 9 * W, -1) == 0) {
+        wake(parent)
+    }
+    if (av_is_windows()) {
+        av_w_CloseHandle(u32(os_load(t + 5 * W)))
+    }
+    sh_free(os_load(t + 19 * W))
+    sh_free(t)
+    if (add_to(st() + W, -1) == 0) {
+        stuck()
+    }
+    unlock()
+}
+
+/** Runs the lambda for every item of `xs`. */
+export function tasks_parallel(xs: usize, code: usize, block: usize, info: usize, words: usize, item_desc: usize, item_bytes: usize, result_desc: usize, result_bytes: usize): usize {
+    tasks_reap()
+    const self = me()
+    const n = os_load(integer(xs))
+    const p = sh_alloc(16 * W)
+    os_store(p, integer(xs))
+    os_store(p + W, integer(code))
+    os_store(p + 2 * W, integer(block))
+    os_store(p + 3 * W, integer(info))
+    os_store(p + 4 * W, integer(words))
+    os_store(p + 5 * W, n)
+    os_store(p + 7 * W, sh_alloc((n == 0 ? 1 : n) * (3 * W)))
+    os_store(p + 8 * W, sh_alloc((n == 0 ? 1 : n) * (5 * W)))
+    os_store(p + 11 * W, self)
+    os_store(p + 12 * W, integer(result_desc))
+    os_store(p + 13 * W, integer(item_desc))
+    os_store(p + 14 * W, integer(item_bytes))
+    let workers = cpu_count()
+    if (workers > n) {
+        workers = n
+    }
+    lock()
+    let w = 0
+    while (w < workers) {
+        par_grow(p)
+        w += 1
+    }
+    if (n > 0 && os_load(p + 9 * W) == 0) {
+        unlock()
+        panic("could not start a thread for a task")
+    }
+    flush()
+    while (os_load(p + 9 * W) > 0) {
+        park(-1)
+    }
+    unlock()
+    add_to(self + 21 * W, n)
+    const results = os_load(p + 7 * W)
+    const fails = os_load(p + 8 * W)
+    const rd = integer(result_desc)
+    const size = integer(result_bytes)
+    let out = 0
+    if (size != 0) {
+        out = asm("pushl %edx; pushl %ecx; pushl %eax; call av_arr_new; addl $12, %esp", a: n, c: size, d: os_load(rd) >= 2 ? 1 : 0)
+    }
+    let bad = -1
+    let i = 0
+    while (i < n) {
+        if (os_load(fails + i * (5 * W)) != 0) {
+            if (bad < 0) {
+                bad = i
+            }
+        } else if (size != 0) {
+            write_elem(rd, os_load(out + 8) + i * size, unpack(rd, results + i * (3 * W)), size)
+        }
+        msg_free(os_load(results + i * (3 * W)))
+        i += 1
+    }
+    let flag = 0
+    let place = 0
+    let packed = 0
+    let m = 0
+    if (bad >= 0) {
+        flag = os_load(fails + bad * (5 * W) + W)
+        place = os_load(fails + bad * (5 * W) + 2 * W)
+        m = os_load(fails + bad * (5 * W) + 3 * W)
+        // The thrown value: out of its message before that is freed
+        packed = copy_whole(any_desc(), os_load(fails + bad * (5 * W) + 4 * W))
+    }
+    i = 0
+    while (i < n) {
+        if (os_load(fails + i * (5 * W)) != 0) {
+            msg_free(os_load(fails + i * (5 * W) + 3 * W))
+        }
+        i += 1
+    }
+    sh_free(results)
+    sh_free(fails)
+    sh_free(p)
+    if (bad >= 0) {
+        asm("movl %eax, av_thrown; movl %ecx, av_thrown_pos; movl %edx, av_thrown_panic; jmp av_rethrow", a: packed, c: place, d: flag)
+    }
+    usize(out)
+}

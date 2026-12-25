@@ -1,0 +1,904 @@
+// `av profile`: where a program spends its time (`docs/reference/tools.md#av-profile`).
+
+import { Sources, Span } from "./source.av"
+import { FnDecl, Expr, Program, Item, UseKind } from "./ast.av"
+import { Profiler, Entered, runProfiled } from "./interp_debug.av"
+import { Frontend, Opts } from "./main_shared.av"
+import { Diagnostic } from "./diag.av"
+import { compile, DebugExit } from "./debug.av"
+import { setProgramArgs } from "./stdlib.av"
+import { programThread, noThreadExit } from "./interp.av"
+import * as native from "./profile_native.av"
+import * as tools from "./tools.av"
+import * as pathbuf from "./pathbuf.av"
+import * as process from internal.process
+import * as fs from internal.fs
+import * as time from internal.time
+
+// What to write besides the table.
+export class Outputs {
+    declare {
+        folded: string || null = null
+        trace: string || null = null
+        // Rows of the function table (default 20) and of the line table (half that).
+        top: integer = 0
+        color: boolean = false
+        // The program, as the heading names it.
+        title: string = ""
+    }
+    function copy(): Outputs => Outputs { folded: self.folded, trace: self.trace, top: self.top, color: self.color, title: self.title }
+}
+
+class Func {
+    declare {
+        name: string
+        // Where it is defined (file, byte offset), when known.
+        hasPlace: boolean
+        file: integer
+        lo: integer
+    }
+}
+
+class Node {
+    declare {
+        parent: integer
+        func: integer
+        selfNs: integer = 0
+        calls: integer = 0
+        allocs: integer = 0
+        bytes: integer = 0
+    }
+}
+
+class StmtStat {
+    declare {
+        file: integer
+        lo: integer
+        hits: integer = 0
+        ns: integer = 0
+    }
+}
+
+// The most events a `--trace` file gets (a call is two).
+const TRACE_CAP: integer = 4000000
+
+// A function or lambda: the key of `byKey`.
+class FKey {
+    declare {
+        f: FnDecl || null
+        body: Expr || null
+        func: integer
+    }
+}
+
+// Nanoseconds from a steady clock.
+function nowNs(): integer => integer(time.clock() * 1000000.0)
+
+export class Prof implements Profiler {
+    declare {
+        out: Outputs
+        funcs: Func[] = []
+        // Function or lambda (its object) -> function: buckets by where it is, searched by identity.
+        byKey: Map<string, FKey[]> = new Map()
+        // Frames the profiler saw only on the stack, by name.
+        byName: Map<string, integer> = new Map()
+        // Node 0 is the root of everything (no function); its children are the bottom frames.
+        nodes: Node[] = []
+        kids: Map<integer, integer> = new Map()
+        // The nodes of the running task's frames, bottom first (same length as `Interp.stack` after each
+        // hook).
+        cur: integer[] = []
+        task: integer = 0
+        others: Map<integer, integer[]> = new Map()
+        last: integer = 0
+        lastNode: integer = 0
+        lastStmt: integer = -1
+        stmtIds: Map<integer, integer> = new Map()
+        stmts: StmtStat[] = []
+        allocsAtA: integer = 0
+        allocsAtB: integer = 0
+        started: integer = 0
+        // `--trace`: the events (start?, function, nanoseconds since the start, task).
+        tracing: boolean = false
+        evStart: boolean[] = []
+        evFunc: integer[] = []
+        evNs: integer[] = []
+        evTask: integer[] = []
+        traceCut: boolean = false
+        done: boolean = false
+        // A native program's samples (`fromSamples`): what the heading says about the run.
+        hasNative: boolean = false
+        nativeInfo: string = ""
+        nativeNotes: string[] = []
+    }
+
+    function child(parent: integer, func: integer): integer {
+        const key = parent * 4294967296 + func
+        const k = self.kids.get(key)
+        if (k != null) {
+            return k!
+        }
+        const n = self.nodes.length
+        self.nodes.push(Node { parent: parent, func: func })
+        self.kids.set(key, n)
+        return n
+    }
+
+    function funcNamed(name: string): integer {
+        const f = self.byName.get(name)
+        if (f != null) {
+            return f!
+        }
+        const nf = self.funcs.length
+        self.funcs.push(Func { name: name, hasPlace: false, file: 0, lo: 0 })
+        self.byName.set(name, nf)
+        return nf
+    }
+
+    function event(start: boolean, func: integer, at: integer) {
+        if (self.tracing) {
+            if (self.evFunc.length >= TRACE_CAP) {
+                self.traceCut = true
+                return
+            }
+            self.evStart.push(start)
+            self.evFunc.push(func)
+            self.evNs.push(at - self.started)
+            self.evTask.push(self.task)
+        }
+    }
+
+    function push(func: integer, at: integer): integer {
+        const parent = if (self.cur.length > 0) { self.cur[self.cur.length - 1] } else { 0 }
+        const n = self.child(parent, func)
+        self.cur.push(n)
+        self.event(true, func, at)
+        return n
+    }
+
+    // A hook of the interpreter.
+    function hook(task: integer, depth: integer, nameOf: (integer) => string, enter: Entered || null, at: Span) {
+        const now = nowNs()
+        const allocs = process.allocCount()
+        const bytes = process.allocBytes()
+        // The time and allocations since the last hook belong to what ran then
+        const dt = now - self.last
+        const n = self.nodes[self.lastNode]
+        n.selfNs += dt
+        if (allocs > self.allocsAtA) { n.allocs += allocs - self.allocsAtA }
+        if (bytes > self.allocsAtB) { n.bytes += bytes - self.allocsAtB }
+        if (self.lastStmt >= 0) {
+            self.stmts[self.lastStmt].ns += dt
+        }
+        if (task != self.task) {
+            const mine = self.cur
+            self.others.set(self.task, mine)
+            self.task = task
+            const theirs = self.others.get(task)
+            if (theirs != null) {
+                self.others.delete(task)
+                self.cur = theirs!
+            } else {
+                const fresh: integer[] = []
+                self.cur = fresh
+            }
+        }
+        const want = if (enter != null) { if (depth > 0) { depth - 1 } else { 0 } } else { depth }
+        while (self.cur.length > want) {
+            const popped = self.cur.pop()!
+            const f = self.nodes[popped].func
+            self.event(false, f, now)
+        }
+        while (self.cur.length < want) {
+            const f = self.funcNamed(nameOf(self.cur.length))
+            self.push(f, now)
+        }
+        if (enter != null) {
+            const e = enter!
+            const bucketKey = `${e.span.file}:${e.span.lo}`
+            let bucket = self.byKey.get(bucketKey)
+            if (bucket == null) {
+                const fresh: FKey[] = []
+                self.byKey.set(bucketKey, fresh)
+                bucket = fresh
+            }
+            let f = -1
+            for (const k of bucket!) {
+                if (k.f == e.f && k.body == e.body) {
+                    f = k.func
+                    break
+                }
+            }
+            if (f < 0) {
+                const name = nameOf(if (depth > 0) { depth - 1 } else { 0 })
+                f = self.funcs.length
+                const has = e.span.lo != e.span.hi
+                self.funcs.push(Func { name: name, hasPlace: has, file: e.span.file, lo: e.span.lo })
+                bucket!.push(FKey { f: e.f, body: e.body, func: f })
+            }
+            const nd = self.push(f, now)
+            self.nodes[nd].calls += 1
+        }
+        self.lastNode = if (self.cur.length > 0) { self.cur[self.cur.length - 1] } else { 0 }
+        if (at.lo != at.hi) {
+            const key = at.file * 4294967296 + at.lo
+            const known = self.stmtIds.get(key)
+            let id = 0
+            if (known != null) {
+                id = known!
+            } else {
+                id = self.stmts.length
+                self.stmts.push(StmtStat { file: at.file, lo: at.lo })
+                self.stmtIds.set(key, id)
+            }
+            self.stmts[id].hits += 1
+            self.lastStmt = id
+        } else if (enter != null) {
+            self.lastStmt = -1
+        }
+        // The profiler's own work is charged to nobody
+        self.allocsAtA = process.allocCount()
+        self.allocsAtB = process.allocBytes()
+        self.last = nowNs()
+    }
+
+    function funcLabel(f: integer, sources: Sources): string {
+        const func = self.funcs[f]
+        if (func.name == "<lambda>" && func.hasPlace) {
+            const sf = sources.get(func.file)
+            const (line, col) = sf.lineCol(func.lo)
+            return `<lambda ${shortName(sf.name)}:${line}:${col}>`
+        }
+        return func.name
+    }
+
+    function funcWhere(f: integer, sources: Sources): string {
+        const func = self.funcs[f]
+        if (func.hasPlace) {
+            const sf = sources.get(func.file)
+            return `${sf.name}:${sf.lineCol(func.lo).0}`
+        }
+        return ""
+    }
+
+    // The program ended (with `code`): prints the tables to stderr and writes the files asked for. Only the
+    // first call does anything.
+    function finish(sources: Sources, code: integer) {
+        if (self.done) {
+            return
+        }
+        // The last stretch, up to the end
+        if (!self.hasNative) {
+            self.hook(self.task, self.cur.length, (i: integer): string => "?", null, Span { file: 0, lo: 0, hi: 0 })
+        }
+        const end = nowNs()
+        self.done = true
+        const nf = self.funcs.length
+        // Totals: a function's total is the time of the calls below which it is not already on the stack
+        // (recursion counts once).
+        const subtree: integer[] = []
+        for (const n of self.nodes) { subtree.push(n.selfNs) }
+        for (let i = self.nodes.length - 1; i >= 1; i -= 1) {
+            const p = self.nodes[i].parent
+            subtree[p] += subtree[i]
+        }
+        const children: integer[][] = []
+        for (let i = 0; i < self.nodes.length; i++) {
+            const none: integer[] = []
+            children.push(none)
+        }
+        for (let i = 1; i < self.nodes.length; i++) {
+            children[self.nodes[i].parent].push(i)
+        }
+        const total: integer[] = []
+        const selft: integer[] = []
+        const calls: integer[] = []
+        const allocs: integer[] = []
+        const bytes: integer[] = []
+        const onPath: integer[] = []
+        for (let i = 0; i < nf; i++) {
+            total.push(0)
+            selft.push(0)
+            calls.push(0)
+            allocs.push(0)
+            bytes.push(0)
+            onPath.push(0)
+        }
+        // Iterative walk: (node, leaving)
+        const todo: (integer, boolean)[] = []
+        for (const c of children[0]) { todo.push((c, false)) }
+        while (todo.length > 0) {
+            const (n, leaving) = todo.pop()!
+            const node = self.nodes[n]
+            const f = node.func
+            if (leaving) {
+                onPath[f] -= 1
+                continue
+            }
+            if (onPath[f] == 0) {
+                total[f] += subtree[n]
+            }
+            selft[f] += node.selfNs
+            calls[f] += node.calls
+            allocs[f] += node.allocs
+            bytes[f] += node.bytes
+            onPath[f] += 1
+            todo.push((n, true))
+            for (const c of children[n]) { todo.push((c, false)) }
+        }
+        const all = if (subtree[0] > 1) { subtree[0] } else { 1 }
+        const color = self.out.color
+        const c = (code: string, s: string): string => if (color) { `\u{1b}[${code}m${s}\u{1b}[0m` } else { s }
+        const ms = (ns: integer): string => fixed(number(ns) / 1000000.0, 1)
+        const pct = (ns: integer): string => `${fixed(number(ns) * 100.0 / number(all), 1)}%`
+        let statements = 0
+        for (const s of self.stmts) { statements += s.hits }
+        let text = ""
+        if (self.hasNative) {
+            text += `\n${c("1", "profile of")} ${c("1", self.out.title)} (${self.nativeInfo}; exit code ${code})\n`
+        } else {
+            text += `\n${c("1", "profile of")} ${c("1", self.out.title)} (${ms(subtree[0])} ms measured, ${thousands(statements)} statements run; exit code ${code})\n`
+        }
+        const top = if (self.out.top == 0) { 20 } else { self.out.top }
+        const order: integer[] = []
+        for (let f = 0; f < nf; f++) {
+            if (selft[f] > 0 || calls[f] > 0) { order.push(f) }
+        }
+        order.sort((a, b) => {
+            if (selft[b] != selft[a]) { return if (selft[b] < selft[a]) { -1 } else { 1 } }
+            if (total[b] != total[a]) { return if (total[b] < total[a]) { -1 } else { 1 } }
+            return 0
+        })
+        const labels: string[] = []
+        const shown = if (order.length < top) { order.length } else { top }
+        for (let i = 0; i < shown; i++) { labels.push(self.funcLabel(order[i], sources)) }
+        let w = 8
+        for (const l of labels) {
+            const n = l.chars().length
+            if (n > w) { w = n }
+        }
+        if (w > 40) { w = 40 }
+        // A native program's samples take the place of the calls, and there is no allocation count
+        if (self.hasNative) {
+            text += `\n  ${padRight("function", w)} ${padLeft("samples", 12)} ${padLeft("self ms", 10)} ${padLeft("self", 7)} ${padLeft("total ms", 10)} ${padLeft("total", 7)}\n`
+        } else {
+            text += `\n  ${padRight("function", w)} ${padLeft("calls", 12)} ${padLeft("self ms", 10)} ${padLeft("self", 7)} ${padLeft("total ms", 10)} ${padLeft("total", 7)} ${padLeft("allocs", 11)} ${padLeft("bytes", 10)}  defined at\n`
+        }
+        for (let i = 0; i < shown; i++) {
+            const f = order[i]
+            const label = labels[i]
+            if (self.hasNative) {
+                text += `  ${padRight(label, w)} ${padLeft(thousands(calls[f]), 12)} ${padLeft(ms(selft[f]), 10)} ${padLeft(pct(selft[f]), 7)} ${padLeft(ms(total[f]), 10)} ${padLeft(pct(total[f]), 7)}\n`
+                continue
+            }
+            text += `  ${padRight(label, w)} ${padLeft(thousands(calls[f]), 12)} ${padLeft(ms(selft[f]), 10)} ${padLeft(pct(selft[f]), 7)} ${padLeft(ms(total[f]), 10)} ${padLeft(pct(total[f]), 7)} ${padLeft(thousands(allocs[f]), 11)} ${padLeft(bytesText(bytes[f]), 10)}  ${c("2", self.funcWhere(f, sources))}\n`
+        }
+        if (order.length > top) {
+            text += `  ${c("2", `... ${order.length - top} more (\`--top ${order.length}\` shows them)`)}\n`
+        }
+        text += self.hotPaths(sources, subtree, children, all, c)
+        // Lines: the time of their statements together; runs: the most any of them ran.
+        const lineKeys: integer[] = []
+        const lineNs: Map<integer, integer> = new Map()
+        const lineHits: Map<integer, integer> = new Map()
+        for (const st of self.stmts) {
+            const line = sources.get(st.file).lineCol(st.lo).0
+            const key = st.file * 4294967296 + line
+            const known = lineNs.get(key)
+            if (known == null) {
+                lineKeys.push(key)
+                lineNs.set(key, st.ns)
+                lineHits.set(key, st.hits)
+            } else {
+                lineNs.set(key, known! + st.ns)
+                if (st.hits > lineHits.get(key)!) { lineHits.set(key, st.hits) }
+            }
+        }
+        lineKeys.sort((a, b) => {
+            const na = lineNs.get(a)!
+            const nb = lineNs.get(b)!
+            if (na != nb) { return if (nb < na) { -1 } else { 1 } }
+            return if (a < b) { -1 } else if (a > b) { 1 } else { 0 }
+        })
+        if (!self.hasNative) {
+            text += `\n  ${c("1", "hottest lines")}\n`
+        }
+        const lineRows = div(top + 1, 2)
+        for (let i = 0; i < lineKeys.length && i < lineRows; i++) {
+            const key = lineKeys[i]
+            const file = div(key, 4294967296)
+            const line = key % 4294967296
+            const ns = lineNs.get(key)!
+            const hits = lineHits.get(key)!
+            const sf = sources.get(file)
+            const place = `${sf.name}:${line}`
+            const codeText = sf.lineText(line).trim().chars().slice(0, 60).join("")
+            text += `  ${padLeft(pct(ns), 7)} ${padLeft(ms(ns), 10)} ms ${padLeft(thousands(hits), 12)} runs  ${c("36", place)}  ${codeText}\n`
+        }
+        const notes: string[] = []
+        if (self.hasNative) {
+            for (const n of self.nativeNotes) { notes.push(n) }
+        }
+        const folded = self.out.folded
+        if (folded != null) {
+            const s = self.folded(sources)
+            if (writeText(folded!, s)) {
+                notes.push(`folded stacks written to ${pathbuf.displayName(folded!)} (for flamegraph.pl, inferno, speedscope)`)
+            } else {
+                notes.push(`cannot write \`${pathbuf.displayName(folded!)}\``)
+            }
+        }
+        const trace = self.out.trace
+        if (self.hasNative && trace != null) {
+            notes.push("`--trace` works with the interpreter only")
+        } else if (trace != null) {
+            const s = self.traceJson(sources, end)
+            if (writeText(trace!, s)) {
+                const cut = if (self.traceCut) { ` (cut after ${thousands(TRACE_CAP)} events)` } else { "" }
+                notes.push(`trace written to ${pathbuf.displayName(trace!)}${cut} (open it in chrome://tracing or ui.perfetto.dev)`)
+            } else {
+                notes.push(`cannot write \`${pathbuf.displayName(trace!)}\``)
+            }
+        }
+        if (notes.length > 0) {
+            text += "\n"
+            for (const n of notes) {
+                text += `  ${n}\n`
+            }
+        }
+        process.flush()
+        process.writeErr(text)
+    }
+
+    // The call tree from the top, as far as each call took at least 5% of the time: the time of the call with
+    // everything below it, and `self` where its own code took 5% or more.
+    function hotPaths(sources: Sources, subtree: integer[], children: integer[][], all: integer, c: (string, string) => string): string {
+        const MAX_LINES = 40
+        const cut = div(all, 20)
+        let text = `\n  ${c("1", "hot call paths (time with the callees, calls over 5%)")}\n`
+        let lines = 0
+        // (node, depth); a stack, so the children go on in reverse order
+        const todo: (integer, integer)[] = []
+        const minimum = if (cut > 1) { cut } else { 1 }
+        const pushKids = (n: integer, depth: integer) => {
+            const kids: integer[] = []
+            for (const k of children[n]) {
+                if (subtree[k] >= minimum) { kids.push(k) }
+            }
+            kids.sort((a, b) => {
+                if (subtree[a] != subtree[b]) { return if (subtree[b] < subtree[a]) { -1 } else { 1 } }
+                return if (b < a) { -1 } else if (b > a) { 1 } else { 0 }
+            })
+            for (let i = kids.length - 1; i >= 0; i -= 1) {
+                todo.push((kids[i], depth))
+            }
+        }
+        pushKids(0, 0)
+        let cutOff = false
+        while (todo.length > 0) {
+            const (n, depth) = todo.pop()!
+            if (lines >= MAX_LINES) {
+                cutOff = true
+                break
+            }
+            const node = self.nodes[n]
+            const ns = subtree[n]
+            const own = if (node.selfNs >= minimum) { `  (self ${fixed(number(node.selfNs) * 100.0 / number(all), 1)}%)` } else { "" }
+            const indent = "  ".repeat(if (depth < 30) { depth } else { 30 })
+            text += `  ${padLeft(`${fixed(number(ns) * 100.0 / number(all), 1)}%`, 7)} ${padLeft(fixed(number(ns) / 1000000.0, 1), 10)} ms  ${indent}${self.funcLabel(node.func, sources)}${c("2", own)}\n`
+            lines += 1
+            pushKids(n, depth + 1)
+        }
+        if (cutOff) {
+            text += `  ${c("2", "... (more paths: `--folded` writes all of them)")}\n`
+        }
+        return text
+    }
+
+    // One line per call path that ran code of its own: `main;work;helper 1234` (microseconds).
+    function folded(sources: Sources): string {
+        const labels: string[] = []
+        for (let f = 0; f < self.funcs.length; f++) {
+            labels.push(self.funcLabel(f, sources).replaceAll(";", ","))
+        }
+        const out: string[] = []
+        for (let i = 1; i < self.nodes.length; i++) {
+            const n = self.nodes[i]
+            const us = div(n.selfNs, 1000)
+            if (us == 0) {
+                continue
+            }
+            const path: string[] = []
+            let at = i
+            while (at != 0) {
+                const node = self.nodes[at]
+                path.push(labels[node.func])
+                at = node.parent
+            }
+            path.reverse()
+            out.push(`${path.join(";")} ${us}\n`)
+        }
+        return out.join("")
+    }
+
+    // The Chrome trace format: a `B` and an `E` event per call.
+    function traceJson(sources: Sources, end: integer): string {
+        const labels: string[] = []
+        for (let f = 0; f < self.funcs.length; f++) {
+            labels.push(jsonStr(self.funcLabel(f, sources)))
+        }
+        const out: string[] = ["{\"displayTimeUnit\":\"ms\",\"traceEvents\":[\n"]
+        let first = true
+        const open: Map<integer, integer[]> = new Map()
+        const put = (start: boolean, f: integer, ns: integer, tid: integer) => {
+            if (!first) {
+                out.push(",\n")
+            }
+            first = false
+            out.push(`{"name":${labels[f]},"ph":"${if (start) { "B" } else { "E" }}","ts":${fixed(number(ns) / 1000.0, 3)},"pid":1,"tid":${tid}}`)
+        }
+        for (let i = 0; i < self.evFunc.length; i++) {
+            const start = self.evStart[i]
+            const f = self.evFunc[i]
+            const ns = self.evNs[i]
+            const tid = self.evTask[i]
+            let st = open.get(tid)
+            if (st == null) {
+                const fresh: integer[] = []
+                open.set(tid, fresh)
+                st = fresh
+            }
+            if (start) {
+                st!.push(f)
+            } else if (st!.length > 0) {
+                st!.pop()
+            } else {
+                continue
+            }
+            put(start, f, ns, tid)
+        }
+        // Frames still open: closed at the end
+        const endNs = end - self.started
+        const tids: integer[] = []
+        for (const (k, _) of open) { tids.push(k) }
+        tids.sort()
+        for (const tid of tids) {
+            const st = open.get(tid)!
+            while (st.length > 0) {
+                const f = st.pop()!
+                put(false, f, endNs, tid)
+            }
+        }
+        out.push("\n]}\n")
+        return out.join("")
+    }
+}
+
+// What the native profiler (profile_native.av) needs of the driver, which it cannot import: main.av calls
+// `setNativeHooks` before it runs `profile.cmd`.
+export class NativeHooks {
+    declare {
+        newOpts: () => Opts
+        // `buildX86(fe, stem, dir, o)`: the build's diagnostics when it failed.
+        buildX86: (Frontend, string, string, Opts) => Diagnostic[] || null
+        // `buildArm64(fe, stem, dir, o)`
+        buildArm64: (Frontend, string, string, Opts) => Diagnostic[] || null
+        // `leadsOut(dir, src)`
+        leadsOut: (string, string) => boolean
+        // `preparePage(page, args)`: the program made of an app page, or the exit code when that failed.
+        preparePage: (string, string[]) => string || integer
+    }
+}
+
+let NATIVE_HOOKS: NativeHooks || null = null
+
+export function setNativeHooks(h: NativeHooks) {
+    NATIVE_HOOKS = h
+}
+
+export function nativeHooks(): NativeHooks => NATIVE_HOOKS!
+
+export function newProfiler(out: Outputs): Prof {
+    const now = nowNs()
+    const p = Prof { out: out }
+    p.tracing = out.trace != null
+    p.nodes.push(Node { parent: 0, func: -1 })
+    p.last = now
+    p.started = now
+    p.allocsAtA = process.allocCount()
+    p.allocsAtB = process.allocBytes()
+    return p
+}
+
+// The profile of a native program: `stacks` are call chains, bottom frame first, each with the number of
+// samples that saw it.
+export function fromSamples(out: Outputs, stacks: (string[], integer)[], nsPerSample: number, info: string, notes: string[]): Prof {
+    const p = newProfiler(out)
+    p.hasNative = true
+    p.nativeInfo = info
+    p.nativeNotes = notes
+    for (const (frames, n) of stacks) {
+        let at = 0
+        for (const name of frames) {
+            const f = p.funcNamed(name)
+            at = p.child(at, f)
+        }
+        if (at != 0) {
+            const node = p.nodes[at]
+            node.selfNs += integer(number(n) * nsPerSample)
+            node.calls += n
+        }
+    }
+    return p
+}
+
+function shortName(name: string): string {
+    const cs = name.chars()
+    for (let i = cs.length - 1; i >= 0; i -= 1) {
+        if (cs[i] == "/" || cs[i] == "\\") {
+            return cs.slice(i + 1, cs.length).join("")
+        }
+    }
+    return name
+}
+
+function jsonStr(s: string): string {
+    const out: string[] = ["\""]
+    for (const ch of s.chars()) {
+        const cp = ch.codePointAt(0)
+        if (ch == "\"") {
+            out.push("\\\"")
+        } else if (ch == "\\") {
+            out.push("\\\\")
+        } else if (cp < 32) {
+            out.push(`\\u${hex4(cp)}`)
+        } else {
+            out.push(ch)
+        }
+    }
+    out.push("\"")
+    return out.join("")
+}
+
+function hex4(n: integer): string {
+    const digits = "0123456789abcdef"
+    return `${digits.slice(div(n, 4096) % 16, div(n, 4096) % 16 + 1)}${digits.slice(div(n, 256) % 16, div(n, 256) % 16 + 1)}${digits.slice(div(n, 16) % 16, div(n, 16) % 16 + 1)}${digits.slice(n % 16, n % 16 + 1)}`
+}
+
+// `1234567` -> `1,234,567`.
+export function thousands(n: integer): string {
+    const s = `${n}`
+    const out: string[] = []
+    const cs = s.chars()
+    for (let i = 0; i < cs.length; i++) {
+        if (i > 0 && (cs.length - i) % 3 == 0) {
+            out.push(",")
+        }
+        out.push(cs[i])
+    }
+    return out.join("")
+}
+
+function bytesText(b: integer): string {
+    if (b <= 9999) { return `${b} B` }
+    if (b <= 9999999) { return `${div(b, 1000)} KB` }
+    return `${div(b, 1000000)} MB`
+}
+
+export function fixed(x: number, digits: integer): string {
+    const scale = if (digits == 1) { 10.0 } else { 1000.0 }
+    const s = x * scale
+    const fl = Math.floor(s)
+    if (s - fl == 0.5) {
+        const n = if (integer(fl) % 2 == 0) { integer(fl) } else { integer(fl) + 1 }
+        const whole = div(n, if (digits == 1) { 10 } else { 1000 })
+        const frac = n % (if (digits == 1) { 10 } else { 1000 })
+        const fs = `${frac}`
+        return `${whole}.${"0".repeat(digits - fs.length)}${fs}`
+    }
+    return x.toFixed(digits)
+}
+
+function padRight(s: string, w: integer): string {
+    let out = s
+    while (out.chars().length < w) { out += " " }
+    return out
+}
+
+function padLeft(s: string, w: integer): string {
+    let out = s
+    while (out.chars().length < w) { out = " " + out }
+    return out
+}
+
+function writeText(path: string, s: string): boolean {
+    try {
+        fs.writeFile(path, s)
+        return true
+    } catch (e) {
+        return false
+    }
+}
+
+export function fail(msg: string): integer {
+    process.printErr(`error: ${msg}`)
+    return 2
+}
+
+const HELP: string = [
+    "usage: av profile [file.av | page.avp] [options] [-- program arguments]\n",
+    "\n",
+    "Runs the program and shows where its time went: per function the calls, the time of its own\n",
+    "code (self) and with what it calls (total), its allocations; then the lines that took longest.\n",
+    "The tables go to stderr after the program ends. An app page (`.avp`) is built and sampled.\n",
+    "\n",
+    "options:\n",
+    "  --folded <file>   also write the call stacks in the folded form of flame graphs\n",
+    "  --trace <file>    also write a Chrome trace (chrome://tracing, ui.perfetto.dev)\n",
+    "  --top <n>         rows in the function table (default 20; the line table has half)\n",
+    "  -t native         profile the program built through C by sampling it, with the callers of\n",
+    "                    each function (Windows: Microsoft C compiler; Linux: `cc`)\n",
+    "  -t x86            the same for Aevium's own x86 backend (`--arch x86_64` for 64-bit code)\n",
+    "  -t arm64          the same for the own arm64 backend (on an arm64 Linux computer)\n",
+    "  --strict, --color, --no-color",
+].join("")
+
+function parseCount(s: string): integer || null {
+    let t = s
+    if (t.startsWith("+")) { t = t.slice(1, t.length) }
+    if (t == "") { return null }
+    let v = 0
+    for (const c of t.chars()) {
+        if (c < "0" || c > "9") { return null }
+        v = v * 10 + (c.codePointAt(0) - 48)
+        if (v > 1000000000000000) { return null }
+    }
+    return v
+}
+
+// `av profile [file.av] [--folded f] [--trace f] [--top n] [-t interp|native|x86|arm64] [--arch x86_64] [--
+// args]`.
+export function cmd(args: string[]): integer {
+    let file: string || null = null
+    const out = Outputs {}
+    out.color = process.isTerminal(2) && process.env("NO_COLOR") == null
+    let strict = false
+    let route: native.Route || null = null
+    let wide = false
+    const rest: string[] = []
+    let i = 0
+    while (i < args.length) {
+        const a = args[i]
+        i += 1
+        switch (a) {
+            case "--":
+                while (i < args.length) {
+                    rest.push(args[i])
+                    i += 1
+                }
+                break
+            case "--folded":
+                if (i < args.length) {
+                    out.folded = args[i]
+                    i += 1
+                } else {
+                    return fail("`--folded` needs a file to write the stacks to")
+                }
+                break
+            case "--trace":
+                if (i < args.length) {
+                    out.trace = args[i]
+                    i += 1
+                } else {
+                    return fail("`--trace` needs a file to write the trace to")
+                }
+                break
+            case "--top":
+                const n = if (i < args.length) { parseCount(args[i]) } else { null }
+                if (i < args.length) { i += 1 }
+                if (n != null) {
+                    out.top = n!
+                } else {
+                    return fail("`--top` needs a number of rows, e.g. `--top 40`")
+                }
+                break
+            case "-t": case "--target":
+                const t: string || null = if (i < args.length) { args[i] } else { null }
+                if (i < args.length) { i += 1 }
+                if (t == "interp" || t == "interpret" || t == "vm") {
+                    route = null
+                } else if (t == "native" || t == "exe") {
+                    route = native.Route.C
+                } else if (t == "x86") {
+                    route = native.Route.X86(false)
+                } else if (t == "arm64") {
+                    route = native.Route.Arm64
+                } else {
+                    return fail(`\`av profile\` profiles the interpreter, \`-t native\`, \`-t x86\` or \`-t arm64\`, not \`${if (t != null) { t! } else { "" }}\``)
+                }
+                break
+            case "--arch":
+                const arch: string || null = if (i < args.length) { args[i] } else { null }
+                if (i < args.length) { i += 1 }
+                if (arch == "x86_64") {
+                    wide = true
+                } else if (arch == "x86") {
+                    wide = false
+                } else {
+                    return fail(`\`av profile --arch\` takes x86 or x86_64 (with \`-t x86\`), not \`${if (arch != null) { arch! } else { "" }}\``)
+                }
+                break
+            case "--strict":
+                strict = true
+                break
+            case "--color":
+                out.color = true
+                break
+            case "--no-color":
+                out.color = false
+                break
+            case "-h": case "--help":
+                process.write(`${HELP}\n`)
+                return 0
+            default:
+                if (file == null && !a.startsWith("-")) {
+                    file = a
+                } else {
+                    return fail(`unknown option \`${a}\` for \`av profile\` (see \`av profile --help\`)`)
+                }
+                break
+        }
+    }
+    let program = ""
+    if (file != null) {
+        program = file!
+    } else {
+        const d = tools.defaultEntry()
+        if (d == null) {
+            return fail("`av profile` needs a source file, e.g. `av profile main.av` (or run it inside a project made with `av new`)")
+        }
+        program = pathbuf.displayName(d!)
+    }
+    out.title = program
+    if (!fs.isFile(program)) {
+        return fail(`file \`${program}\` does not exist`)
+    }
+    if (pathbuf.extension(program) == "avp") {
+        switch (nativeHooks().preparePage(program, rest)) {
+            case code: integer:
+                return code
+            case entry: string:
+                return native.profile(entry, strict, out, rest, route ?? native.Route.X86(true))
+        }
+    }
+    if (pathbuf.extension(program) != "av") {
+        return fail(`\`av profile\` profiles Aevium programs (\`.av\` files) and app pages (\`.avp\`), not \`${program}\``)
+    }
+    if (route != null) {
+        let r = route!
+        if (r is native.Route.X86(w)) {
+            r = native.Route.X86(wide)
+        }
+        return native.profile(program, strict, out, rest, r)
+    }
+    let feOpt: Frontend || null = null
+    switch (compile(program, strict, out.color)) {
+        case e: DebugExit:
+            return e.code
+        case f: Frontend:
+            feOpt = f
+            break
+    }
+    const fe = feOpt!
+    setProgramArgs(rest)
+    const color = out.color
+    // The program's own `"use stack"` line sizes its main task here too
+    const stack = fe.stack
+    const result = programThread(stack, () => runProfiled(fe.prog, fe.info, fe.sources, color, newProfiler(out)))
+    switch (result) {
+        case c: integer:
+            return if (c < 0) { 0 } else if (c > 255) { 255 } else { c }
+        case why: string:
+            return noThreadExit(stack, why)
+    }
+}

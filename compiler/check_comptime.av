@@ -1,0 +1,2616 @@
+// Compile-time evaluation (`docs/reference/compile-time.md`): `comptime const`, `comptime function`,
+// `staticAssert`, `embed` / `embedBytes`, and constants as the sizes of fixed-size arrays (`u8[SIZE]`).
+
+import { Span, span, demangle, Sources } from "./source.av"
+import { Diagnostic, Level, place } from "./diag.av"
+import {
+    Expr, ExprKind, Stmt, StmtKind, Block, Ident, Arg, TypeExpr, TypeKind, FnDecl, Program, Item, StructDecl,
+    InterpPart, BinOp, UnOp, NodeId, VisitMut, walkProgramExprs, COMPTIME, FIXED_SIZE, USIZE_MAX, SPAWN, REF, emptyProgram,
+    walkBody, walkExpr, walkType,
+} from "./ast.av"
+import {
+    Checker, Info, Ty, NumKind, CallKind, MethodKind, IdentRes, ModuleCtx, subst, spanKey, spanOfKey, pairKey,
+    checkOnce, forget, withSkipped, x86LibraryFiles, bytesText, textBytes, EXACT_DIV, TO_NUMBER, BYTES, I64_MIN,
+    BUILTINS as CHECK_BUILTINS, emptyInfo, bodyCanGo, bodySkipped, targetKey,
+    ARRAY_METHODS, STR_METHODS, MAP_METHODS, SET_METHODS,
+} from "./check.av"
+import { LAYOUT_BUILTINS, LAYOUT_PENDING } from "./check_lowlevel.av"
+import * as shaders from "./check_shaders.av"
+import { SELECT } from "./check_tasks.av"
+import { restoreProgram } from "./check_genifaces.av"
+import { pureStd, Const, Evaluator, FailKind, Failure, Embedded, embedFile, STEP_LIMIT } from "./interp_comptime.av"
+import * as names07 from "./names07.av"
+import * as names08 from "./names08.av"
+import * as heapRelease from "./heap_release.av"
+import * as stdlib from "./stdlib.av"
+import { isTuple } from "./modules.av"
+import { escapeDebug } from "./dump.av"
+import { fstr, f32str } from "./interp.av"
+
+// The built-in functions of this file (resolved after a program's own functions, so a program may still have
+// its own `staticAssert` or `embed`).
+export const BUILTINS: string[] = ["staticAssert", "embed", "embedBytes", COMPTIME]
+
+// The types of `staticAssert(condition, message?)`, `embed(path)`, `embedBytes(path)` and the hidden
+// `__comptime(value)` (which is the type of its value).
+export function comptimeBuiltin(c: Checker, b: string, args: Arg[], sp: Span, expected: Ty || null): Ty {
+    for (const a of args) {
+        const n = a.name
+        if (n != null) {
+            c.err(Diagnostic.error("E0314", `\`${b}\` does not take named arguments`).primary(n.span, "remove the `name:` part"))
+        }
+    }
+    let result = Ty.Err
+    if (b == "staticAssert") {
+        result = Ty.Void
+    } else if (b == "embed") {
+        result = Ty.Str
+    } else if (b == "embedBytes") {
+        result = Ty.Array(Ty.Num(NumKind.U8))
+    }
+    let lo = 1
+    let hi = 1
+    let usage = ""
+    if (b == "staticAssert") {
+        hi = 2
+        usage = "staticAssert(condition, message)"
+    } else if (b == "embed") {
+        usage = "embed(\"file.txt\")"
+    } else if (b == "embedBytes") {
+        usage = "embedBytes(\"file.bin\")"
+    }
+    if (args.length < lo || args.length > hi) {
+        for (const a of args) {
+            c.expr(a.value, null)
+        }
+        c.err(
+            Diagnostic.error("E0315", `wrong number of arguments to \`${b}\``)
+                .primary(sp, `got ${args.length} argument${if (args.length == 1) { "" } else { "s" }}`)
+                .help(`usage: \`${usage}\``),
+        )
+        return result
+    }
+    if (b == COMPTIME) {
+        return c.expr(args[0].value, expected)
+    }
+    const first = if (b == "staticAssert") { Ty.Bool } else { Ty.Str }
+    const t = c.expr(args[0].value, first)
+    const sp0 = args[0].value.span
+    c.expect(first, t, sp0, null)
+    if (args.length > 1) {
+        const m = args[1]
+        const t1 = c.expr(m.value, Ty.Str)
+        const sp1 = m.value.span
+        c.expect(Ty.Str, t1, sp1, null)
+    }
+    return result
+}
+
+// The checker with compile-time evaluation around it (see the top of this file).
+export function check(prog: Program, strict: boolean, modules: ModuleCtx): (Info, Diagnostic[]) {
+    if (!needed(prog)) {
+        return checkOnce(prog, strict, modules)
+    }
+    // The first round runs in its own function: its copies of the program and its check are garbage by the
+    // time the second check runs
+    const r = firstRound(prog, strict, modules)
+    const settled = r.info
+    if (settled != null) {
+        return (settled, r.diags)
+    }
+    heapRelease.mem("check: comptime first round")
+    const (info, d2) = checkOnce(prog, strict, modules)
+    info.comptimeValues = r.values
+    info.comptimeTyped = r.typed
+    info.comptimeRefs = r.refs
+    for (const d of r.diags) { d2.push(d) }
+    return (info, d2)
+}
+
+// What the first round of `check` leaves for the second check (`info` when it settles it).
+class Round {
+    declare {
+        info: Info || null = null
+        diags: Diagnostic[] = []
+        values: Map<string, string> = new Map()
+        typed: Set<integer> = new Set()
+        refs: (Span, Span, string)[] = []
+    }
+}
+
+// The first round of `check`: checks a copy, works out the compile-time values and writes them into `prog`.
+function firstRound(prog: Program, strict: boolean, modules: ModuleCtx): Round {
+    const shapes = Shapes {}
+    const fieldSized = fieldSizeSpans(prog).size > 0
+    let written: Program || null = if (fieldSized) { prog.copy() } else { null }
+    normalize(prog, shapes)
+    if (shapes.sizes.size == 0) {
+        written = null
+    }
+    // The first check leaves out the bodies the evaluation does not need
+    const narrow = !fieldSized && !anyGenericInterface(prog)
+    let got = workOut(prog, strict, modules, shapes, narrow)
+    if (got == null) {
+        heapRelease.note("check: the first round again, with every body")
+        got = workOut(prog, strict, modules, shapes, false)
+    }
+    let w: Worked || null = null
+    switch (got!) {
+        case r: Round: return r
+        case x: Worked: w = x; break
+    }
+    const first = w!.first
+    const info1 = w!.info1
+    const pending = w!.pending
+    const plan = w!.plan
+    const diags = w!.diags
+    const functions = w!.functions
+    const outcomes = w!.outcomes
+    const sizes = w!.sizes
+    w = null
+    got = null
+    // What to write into the program.
+    const ap = Apply { nextId: prog.nextId + 1 }
+    const values: Map<string, string> = new Map()
+    const lits = Lits { info: info1 }
+    for (const it of first.items) {
+        if (it is Item.Struct(s)) { lits.structs.set(s.name.name, s) }
+    }
+    for (let ti = 0; ti < plan.tasks.length && ti < outcomes.length; ti += 1) {
+        const t = plan.tasks[ti]
+        switch (outcomes[ti]) {
+            case Outcome.Skipped:
+                break
+            case Outcome.Done(c):
+                if (t.kind == Kind.Implicit) {
+                    break
+                }
+                if (t.kind == Kind.Assert) {
+                    const nothing = ap.mk(t.site, ExprKind.Block(Block { stmts: [], tail: null, span: t.site }))
+                    ap.calls.set(t.call, nothing)
+                    break
+                }
+                const lid = t.letId
+                const local = if (lid != null) { info1.locals.get(lid) } else { null }
+                const ty = local ?? info1.ty(t.call)
+                const n = if (lid != null) { letSize(shapes, sizes, lid) } else { null }
+                if (n != null) {
+                    if (c is Const.Array(xs)) {
+                        if (xs.length != n) {
+                            diags.push(
+                                Diagnostic.error("E0475", `the value has ${xs.length} element${if (xs.length == 1) { "" } else { "s" }}, but its type says ${n}`)
+                                    .primary(t.site, "worked out while compiling"),
+                            )
+                            break
+                        }
+                    }
+                }
+                const built = if (t.embed == true) {
+                    lits.bytes(c, t.site, ap)
+                } else if (lid != null) {
+                    lits.build(c, ty, t.site, ap)
+                } else {
+                    lits.typed(c, ty, t.site, ap)
+                }
+                switch (built) {
+                    case e: Expr:
+                        ap.calls.set(t.call, e)
+                        if (lid != null) {
+                            const te = typeExpr(ty, span(t.site.file, t.site.lo, t.site.lo))
+                            if (te != null) {
+                                ap.annotate.set(lid, te)
+                            }
+                            const ns = t.nameSpan
+                            if (ns != null) {
+                                values.set(spanKey(ns), shown(c))
+                            }
+                        }
+                        break
+                    case why: Error:
+                        diags.push(
+                            Diagnostic.error("E0472", "this value cannot be written into the program")
+                                .primary(t.site, `worked out while compiling, but ${why.message}`)
+                                .note("a compile-time value is stored as literals: numbers, booleans, strings, arrays, tuples, objects, enums, maps and sets, also nested"),
+                        )
+                        break
+                }
+                break
+            case Outcome.Failed(f):
+                // A constant without `comptime` that cannot be worked out is simply not a compile-time
+                // constant
+                if (t.kind != Kind.Implicit) {
+                    diags.push(failure(t, f))
+                }
+                break
+        }
+    }
+    // Sizes: a top-level constant, or a `comptime const` of the function the type is written in.
+    for (const (key, name) of shapes.sizes) {
+        const sp = spanOfKey(key)
+        // A size written as an expression has a made-up name: say "this size"
+        const made = name.name.startsWith("__size")
+        const shownName = if (made) { "this size" } else { `\`${demangle(name.name)}\`` }
+        const c = sizes.get(name.name) ?? localSize(plan.tasks, outcomes, functions, sp, name.name)
+        if (c != null) {
+            const w = c.whole()
+            if (w != null) {
+                if (w >= 1 && w <= 4294967295) {
+                    ap.sizes.set(key, w)
+                } else {
+                    diags.push(Diagnostic.error("E0376", "a fixed-size array needs at least one element").primary(name.span, `${shownName} is ${w}`))
+                }
+            } else {
+                diags.push(
+                    Diagnostic.error("E0474", `the size of an array must be a whole number, but ${shownName} is not one`).primary(name.span, "not a whole number"),
+                )
+            }
+        } else if (!made) {
+            // A size written as an expression that cannot be worked out has its own error
+            const what = if (plan.order.has(name.name)) {
+                "it could not be worked out while compiling"
+            } else {
+                "it is not a constant whose value is known while compiling"
+            }
+            diags.push(
+                Diagnostic.error("E0474", `${shownName} cannot be the size of an array: ${what}`)
+                    .primary(name.span, "needed while compiling")
+                    .help(`declare it as \`const ${demangle(name.name)} = 64\` at the top level of a file (literals and operators), or as a \`comptime const\` (also in the function, before the type)`),
+            )
+        }
+    }
+    // `sizeOf(T)` / `offsetOf(T, f)` were worked out (by the first check) for a `raw` type whose fixed-size
+    // arrays had sizes not known yet.
+    if (pending.size > 0 && ap.sizes.size > 0) {
+        // Only the sizes of fields of types matter: the next round puts those in first
+        const inFields = fieldSizeSpans(written!)
+        const fromLayout: Ident[] = []
+        for (const (key, n) of shapes.sizes) {
+            if (inFields.has(key) && sizeUsesLayout(written!, n.name, pending)) { fromLayout.push(n) }
+        }
+        if (fromLayout.length > 0) {
+            const n = fromLayout[0]
+            const shownName = if (n.name.startsWith("__size")) { "this size" } else { `\`${demangle(n.name)}\`` }
+            diags.push(
+                Diagnostic.error("E0341", `${shownName} is the size of an array, worked out with \`sizeOf\` / \`offsetOf\` of a type whose own size depends on a constant`)
+                    .primary(n.span, "used as a size here")
+                    .note("the layout of a type with fixed-size arrays is known only after their sizes are")
+                    .help("write the size as a number or as a constant of literals and operators"),
+            )
+        } else {
+            const again = written!.copy()
+            if (putFieldSizes(again, ap.sizes) > 0) {
+                restoreProgram(prog, again)
+                const (info2, d2) = check(prog, strict, modules)
+                return Round { info: info2, diags: d2 }
+            }
+        }
+    }
+    // `[]` for a variable of a fixed size: that many zeros.
+    for (const (letId, shape) of shapes.lets) {
+        const n = shape.1 ?? ap.sizes.get(spanKey(shape.0))
+        if (n != null) {
+            const lt = info1.locals.get(letId)
+            const elem = if (lt != null && lt is Ty.Array(e)) { e } else { Ty.Err }
+            ap.fixed.set(letId, (n, elem, shape.0))
+        }
+    }
+    ap.values = values
+    // The names in what is replaced, for editors (the second check no longer sees them).
+    const refs: (Span, Span, string)[] = []
+    for (const t of plan.tasks) {
+        if (!ap.calls.has(t.call)) { continue }
+        walkE(t.value, RefsVisit { info: info1, refs: refs })
+    }
+    for (const (key, name) of shapes.sizes) {
+        if (name.name.startsWith("__size")) { continue }
+        let decl: Span || null = null
+        for (const i of first.items) {
+            if (i is Item.Stmt(s)) {
+                if (s.kind is StmtKind.Let(_, _, n, _, _, _)) {
+                    if (n.name == name.name) {
+                        decl = n.span
+                        break
+                    }
+                }
+            }
+        }
+        const n = ap.sizes.get(key)
+        if (decl != null && n != null) {
+            refs.push((name.span, decl, `const ${demangle(name.name)}: integer = ${n}`))
+        }
+    }
+    apply(prog, ap, diags)
+    if (ap.nextId + 1 > prog.nextId) { prog.nextId = ap.nextId + 1 }
+    // The bodies `emptyBodies` took out of `first`
+    forget()
+    emptyProgram(first)
+    emptyInfo(info1)
+    return Round { diags: diags, values: ap.values, typed: ap.typed, refs: refs }
+}
+
+// What the first check of `firstRound` and the evaluation give (`workOut`).
+class Worked {
+    declare {
+        first: Program
+        info1: Info
+        pending: Set<string>
+        plan: Plan
+        diags: Diagnostic[]
+        functions: Span[]
+        outcomes: Outcome[]
+        sizes: Map<string, Const || null>
+    }
+}
+
+// The first check of `firstRound` (on a copy of `prog`) and the evaluation.
+function workOut(prog: Program, strict: boolean, modules: ModuleCtx, shapes: Shapes, narrow: boolean): Worked || Round || null {
+    // The x86 target's own library never runs at compile time: this first check leaves its bodies out, the
+    // second checks them
+    const library = x86LibraryFiles(modules)
+    const (first, skipped, leftOut) = copyLeavingOut(prog, library, narrow, shapes)
+    forget()
+    LAYOUT_PENDING.clear()
+    heapRelease.note(`check: ${shapes.sizes.size} sizes; the first check leaves out ${skipped.size} bodies (${leftOut.size} outside the library)`)
+    heapRelease.mem("check: copy made")
+    const (info1, d1) = withSkipped(skipped, () => checkOnce(first, strict, modules.copy()))
+    heapRelease.mem("check: the copy checked")
+    const pending: Set<string> = new Set()
+    for (const p of LAYOUT_PENDING.values()) { pending.add(p) }
+    LAYOUT_PENDING.clear()
+    if (d1.some((d) => d.level == Level.Error)) {
+        if (leftOut.size > 0) {
+            const e = d1.find((d) => d.level == Level.Error)!
+            heapRelease.note(`check: the narrow first check found an error: ${e.code} ${e.msg} ${if (e.labels.length > 0) { `(file ${e.labels[0].span.file} at ${e.labels[0].span.lo})` } else { "" }}`)
+            emptyProgram(first)
+            emptyInfo(info1)
+            return null
+        }
+        restoreProgram(prog, first)
+        return Round { info: info1, diags: d1 }
+    }
+    const diags: Diagnostic[] = []
+    const plan = collect(first, info1, prog)
+    const rules = Rules.create(first, info1, plan.order)
+    rules.leftOut = leftOut
+    for (const t of plan.tasks) {
+        if (t.kind == Kind.Value && t.letId != null && t.nameSpan != null) { rules.localConsts.add(spanKey(t.nameSpan!)) }
+    }
+    // A `comptime function` keeps its promise wherever it is used.
+    for (const it of first.items) {
+        if (it is Item.Fn(d)) {
+            if (d.mods.comptime && !d.external) {
+                const p = rules.function(d)
+                if (p != null) {
+                    let diag = Diagnostic.error(p.code, `\`comptime function ${d.name.name}\` ${p.verb}`)
+                        .primary(p.at, p.label)
+                        .secondary(d.name.span, "declared `comptime` here")
+                    if (p.chain.length > 0) {
+                        diag = diag.note(`through ${p.chain.join(" -> ")}`)
+                    }
+                    diags.push(diag.note("a `comptime function` may only do what a compile-time value may: compute from its arguments and from constants, with pure library functions").help("remove `comptime` if the function is meant to run only in the program"))
+                }
+            }
+        }
+    }
+    const blocked: Set<integer> = new Set()
+    for (let i = 0; i < plan.tasks.length; i += 1) {
+        const t = plan.tasks[i]
+        if (t.kind == Kind.Implicit) {
+            continue
+        }
+        const inside: Span || null = if (t.index == USIZE_MAX && t.kind != Kind.Define) { t.value.span } else { null }
+        const p = rules.root(t.value, t.index, inside)
+        if (p != null) {
+            diags.push(problem(t, p))
+            blocked.add(i)
+        }
+    }
+    const sizeNames: string[] = []
+    for (const (_, n) of shapes.sizes) { sizeNames.push(n.name) }
+    const paths = modules.paths.copy()
+    const functions: Span[] = []
+    for (const it of first.items) {
+        if (it is Item.Fn(d)) {
+            functions.push(d.span)
+        } else if (it is Item.Impl(im)) {
+            for (const m of im.methods) { functions.push(m.span) }
+        }
+    }
+    const (outcomes, sizes, reached) = evaluate(first, info1, plan.tasks, blocked, sizeNames, functions, paths, leftOut)
+    heapRelease.mem("check: evaluated")
+    if (rules.reachedLeftOut || reached) {
+        heapRelease.note(`check: a body left out was reached (${if (rules.reachedLeftOut) { `rules: ${rules.reachedName}` } else { "evaluation" }})`)
+        emptyProgram(first)
+        emptyInfo(info1)
+        return null
+    }
+    return Worked { first: first, info1: info1, pending: pending, plan: plan, diags: diags, functions: functions, outcomes: outcomes, sizes: sizes }
+}
+
+// The copy of `prog` the first check of `firstRound` works on, without the bodies it leaves out (they are
+// never copied).
+function copyLeavingOut(prog: Program, library: Set<integer>, narrow: boolean, shapes: Shapes): (Program, Set<string>, Set<string>) {
+    const skipped: Set<string> = new Set()
+    const leftOut: Set<string> = new Set()
+    const keep: Set<string> = if (narrow) { keptBodies(prog, shapes) } else { new Set() }
+    const taken: (FnDecl, Block)[] = []
+    const consider = (f: FnDecl) => {
+        if (!bodyCanGo(f)) {
+            return
+        }
+        const key = spanKey(f.name.span)
+        if (bodySkipped(f.name.span)) {
+            // The whole check leaves it out, `checkSkipping`: the editor's check of the changed files
+            skipped.add(key)
+            return
+        }
+        const lib = library.has(f.name.span.file)
+        if (!lib && (!narrow || keep.has(key) || f.name.name == "constructor" || callsSuper(f))) {
+            return
+        }
+        if (f.body.stmts.length == 0 && f.body.tail == null) {
+            if (lib) { skipped.add(key) }
+            return
+        }
+        skipped.add(key)
+        if (!lib) { leftOut.add(key) }
+        taken.push((f, f.body))
+        f.body = Block { stmts: [], tail: null, span: f.body.span }
+    }
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Fn(f):
+                consider(f)
+                break
+            case Item.Impl(im):
+                for (const m of im.methods) { consider(m) }
+                break
+            default: break
+        }
+    }
+    const first = prog.copy()
+    for (const (f, b) of taken) { f.body = b }
+    return (first, skipped, leftOut)
+}
+
+// The functions and methods (name spans, `spanKey`) whose bodies the first check of a narrow round keeps.
+// More than needed is only slower; less is found by the rules or the evaluation (`workOut`).
+function keptBodies(prog: Program, shapes: Shapes): Set<string> {
+    const fns: Map<string, FnDecl[]> = new Map()
+    const methods: Map<string, FnDecl[]> = new Map()
+    const ofType: Map<string, FnDecl[]> = new Map()
+    const lets: Map<string, Expr[]> = new Map()
+    const add = (m: Map<string, FnDecl[]>, name: string, d: FnDecl) => {
+        const k = name.split("$")[0]
+        const have = m.get(k)
+        if (have == null) { m.set(k, [d]) } else { have!.push(d) }
+    }
+    const names = NameVisit {}
+    const keep: Set<string> = new Set()
+    // The bodies whose every name counts: the `comptime function`s and what names reach
+    const whole: Set<string> = new Set()
+    const queue: FnDecl[] = []
+    const take = (d: FnDecl) => {
+        const key = spanKey(d.name.span)
+        keep.add(key)
+        if (!whole.has(key)) {
+            whole.add(key)
+            queue.push(d)
+        }
+    }
+    const sites = SiteVisit { names: names }
+    const look = (d: FnDecl) => {
+        if (d.mods.comptime) {
+            take(d)
+            return
+        }
+        const f = Find { shapes: shapes }
+        for (const p of d.params) {
+            if (p.default != null) { walkExpr(p.default!, f) }
+        }
+        walkBody(d.body, f)
+        if (f.found || sigNeeds(d)) {
+            keep.add(spanKey(d.name.span))
+            for (const p of d.params) {
+                if (p.default != null) { walkExpr(p.default!, sites) }
+            }
+            walkBody(d.body, sites)
+        }
+    }
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Fn(d):
+                add(fns, d.name.name, d)
+                look(d)
+                break
+            case Item.Impl(im):
+                for (const m of im.methods) {
+                    add(methods, m.name.name, m)
+                    add(ofType, im.target.name, m)
+                    look(m)
+                }
+                break
+            case Item.Stmt(s):
+                if (s.kind is StmtKind.Let(_, _, n, _, value, _)) {
+                    const k = n.name.split("$")[0]
+                    const have = lets.get(k)
+                    if (have == null) { lets.set(k, [value]) } else { have!.push(value) }
+                }
+                // A top-level site: the names in it
+                const f = Find {}
+                walkStmt1(s, f)
+                if (f.found) { walkStmt1(s, names) }
+                break
+            case Item.Struct(st):
+                for (const x of st.extras) {
+                    const dv = x.default
+                    if (dv != null) {
+                        const f = Find {}
+                        walkExpr(dv, f)
+                        if (f.found) { walkExpr(dv, names) }
+                    }
+                }
+                break
+            default: break
+        }
+    }
+    const seenNames: Set<string> = new Set()
+    while (true) {
+        while (queue.length > 0) {
+            const d = queue.pop()!
+            for (const p of d.params) {
+                if (p.default != null) { walkExpr(p.default!, names) }
+            }
+            walkBody(d.body, names)
+        }
+        const fresh: string[] = []
+        for (const n of names.found.values()) {
+            if (!seenNames.has(n)) {
+                seenNames.add(n)
+                fresh.push(n)
+            }
+        }
+        if (fresh.length == 0) { break }
+        for (const n0 of fresh) {
+            // A name: a function, the methods of a type of that name, a top-level constant
+            const member = n0.startsWith("m:")
+            const n = n0.slice(2)
+            const tables = if (member) { [methods, fns] } else { [fns, ofType] }
+            for (const m of tables) {
+                const ds = m.get(n)
+                if (ds != null) {
+                    for (const d of ds) { take(d) }
+                }
+            }
+            if (!member) {
+                const vs = lets.get(n)
+                if (vs != null) {
+                    for (const v of vs) { walkExpr(v, names) }
+                }
+            }
+        }
+    }
+    return keep
+}
+
+function callsSuper(f: FnDecl): boolean {
+    const v = SuperVisit {}
+    walkBody(f.body, v)
+    return v.found
+}
+
+class SuperVisit implements VisitMut {
+    declare {
+        found: boolean = false
+    }
+    function expr(e: Expr) {
+        switch (e.kind) {
+            case ExprKind.Call(callee, _):
+                if (callee.kind is ExprKind.Ident(n)) { self.found = self.found || n == "super" }
+                break
+            case ExprKind.MethodCall(recv, _, _):
+                if (recv.kind is ExprKind.Ident(n)) { self.found = self.found || n == "super" }
+                break
+            default: break
+        }
+    }
+}
+
+// `keptBodies`: a statement of the top level, walked.
+function walkStmt1(s: Stmt, v: VisitMut) {
+    walkBody(Block { stmts: [s], tail: null, span: s.span() }, v)
+}
+
+function anyGenericInterface(prog: Program): boolean {
+    for (const it of prog.items) {
+        if (it is Item.Interface(i)) {
+            if (i.tparams.length > 0) { return true }
+        }
+    }
+    return false
+}
+
+// The names in the compile-time sites of a body (`Find`'s): the calls of `BUILTINS` and the types with named
+// sizes.
+class SiteVisit implements VisitMut {
+    declare {
+        names: NameVisit
+    }
+    function expr(e: Expr) {
+        if (e.kind is ExprKind.Call(callee, _)) {
+            if (callee.kind is ExprKind.Ident(n)) {
+                let site = BUILTINS.includes(n)
+                if (names07.on()) {
+                    const other = names07.former("global", "-", n) ?? names07.renamed("global", "-", n)
+                    site = site || (other != null && BUILTINS.includes(other))
+                }
+                if (site) { walkExpr(e, self.names) }
+            }
+        }
+    }
+    function ty(t: TypeExpr) {
+        if (hasSizeName(t)) { walkType(t, self.names) }
+    }
+}
+
+// The methods of arrays, texts, maps and sets, as programs write them.
+let OF_BUILT_IN_TYPES: Set<string> = new Set()
+
+function ofBuiltInTypes(): Set<string> {
+    if (OF_BUILT_IN_TYPES.size == 0) {
+        const lists: (string, string[])[] = [("string", STR_METHODS), ("array", ARRAY_METHODS), ("map", MAP_METHODS), ("set", SET_METHODS)]
+        for (const (owner, list) of lists) {
+            for (const m of list) { OF_BUILT_IN_TYPES.add(names08.surface(owner, m)) }
+        }
+    }
+    return OF_BUILT_IN_TYPES
+}
+
+// The names an expression may reach code through: names, the types made or named, methods and fields that are
+// called, without `$` and what follows.
+class NameVisit implements VisitMut {
+    declare {
+        found: Set<string> = new Set()
+    }
+    // `i:` a name, `m:` a method's.
+    function note(kind: string, n: string) {
+        self.found.add(`${kind}${n.split("$")[0]}`)
+    }
+    // A method that arrays, texts, maps or sets have (`out.push(x)`) is taken for theirs: else one `push` in
+    // a `comptime function` keeps every class with a `push`, and with those most of the program.
+    function method(n: string) {
+        if (!ofBuiltInTypes().has(n)) { self.note("m:", n) }
+    }
+    function expr(e: Expr) {
+        switch (e.kind) {
+            case ExprKind.Ident(n): self.note("i:", n); break
+            case ExprKind.MethodCall(_, m, _): self.method(m.name); break
+            case ExprKind.OptMethodCall(_, m, _): self.method(m.name); break
+            // `Point.make(1)`, `f.call()`: a field that is called
+            case ExprKind.Call(callee, _):
+                if (callee.kind is ExprKind.Field(_, n)) { self.note("m:", n.name) }
+                break
+            case ExprKind.StructLit(n, _): self.note("i:", n.name); break
+            case ExprKind.New(n, _): self.note("i:", n.name); break
+            default: break
+        }
+    }
+    function name(i: Ident) {
+        self.note("i:", i.name)
+    }
+}
+
+// The `N` of `let x: T[N]`: written as a number, or the size constant worked out.
+function letSize(shapes: Shapes, sizes: Map<string, Const || null>, lid: NodeId): integer || null {
+    const shape = shapes.lets.get(lid)
+    if (shape == null) { return null }
+    if (shape.1 != null) { return shape.1 }
+    const id = shapes.sizes.get(spanKey(shape.0))
+    if (id == null) { return null }
+    const c = sizes.get(id.name)
+    if (c == null) { return null }
+    return c.whole()
+}
+
+function localSize(tasks: Task[], outcomes: Outcome[], functions: Span[], sp: Span, name: string): Const || null {
+    const f = inFunction(functions, sp)
+    if (f == null) { return null }
+    let best = -1
+    for (let i = 0; i < tasks.length && i < outcomes.length; i += 1) {
+        const t = tasks[i]
+        if (t.kind == Kind.Value && t.name == name && t.site.file == sp.file && t.site.lo < sp.hi && inFunction(functions, t.site) == f) {
+            // The last of equal ones
+            if (best < 0 || t.site.lo >= tasks[best].site.lo) { best = i }
+        }
+    }
+    if (best < 0) { return null }
+    if (outcomes[best] is Outcome.Done(c)) { return c }
+    return null
+}
+
+// The names used in a replaced site, `comptimeRefs`.
+class RefsVisit implements NodeVisit {
+    declare {
+        info: Info
+        refs: (Span, Span, string)[]
+    }
+    function visit(n: Node): boolean {
+        if (n is Node.E(e)) {
+            if (e.kind is ExprKind.Ident(name)) {
+                const decl = self.info.defs.get(e.id)
+                if (decl != null) {
+                    let what = `${demangle(name)}: ${self.info.ty(e.id).show()}`
+                    if (self.info.idents.get(e.id) == IdentRes.Fn) {
+                        const sig = self.info.fns.get(name)
+                        if (sig != null) {
+                            const ps: string[] = []
+                            for (const (p, t) of sig.params) { ps.push(`${demangle(p)}: ${t.show()}`) }
+                            what = `function ${demangle(name)}(${ps.join(", ")}): ${sig.ret.show()}`
+                        } else {
+                            what = `function ${demangle(name)}`
+                        }
+                    }
+                    self.refs.push((e.span, decl, what))
+                }
+            }
+        }
+        return true
+    }
+}
+
+// Is the top-level constant `name` (as written) worked out with `sizeOf` / `offsetOf` of one of the `pending`
+// types (directly, or through another top-level constant)?
+function sizeUsesLayout(prog: Program, name: string, pending: Set<string>): boolean => usesLayout(prog, name, pending, 0)
+
+function usesLayout(prog: Program, name: string, pending: Set<string>, depth: integer): boolean {
+    if (depth >= 16) { return false }
+    for (const it of prog.items) {
+        if (it is Item.Stmt(s)) {
+            if (s.kind is StmtKind.Let(_, _, n, _, value, _)) {
+                if (n.name == name) {
+                    const v = LayoutVisit { prog: prog, name: name, pending: pending, depth: depth }
+                    walkE(value, v)
+                    if (v.found) { return true }
+                }
+            }
+        }
+    }
+    return false
+}
+
+class LayoutVisit implements NodeVisit {
+    declare {
+        prog: Program
+        name: string
+        pending: Set<string>
+        depth: integer
+        found: boolean = false
+    }
+    function visit(n: Node): boolean {
+        if (n is Node.E(e)) {
+            switch (e.kind) {
+                case ExprKind.Call(callee, args):
+                    let layoutCall = false
+                    if (callee.kind is ExprKind.Ident(c)) { layoutCall = LAYOUT_BUILTINS.includes(c) }
+                    let pendingArg = false
+                    if (args.length > 0) {
+                        if (args[0].value.kind is ExprKind.Ident(t)) { pendingArg = self.pending.has(t) }
+                    }
+                    self.found = self.found || (layoutCall && pendingArg)
+                    break
+                case ExprKind.Ident(other):
+                    if (other != self.name) {
+                        self.found = self.found || usesLayout(self.prog, other, self.pending, self.depth + 1)
+                    }
+                    break
+                default:
+                    break
+            }
+        }
+        return true
+    }
+}
+
+// The places of the constant sizes (`u8[N]`) in the fields of types.
+function fieldSizeSpans(prog: Program): Set<string> {
+    const out: Set<string> = new Set()
+    for (const it of prog.items) {
+        if (it is Item.Struct(s)) {
+            for (const (_, t) of s.fields) { findSizeSpans(t, out) }
+        }
+    }
+    return out
+}
+
+function findSizeSpans(t: TypeExpr, out: Set<string>) {
+    switch (t.kind) {
+        case TypeKind.Array(x, _): findSizeSpans(x, out); break
+        case TypeKind.Nullable(x, _): findSizeSpans(x, out); break
+        case TypeKind.Fixed(x, _, _): findSizeSpans(x, out); break
+        case TypeKind.Applied(id, xs, sp):
+            if (id.name == FIXED_SIZE) {
+                out.add(spanKey(sp))
+            }
+            for (const x of xs) { findSizeSpans(x, out) }
+            break
+        default:
+            break
+    }
+}
+
+// The sizes worked out (by place) written into the fixed-size arrays of the fields of types, as `apply`
+// writes them; gives how many.
+function putFieldSizes(prog: Program, sizes: Map<string, integer>): integer {
+    const n = Counter { n: 0 }
+    for (const it of prog.items) {
+        if (it is Item.Struct(s)) {
+            for (const (_, t) of s.fields) { putSize(t, sizes, n) }
+        }
+    }
+    return n.n
+}
+
+class Counter {
+    declare {
+        n: integer
+    }
+}
+
+function putSize(t: TypeExpr, sizes: Map<string, integer>, n: Counter) {
+    switch (t.kind) {
+        case TypeKind.Array(x, _): putSize(x, sizes, n); break
+        case TypeKind.Nullable(x, _): putSize(x, sizes, n); break
+        case TypeKind.Fixed(x, _, _): putSize(x, sizes, n); break
+        case TypeKind.Applied(_, xs, _):
+            for (const x of xs) { putSize(x, sizes, n) }
+            break
+        default:
+            break
+    }
+    if (t.kind is TypeKind.Applied(id, xs, sp)) {
+        if (id.name == FIXED_SIZE && xs.length == 2) {
+            const k = sizes.get(spanKey(sp))
+            if (k != null) {
+                t.kind = TypeKind.Fixed(xs[0].copy(), k, sp)
+                n.n += 1
+            }
+        }
+    }
+}
+
+class Find implements VisitMut {
+    declare {
+        found: boolean = false
+        // `keptBodies`: what `normalize` took out of the types
+        shapes: Shapes || null = null
+    }
+    function expr(e: Expr) {
+        if (e.kind is ExprKind.Call(callee, _)) {
+            if (callee.kind is ExprKind.Ident(n)) {
+                if (BUILTINS.includes(n)) {
+                    self.found = true
+                }
+                // (language 0.7, camelCase: `staticAssert` / `static_assert`, whichever the compiler has; `names07.av`)
+                if (names07.on()) {
+                    const other = names07.former("global", "-", n) ?? names07.renamed("global", "-", n)
+                    self.found = self.found || (other != null && BUILTINS.includes(other))
+                }
+            }
+        }
+        if (e.kind is ExprKind.Lambda(params, ret, _)) {
+            self.found = self.found || params.some((p) => p.ty != null && isFixed(p.ty!)) || (ret != null && isFixed(ret))
+        }
+    }
+    function ty(t: TypeExpr) {
+        self.found = self.found || hasSizeName(t)
+    }
+    function stmt(s: Stmt) {
+        if (s.kind is StmtKind.Let(id, _, _, t, value, _)) {
+            if (t != null) { self.found = self.found || isFixed(t) }
+            const sh = self.shapes
+            if (sh != null && sh.lets.has(id) && value.kind is ExprKind.Array(xs)) { self.found = self.found || xs.length == 0 }
+        }
+    }
+}
+
+function sigNeeds(d: FnDecl): boolean {
+    if (d.mods.comptime) { return true }
+    for (const p of d.params) {
+        const t = p.ty
+        if (t != null && (isFixed(t) || hasSizeName(t))) { return true }
+    }
+    const r = d.ret
+    return r != null && (isFixed(r) || hasSizeName(r))
+}
+
+// Does the program use any compile-time feature?
+export function needed(prog: Program): boolean {
+    const f = Find {}
+    walkProgramExprs(prog, f)
+    for (const it of prog.items) {
+        let any = false
+        switch (it) {
+            case Item.Fn(d): any = sigNeeds(d); break
+            case Item.Impl(im): any = im.methods.some((m) => sigNeeds(m)); break
+            case Item.Interface(i): any = i.defaults.some((m) => sigNeeds(m)); break
+            case Item.Struct(s): any = s.fields.some((p) => hasSizeName(p.1)); break
+            case Item.Enum(e):
+                for (const v of e.variants) {
+                    if (v.fields.some((p) => hasSizeName(p.1))) { any = true }
+                }
+                break
+            default: break
+        }
+        f.found = f.found || any
+    }
+    return f.found || prog.aliases.some((a) => hasSizeName(a.ty))
+}
+
+// Does what the compile-time code of `prog` gives depend only on the place it is written in, the build target
+// and top-level constants?
+export function staysLocal(prog: Program): boolean {
+    const f = LocalSites {}
+    walkProgramExprs(prog, f)
+    if (f.far) { return false }
+    for (const it of prog.items) {
+        let any = false
+        switch (it) {
+            case Item.Fn(d): any = sigNeeds(d); break
+            case Item.Impl(im): any = im.methods.some((m) => sigNeeds(m)); break
+            case Item.Interface(i): any = i.defaults.some((m) => sigNeeds(m)); break
+            case Item.Struct(s): any = s.fields.some((p) => hasSizeName(p.1)); break
+            case Item.Enum(e): any = e.variants.some((v) => v.fields.some((p) => hasSizeName(p.1))); break
+            default: break
+        }
+        if (any) { return false }
+    }
+    return !prog.aliases.some((a) => hasSizeName(a.ty))
+}
+
+// Is there a compile-time site that is more than `callsNothing` (`staysLocal`)?
+class LocalSites implements VisitMut {
+    declare {
+        far: boolean = false
+    }
+    function expr(e: Expr) {
+        if (e.kind is ExprKind.Call(callee, args)) {
+            if (callee.kind is ExprKind.Ident(n)) {
+                if (n == "embed" || n == "embedBytes") {
+                    self.far = self.far || args.length != 1 || !(args[0].value.kind is ExprKind.Str)
+                } else if (BUILTINS.includes(n)) {
+                    self.far = self.far || !args.every((a) => callsNothing(a.value))
+                } else {
+                    // The spelling before language 0.7, as in `Find`
+                    const now = names07.renamed("global", "-", n)
+                    self.far = self.far || (now != null && BUILTINS.includes(now))
+                }
+            }
+        }
+    }
+}
+
+// Is `e` made only of literals, operators, names and `embed`s of files named by a literal?
+function callsNothing(e: Expr): boolean {
+    switch (e.kind) {
+        case ExprKind.Int(_): case ExprKind.Float(_): case ExprKind.Bool(_): case ExprKind.Str(_): case ExprKind.Null: case ExprKind.Ident(_): return true
+        case ExprKind.Unary(_, x): return callsNothing(x)
+        case ExprKind.Binary(_, a, b): return callsNothing(a) && callsNothing(b)
+        case ExprKind.Field(x, _): return callsNothing(x)
+        case ExprKind.Call(callee, args):
+            if (callee.kind is ExprKind.Ident(n)) { return (n == "embed" || n == "embedBytes") && args.length == 1 && args[0].value.kind is ExprKind.Str }
+            return false
+        default: return false
+    }
+}
+
+function isFixed(t: TypeExpr): boolean {
+    if (t.kind is TypeKind.Fixed) { return true }
+    if (t.kind is TypeKind.Applied(id, _, _)) { return id.name == FIXED_SIZE }
+    return false
+}
+
+function hasSizeName(t: TypeExpr): boolean {
+    switch (t.kind) {
+        case TypeKind.Applied(id, xs, _): return id.name == FIXED_SIZE || xs.some((x) => hasSizeName(x))
+        case TypeKind.Array(x, _): return hasSizeName(x)
+        case TypeKind.Nullable(x, _): return hasSizeName(x)
+        case TypeKind.Fixed(x, _, _): return hasSizeName(x)
+        case TypeKind.Fn(ps, r, _): return ps.some((p) => hasSizeName(p)) || (r != null && hasSizeName(r))
+        case TypeKind.Named(_): return false
+    }
+}
+
+class Shapes {
+    declare {
+        // `T[NAME]`: the span of the type (`spanKey`) -> the name of the size.
+        sizes: Map<string, Ident> = new Map()
+        // `let x: T[N] = ...` (by statement id) -> the span of the written type, and N when it is written as
+        // a number.
+        lets: Map<integer, (Span, integer || null)> = new Map()
+    }
+}
+
+// `T[NAME]` anywhere in `t` becomes `T[1]` (the size is written in once it is known).
+function sizesIn(t: TypeExpr, sh: Shapes) {
+    switch (t.kind) {
+        case TypeKind.Array(x, _): sizesIn(x, sh); break
+        case TypeKind.Nullable(x, _): sizesIn(x, sh); break
+        case TypeKind.Fixed(x, _, _): sizesIn(x, sh); break
+        case TypeKind.Applied(_, xs, _):
+            for (const x of xs) { sizesIn(x, sh) }
+            break
+        case TypeKind.Fn(ps, r, _):
+            for (const x of ps) { sizesIn(x, sh) }
+            if (r != null) {
+                sizesIn(r, sh)
+            }
+            break
+        case TypeKind.Named(_):
+            break
+    }
+    if (t.kind is TypeKind.Applied(id, xs, sp)) {
+        if (id.name == FIXED_SIZE && xs.length == 2 && xs[1].kind is TypeKind.Named) {
+            if (xs[1].kind is TypeKind.Named(name)) {
+                const inner = xs[0]
+                sh.sizes.set(spanKey(sp), name)
+                // 0: not known yet; the checker skips what depends on the size
+                t.kind = TypeKind.Fixed(inner, 0, sp)
+            }
+        }
+    }
+}
+
+// A fixed-size array as the whole type of a variable, parameter or result is an ordinary array of that type:
+// gives the span and the size when written as a number.
+function whole(t: TypeExpr || null, sh: Shapes): (Span, integer || null) || null {
+    if (t == null) { return null }
+    sizesIn(t, sh)
+    if (t.kind is TypeKind.Fixed(inner, n, sp)) {
+        t.kind = TypeKind.Array(inner.copy(), sp)
+        const size: integer || null = if (!sh.sizes.has(spanKey(sp))) { n } else { null }
+        const out: (Span, integer || null) = (sp, size)
+        return out
+    }
+    return null
+}
+
+function normalizeSig(d: FnDecl, sh: Shapes) {
+    // The sizes stay known for shader code: `Mods.fixed`, filled in by `apply`
+    for (let i = 0; i < d.params.length; i += 1) {
+        const p = d.params[i]
+        const writtenTy = p.ty?.copy()
+        if (whole(p.ty, sh) != null) {
+            const t = writtenTy!
+            sizesIn(t, sh)
+            d.mods.fixed.push((i, t))
+        }
+    }
+    const writtenRet = d.ret?.copy()
+    if (whole(d.ret, sh) != null) {
+        const t = writtenRet!
+        sizesIn(t, sh)
+        d.mods.fixed.push((USIZE_MAX, t))
+    }
+}
+
+function normalize(prog: Program, sh: Shapes) {
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Fn(d):
+                normalizeSig(d, sh)
+                break
+            case Item.Impl(im):
+                for (const m of im.methods) { normalizeSig(m, sh) }
+                break
+            case Item.Interface(i):
+                for (const m of i.defaults) { normalizeSig(m, sh) }
+                for (const (_, ps, r) of i.methods) {
+                    for (const p of ps) {
+                        whole(p.ty, sh)
+                    }
+                    whole(r, sh)
+                }
+                for (const (_, t) of i.fields) {
+                    sizesIn(t, sh)
+                }
+                break
+            case Item.Struct(s):
+                for (const (_, t) of s.fields) { sizesIn(t, sh) }
+                break
+            case Item.Enum(e):
+                for (const v of e.variants) {
+                    for (const (_, t) of v.fields) { sizesIn(t, sh) }
+                }
+                break
+            default:
+                break
+        }
+    }
+    for (const a of prog.aliases) {
+        sizesIn(a.ty, sh)
+    }
+    for (const (_, ts) of prog.typeArgs) {
+        for (const t of ts) { sizesIn(t, sh) }
+    }
+    walkProgramExprs(prog, NormalizeVisit { sh: sh })
+}
+
+// A shader built-in, by the name the program wrote: `shaderSource` too while the compiler has
+// `shader_source`; `names07.av`.
+function isShaderBuiltin(n: string): boolean {
+    if (shaders.BUILTINS.includes(n)) { return true }
+    if (!names07.on()) { return false }
+    const o = names07.former("global", "-", n) ?? names07.renamed("global", "-", n)
+    return o != null && shaders.BUILTINS.includes(o)
+}
+
+class NormalizeVisit implements VisitMut {
+    declare {
+        sh: Shapes
+    }
+    function stmt(s: Stmt) {
+        if (s.kind is StmtKind.Let(id, _, _, ty, value, _)) {
+            const w = whole(ty, self.sh)
+            if (w != null) {
+                self.sh.lets.set(id, w)
+            }
+            // `comptime const S = shaderSource(f, "glsl330")`: worked out while compiling anyway
+            // (`check_shaders`), after the sizes are known, so not here.
+            if (value.kind is ExprKind.Call(callee, args)) {
+                if (callee.kind is ExprKind.Ident(n)) {
+                    if (n == COMPTIME && args.length == 1) {
+                        if (args[0].value.kind is ExprKind.Call(inner, _)) {
+                            if (inner.kind is ExprKind.Ident(m)) {
+                                if (isShaderBuiltin(m)) {
+                                    value.set(args.pop()!.value)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    function expr(e: Expr) {
+        if (e.kind is ExprKind.Lambda(params, ret, _)) {
+            for (const p of params) {
+                whole(p.ty, self.sh)
+            }
+            whole(ret, self.sh)
+        }
+    }
+    function ty(t: TypeExpr) {
+        sizesIn(t, self.sh)
+    }
+}
+
+enum Kind {
+    // A top-level `comptime const` (kept as a constant for what follows).
+    Define
+    // A top-level `const` made of literals and operators: kept as a constant, not rewritten.
+    Implicit
+    Assert
+    // Any other site (`embed`, a `comptime const` inside a function): the call is replaced.
+    Value
+}
+
+class Task {
+    declare {
+        kind: Kind
+        // The expression to work out.
+        value: Expr
+        // The call that the result replaces (`__comptime(...)`, `staticAssert(...)`, `embed(...)`).
+        call: NodeId
+        // The site, for messages.
+        site: Span
+        // The `const` whose value this is (its type is written on it if it has none).
+        letId: NodeId || null = null
+        name: string || null = null
+        nameSpan: Span || null = null
+        // Position among the top-level items.
+        index: integer
+        // `embed` (false) / `embedBytes` (true)
+        embed: boolean || null = null
+    }
+}
+
+class Plan {
+    declare {
+        tasks: Task[]
+        // The top-level compile-time constants -> their position among the items.
+        order: Map<string, integer>
+    }
+}
+
+// Is `e` made only of literals, operators and the compile-time constants in `names`?
+function constantExpr(e: Expr, names: Map<string, integer>): boolean {
+    switch (e.kind) {
+        case ExprKind.Int(_): return true
+        case ExprKind.Float(_): return true
+        case ExprKind.Bool(_): return true
+        case ExprKind.Str(_): return true
+        case ExprKind.Null: return true
+        case ExprKind.Ident(n):
+            if (names.has(n)) { return true }
+            if (!n.includes("::")) { return false }
+            const mc = stdlib.split(n)
+            return mc != null && stdlib.findConst(mc.0, mc.1) != null
+        case ExprKind.Interp(parts):
+            for (const p of parts) {
+                if (p is InterpPart.Expr(x)) {
+                    if (!constantExpr(x, names)) { return false }
+                }
+            }
+            return true
+        case ExprKind.Unary(_, x): return constantExpr(x, names)
+        case ExprKind.Binary(_, a, b): return constantExpr(a, names) && constantExpr(b, names)
+        case ExprKind.If(cond, then, els):
+            const tail = then.tail
+            return then.stmts.length == 0 && tail != null && constantExpr(tail, names) && constantExpr(cond, names) && els != null && constantExpr(els, names)
+        case ExprKind.Block(b):
+            if (b.stmts.length > 0) { return false }
+            const tail = b.tail
+            return tail != null && constantExpr(tail, names)
+        case ExprKind.Array(xs): return xs.every((x) => constantExpr(x, names))
+        case ExprKind.Field(x, _): return constantExpr(x, names)
+        case ExprKind.Index(a, b): return constantExpr(a, names) && constantExpr(b, names)
+        // `sizeOf(T)` / `offsetOf(T, f)`: numbers the checker works out (`check_lowlevel`)
+        case ExprKind.Call(callee, _):
+            if (callee.kind is ExprKind.Ident(c)) { return LAYOUT_BUILTINS.includes(c) && !names.has(c) }
+            return false
+        default: return false
+    }
+}
+
+function builtinOf(info: Info, e: Expr): string || null {
+    const k = info.calls.get(e.id)
+    if (k != null && k is CallKind.Builtin(b)) {
+        if (BUILTINS.includes(b)) { return b }
+    }
+    return null
+}
+
+function collect(first: Program, info: Info, original: Program): Plan {
+    // The top-level constants that are compile-time (decided on the program as written).
+    const order: Map<string, integer> = new Map()
+    const implicit: Set<integer> = new Set()
+    const position: Map<integer, integer> = new Map()
+    for (let i = 0; i < original.items.length; i += 1) {
+        const it = original.items[i]
+        if (it is Item.Stmt(s)) {
+            switch (s.kind) {
+                case StmtKind.Let(id, mutable, name, _, value, _):
+                    if (mutable) { break }
+                    position.set(id, i)
+                    let marked = false
+                    if (value.kind is ExprKind.Call(callee, _)) {
+                        if (callee.kind is ExprKind.Ident(n)) { marked = n == COMPTIME }
+                    }
+                    if (marked) {
+                        order.set(name.name, i)
+                    } else if (!name.name.startsWith("__") && constantExpr(value, order)) {
+                        order.set(name.name, i)
+                        implicit.add(id)
+                    }
+                    break
+                case StmtKind.Expr(e):
+                    position.set(e.id, i)
+                    break
+                default:
+                    break
+            }
+        }
+    }
+    // The top-level constants and `staticAssert`s, in order.
+    const tasks: Task[] = []
+    const seen: Set<integer> = new Set()
+    const taken: Set<integer> = new Set()
+    for (let k = 0; k < first.items.length; k += 1) {
+        const it = first.items[k]
+        if (!(it is Item.Stmt)) { continue }
+        if (it is Item.Stmt(s)) {
+            if (s.kind is StmtKind.Let(id, mutable, name, _, value, _)) {
+                const at = position.get(id)
+                if (!mutable && at != null && order.get(name.name) == at) {
+                    const isComptime = builtinOf(info, value) == COMPTIME
+                    let v = value
+                    if (isComptime && value.kind is ExprKind.Call(_, args)) {
+                        if (args.length > 0) { v = args[0].value }
+                    }
+                    let kind = Kind.Define
+                    if (!isComptime) {
+                        if (implicit.has(id)) { kind = Kind.Implicit } else { continue }
+                    }
+                    seen.add(value.id)
+                    taken.add(k)
+                    tasks.push(Task { kind: kind, value: v, call: value.id, site: value.span, letId: id, name: name.name, nameSpan: name.span, index: at })
+                }
+            } else if (s.kind is StmtKind.Expr(e)) {
+                const at = position.get(e.id)
+                if (builtinOf(info, e) == "staticAssert" && at != null) {
+                    seen.add(e.id)
+                    taken.add(k)
+                    tasks.push(Task { kind: Kind.Assert, value: e, call: e.id, site: e.span, index: at })
+                }
+            }
+        }
+    }
+    // Every other site (not inside another one), worked out after those.
+    const visit = CollectVisit { info: info, seen: seen, tasks: tasks }
+    for (let i = 0; i < first.items.length; i += 1) {
+        switch (first.items[i]) {
+            case Item.Stmt(s):
+                if (!taken.has(i)) { walkS(s, visit) }
+                break
+            case Item.Fn(d):
+                collectFunction(d, visit)
+                break
+            case Item.Impl(im):
+                for (const d of im.methods) { collectFunction(d, visit) }
+                break
+            case Item.Interface(iface):
+                for (const d of iface.defaults) { collectFunction(d, visit) }
+                break
+            case Item.Struct(s):
+                for (const x of s.extras) {
+                    const d = x.default
+                    if (d != null) { walkE(d, visit) }
+                }
+                break
+            default:
+                break
+        }
+    }
+    return Plan { tasks: tasks, order: order }
+}
+
+function collectFunction(d: FnDecl, visit: NodeVisit) {
+    for (const p of d.params) {
+        const x = p.default
+        if (x != null) {
+            walkE(x, visit)
+        }
+    }
+    walkB(d.body, visit)
+}
+
+class CollectVisit implements NodeVisit {
+    declare {
+        info: Info
+        seen: Set<integer>
+        tasks: Task[]
+    }
+    function visit(n: Node): boolean {
+        switch (n) {
+            case Node.S(s):
+                if (s.kind is StmtKind.Let(id, _, name, _, value, _)) {
+                    if (builtinOf(self.info, value) == COMPTIME) {
+                        if (value.kind is ExprKind.Call(_, args)) {
+                            if (args.length > 0 && !self.seen.has(value.id)) {
+                                self.seen.add(value.id)
+                                self.tasks.push(Task { kind: Kind.Value, value: args[0].value, call: value.id, site: value.span, letId: id, name: name.name, nameSpan: name.span, index: USIZE_MAX })
+                            }
+                        }
+                        return false
+                    }
+                }
+                return true
+            case Node.E(x):
+                const b = builtinOf(self.info, x)
+                if (b == null) { return true }
+                if (x.kind is ExprKind.Call(_, args)) {
+                    if (args.length == 0 || self.seen.has(x.id)) {
+                        return false
+                    }
+                    self.seen.add(x.id)
+                    if (b == "staticAssert") {
+                        self.tasks.push(Task { kind: Kind.Assert, value: x, call: x.id, site: x.span, index: USIZE_MAX })
+                    } else if (b == "embed" || b == "embedBytes") {
+                        self.tasks.push(Task { kind: Kind.Value, value: x, call: x.id, site: x.span, index: USIZE_MAX, embed: b == "embedBytes" })
+                    } else {
+                        self.tasks.push(Task { kind: Kind.Value, value: args[0].value, call: x.id, site: x.span, index: USIZE_MAX })
+                    }
+                    return false
+                }
+                return true
+        }
+    }
+}
+
+class Problem {
+    declare {
+        code: string
+        // "cannot call `print`" (after "`comptime function f`") / the whole message for a site.
+        verb: string
+        msg: string
+        label: string
+        at: Span
+        // The functions on the way, from the site.
+        chain: string[]
+    }
+}
+
+class Rules {
+    declare {
+        info: Info
+        decls: FnDecl[] = []
+        fns: Map<string, integer> = new Map()
+        methods: Map<string, integer> = new Map()
+        order: Map<string, integer>
+        // Where the `comptime const`s inside functions are declared (`spanKey`): other compile-time values of
+        // the same function may read them.
+        localConsts: Set<string> = new Set()
+        // The bodies the first check left out, and whether a search reached one.
+        leftOut: Set<string> = new Set()
+        reachedLeftOut: boolean = false
+        reachedName: string = ""
+    }
+
+    static function create(prog: Program, info: Info, order: Map<string, integer>): Rules {
+        const r = Rules { info: info, order: order }
+        for (const it of prog.items) {
+            if (it is Item.Fn(d)) {
+                r.fns.set(d.name.name, r.decls.length)
+                r.decls.push(d)
+            } else if (it is Item.Impl(im)) {
+                for (const m of im.methods) {
+                    r.methods.set(pairKey(im.target.name, m.name.name), r.decls.length)
+                    r.decls.push(m)
+                }
+            }
+        }
+        return r
+    }
+
+    // The first thing a `comptime function` may not do (in itself or in what it calls).
+    function function(d: FnDecl): Problem || null {
+        const i = self.decls.length
+        self.decls.push(d)
+        return self.search([(Root.Body(i), noChain())], USIZE_MAX, null)
+    }
+
+    // The first thing the code of a site may not do. `limit`: the constants declared at or after this
+    // position are not known yet; `inside`: the site's span (names declared outside it are local variables of
+    // the function around it).
+    function root(e: Expr, limit: integer, inside: Span || null): Problem || null {
+        return self.search([(Root.Expr(e), noChain())], limit, inside)
+    }
+
+    function search(queue: (Root, string[])[], limit: integer, inside: Span || null): Problem || null {
+        const done: Set<integer> = new Set()
+        let depth0 = true
+        while (queue.length > 0) {
+            const (root, chain) = queue[0]
+            queue.remove(0)
+            const v = SearchVisit { rules: self, chain: chain, limit: limit, localCheck: if (depth0) { inside } else { null } }
+            switch (root) {
+                case Root.Expr(e):
+                    walkE(e, v)
+                    break
+                case Root.Body(i):
+                    const d = self.decls[i]
+                    if (self.leftOut.size > 0 && self.leftOut.has(spanKey(d.name.span))) {
+                        self.reachedLeftOut = true
+                        self.reachedName = d.name.name
+                    }
+                    for (const p of d.params) {
+                        const x = p.default
+                        if (x != null) {
+                            walkE(x, v)
+                        }
+                    }
+                    walkB(d.body, v)
+                    break
+            }
+            if (v.found != null) {
+                return v.found
+            }
+            depth0 = false
+            for (const (d, name) of v.next) {
+                if (!done.has(d)) {
+                    done.add(d)
+                    const c = chain.copy()
+                    c.push(`\`${name}\``)
+                    queue.push((Root.Body(d), c))
+                }
+            }
+        }
+        return null
+    }
+}
+
+function noChain(): string[] {
+    const out: string[] = []
+    return out
+}
+
+class SearchVisit implements NodeVisit {
+    declare {
+        rules: Rules
+        chain: string[]
+        limit: integer
+        localCheck: Span || null
+        found: Problem || null = null
+        // The functions reached: position in `Rules.decls`, name as shown
+        next: (integer, string)[] = []
+    }
+
+    function refuse(e: Expr, what: string, label: string): Problem {
+        return Problem { code: "E0470", verb: `cannot use ${what}`, msg: `${what} cannot run at compile time`, label: label, at: e.span, chain: self.chain.copy() }
+    }
+
+    function visit(n: Node): boolean {
+        if (self.found != null) {
+            return false
+        }
+        if (!(n is Node.E)) { return true }
+        if (n is Node.E(e)) {
+            const info = self.rules.info
+            switch (e.kind) {
+                case ExprKind.Call(_, _):
+                    const ck = info.calls.get(e.id)
+                    if (ck != null) {
+                        switch (ck) {
+                            case CallKind.Builtin(b):
+                                if (!pureBuiltin(b)) {
+                                    const shownB = if (b == SPAWN) { "spawn" } else if (b == SELECT) { "select" } else { b }
+                                    self.found = self.refuse(e, `\`${shownB}\``, "used here")
+                                }
+                                break
+                            case CallKind.Std(f):
+                                if (!pureStd(f.module, f.name)) {
+                                    self.found = self.refuse(e, `\`${f.module}.${f.name}\``, "called here")
+                                }
+                                break
+                            case CallKind.Fn(name):
+                                const di = self.rules.fns.get(name)
+                                if (di != null) {
+                                    if (self.rules.decls[di].external) {
+                                        self.found = self.refuse(e, `the \`extern function ${demangle(name)}\``, "called here")
+                                    } else {
+                                        self.next.push((di, demangle(name)))
+                                    }
+                                }
+                                break
+                            case CallKind.Dyn:
+                                self.found = self.refuse(e, "a JavaScript or Python value", "called here")
+                                break
+                            default:
+                                break
+                        }
+                    }
+                    break
+                case ExprKind.MethodCall(_, method, _):
+                    if (info.rawOps.has(e.id)) {
+                        self.found = self.refuse(e, "raw memory", "used here")
+                    } else {
+                        const mk = info.methods.get(e.id)
+                        let t: string || null = null
+                        if (mk != null) {
+                            if (mk is MethodKind.Struct(x)) {
+                                t = x
+                            } else if (mk is MethodKind.Static(x)) {
+                                t = x
+                            }
+                        }
+                        if (t != null) {
+                            const di = self.rules.methods.get(pairKey(t, method.name))
+                            if (di != null) {
+                                self.next.push((di, demangle(`${t}.${method.name}`)))
+                            }
+                        }
+                    }
+                    break
+                case ExprKind.Await(_):
+                    self.found = self.refuse(e, "`await`", "used here")
+                    break
+                case ExprKind.Ident(n):
+                    const res = info.idents.get(e.id)
+                    if (res == null) { break }
+                    switch (res) {
+                        case IdentRes.Global:
+                            const i = self.rules.order.get(n)
+                            if (i == null) {
+                                self.found = Problem {
+                                    code: "E0474",
+                                    verb: `reads \`${demangle(n)}\`, which the program sets when it runs`,
+                                    msg: `\`${demangle(n)}\` is known only when the program runs`,
+                                    label: "read here",
+                                    at: e.span,
+                                    chain: self.chain.copy(),
+                                }
+                            } else if (i >= self.limit) {
+                                self.found = Problem {
+                                    code: "E0474",
+                                    verb: `uses \`${demangle(n)}\` before it is worked out`,
+                                    msg: `\`${demangle(n)}\` is worked out after this`,
+                                    label: "used here",
+                                    at: e.span,
+                                    chain: self.chain.copy(),
+                                }
+                            }
+                            break
+                        case IdentRes.Local:
+                            const site = self.localCheck
+                            if (site != null) {
+                                const decl = info.defs.get(e.id)
+                                const known = decl != null && self.rules.localConsts.has(spanKey(decl))
+                                if (!known && decl != null && (decl.file != site.file || decl.lo < site.lo || decl.hi > site.hi)) {
+                                    self.found = Problem {
+                                        code: "E0474",
+                                        verb: "",
+                                        msg: `\`${demangle(n)}\` is a local variable, known only when the program runs`,
+                                        label: "read here",
+                                        at: e.span,
+                                        chain: self.chain.copy(),
+                                    }
+                                }
+                            }
+                            break
+                        case IdentRes.Import:
+                            self.found = self.refuse(e, `\`${demangle(n)}\` (a JavaScript or Python import)`, "used here")
+                            break
+                        case IdentRes.Fn:
+                            const di = self.rules.fns.get(n)
+                            if (di != null) {
+                                if (self.rules.decls[di].external) {
+                                    self.found = self.refuse(e, `the \`extern function ${demangle(n)}\``, "used here")
+                                } else {
+                                    self.next.push((di, demangle(n)))
+                                }
+                            }
+                            break
+                        default:
+                            break
+                    }
+                    break
+                default:
+                    break
+            }
+        }
+        return self.found == null
+    }
+}
+
+// The built-in functions that may run at compile time (any other one, `print`, `input`, `asm`, `spawn`,
+// `Channel`, `parallel`, `sleep` and those added later, may not).
+export function pureBuiltin(b: string): boolean {
+    return (CHECK_BUILTINS.includes(b) && b != "print" && b != "input" && b != "asm")
+        || BUILTINS.includes(b)
+        || [EXACT_DIV, TO_NUMBER, REF, "__rethrow", BYTES].includes(b)
+}
+
+enum Root {
+    Expr(e: Expr)
+    // A position in `Rules.decls`
+    Body(decl: integer)
+}
+
+// What a task is, for messages: "the value of `TABLE`" and the label at the site.
+function siteLabel(t: Task): string {
+    if (t.kind == Kind.Assert) { return "checked while compiling" }
+    if (t.embed != null) { return "read while compiling" }
+    const n = t.name
+    if (n != null) {
+        // `u8[SIZE * 2]`: the hidden constant of a size, `Parser.sizeConst`
+        if (n.startsWith("__size")) { return "this size is worked out while compiling" }
+        return `the value of \`${demangle(n)}\` is worked out while compiling`
+    }
+    return "worked out while compiling"
+}
+
+// A rule broken by the code of a site.
+function problem(t: Task, p: Problem): Diagnostic {
+    const inner = !(p.at.file == t.site.file && p.at.lo >= t.site.lo && p.at.hi <= t.site.hi)
+    let d = Diagnostic.error(p.code, p.msg).primary(t.site, siteLabel(t))
+    if (inner) {
+        let whereText = `${p.label} at ${place(p.at)}`
+        if (p.chain.length > 0) {
+            whereText = whereText + ` (in ${p.chain[p.chain.length - 1]})`
+        }
+        d = d.note(whereText)
+        if (p.chain.length > 1) {
+            d = d.note(`reached through ${p.chain.join(" -> ")}`)
+        }
+    } else if (p.at != t.site) {
+        d = d.secondary(p.at, p.label)
+    }
+    if (p.code == "E0474") {
+        return d.help("a compile-time value can use literals, top-level constants known while compiling (`comptime const`, or `const` of literals and operators) and functions")
+    }
+    return d.help("a compile-time value may only compute: no output, input, files, clock, randomness, processes, network, `extern` functions, `asm` or raw memory")
+}
+
+// An evaluation that stopped.
+function failure(t: Task, f: Failure): Diagnostic {
+    let code = "E0471"
+    let msg = f.message
+    switch (f.kind) {
+        case FailKind.Refused:
+            code = "E0470"
+            break
+        case FailKind.Unknown:
+            code = "E0474"
+            break
+        case FailKind.NotStorable:
+            code = "E0472"
+            msg = `this value cannot be written into the program: ${f.message}`
+            break
+        case FailKind.Embed:
+            code = "E0476"
+            break
+        case FailKind.Steps:
+            msg = `compile-time evaluation did not finish: ${f.message}`
+            break
+        case FailKind.Failed:
+            const fat = f.at
+            if (t.kind == Kind.Assert && f.message.startsWith("static assertion failed") && (fat == null || fat.0 == t.site)) {
+                let d = Diagnostic.error("E0473", f.message).primary(t.site, "this condition is false")
+                d = d.note("`staticAssert` checks its condition while the program is compiled")
+                return d
+            }
+            msg = `compile-time evaluation failed: ${f.message}`
+            break
+    }
+    let d = Diagnostic.error(code, msg).primary(t.site, siteLabel(t))
+    const fat = f.at
+    if (fat != null) {
+        const at = fat.0
+        const func = fat.1
+        const inside = at.file == t.site.file && at.lo >= t.site.lo && at.hi <= t.site.hi
+        if (!inside) {
+            let n = `it happened at ${place(at)}`
+            if (func != null) {
+                n = n + ` (in \`${func}\`)`
+            }
+            d = d.note(n)
+        } else if (at != t.site) {
+            d = d.secondary(at, "here")
+        }
+    }
+    if (f.kind == FailKind.Steps) {
+        return d.note(`a compile-time value may take at most ${STEP_LIMIT} steps (loop rounds and calls); an endless loop stops here`)
+    }
+    if (f.kind == FailKind.Refused) {
+        return d.help("a compile-time value may only compute: no output, input, files, clock, randomness, processes, network, `extern` functions, `asm` or raw memory")
+    }
+    return d
+}
+
+enum Outcome {
+    Done(value: Const)
+    Failed(failure: Failure)
+    Skipped
+}
+
+// The function (by its span) that `sp` is inside, if any.
+function inFunction(functions: Span[], sp: Span): Span || null {
+    for (const f of functions) {
+        if (f.file == sp.file && f.lo <= sp.lo && sp.hi <= f.hi) { return f }
+    }
+    return null
+}
+
+function outcomeOf(r: Const || Failure): Outcome {
+    switch (r) {
+        case f: Failure: return Outcome.Failed(f)
+        case c: Const: return Outcome.Done(c)
+    }
+}
+
+// The values of the library's own constants, by the build target and the place they are written: its files do
+// not change while `av` runs, so the editor's next check takes them from here.
+const LIBRARY_VALUES: Map<string, Const> = new Map()
+// The library files all of whose compile-time values are in `LIBRARY_VALUES`.
+const LIBRARY_DONE: Set<string> = new Set()
+
+// Are the compile-time values of the library file `path` known from an earlier check?
+export function libraryKept(path: string): boolean => LIBRARY_DONE.has(`${targetKey()} ${path}`)
+
+// Works the tasks out in order, and the constants named as sizes.
+function evaluate(first: Program, info: Info, tasks: Task[], blocked: Set<integer>, sizeNames: string[], functions: Span[], paths: string[], leftOut: Set<string>): (Outcome[], Map<string, Const || null>, boolean) {
+    const sources = Sources {}
+    const files = paths.copy()
+    const ev = Evaluator.create(first, info, sources, paths)
+    ev.leaveOut(leftOut)
+    const out: Outcome[] = []
+    // Each library file met: whether all its values were worked out
+    const library: Map<string, boolean> = new Map()
+    const keyOf = (t: Task): string => `${targetKey()} ${files[t.site.file]} ${t.site.lo} ${t.site.hi}`
+    for (let i = 0; i < tasks.length; i += 1) {
+        const t = tasks[i]
+        const lib = t.site.file < files.length && stdlib.isFixedModule(files[t.site.file])
+        if (blocked.has(i)) {
+            if (lib) { library.set(files[t.site.file], false) }
+            out.push(Outcome.Skipped)
+            continue
+        }
+        const known = if (lib) { LIBRARY_VALUES.get(keyOf(t)) } else { null }
+        if (known != null) {
+            const kname = t.name
+            if (kname != null && (t.kind == Kind.Define || t.kind == Kind.Implicit)) { ev.define(kname, known!.copy()) }
+            out.push(Outcome.Done(known!.copy()))
+            continue
+        }
+        // A `comptime const` inside a function sees the ones before it in that function
+        const mark = ev.mark()
+        if (t.kind == Kind.Value && t.index == USIZE_MAX) {
+            const f = inFunction(functions, t.site)
+            for (let j = 0; j < i; j += 1) {
+                const u = tasks[j]
+                const name = u.name
+                if (u.kind == Kind.Value && name != null && u.letId != null && out[j] is Outcome.Done(c)) {
+                    if (f != null && inFunction(functions, u.site) == f && u.site.lo < t.site.lo) {
+                        ev.define(name, c.copy())
+                    }
+                }
+            }
+        }
+        let r: Outcome || null = null
+        if (t.kind == Kind.Assert) {
+            switch (ev.run(t.value)) {
+                case f: Failure:
+                    r = Outcome.Failed(f)
+                    break
+                case _: boolean:
+                    r = Outcome.Done(Const.Null)
+                    break
+            }
+        } else if (t.embed == true && t.value.kind is ExprKind.Call(_, args)) {
+            // `embedBytes(path)`: only the path is worked out; the file's bytes go straight into one string
+            // for `__bytes`
+            const pr = outcomeOf(ev.eval(args[0].value, args[0].value.kind is ExprKind.Str))
+            if (pr is Outcome.Done(pc) && pc is Const.Str(p)) {
+                const base = if (t.site.file < files.length) { files[t.site.file] } else { "" }
+                switch (embedFile(base, p, true)) {
+                    case em: Embedded:
+                        if (em is Embedded.Bytes(b)) {
+                            r = Outcome.Done(Const.Str(bytesText(b)))
+                        } else {
+                            r = Outcome.Failed(new Failure(FailKind.Embed, "not bytes", null))
+                        }
+                        break
+                    case e: Error:
+                        r = Outcome.Failed(new Failure(FailKind.Embed, e.message, null))
+                        break
+                }
+            } else {
+                r = outcomeOf(ev.eval(t.value, false))
+            }
+        } else {
+            r = outcomeOf(ev.eval(t.value, t.kind == Kind.Implicit))
+        }
+        ev.forgetSince(mark)
+        const done = r!
+        if (lib) {
+            if (done is Outcome.Done(c)) { LIBRARY_VALUES.set(keyOf(t), c.copy()) } else { library.set(files[t.site.file], false) }
+            if (!library.has(files[t.site.file])) { library.set(files[t.site.file], true) }
+        }
+        const tname = t.name
+        if (done is Outcome.Done(c) && tname != null && (t.kind == Kind.Define || t.kind == Kind.Implicit)) {
+            ev.define(tname, c.copy())
+        }
+        out.push(done)
+    }
+    for (const (p, all) of library) {
+        if (all) { LIBRARY_DONE.add(`${targetKey()} ${p}`) }
+    }
+    const sizes: Map<string, Const || null> = new Map()
+    for (const n of sizeNames) {
+        sizes.set(n, ev.constant(n)?.copy())
+    }
+    return (out, sizes, ev.reachedLeftOut())
+}
+
+class Apply {
+    declare {
+        nextId: NodeId = 0
+        // Call id -> what replaces it.
+        calls: Map<integer, Expr> = new Map()
+        // `const` id -> the type to write on it when it has none.
+        annotate: Map<integer, TypeExpr> = new Map()
+        // `T[NAME]` (by the span of the type, `spanKey`) -> the size.
+        sizes: Map<string, integer> = new Map()
+        // `let x: T[N] = ...` -> N, the element type, the span of the written type.
+        fixed: Map<integer, (integer, Ty, Span)> = new Map()
+        values: Map<string, string> = new Map()
+        typed: Set<integer> = new Set()
+    }
+    function id(): NodeId {
+        self.nextId += 1
+        return self.nextId
+    }
+    function mk(sp: Span, kind: ExprKind): Expr {
+        return Expr { id: self.id(), span: sp, kind: kind }
+    }
+}
+
+class ApplyVisit implements VisitMut {
+    declare {
+        ap: Apply
+        diags: Diagnostic[]
+    }
+    function stmt(s: Stmt) {
+        if (!(s.kind is StmtKind.Let)) { return }
+        if (s.kind is StmtKind.Let(id, mutable, name, ty0, value, sp)) {
+            let ty = ty0
+            if (ty == null) {
+                const t = self.ap.annotate.get(id)
+                if (t != null) {
+                    self.ap.annotate.delete(id)
+                    ty = t
+                    s.kind = StmtKind.Let(id, mutable, name, t, value, sp)
+                    self.ap.typed.add(id)
+                }
+            }
+            const fx = self.ap.fixed.get(id)
+            if (fx == null) { return }
+            const (n, elem, tspan) = fx
+            if (value.kind is ExprKind.Array(xs)) {
+                if (xs.length == 0) {
+                    const e = fill(self.ap, n, elem, ty?.copy(), value.span)
+                    if (e != null) {
+                        value.set(e)
+                    } else {
+                        self.diags.push(
+                            Diagnostic.error("E0475", `\`[]\` cannot fill \`${name.name}\` with ${n} values: \`${elem.show()}\` has no zero value`)
+                                .primary(value.span, "an empty array")
+                                .secondary(tspan, `${n} elements`),
+                        )
+                    }
+                } else if (xs.length != n) {
+                    const plural = if (xs.length == 1) { "" } else { "s" }
+                    self.diags.push(
+                        Diagnostic.error("E0475", `\`${name.name}\` has ${xs.length} element${plural}, but its type says ${n}`)
+                            .primary(value.span, `${xs.length} element${plural}`)
+                            .secondary(tspan, `${n} elements`)
+                            .help(`write exactly ${n} values, or \`[]\` for ${n} zeros`),
+                    )
+                }
+            }
+        }
+    }
+    function expr(e: Expr) {
+        // `if (comptime cond)`: only the side it picks stays.
+        if (e.kind is ExprKind.If(cond, then, els)) {
+            const x = self.ap.calls.get(cond.id)
+            if (x != null && x.kind is ExprKind.Bool(yes)) {
+                self.ap.calls.delete(cond.id)
+                const sp = e.span
+                e.kind = ExprKind.Null
+                if (yes) {
+                    e.set(Expr { id: e.id, span: then.span, kind: ExprKind.Block(then) })
+                } else if (els != null) {
+                    e.set(els)
+                } else {
+                    e.set(Expr { id: e.id, span: sp, kind: ExprKind.Block(Block { stmts: [], tail: null, span: sp }) })
+                }
+                // The side that stays may hold sites of its own, and an `else if (comptime ...)`
+                self.expr(e)
+                return
+            }
+        }
+        const x = self.ap.calls.get(e.id)
+        if (x != null) {
+            self.ap.calls.delete(e.id)
+            e.set(x)
+        }
+    }
+    function ty(t: TypeExpr) {
+        setSizes(t, self.ap.sizes)
+    }
+    // Nothing runs after a `return`, or after the side `if (comptime ...)` picked when it ends in one: what
+    // follows is dropped (it may be assembly for another processor).
+    function block(b: Block) {
+        let i = -1
+        for (let k = 0; k < b.stmts.length; k += 1) {
+            if (endsInReturn(b.stmts[k])) {
+                i = k
+                break
+            }
+        }
+        if (i >= 0) {
+            if (i + 1 < b.stmts.length || b.tail != null) {
+                while (b.stmts.length > i + 1) { b.stmts.pop() }
+                b.tail = null
+            }
+        }
+    }
+}
+
+function endsInReturn(s: Stmt): boolean {
+    switch (s.kind) {
+        case StmtKind.Return(_, _): return true
+        case StmtKind.Expr(e):
+            if (e.kind is ExprKind.Block(inner)) {
+                return inner.tail == null && inner.stmts.length > 0 && endsInReturn(inner.stmts[inner.stmts.length - 1])
+            }
+            return false
+        default: return false
+    }
+}
+
+function sigSizes(d: FnDecl, sizes: Map<string, integer>) {
+    for (const p of d.params) {
+        const t = p.ty
+        if (t != null) {
+            setSizes(t, sizes)
+        }
+    }
+    const r = d.ret
+    if (r != null) {
+        setSizes(r, sizes)
+    }
+    for (const (_, t) of d.mods.fixed) {
+        setSizes(t, sizes)
+    }
+}
+
+function apply(prog: Program, ap: Apply, diags: Diagnostic[]) {
+    walkProgramExprs(prog, ApplyVisit { ap: ap, diags: diags })
+    const sizes = ap.sizes
+    for (const it of prog.items) {
+        switch (it) {
+            case Item.Fn(d):
+                sigSizes(d, sizes)
+                break
+            case Item.Impl(im):
+                for (const m of im.methods) { sigSizes(m, sizes) }
+                break
+            case Item.Interface(i):
+                for (const m of i.defaults) { sigSizes(m, sizes) }
+                for (const (_, t) of i.fields) {
+                    setSizes(t, sizes)
+                }
+                break
+            case Item.Struct(s):
+                for (const (_, t) of s.fields) { setSizes(t, sizes) }
+                break
+            case Item.Enum(e):
+                for (const v of e.variants) {
+                    for (const (_, t) of v.fields) { setSizes(t, sizes) }
+                }
+                break
+            default:
+                break
+        }
+    }
+    for (const a of prog.aliases) {
+        setSizes(a.ty, sizes)
+    }
+    for (const (_, ts) of prog.typeArgs) {
+        for (const t of ts) { setSizes(t, sizes) }
+    }
+}
+
+// Writes the known sizes into the `T[1]` that stand for `T[NAME]`.
+function setSizes(t: TypeExpr, sizes: Map<string, integer>) {
+    switch (t.kind) {
+        case TypeKind.Fixed(x, n, sp):
+            const v = sizes.get(spanKey(sp))
+            if (v != null) {
+                t.kind = TypeKind.Fixed(x, v, sp)
+            }
+            setSizes(x, sizes)
+            break
+        case TypeKind.Array(x, _): setSizes(x, sizes); break
+        case TypeKind.Nullable(x, _): setSizes(x, sizes); break
+        case TypeKind.Applied(_, xs, _):
+            for (const x of xs) { setSizes(x, sizes) }
+            break
+        case TypeKind.Fn(ps, r, _):
+            for (const x of ps) { setSizes(x, sizes) }
+            if (r != null) {
+                setSizes(r, sizes)
+            }
+            break
+        case TypeKind.Named(_):
+            break
+    }
+}
+
+// `{ const a: T[] = []; for (let i = 0; i < n; i += 1) { a.push(zero) } a }`.
+function fill(ap: Apply, n: integer, elem: Ty, ty: TypeExpr || null, sp: Span): Expr || null {
+    let zero: ExprKind || null = null
+    switch (elem) {
+        case Ty.Int: zero = ExprKind.Int(0); break
+        case Ty.Num(k): zero = if (!k.isFloat()) { ExprKind.Int(0) } else { ExprKind.Float(0.0) }; break
+        case Ty.Float: zero = ExprKind.Float(0.0); break
+        case Ty.Bool: zero = ExprKind.Bool(false); break
+        case Ty.Str: zero = ExprKind.Str(""); break
+        case Ty.Nullable(_): zero = ExprKind.Null; break
+        default: return null
+    }
+    const at = span(sp.file, sp.lo, sp.lo)
+    const nId = ap.id()
+    const arr = `__ctfill${nId}`
+    const i = `__cti${nId}`
+    const empty = ap.mk(sp, ExprKind.Array([]))
+    const decl = Stmt { kind: StmtKind.Let(ap.id(), false, Ident { name: arr, span: at }, ty, empty, at) }
+    const start = ap.mk(at, ExprKind.Int(0))
+    const init = Stmt { kind: StmtKind.Let(ap.id(), true, Ident { name: i, span: at }, null, start, at) }
+    const iv = ap.mk(at, ExprKind.Ident(i))
+    const nv = ap.mk(at, ExprKind.Int(n))
+    const cond = ap.mk(at, ExprKind.Binary(BinOp.Lt, iv, nv))
+    const target = ap.mk(at, ExprKind.Ident(i))
+    const one = ap.mk(at, ExprKind.Int(1))
+    const update = Stmt { kind: StmtKind.Assign(BinOp.Add, target, one, at) }
+    const recv = ap.mk(at, ExprKind.Ident(arr))
+    const z = ap.mk(at, zero!)
+    const push = ap.mk(at, ExprKind.MethodCall(recv, Ident { name: "push", span: at }, [Arg { name: null, value: z }]))
+    const body = Block { stmts: [Stmt { kind: StmtKind.Expr(push) }], tail: null, span: at }
+    const lp = Stmt { kind: StmtKind.CFor(init, cond, update, body, at) }
+    const tail = ap.mk(at, ExprKind.Ident(arr))
+    return ap.mk(sp, ExprKind.Block(Block { stmts: [decl, lp], tail: tail, span: sp }))
+}
+
+// Builds the literal expressions for `Const`s.
+class Lits {
+    declare {
+        info: Info
+        structs: Map<string, StructDecl> = new Map()
+    }
+
+    // The literal, typed by where it goes (`t0`): numbers of a sized type, `T | null` and empty arrays get
+    // their type from there.
+    function build(c: Const, t0: Ty, sp: Span, ap: Apply): Expr || Error {
+        const at = span(sp.file, sp.lo, sp.lo)
+        let t = t0
+        if (t0 is Ty.Nullable(x)) {
+            if (!(c is Const.Null)) { t = x }
+        }
+        let kind = ExprKind.Null
+        switch (c) {
+            case Const.Null:
+                kind = ExprKind.Null
+                break
+            case Const.Bool(b):
+                kind = ExprKind.Bool(b)
+                break
+            case Const.Str(s):
+                kind = ExprKind.Str(s)
+                break
+            case Const.Int(i):
+                kind = ExprKind.Int(i)
+                break
+            case Const.UInt(u):
+                if (u <= 0x7FFFFFFFFFFFFFFF) {
+                    kind = ExprKind.Int(integer(u))
+                } else {
+                    const callee = ap.mk(at, ExprKind.Ident("u64"))
+                    // `u as i64`: the same bits, below zero
+                    const v = ap.mk(at, ExprKind.Int(integer(u - 0x8000000000000000) + I64_MIN))
+                    kind = ExprKind.Call(callee, [Arg { name: null, value: v }])
+                }
+                break
+            case Const.Float(f):
+                return floatLit(f, false, sp, ap)
+            case Const.F32(f):
+                return floatLit(number(f), true, sp, ap)
+            case Const.Array(xs):
+                const elem = if (t is Ty.Array(e)) { e } else { Ty.Dyn }
+                const items: Expr[] = []
+                for (const x of xs) { items.push(self.build(x, elem, at, ap)?) }
+                kind = ExprKind.Array(items)
+                break
+            case Const.Struct(name, fs):
+                const si = self.info.structs.get(name)
+                if (si == null) { return new Error(`the type \`${demangle(name)}\` is not known`) }
+                const d = self.structs.get(name)
+                if (d != null) {
+                    for (let k = 0; k < d.fields.length && k < d.extras.length; k += 1) {
+                        if (d.extras[k].mods.isPrivate) {
+                            return new Error(`\`${demangle(name)}\` has the private field \`${d.fields[k].0.name}\`, which only its own code can set`)
+                        }
+                    }
+                }
+                const map = targs(si.tparams, t)
+                const fields: (Ident, Expr)[] = []
+                for (let k = 0; k < si.fields.length && k < fs.length; k += 1) {
+                    const (fname, fty0) = si.fields[k]
+                    const fty = if (map.size == 0) { fty0 } else { subst(fty0, map) }
+                    fields.push((Ident { name: fname, span: at }, self.build(fs[k], fty, at, ap)?))
+                }
+                kind = ExprKind.StructLit(Ident { name: name, span: at }, fields)
+                break
+            case Const.Enum(name, tag, fs):
+                const si = self.info.structs.get(name)
+                if (si == null) { return new Error(`the type \`${demangle(name)}\` is not known`) }
+                const vs = si.variants
+                if (vs == null || tag >= vs.length) { return new Error("an enum value of an unknown kind") }
+                const (vname, vfields) = vs[tag]
+                const map = targs(si.tparams, t)
+                const recv = ap.mk(at, ExprKind.Ident(name))
+                const method = Ident { name: vname, span: at }
+                if (fs.length == 0 && vfields.length == 0) {
+                    kind = ExprKind.Field(recv, method)
+                } else {
+                    const args: Arg[] = []
+                    for (let k = 0; k < vfields.length && k < fs.length; k += 1) {
+                        const fty0 = vfields[k].1
+                        const fty = if (map.size == 0) { fty0 } else { subst(fty0, map) }
+                        args.push(Arg { name: null, value: self.build(fs[k], fty, at, ap)? })
+                    }
+                    kind = ExprKind.MethodCall(recv, method, args)
+                }
+                break
+            case Const.Map(pairs):
+                if (!(t is Ty.App)) { return new Error("a map needs its type written (`Map<K, V>`)") }
+                if (t is Ty.App(m, kv)) {
+                    if (m != "Map" || kv.length != 2) {
+                        return new Error("a map needs its type written (`Map<K, V>`)")
+                    }
+                    const te = typeExpr(t, at)
+                    if (te == null) { return new Error("its type cannot be written") }
+                    const id = ap.id()
+                    const name = `__ctmap${id}`
+                    const newMap = ap.mk(at, ExprKind.New(Ident { name: "Map", span: at }, []))
+                    const stmts: Stmt[] = [Stmt { kind: StmtKind.Let(ap.id(), false, Ident { name: name, span: at }, te, newMap, at) }]
+                    for (const (k, v) of pairs) {
+                        const ke = self.build(k, kv[0], at, ap)?
+                        const ve = self.build(v, kv[1], at, ap)?
+                        const recv = ap.mk(at, ExprKind.Ident(name))
+                        const call = ap.mk(at, ExprKind.MethodCall(recv, Ident { name: "set", span: at }, [Arg { name: null, value: ke }, Arg { name: null, value: ve }]))
+                        stmts.push(Stmt { kind: StmtKind.Expr(call) })
+                    }
+                    const tail = ap.mk(at, ExprKind.Ident(name))
+                    kind = ExprKind.Block(Block { stmts: stmts, tail: tail, span: sp })
+                }
+                break
+            case Const.Set(keys):
+                if (!(t is Ty.App)) { return new Error("a set needs its type written (`Set<T>`)") }
+                if (t is Ty.App(m, ks)) {
+                    if (m != "Set" || ks.length != 1) {
+                        return new Error("a set needs its type written (`Set<T>`)")
+                    }
+                    const items: Expr[] = []
+                    for (const k of keys) { items.push(self.build(k, ks[0], at, ap)?) }
+                    const arr = ap.mk(at, ExprKind.Array(items))
+                    const newSet = ap.mk(at, ExprKind.New(Ident { name: "Set", span: at }, [Arg { name: null, value: arr }]))
+                    return self.wrap(newSet, t, sp, ap)
+                }
+                break
+        }
+        return ap.mk(sp, kind)
+    }
+
+    // The literal where nothing says its type: `{ const v: T = literal; v }` unless the literal has that type
+    // by itself.
+    function typed(c: Const, t: Ty, sp: Span, ap: Apply): Expr || Error {
+        const lit = self.build(c, t, sp, ap)?
+        const plain = (c is Const.Str && t is Ty.Str) || (c is Const.Bool && t is Ty.Bool) || (c is Const.Int && t is Ty.Int) || (c is Const.Float && t is Ty.Float) || c is Const.Null
+        if (plain) {
+            return lit
+        }
+        return self.wrap(lit, t, sp, ap)
+    }
+
+    function wrap(lit: Expr, t: Ty, sp: Span, ap: Apply): Expr || Error {
+        const at = span(sp.file, sp.lo, sp.lo)
+        const te = typeExpr(t, at)
+        if (te == null) { return lit }
+        const id = ap.id()
+        const name = `__ctval${id}`
+        const decl = Stmt { kind: StmtKind.Let(ap.id(), false, Ident { name: name, span: at }, te, lit, at) }
+        const tail = ap.mk(at, ExprKind.Ident(name))
+        return ap.mk(sp, ExprKind.Block(Block { stmts: [decl], tail: tail, span: sp }))
+    }
+
+    // The bytes of `embedBytes`: a `u8[]`.
+    function bytes(c: Const, sp: Span, ap: Apply): Expr || Error {
+        // Read straight from the file: `__bytes("...")`, see `check.BYTES`
+        if (c is Const.Str(s)) {
+            const at = span(sp.file, sp.lo, sp.lo)
+            const callee = ap.mk(at, ExprKind.Ident(BYTES))
+            const text = ap.mk(at, ExprKind.Str(s))
+            return ap.mk(sp, ExprKind.Call(callee, [Arg { name: null, value: text }]))
+        }
+        return self.typed(c, Ty.Array(Ty.Num(NumKind.U8)), sp, ap)
+    }
+}
+
+// The type arguments of a generic type, by its parameters.
+function targs(tparams: string[], t: Ty): Map<string, Ty> {
+    const out: Map<string, Ty> = new Map()
+    if (t is Ty.App(_, args)) {
+        if (args.length == tparams.length) {
+            for (let i = 0; i < args.length; i += 1) { out.set(tparams[i], args[i]) }
+        }
+    }
+    return out
+}
+
+const F64_MAX = 1.7976931348623157e308
+
+// A floating-point literal (not-a-number and the infinities through `internal.math`).
+function floatLit(f: number, single: boolean, sp: Span, ap: Apply): Expr {
+    const at = span(sp.file, sp.lo, sp.lo)
+    let e: Expr || null = null
+    if (f != f) {
+        e = ap.mk(at, ExprKind.Ident("math::NAN"))
+    } else if (f > F64_MAX || f < -F64_MAX) {
+        const inf = ap.mk(at, ExprKind.Ident("math::INFINITY"))
+        e = if (f > 0.0) { inf } else { ap.mk(at, ExprKind.Unary(UnOp.Neg, inf)) }
+    } else {
+        return ap.mk(sp, ExprKind.Float(f))
+    }
+    if (!single) {
+        return e!
+    }
+    const callee = ap.mk(at, ExprKind.Ident("f32"))
+    return ap.mk(sp, ExprKind.Call(callee, [Arg { name: null, value: e! }]))
+}
+
+// The written form of a type (for the type of a `comptime const` that had none).
+function typeExpr(t: Ty, at: Span): TypeExpr || null {
+    const named = (n: string): TypeExpr => TypeExpr { kind: TypeKind.Named(Ident { name: n, span: at }) }
+    switch (t) {
+        case Ty.Int: return named("integer")
+        case Ty.Float: return named("number")
+        case Ty.Num(k): return named(k.typeName())
+        case Ty.Bool: return named("boolean")
+        case Ty.Str: return named("string")
+        case Ty.Dyn: return named("any")
+        case Ty.Array(x):
+            const xe = typeExpr(x, at)
+            if (xe == null) { return null }
+            return TypeExpr { kind: TypeKind.Array(xe, at) }
+        case Ty.Nullable(x):
+            const xe = typeExpr(x, at)
+            if (xe == null) { return null }
+            return TypeExpr { kind: TypeKind.Nullable(xe, at) }
+        case Ty.Struct(n): return named(n)
+        case Ty.Enum(n): return named(n)
+        case Ty.Interface(n): return named(n)
+        case Ty.App(n, xs):
+            const args: TypeExpr[] = []
+            for (const x of xs) {
+                const xe = typeExpr(x, at)
+                if (xe == null) { return null }
+                args.push(xe)
+            }
+            return TypeExpr { kind: TypeKind.Applied(Ident { name: n, span: at }, args, at) }
+        default: return null
+    }
+}
+
+// A `Const` as text (editor hovers): like `print` shows values inside an array.
+function shown(c: Const): string {
+    const out = ShowOut {}
+    show(c, out)
+    let s = out.parts.join("")
+    if (s.length > 200) {
+        s = s.slice(0, 200) + " ..."
+    }
+    return s
+}
+
+// The text so far, and its length in bytes.
+class ShowOut {
+    declare {
+        parts: string[] = []
+        bytes: integer = 0
+    }
+    function add(s: string) {
+        self.parts.push(s)
+        self.bytes += textBytes(s).length
+    }
+}
+
+function showList(xs: Const[], out: ShowOut) {
+    for (let i = 0; i < xs.length; i += 1) {
+        if (i > 0) {
+            out.add(", ")
+        }
+        show(xs[i], out)
+    }
+}
+
+function show(c: Const, out: ShowOut) {
+    if (out.bytes > 400) {
+        return
+    }
+    switch (c) {
+        case Const.Null: out.add("null"); break
+        case Const.Int(i): out.add(`${i}`); break
+        case Const.UInt(u): out.add(`${u}`); break
+        case Const.Float(f): out.add(fstr(f)); break
+        case Const.F32(f): out.add(f32str(f)); break
+        case Const.Bool(b): out.add(if (b) { "true" } else { "false" }); break
+        case Const.Str(s): out.add(escapeDebug(s)); break
+        case Const.Array(xs):
+            out.add("[")
+            showList(xs, out)
+            out.add("]")
+            break
+        case Const.Struct(n, fs):
+            if (isTuple(n)) {
+                out.add("(")
+                showList(fs, out)
+                out.add(")")
+            } else {
+                out.add(`${demangle(n)} { `)
+                showList(fs, out)
+                out.add(" }")
+            }
+            break
+        case Const.Enum(n, tag, fs):
+            out.add(`${demangle(n)}#${tag}`)
+            if (fs.length > 0) {
+                out.add("(")
+                showList(fs, out)
+                out.add(")")
+            }
+            break
+        case Const.Map(ps):
+            out.add("{")
+            for (let i = 0; i < ps.length; i += 1) {
+                if (i > 0) {
+                    out.add(", ")
+                }
+                show(ps[i].0, out)
+                out.add(": ")
+                show(ps[i].1, out)
+            }
+            out.add("}")
+            break
+        case Const.Set(xs):
+            out.add("Set {")
+            showList(xs, out)
+            out.add("}")
+            break
+    }
+}
+
+enum Node {
+    E(e: Expr)
+    S(s: Stmt)
+}
+
+interface NodeVisit {
+    function visit(n: Node): boolean
+}
+
+// Visits `e` and what is inside it, in order; `f` returns false to skip what is inside a node.
+function walkE(e: Expr, f: NodeVisit) {
+    if (!f.visit(Node.E(e))) {
+        return
+    }
+    switch (e.kind) {
+        case ExprKind.Interp(parts):
+            for (const p of parts) {
+                if (p is InterpPart.Expr(x)) {
+                    walkE(x, f)
+                }
+            }
+            break
+        case ExprKind.Array(xs):
+            for (const x of xs) { walkE(x, f) }
+            break
+        case ExprKind.Unary(_, x): walkE(x, f); break
+        case ExprKind.Await(x): walkE(x, f); break
+        case ExprKind.Field(x, _): walkE(x, f); break
+        case ExprKind.OptField(x, _): walkE(x, f); break
+        case ExprKind.Is(x, _, _): walkE(x, f); break
+        case ExprKind.Binary(_, a, b):
+            walkE(a, f)
+            walkE(b, f)
+            break
+        case ExprKind.Index(a, b):
+            walkE(a, f)
+            walkE(b, f)
+            break
+        case ExprKind.Range(lo, hi, _):
+            walkE(lo, f)
+            walkE(hi, f)
+            break
+        case ExprKind.Call(callee, args):
+            walkE(callee, f)
+            for (const a of args) { walkE(a.value, f) }
+            break
+        case ExprKind.MethodCall(recv, _, args):
+            walkE(recv, f)
+            for (const a of args) { walkE(a.value, f) }
+            break
+        case ExprKind.OptMethodCall(recv, _, args):
+            walkE(recv, f)
+            for (const a of args) { walkE(a.value, f) }
+            break
+        case ExprKind.If(cond, then, els):
+            walkE(cond, f)
+            walkB(then, f)
+            if (els != null) {
+                walkE(els, f)
+            }
+            break
+        case ExprKind.Block(b): walkB(b, f); break
+        case ExprKind.Match(scrut, arms):
+            walkE(scrut, f)
+            for (const a of arms) {
+                const g = a.guard
+                if (g != null) {
+                    walkE(g, f)
+                }
+                walkE(a.body, f)
+            }
+            break
+        case ExprKind.Lambda(params, _, body):
+            for (const p of params) {
+                const x = p.default
+                if (x != null) {
+                    walkE(x, f)
+                }
+            }
+            walkE(body, f)
+            break
+        case ExprKind.StructLit(_, fields):
+            for (const (_, x) of fields) { walkE(x, f) }
+            break
+        case ExprKind.New(_, args):
+            for (const a of args) { walkE(a.value, f) }
+            break
+        default:
+            break
+    }
+}
+
+function walkS(s: Stmt, f: NodeVisit) {
+    if (!f.visit(Node.S(s))) {
+        return
+    }
+    switch (s.kind) {
+        case StmtKind.Let(_, _, _, _, value, _): walkE(value, f); break
+        case StmtKind.Assign(_, target, value, _):
+            walkE(target, f)
+            walkE(value, f)
+            break
+        case StmtKind.Expr(e): walkE(e, f); break
+        case StmtKind.Throw(e, _): walkE(e, f); break
+        case StmtKind.Return(e, _):
+            if (e != null) {
+                walkE(e, f)
+            }
+            break
+        case StmtKind.Break(_): break
+        case StmtKind.Continue(_): break
+        case StmtKind.While(cond, body, _):
+            walkE(cond, f)
+            walkB(body, f)
+            break
+        case StmtKind.For(_, _, _, iter, body, _):
+            walkE(iter, f)
+            walkB(body, f)
+            break
+        case StmtKind.CFor(init, cond, update, body, _):
+            if (init != null) {
+                walkS(init, f)
+            }
+            if (cond != null) {
+                walkE(cond, f)
+            }
+            if (update != null) {
+                walkS(update, f)
+            }
+            walkB(body, f)
+            break
+        case StmtKind.Try(body, handler, finallyBlock, _):
+            walkB(body, f)
+            if (handler != null) {
+                walkB(handler.1, f)
+            }
+            if (finallyBlock != null) {
+                walkB(finallyBlock, f)
+            }
+            break
+    }
+}
+
+function walkB(b: Block, f: NodeVisit) {
+    for (const s of b.stmts) {
+        walkS(s, f)
+    }
+    const t = b.tail
+    if (t != null) {
+        walkE(t, f)
+    }
+}

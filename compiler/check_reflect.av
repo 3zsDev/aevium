@@ -1,0 +1,2139 @@
+// Type operators and compile-time reflection (`docs/reference/compile-time.md`).
+
+import * as source from "./source.av"
+import { Span, span, demangle } from "./source.av"
+import { Diagnostic } from "./diag.av"
+import {
+    Expr, ExprKind, Stmt, StmtKind, Block, Ident, TypeExpr, TypeKind, Program, Item, FnDecl, StructDecl,
+    FieldExtra, Mods, TypeAlias, SwitchMeta, NodeId, VisitMut, walkType, walkBody, walkExpr,
+    walkProgramExprs, exprAny, copyTypes, COMPTIME, OR_TYPE, VALUE_LAYOUT, BinOp, UnOp,
+} from "./ast.av"
+import {
+    Checker, Info, Ty, IdentRes, CallKind, FnSig, subst, unify, compat, nonNull, sameTy, spanKey, pairKey,
+    NO_SPAN,
+} from "./check.av"
+import { KEYOF, FIELD_TYPE, ELEM_TYPE, COMPTIME_FOR } from "./parse_reflect.av"
+import { typeText } from "./parser.av"
+import { isTuple } from "./modules.av"
+import * as unions from "./check_unions.av"
+import * as comptime from "./check_comptime.av"
+import * as chars from "./chars.av"
+import * as decided from "./check_decided.av"
+
+// The built-in functions of this file (a program's own function of the same name comes first).
+export const BUILTINS: string[] = ["fieldsOf", "kindOf"]
+// The class of the values `fieldsOf<P>()` gives.
+export const FIELD_INFO = "FieldInfo"
+// The type operators written like generic types.
+const OPS: string[] = ["Partial", "Pick", "Omit", "Record", "Readonly", "NonNullable"]
+// Copies of templates one program may have.
+const INSTANCE_LIMIT = 2000
+
+// What each hidden name stands for, as internal names, and how it is shown.
+let NAMES: (string, string)[] = []
+
+// The type a type operator gave after an error (resolved without another message).
+export const REFUSED = "__reflRefused"
+
+// The hidden name of something the compiler makes (`__refl3`) for `key` (internal names), shown as `text`.
+export function hiddenName(key: string, text: string): string {
+    let i = -1
+    for (let k = 0; k < NAMES.length; k += 1) {
+        if (NAMES[k].0 == key) {
+            i = k
+            break
+        }
+    }
+    if (i < 0) {
+        NAMES.push((key, text))
+        i = NAMES.length - 1
+        // source.av's `demangle` shows the hidden names through this file
+        source.showNamesHook = showNames
+    }
+    return `__refl${i}`
+}
+
+// A name of this file that every file may use (`checkVisible`).
+export function isMade(name: string): boolean => name.startsWith("__refl") || name == FIELD_INFO
+
+// The hidden names in a text written as what they stand for (`source.demangle`).
+export function showNames(s: string): string {
+    const out: string[] = []
+    let rest = s
+    while (true) {
+        const i = rest.indexOf("__refl")
+        if (i < 0) { break }
+        out.push(rest.slice(0, i))
+        const after = rest.slice(i + 6)
+        let digits = 0
+        while (digits < after.length && isAsciiDigit(after.at(digits))) { digits += 1 }
+        let shown: string || null = null
+        if (digits > 0 && digits <= 18) {
+            const k = integer(after.slice(0, digits))
+            if (k < NAMES.length) { shown = NAMES[k].1 }
+        }
+        if (shown != null) {
+            out.push(shown)
+            rest = after.slice(digits)
+        } else {
+            out.push("__refl")
+            rest = after
+        }
+    }
+    out.push(rest)
+    return out.join("")
+}
+
+function isAsciiDigit(ch: string): boolean => ch >= "0" && ch <= "9"
+
+// What one field looks like to `fieldsOf`.
+export class FieldDesc {
+    declare {
+        name: string
+        ty: Ty
+        // It may be left out when an object is made (it has a default value; `x?: T` is
+        // `x: T || null = null`).
+        optional: boolean
+        readonly: boolean
+    }
+    function copy(): FieldDesc => FieldDesc { name: self.name, ty: self.ty, optional: self.optional, readonly: self.readonly }
+}
+
+// What the checker keeps for this file.
+export class State {
+    declare {
+        // The program uses something of this file.
+        on: boolean = false
+        // Generic functions that reflect on their type parameters: name -> the declaration as written.
+        templates: Map<string, FnDecl> = new Map()
+        // (template, type arguments) -> the copy's name.
+        instances: Map<string, string> = new Map()
+        // Copies made but not checked yet: the declaration, how it is shown.
+        pending: (FnDecl, string)[] = []
+        // `obj[f.name]` in an unrolled `comptime for`: a field when `obj` is an object.
+        fieldIndex: Set<integer> = new Set()
+        // `let p: P` without a value (by the name's place).
+        unset: Set<string> = new Set()
+        // The places of the types put into copies of templates (`reflectInstance`).
+        putSpans: Set<string> = new Set()
+        // Templates whose compile-time sites were looked at (`sharedSites`).
+        siteChecked: Set<string> = new Set()
+        // Places declared `Readonly<P>`: variables and parameters (by the name's place), functions (their
+        // results), fields (type, field).
+        roVars: Set<string> = new Set()
+        roFns: Set<string> = new Set()
+        roFields: Set<string> = new Set()
+    }
+}
+
+class Look implements VisitMut {
+    declare {
+        found: boolean = false
+    }
+    function expr(e: Expr) {
+        if (e.kind is ExprKind.Ident(n)) {
+            if (BUILTINS.includes(n) || n == COMPTIME_FOR) {
+                self.found = true
+            }
+        }
+    }
+    function ty(t: TypeExpr) {
+        if (t.kind is TypeKind.Applied(n, _, _)) {
+            if (OPS.includes(n.name) || n.name == KEYOF || n.name == FIELD_TYPE || n.name == ELEM_TYPE) {
+                self.found = true
+            }
+        }
+    }
+}
+
+class LookTypes implements TypeVisit {
+    declare {
+        look: Look
+    }
+    function visit(t: TypeExpr, p: Place) {
+        walkType(t, self.look)
+    }
+}
+
+// Does the program use any of this file (a quick look at its names; nothing is changed)?
+export function uses(prog: Program): boolean {
+    const look = Look {}
+    eachType(prog, LookTypes { look: look })
+    if (look.found) {
+        return true
+    }
+    walkProgramExprs(prog, look)
+    return look.found
+}
+
+// Where a written type stands (for `Readonly<P>`).
+enum Place {
+    Var(span: Span)
+    Result(name: string)
+    Field(owner: string, field: string)
+    Other
+}
+
+interface TypeVisit {
+    function visit(t: TypeExpr, p: Place)
+}
+
+class EachTypeInner implements VisitMut {
+    declare {
+        f: TypeVisit
+    }
+    function stmt(s: Stmt) {
+        if (s.kind is StmtKind.Let(_, _, name, t, _, _)) {
+            if (t != null) { self.f.visit(t, Place.Var(name.span)) }
+        }
+    }
+    function expr(e: Expr) {
+        switch (e.kind) {
+            case ExprKind.Lambda(params, ret, _):
+                for (const p of params) {
+                    const t = p.ty
+                    if (t != null) {
+                        self.f.visit(t, Place.Var(p.name.span))
+                    }
+                }
+                if (ret != null) {
+                    self.f.visit(ret, Place.Other)
+                }
+                break
+            case ExprKind.Is(_, ty, _):
+                self.f.visit(ty, Place.Other)
+                break
+            default:
+                break
+        }
+    }
+}
+
+function eachTypeOfFunction(d: FnDecl, f: TypeVisit) {
+    for (const p of d.params) {
+        const t = p.ty
+        if (t != null) {
+            f.visit(t, Place.Var(p.name.span))
+        }
+    }
+    const r = d.ret
+    if (r != null) {
+        f.visit(r, Place.Result(d.name.name))
+    }
+    walkBody(d.body, EachTypeInner { f: f })
+}
+
+// Visits every written type of the program, outermost first, with where it stands.
+function eachType(prog: Program, f: TypeVisit) {
+    for (let k = 0; k < prog.items.length; k += 1) {
+        switch (prog.items[k]) {
+            case Item.Fn(d):
+                eachTypeOfFunction(d, f)
+                break
+            case Item.Impl(im):
+                for (const m of im.methods) {
+                    for (const p of m.params) {
+                        const t = p.ty
+                        if (t != null) {
+                            f.visit(t, Place.Var(p.name.span))
+                        }
+                    }
+                    const r = m.ret
+                    if (r != null) {
+                        f.visit(r, Place.Other)
+                    }
+                    walkBody(m.body, EachTypeInner { f: f })
+                }
+                break
+            case Item.Struct(s):
+                const owner = s.name.name
+                for (const (n, t) of s.fields) {
+                    f.visit(t, Place.Field(owner, n.name))
+                }
+                break
+            case Item.Enum(en):
+                for (const v of en.variants) {
+                    for (const (_, t) of v.fields) {
+                        f.visit(t, Place.Other)
+                    }
+                }
+                break
+            case Item.Interface(i):
+                for (const (_, ps, r) of i.methods) {
+                    for (const p of ps) {
+                        const t = p.ty
+                        if (t != null) {
+                            f.visit(t, Place.Other)
+                        }
+                    }
+                    if (r != null) {
+                        f.visit(r, Place.Other)
+                    }
+                }
+                for (const (_, t) of i.fields) {
+                    f.visit(t, Place.Other)
+                }
+                for (const d of i.defaults) {
+                    eachTypeOfFunction(d, f)
+                }
+                break
+            case Item.Stmt(s):
+                const one = Block { stmts: [s], tail: null, span: NO_SPAN }
+                walkBody(one, EachTypeInner { f: f })
+                prog.items[k] = Item.Stmt(one.stmts[0])
+                break
+            case Item.Use(_):
+                break
+        }
+    }
+    for (const a of prog.aliases) {
+        f.visit(a.ty, Place.Other)
+    }
+    const keys: integer[] = []
+    for (const (k, _) of prog.typeArgs) { keys.push(k) }
+    keys.sort()
+    for (const k of keys) {
+        const list = prog.typeArgs.get(k)
+        if (list != null) {
+            for (const t of list) {
+                f.visit(t, Place.Other)
+            }
+        }
+    }
+}
+
+// Does `t` name any of `names`?
+function mentions(t: TypeExpr, names: Set<string>): boolean {
+    switch (t.kind) {
+        case TypeKind.Named(i): return names.has(i.name)
+        case TypeKind.Array(x, _): return mentions(x, names)
+        case TypeKind.Nullable(x, _): return mentions(x, names)
+        case TypeKind.Fixed(x, _, _): return mentions(x, names)
+        case TypeKind.Applied(n, xs, _): return names.has(n.name) || xs.some((x) => mentions(x, names))
+        case TypeKind.Fn(ps, r, _): return ps.some((x) => mentions(x, names)) || (r != null && mentions(r, names))
+    }
+}
+
+// Does `t` apply a type operator to something that names one of `names`?
+function reflectsOn(t: TypeExpr, names: Set<string>): boolean {
+    switch (t.kind) {
+        case TypeKind.Named(_): return false
+        case TypeKind.Array(x, _): return reflectsOn(x, names)
+        case TypeKind.Nullable(x, _): return reflectsOn(x, names)
+        case TypeKind.Fixed(x, _, _): return reflectsOn(x, names)
+        case TypeKind.Applied(n, xs, _):
+            const op = OPS.includes(n.name) || n.name == KEYOF || n.name == FIELD_TYPE || n.name == ELEM_TYPE
+            return (op && xs.some((x) => mentions(x, names))) || xs.some((x) => reflectsOn(x, names))
+        case TypeKind.Fn(ps, r, _): return ps.some((x) => reflectsOn(x, names)) || (r != null && reflectsOn(r, names))
+    }
+}
+
+// `"x"` (a literal type's text) -> `x`.
+function unquote(s: string): string || null {
+    if (s.length < 2 || !s.startsWith("\"") || !s.endsWith("\"")) { return null }
+    const inner = s.slice(1, s.length - 1)
+    return inner.replaceAll("\\\"", "\"").replaceAll("\\\\", "\\")
+}
+
+function isIdent(s: string): boolean {
+    const cs = s.chars()
+    if (cs.length == 0) { return false }
+    if (!(cs[0] == "_" || chars.isAlphabetic(cs[0].codePointAt(0)))) { return false }
+    for (let i = 1; i < cs.length; i += 1) {
+        if (!(cs[i] == "_" || chars.isAlphanumeric(cs[i].codePointAt(0)))) { return false }
+    }
+    return true
+}
+
+// Gives every expression (and `let` / `for`) a new id, and the side tables of the old ids to the new ones.
+class Renumber implements VisitMut {
+    declare {
+        next: NextId
+        moved: (NodeId, NodeId)[] = []
+    }
+    function expr(e: Expr) {
+        if (comptimeSite(e)) {
+            return
+        }
+        self.next.id += 1
+        self.moved.push((e.id, self.next.id))
+        e.id = self.next.id
+    }
+    function stmt(s: Stmt) {
+        if (s.kind is StmtKind.Let(_, _, _, _, value, _)) {
+            if (comptimeSite(value)) {
+                return
+            }
+        }
+        switch (s.kind) {
+            case StmtKind.Let(id, m, n, t, v, sp):
+                self.next.id += 1
+                self.moved.push((id, self.next.id))
+                s.kind = StmtKind.Let(self.next.id, m, n, t, v, sp)
+                break
+            case StmtKind.For(id, m, v, it, b, sp):
+                self.next.id += 1
+                self.moved.push((id, self.next.id))
+                s.kind = StmtKind.For(self.next.id, m, v, it, b, sp)
+                break
+            default:
+                break
+        }
+    }
+}
+
+class NextId {
+    declare {
+        id: NodeId
+    }
+}
+
+// A compile-time site: it keeps its id in a copy, so that the value worked out for it reaches the code the
+// copies are made from.
+function comptimeSite(e: Expr): boolean {
+    if (e.kind is ExprKind.Call(callee, _)) {
+        if (callee.kind is ExprKind.Ident(n)) { return n == COMPTIME || comptime.BUILTINS.includes(n) }
+    }
+    return false
+}
+
+function plainExtra(): FieldExtra => FieldExtra { mods: Mods {}, default: null, align: null, inline: false }
+
+// The type operators of classes written by name, made into classes (`reflectPrepare`).
+class Ops {
+    declare {
+        classes: Map<string, StructDecl>
+        aliases: Map<string, TypeExpr>
+        made: StructDecl[] = []
+        next: NextId
+        diags: Diagnostic[] = []
+    }
+
+    // `type PP = Point` -> `Point` (aliases without type parameters).
+    function unalias(t0: TypeExpr): TypeExpr {
+        let t = t0.copy()
+        for (let k = 0; k < 32; k += 1) {
+            if (t.kind is TypeKind.Named(i)) {
+                const a = self.aliases.get(i.name)
+                if (a != null) {
+                    t = a.copy()
+                    continue
+                }
+            }
+            break
+        }
+        return t
+    }
+
+    // The class `t` names, with its type arguments.
+    function classOf(t: TypeExpr): (string, TypeExpr[]) || null {
+        const u = self.unalias(t)
+        switch (u.kind) {
+            case TypeKind.Named(i):
+                if (self.classes.has(i.name)) {
+                    const out: (string, TypeExpr[]) = (i.name, noTypes())
+                    return out
+                }
+                return null
+            case TypeKind.Applied(i, xs, _):
+                if (self.classes.has(i.name)) {
+                    const out: (string, TypeExpr[]) = (i.name, xs)
+                    return out
+                }
+                return null
+            default:
+                return null
+        }
+    }
+
+    // The fields of a class others may see (its parents' first), with types for its type parameters put in.
+    function fields(name: string, args: TypeExpr[]): (Ident, TypeExpr, FieldExtra)[] {
+        let out: (Ident, TypeExpr, FieldExtra)[] = []
+        const s = self.classes.get(name)
+        if (s == null) { return out }
+        const map: Map<string, TypeExpr> = new Map()
+        for (let k = 0; k < s.tparams.length && k < args.length; k += 1) { map.set(s.tparams[k].name, args[k].copy()) }
+        const p = s.parent
+        if (p != null) {
+            const pargs: TypeExpr[] = []
+            for (const a of s.parentArgs) { pargs.push(put(a, map)) }
+            out = self.fields(p.name, pargs)
+        }
+        for (let k = 0; k < s.fields.length; k += 1) {
+            const (n, t) = s.fields[k]
+            const x = if (k < s.extras.length) { s.extras[k].copy() } else { plainExtra() }
+            if (x.mods.isPrivate || n.name.startsWith("__")) {
+                continue
+            }
+            const kept: (Ident, TypeExpr, FieldExtra)[] = []
+            for (const e of out) {
+                if (e.0.name != n.name) { kept.push(e) }
+            }
+            out = kept
+            out.push((n.copy(), put(t, map), x))
+        }
+        return out
+    }
+
+    // The field names a key type names: `"a" || "b"`, `"a"`, `keyof P`.
+    function keys(k: TypeExpr): (string, Span)[] || null {
+        const u = self.unalias(k)
+        switch (u.kind) {
+            case TypeKind.Named(i):
+                const s = unquote(i.name)
+                if (s == null) { return null }
+                const one: (string, Span)[] = [(s, i.span)]
+                return one
+            case TypeKind.Applied(n, xs, sp):
+                if (n.name == OR_TYPE && xs.length == 2) {
+                    const a = self.keys(xs[0])
+                    if (a == null) { return null }
+                    const b = self.keys(xs[1])
+                    if (b == null) { return null }
+                    for (const x of b) { a.push(x) }
+                    return a
+                }
+                if (n.name == KEYOF && xs.length == 1) {
+                    const ca = self.classOf(xs[0])
+                    if (ca == null) { return null }
+                    const out: (string, Span)[] = []
+                    for (const (f, _, _) of self.fields(ca.0, ca.1)) { out.push((f.name, sp)) }
+                    return out
+                }
+                return null
+            default:
+                return null
+        }
+    }
+
+    function freshNull(sp: Span): Expr {
+        self.next.id += 1
+        return Expr { id: self.next.id, span: sp, kind: ExprKind.Null }
+    }
+
+    function copyExpr(e: Expr): Expr {
+        const c = e.copy()
+        walkExpr(c, Renumber { next: self.next })
+        return c
+    }
+
+    // The class `key` (the written type, with internal names) stands for, made once.
+    function makeClass(key: string, fields: (Ident, TypeExpr, FieldExtra)[], sp: Span): TypeExpr {
+        // Shown with `'x'`: the name also goes into the string literals of the backends, which do not escape
+        // a type's name
+        const name = hiddenName(key, demangle(key).replaceAll("\"", "'"))
+        if (!self.made.some((s) => s.name.name == name) && !self.classes.has(name)) {
+            const at = span(sp.file, sp.lo, sp.lo)
+            const names: (Ident, TypeExpr)[] = []
+            const extras: FieldExtra[] = []
+            for (const (n, t, x) of fields) {
+                names.push((Ident { name: n.name, span: at }, t))
+                extras.push(x)
+            }
+            self.made.push(StructDecl {
+                parent: null,
+                parentArgs: [],
+                name: Ident { name: name, span: at },
+                tparams: [],
+                bounds: [],
+                fields: names,
+                span: at,
+                layout: 0,
+                extras: extras,
+                isAbstract: false,
+                statics: [],
+                isClass: true,
+                align: null,
+                members: [],
+            })
+        }
+        return TypeExpr { kind: TypeKind.Named(Ident { name: name, span: sp }) }
+    }
+
+    function refuse(sp: Span, msg: string, label: string, help: string) {
+        self.diags.push(Diagnostic.error("E0478", msg).primary(sp, label).help(help))
+    }
+
+    // Rewrites the operators inside `t` (innermost first).
+    function rewrite(t: TypeExpr) {
+        const before = self.diags.length
+        self.rewriteInner(t)
+        if (self.diags.length > before) {
+            t.set(TypeExpr { kind: TypeKind.Named(Ident { name: REFUSED, span: t.span() }) })
+        }
+    }
+
+    function rewriteInner(t: TypeExpr) {
+        switch (t.kind) {
+            case TypeKind.Named(_):
+                break
+            case TypeKind.Array(x, _): self.rewriteInner(x); break
+            case TypeKind.Nullable(x, _): self.rewriteInner(x); break
+            case TypeKind.Fixed(x, _, _): self.rewriteInner(x); break
+            case TypeKind.Fn(ps, r, _):
+                for (const p of ps) {
+                    self.rewriteInner(p)
+                }
+                if (r != null) {
+                    self.rewriteInner(r)
+                }
+                break
+            case TypeKind.Applied(n, xs, sp):
+                self.rewriteApplied(t, n.name, xs, sp)
+                break
+        }
+    }
+
+    function rewriteApplied(t: TypeExpr, op: string, xs: TypeExpr[], sp: Span) {
+        // `keyof P` inside `Pick` is read by `keys`: not rewritten first
+        if (op != "Pick" && op != "Omit") {
+            for (const x of xs) {
+                self.rewriteInner(x)
+            }
+        } else if (xs.length > 0) {
+            self.rewriteInner(xs[0])
+        }
+        if (!OPS.includes(op) || self.classes.has(op) || self.aliases.has(op)) {
+            return
+        }
+        // The written type with internal names: what the class is made for
+        const text = typeText(TypeExpr { kind: TypeKind.Applied(Ident { name: op, span: sp }, copyTypes(xs), sp) })
+        if (op == "Readonly" && xs.length == 1) {
+            // The object itself, seen without its fields being assigned: `readonlyCheck`
+            t.set(xs[0].copy())
+        } else if (op == "Partial" && xs.length == 1) {
+            const ca = self.classOf(xs[0])
+            if (ca == null) { return }
+            const fields: (Ident, TypeExpr, FieldExtra)[] = []
+            for (const (n, ty0, x) of self.fields(ca.0, ca.1)) {
+                const ty = if (ty0.kind is TypeKind.Nullable) { ty0 } else { TypeExpr { kind: TypeKind.Nullable(ty0.copy(), ty0.span()) } }
+                const nul = self.freshNull(n.span)
+                fields.push((n, ty, FieldExtra { mods: Mods { readonly: x.mods.readonly }, default: nul, align: null, inline: false }))
+            }
+            t.set(self.makeClass(text, fields, sp))
+        } else if ((op == "Pick" || op == "Omit") && xs.length == 2) {
+            const ca = self.classOf(xs[0])
+            if (ca == null) { return }
+            const c = ca.0
+            const all = self.fields(c, ca.1)
+            const keys = self.keys(xs[1])
+            if (keys == null) {
+                self.refuse(xs[1].span(), `\`${demangle(text)}\` needs field names`, "not a field name or a union of them", "write the names as text, joined with `||`: `Pick<Point, \"x\" || \"y\">`")
+                return
+            }
+            for (const (k, at) of keys) {
+                if (!all.some((f) => f.0.name == k)) {
+                    const shownC = demangle(c)
+                    self.refuse(at, `\`${shownC}\` has no field \`${k}\``, "not a field of the type", "`keyof` lists the fields a type has")
+                    return
+                }
+            }
+            const pick = op == "Pick"
+            const fields: (Ident, TypeExpr, FieldExtra)[] = []
+            for (const (n, ty, x) of all) {
+                if (keys.some((p) => p.0 == n.name) == pick) {
+                    const d = x.default
+                    const dflt = if (d != null) { self.copyExpr(d) } else { null }
+                    fields.push((n, ty, FieldExtra { mods: x.mods, default: dflt, align: x.align, inline: x.inline }))
+                }
+            }
+            t.set(self.makeClass(text, fields, sp))
+        } else if (op == "Record" && xs.length == 2) {
+            const keys = self.keys(xs[0])
+            if (keys == null) {
+                self.refuse(xs[0].span(), `\`${demangle(text)}\` needs the names of its fields`, "not a union of names", "for keys known only while the program runs, use `Map<string, V>`")
+                return
+            }
+            const fields: (Ident, TypeExpr, FieldExtra)[] = []
+            for (const (k, at) of keys) {
+                if (!isIdent(k)) {
+                    self.refuse(at, `\`${k}\` cannot be the name of a field`, "not a name", "for keys like this one, use `Map<string, V>`")
+                    return
+                }
+                fields.push((Ident { name: k, span: at }, xs[1].copy(), plainExtra()))
+            }
+            t.set(self.makeClass(text, fields, sp))
+        } else if (op == "NonNullable" && xs.length == 1) {
+            // The checker gives it: `reflectType`
+        } else {
+            const two = op == "Record" || op == "Pick" || op == "Omit"
+            self.refuse(sp, `\`${op}\` takes ${if (two) { 2 } else { 1 }} type argument${if (two) { "s" } else { "" }}`, "wrong number of type arguments", "for example: `Partial<Point>`, `Pick<Point, \"x\">`, `Record<\"a\" || \"b\", integer>`")
+        }
+    }
+}
+
+function noTypes(): TypeExpr[] {
+    const out: TypeExpr[] = []
+    return out
+}
+
+// `t` with the types of `map` put in for the names (the type parameters of a class).
+function put(t: TypeExpr, map: Map<string, TypeExpr>): TypeExpr {
+    if (map.size == 0) {
+        return t.copy()
+    }
+    switch (t.kind) {
+        case TypeKind.Named(i):
+            const m = map.get(i.name)
+            return if (m != null) { m.copy() } else { t.copy() }
+        case TypeKind.Array(x, s): return TypeExpr { kind: TypeKind.Array(put(x, map), s) }
+        case TypeKind.Nullable(x, s): return TypeExpr { kind: TypeKind.Nullable(put(x, map), s) }
+        case TypeKind.Fixed(x, n, s): return TypeExpr { kind: TypeKind.Fixed(put(x, map), n, s) }
+        case TypeKind.Applied(n, xs, s):
+            const ys: TypeExpr[] = []
+            for (const x of xs) { ys.push(put(x, map)) }
+            return TypeExpr { kind: TypeKind.Applied(n.copy(), ys, s) }
+        case TypeKind.Fn(ps, r, s):
+            const qs: TypeExpr[] = []
+            for (const x of ps) { qs.push(put(x, map)) }
+            return TypeExpr { kind: TypeKind.Fn(qs, if (r != null) { put(r, map) } else { null }, s) }
+    }
+}
+
+// `class FieldInfo { declare { name: string type: string kind: string optional: boolean readonly: boolean }
+// }`.
+function fieldInfoClass(): StructDecl {
+    const at = NO_SPAN
+    const f = (n: string, t: string): (Ident, TypeExpr) => (Ident { name: n, span: at }, TypeExpr { kind: TypeKind.Named(Ident { name: t, span: at }) })
+    const fields: (Ident, TypeExpr)[] = [f("name", "string"), f("type", "string"), f("kind", "string"), f("optional", "boolean"), f("readonly", "boolean")]
+    const extras: FieldExtra[] = []
+    for (const _ of fields) { extras.push(plainExtra()) }
+    return StructDecl {
+        parent: null,
+        parentArgs: [],
+        name: Ident { name: FIELD_INFO, span: at },
+        tparams: [],
+        bounds: [],
+        fields: fields,
+        span: at,
+        layout: 0,
+        extras: extras,
+        isAbstract: false,
+        statics: [],
+        isClass: true,
+        align: null,
+        members: [],
+    }
+}
+
+// The kind of a type, as `kindOf<T>()` and `FieldInfo.kind` give it.
+export function kindOf(t: Ty, info: Info): string {
+    switch (t) {
+        case Ty.Int: return "integer"
+        case Ty.Num(k): return if (k.isFloat()) { "number" } else { "integer" }
+        case Ty.Float: return "number"
+        case Ty.Bool: return "boolean"
+        case Ty.Str: return "string"
+        case Ty.Array(_): return "array"
+        case Ty.Nullable(_): return "nullable"
+        case Ty.App(n, _):
+            if (n == "Map") { return "map" }
+            if (n == "Set") { return "set" }
+            if (isTuple(n)) { return "tuple" }
+            return classKind(n, info)
+        case Ty.Enum(_): return "enum"
+        case Ty.Struct(n): return classKind(n, info)
+        case Ty.Union(_): return "union"
+        case Ty.Lit(s): return kindOf(unions.litBase(s), info)
+        case Ty.Dyn: return "any"
+        case Ty.Fn(_, _): return "function"
+        case Ty.FnPtr(_, _): return "function"
+        case Ty.Interface(_): return "interface"
+        default: return "other"
+    }
+}
+
+function classKind(n: string, info: Info): string {
+    const s = info.structs.get(n)
+    if (s == null) { return "other" }
+    return if (s.variants != null) { "enum" } else { "class" }
+}
+
+// The text of a type as `FieldInfo.type` gives it.
+function typeTextOf(t: Ty): string => demangle(t.show())
+
+// Before the passes of the checker (`checkOnce`): the classes of the type operators, `FieldInfo`, the places
+// written `Readonly<P>`, the templates.
+export function reflectPrepare(c: Checker, prog: Program) {
+    c.refl = State {}
+    if (!uses(prog)) {
+        return
+    }
+    c.refl.on = true
+    const classes: Map<string, StructDecl> = new Map()
+    for (const it of prog.items) {
+        if (it is Item.Struct(s)) {
+            if (s.layout == 0 || s.layout == VALUE_LAYOUT) { classes.set(s.name.name, s.copy()) }
+        }
+    }
+    const aliases: Map<string, TypeExpr> = new Map()
+    for (const a of prog.aliases) {
+        if (a.tparams.length == 0) { aliases.set(a.name.name, a.ty.copy()) }
+    }
+    // `FieldInfo`, the class of what `fieldsOf` gives
+    let have = classes.has(FIELD_INFO)
+    for (const it of prog.items) {
+        if (it is Item.Struct(s)) {
+            if (s.name.name == FIELD_INFO) { have = true }
+        }
+    }
+    if (!have) {
+        prog.items.push(Item.Struct(fieldInfoClass()))
+    }
+    const next = NextId { id: prog.nextId }
+    const ops = Ops { classes: classes, aliases: aliases, next: next }
+    const pv = PrepareVisit { ops: ops }
+    eachType(prog, pv)
+    for (const d of ops.diags) { c.diags.push(d) }
+    ops.diags = []
+    for (const s of ops.made) { prog.items.push(Item.Struct(s)) }
+    ops.made = []
+    prog.nextId = next.id
+    c.refl.roVars = pv.roVars
+    c.refl.roFns = pv.roFns
+    c.refl.roFields = pv.roFields
+    // The checker took the type arguments of calls and the aliases before they were rewritten
+    const targs: Map<integer, TypeExpr[]> = new Map()
+    for (const (k, v) of prog.typeArgs) { targs.set(k, copyTypes(v)) }
+    c.typeArgs = targs
+    const al: Map<string, TypeAlias> = new Map()
+    for (const a of prog.aliases) { al.set(a.name.name, a.copy()) }
+    c.aliases = al
+    findTemplates(c, prog)
+}
+
+class PrepareVisit implements TypeVisit {
+    declare {
+        ops: Ops
+        roVars: Set<string> = new Set()
+        roFns: Set<string> = new Set()
+        roFields: Set<string> = new Set()
+    }
+    function visit(t: TypeExpr, place: Place) {
+        const ro = isReadonly(t) && !self.ops.classes.has("Readonly") && !self.ops.aliases.has("Readonly")
+        self.ops.rewrite(t)
+        if (ro) {
+            switch (place) {
+                case Place.Var(sp): self.roVars.add(spanKey(sp)); break
+                case Place.Result(f): self.roFns.add(f); break
+                case Place.Field(c, f): self.roFields.add(pairKey(c, f)); break
+                case Place.Other: break
+            }
+        }
+    }
+}
+
+function isReadonly(t0: TypeExpr): boolean {
+    const t = if (t0.kind is TypeKind.Nullable(x, _)) { x } else { t0 }
+    if (t.kind is TypeKind.Applied(n, xs, _)) { return n.name == "Readonly" && xs.length == 1 }
+    return false
+}
+
+class Calls implements VisitMut {
+    declare {
+        names: Set<string>
+        typeArgs: Map<integer, TypeExpr[]>
+        reflects: boolean = false
+        calls: Set<string> = new Set()
+        // Names of the function's own: a call of one is not a call of a template
+        locals: Set<string> = new Set()
+    }
+    function expr(e: Expr) {
+        if (e.kind is ExprKind.Lambda(params, _, _)) {
+            for (const p of params) { self.locals.add(p.name.name) }
+        }
+        if (e.kind is ExprKind.Call(callee, _)) {
+            if (callee.kind is ExprKind.Ident(n)) {
+                self.calls.add(n)
+                if (n == COMPTIME_FOR) {
+                    self.reflects = true
+                }
+                if (BUILTINS.includes(n) || n == "json.parse") {
+                    const ts = self.typeArgs.get(e.id)
+                    if (ts != null && ts.some((t) => mentions(t, self.names)) && BUILTINS.includes(n)) {
+                        self.reflects = true
+                    }
+                }
+            }
+            const ts = self.typeArgs.get(e.id)
+            if (ts != null && ts.some((t) => reflectsOn(t, self.names))) {
+                self.reflects = true
+            }
+        }
+    }
+    function ty(t: TypeExpr) {
+        if (reflectsOn(t, self.names)) {
+            self.reflects = true
+        }
+    }
+    function stmt(s: Stmt) {
+        if (s.kind is StmtKind.Let(_, _, name, _, _, _)) {
+            self.locals.add(name.name)
+        }
+    }
+}
+
+// The generic functions that reflect on their own type parameters, and the generic functions that call those.
+function findTemplates(c: Checker, prog: Program) {
+    const found: Map<string, FnDecl> = new Map()
+    const generic: (FnDecl, boolean, string[])[] = []
+    for (const it of prog.items) {
+        if (!(it is Item.Fn)) { continue }
+        if (it is Item.Fn(f)) {
+            if (f.tparams.length == 0 || f.external) {
+                continue
+            }
+            const names: Set<string> = new Set()
+            for (const (t, _) of f.tparams) { names.add(t.name) }
+            const body = f.body.copy()
+            const cv = Calls { names: names, typeArgs: prog.typeArgs }
+            for (const p of f.params) { cv.locals.add(p.name.name) }
+            walkBody(body, cv)
+            const calls: string[] = []
+            for (const n of cv.calls.values()) {
+                if (!cv.locals.has(n)) { calls.push(n) }
+            }
+            let sig = false
+            for (const p of f.params) {
+                const t = p.ty
+                if (t != null && reflectsOn(t, names)) { sig = true }
+            }
+            const r = f.ret
+            if (r != null && reflectsOn(r, names)) { sig = true }
+            generic.push((f, cv.reflects || sig, calls))
+        }
+    }
+    while (true) {
+        let more = false
+        for (const (f, reflects, calls) of generic) {
+            if (found.has(f.name.name)) {
+                continue
+            }
+            if (reflects || calls.some((n) => found.has(n))) {
+                found.set(f.name.name, f.copy())
+                more = true
+            }
+        }
+        if (!more) {
+            break
+        }
+    }
+    c.refl.templates = found
+}
+
+class Uses implements VisitMut {
+    declare {
+        templates: Map<string, FnDecl>
+        info: Info
+        callees: Set<integer> = new Set()
+        bad: (string, Span)[] = []
+    }
+    function expr(e: Expr) {
+        switch (e.kind) {
+            case ExprKind.Call(callee, _):
+                self.callees.add(callee.id)
+                break
+            case ExprKind.Ident(n):
+                if (self.templates.has(n) && !self.callees.has(e.id) && self.info.idents.get(e.id) == IdentRes.Fn) {
+                    self.bad.push((n, e.span))
+                }
+                break
+            default:
+                break
+        }
+    }
+}
+
+// A template named as a value (not called): E0485 (after the bodies: the calls went to copies, and only names
+// that mean the function are counted).
+function templateValues(c: Checker, prog: Program) {
+    const u = Uses { templates: c.refl.templates, info: c.info }
+    walkProgramExprs(prog, u)
+    for (const (n, sp) of u.bad) {
+        const shownName = demangle(n)
+        c.err(
+            Diagnostic.error("E0485", `\`${shownName}\` can only be called`)
+                .primary(sp, "used as a value here")
+                .note(`\`${shownName}\` looks at the fields of its type parameter: the compiler makes a copy of it for each type it is called with`)
+                .help(`wrap the call in a lambda: \`(x) => ${shownName}(x)\``),
+        )
+    }
+}
+
+// `keyof P`, `P["x"]`, `T[number]`, `NonNullable<T>`, and what is left of the other operators (called from
+// `resolve`).
+export function reflectType(c: Checker, t: TypeExpr): Ty || null {
+    if (t.kind is TypeKind.Named(i)) {
+        if (i.name == REFUSED) { return Ty.Err }
+    }
+    if (t.kind is TypeKind.Applied(n, args, sp)) {
+        const op = n.name
+        const known = op == KEYOF || op == FIELD_TYPE || op == ELEM_TYPE || (OPS.includes(op) && !c.info.structs.has(op) && !c.aliases.has(op))
+        if (!known) {
+            return null
+        }
+        const inner = if (args.length > 0) { c.resolve(args[0]) } else { Ty.Err }
+        if (inner is Ty.Err) {
+            return Ty.Err
+        }
+        // A template's own signature: the copies have the real types
+        if (hasParam(inner)) {
+            const names: Set<string> = new Set()
+            paramNames(inner, names)
+            for (const (_, f) of c.refl.templates) {
+                if (f.tparams.some((p) => names.has(p.0.name))) { return Ty.Err }
+            }
+            const shownT = typeText(t)
+            c.err(
+                Diagnostic.error("E0478", `\`${shownT}\` needs a type that is known here`)
+                    .primary(sp, "of a type parameter")
+                    .note("in a generic function, the compiler makes a copy for each type the function is called with; a method of a generic class is not copied")
+                    .help("move the code into a generic function: `function f<T>(x: T)`"),
+            )
+            return Ty.Err
+        }
+        const shownInner = demangle(inner.show())
+        if (op == KEYOF) {
+            const fields = reflectFields(c, inner)
+            if (fields == null) {
+                c.err(Diagnostic.error("E0478", `\`keyof\` needs a class, not \`${shownInner}\``).primary(sp, "not a class").help("`keyof P` is the union of the names of P's fields"))
+                return Ty.Err
+            }
+            const lits: Ty[] = []
+            for (const f of fields) { lits.push(Ty.Lit(unions.litStr(f.name))) }
+            if (lits.length == 0) {
+                c.err(Diagnostic.error("E0478", `\`${shownInner}\` has no fields`).primary(sp, "`keyof` of a class without fields"))
+                return Ty.Err
+            }
+            if (lits.length == 1) { return lits[0] }
+            return Ty.Union(lits)
+        }
+        if (op == FIELD_TYPE) {
+            let key = ""
+            if (args.length > 1) {
+                if (args[1].kind is TypeKind.Named(i)) { key = unquote(i.name) ?? "" }
+            }
+            const fields = reflectFields(c, inner)
+            if (fields == null) {
+                c.err(Diagnostic.error("E0478", `\`${shownInner}\` has no fields`).primary(sp, "not a class").help("`P[\"x\"]` is the type of field `x` of class `P`"))
+                return Ty.Err
+            }
+            for (const f of fields) {
+                if (f.name == key) { return f.ty }
+            }
+            c.err(Diagnostic.error("E0478", `\`${shownInner}\` has no field \`${key}\``).primary(sp, "no such field"))
+            return Ty.Err
+        }
+        if (op == ELEM_TYPE) {
+            if (inner is Ty.Array(x)) { return x }
+            const s = demangle(inner.show())
+            c.err(Diagnostic.error("E0478", `\`${s}\` is not an array type`).primary(sp, "`T[number]` is the element type of an array type `T`"))
+            return Ty.Err
+        }
+        if (op == "NonNullable") { return nonNull(inner) }
+        if (op == "Readonly") { return inner }
+        const shownT = typeText(t)
+        c.err(
+            Diagnostic.error("E0478", `\`${shownT}\` needs a class written by name`)
+                .primary(sp, "the compiler makes this type from the class's fields")
+                .note("`Partial`, `Pick`, `Omit` and `Record` make data classes before the program is checked: their type arguments must be classes and names written out, not type parameters"),
+        )
+        return Ty.Err
+    }
+    return null
+}
+
+// The fields of class type `t` others may see (no hidden ones), as `fieldsOf` lists them.
+export function reflectFields(c: Checker, t: Ty): FieldDesc[] || null {
+    let name = ""
+    let args: Ty[] = []
+    switch (t) {
+        case Ty.Struct(n):
+            name = n
+            break
+        case Ty.App(n, xs):
+            if (isTuple(n) || n == "Map" || n == "Set") { return null }
+            name = n
+            args = xs
+            break
+        default:
+            return null
+    }
+    const si = c.info.structs.get(name)
+    if (si == null) { return null }
+    if (si.variants != null) {
+        return null
+    }
+    const map: Map<string, Ty> = new Map()
+    for (let k = 0; k < si.tparams.length && k < args.length; k += 1) { map.set(si.tparams[k], args[k]) }
+    const out: FieldDesc[] = []
+    for (const (f, ty0) of si.fields) {
+        if (f.startsWith("__")) {
+            continue
+        }
+        const rule = c.cls.rules.get(pairKey(name, f))
+        if (rule != null && rule.isPrivate) {
+            continue
+        }
+        const ty = if (map.size == 0) { ty0 } else { subst(ty0, map) }
+        out.push(FieldDesc { name: f, ty: ty, optional: c.cls.defaults.has(pairKey(name, f)), readonly: rule != null && rule.readonly })
+    }
+    return out
+}
+
+// `fieldsOf<P>()` / `kindOf<T>()` (called from `call`).
+export function reflectBuiltin(c: Checker, e: Expr, which: string, expected: Ty || null): Ty {
+    const id = e.id
+    const sp = e.span
+    if (!(e.kind is ExprKind.Call)) { panic("unreachable") }
+    let given = 0
+    if (e.kind is ExprKind.Call(_, args)) {
+        given = args.length
+        for (const a of args) {
+            c.expr(a.value, null)
+        }
+    }
+    const tys = c.typeArgs.get(id) ?? noTypes()
+    if (tys.length != 1 || given != 0) {
+        c.err(
+            Diagnostic.error("E0478", `\`${which}\` takes one type and no arguments`)
+                .primary(sp, "for example: `fieldsOf<Point>()`")
+                .note(`\`${which}<T>()\` is worked out while compiling, from the type \`T\``),
+        )
+        return Ty.Err
+    }
+    const t = c.resolve(tys[0])
+    if (t is Ty.Err) {
+        return Ty.Err
+    }
+    if (hasParam(t)) {
+        c.err(
+            Diagnostic.error("E0478", `\`${which}<${demangle(t.show())}>()\` needs a type that is known here`)
+                .primary(sp, "of a type parameter")
+                .note("in a generic function, the compiler makes a copy for each type the function is called with; a method of a generic class is not copied")
+                .help("move the code into a generic function: `function f<T>(x: T)`"),
+        )
+        return Ty.Err
+    }
+    const at = span(sp.file, sp.lo, sp.lo)
+    if (which == "kindOf") {
+        e.kind = ExprKind.Str(kindOf(t, c.info))
+        return c.exprInner(e, expected)
+    }
+    const fields = reflectFields(c, t)
+    if (fields == null) {
+        const s = demangle(t.show())
+        c.err(Diagnostic.error("E0478", `\`fieldsOf\` needs a class, not \`${s}\``).primary(sp, "not a class"))
+        return Ty.Err
+    }
+    const items: Expr[] = []
+    for (const f of fields) { items.push(fieldInfo(c, f, at)) }
+    e.kind = ExprKind.Array(items)
+    const want = Ty.Array(Ty.Struct(FIELD_INFO))
+    return c.exprInner(e, want)
+}
+
+// `FieldInfo { name: "x", type: "number", ... }`.
+function fieldInfo(c: Checker, f: FieldDesc, at: Span): Expr {
+    const kind = kindOf(f.ty, c.info)
+    const text = typeTextOf(f.ty)
+    const vals: (string, ExprKind)[] = [("name", ExprKind.Str(f.name)), ("type", ExprKind.Str(text)), ("kind", ExprKind.Str(kind)), ("optional", ExprKind.Bool(f.optional)), ("readonly", ExprKind.Bool(f.readonly))]
+    const fields: (Ident, Expr)[] = []
+    for (const (n, k) of vals) { fields.push((Ident { name: n, span: at }, c.node(at, k))) }
+    return c.node(at, ExprKind.StructLit(Ident { name: FIELD_INFO, span: at }, fields))
+}
+
+// A copy of `b` with new ids (and its type arguments, `===` and `switch` facts under them).
+function reflectCopyBlock(c: Checker, b: Block): Block {
+    const copy = b.copy()
+    const next = NextId { id: c.nextId }
+    const r = Renumber { next: next }
+    walkBody(copy, r)
+    c.nextId = next.id
+    reflectMoved(c, r.moved)
+    return copy
+}
+
+function reflectMoved(c: Checker, moved: (NodeId, NodeId)[]) {
+    const map: Map<integer, integer> = new Map()
+    for (const (a, b) of moved) { map.set(a, b) }
+    for (const (old, nw) of moved) {
+        const list = c.typeArgs.get(old)
+        if (list != null) {
+            c.typeArgs.set(nw, copyTypes(list))
+        }
+        const sp = c.strictEqs.get(old)
+        if (sp != null) {
+            c.strictEqs.set(nw, sp)
+        }
+        const m = c.switches.get(old)
+        if (m != null) {
+            const falls: (NodeId, Span, boolean)[] = []
+            for (const (b, s, v) of m.falls) { falls.push((map.get(b) ?? b, s, v)) }
+            c.switches.set(nw, SwitchMeta { hasDefault: m.hasDefault, falls: falls })
+        }
+        if (c.refl.fieldIndex.has(old)) {
+            c.refl.fieldIndex.add(nw)
+        }
+    }
+}
+
+function comptimeNothing(c: Checker, s: Stmt, sp: Span): boolean {
+    const b = c.node(sp, ExprKind.Block(Block { stmts: [], tail: null, span: sp }))
+    s.kind = StmtKind.Expr(b)
+    return c.stmt(s)
+}
+
+// `comptime for (const f of fieldsOf<P>()) { ... }`: one copy of the body per field (called from `stmt`);
+// `null` when `s` is another statement.
+export function comptimeFor(c: Checker, s: Stmt): boolean || null {
+    if (!(s.kind is StmtKind.For)) { return null }
+    if (s.kind is StmtKind.For(_, _, variable, iter, body, sp)) {
+        if (!(iter.kind is ExprKind.Call)) { return null }
+        if (iter.kind is ExprKind.Call(callee, args)) {
+            let isFor = false
+            if (callee.kind is ExprKind.Ident(n)) { isFor = n == COMPTIME_FOR }
+            if (!isFor || args.length != 1) {
+                return null
+            }
+            return comptimeForOf(c, s, variable, args[0].value, body, sp)
+        }
+    }
+    return null
+}
+
+function comptimeForOf(c: Checker, s: Stmt, variable: Ident, src: Expr, body0: Block, sp: Span): boolean {
+    let targ: TypeExpr[] || null = null
+    if (src.kind is ExprKind.Call(callee, args)) {
+        if (callee.kind is ExprKind.Ident(n)) {
+            if (n == "fieldsOf" && args.length == 0 && c.lookup("fieldsOf") == null) {
+                const ts = c.typeArgs.get(src.id)
+                if (ts != null && ts.length == 1) { targ = copyTypes(ts) }
+            }
+        }
+    }
+    if (targ == null) {
+        c.err(
+            Diagnostic.error("E0479", "a `comptime for` loops over the fields of a type")
+                .primary(src.span, "not `fieldsOf<T>()`")
+                .help("write `comptime for (const f of fieldsOf<Point>()) { ... }`; for other values, use a plain `for`"),
+        )
+        return comptimeNothing(c, s, sp)
+    }
+    if (variable.name.startsWith("__")) {
+        c.err(Diagnostic.error("E0479", "the variable of a `comptime for` is written without a type or pattern").primary(variable.span, "write `const f`").help("`f` is a `FieldInfo`: `f.name`, `f.type`, `f.kind`, `f.optional`, `f.readonly`"))
+        return comptimeNothing(c, s, sp)
+    }
+    const t = c.resolve(targ[0])
+    if (t is Ty.Err) {
+        return comptimeNothing(c, s, sp)
+    }
+    if (hasParam(t)) {
+        c.err(
+            Diagnostic.error("E0479", "a `comptime for` needs a type that is known here")
+                .primary(src.span, "the fields of a type parameter")
+                .note("in a generic function, the compiler makes a copy for each type the function is called with; a method of a generic class is not copied")
+                .help("move the code into a generic function: `function f<T>(x: T)`"),
+        )
+        return comptimeNothing(c, s, sp)
+    }
+    const fields = reflectFields(c, t)
+    if (fields == null) {
+        const shownT = demangle(t.show())
+        c.err(Diagnostic.error("E0478", `\`fieldsOf\` needs a class, not \`${shownT}\``).primary(src.span, "not a class"))
+        return comptimeNothing(c, s, sp)
+    }
+    const leaves = leavesLoop(body0)
+    if (leaves != null) {
+        c.err(
+            Diagnostic.error("E0479", "a `comptime for` cannot `break` or `continue`")
+                .primary(leaves, "the body is copied once per field: there is no loop to leave")
+                .help("test the field with `if (comptime f.name == \"x\")` instead"),
+        )
+        return comptimeNothing(c, s, sp)
+    }
+    const variableName = variable.name
+    const body = body0.copy()
+    // `let p: P` without a value, then `p[f.name] = ...`: `p` starts as a P of zeros
+    const stmts: Stmt[] = []
+    for (const v of assignedByName(body, variableName)) {
+        const vv = c.lookup(v)
+        if (vv == null) { continue }
+        const vty = vv.ty
+        const vspan = vv.span
+        if (sameTy(vty, t) && c.refl.unset.has(spanKey(vspan))) {
+            c.refl.unset.delete(spanKey(vspan))
+            const zero = zeroOf(c, t, sp, 0)
+            if (zero != null) {
+                const target = c.node(sp, ExprKind.Ident(v))
+                stmts.push(Stmt { kind: StmtKind.Assign(null, target, zero, sp) })
+            }
+        }
+    }
+    // A compile-time site that uses `f` would be worked out once for all the copies
+    const before = sitesUsing(body, IdentIs { name: variableName })
+    let refused = false
+    for (const f of fields) {
+        const copy = reflectCopyBlock(c, body)
+        const kind = kindOf(f.ty, c.info)
+        const text = typeTextOf(f.ty)
+        const next = NextId { id: c.nextId }
+        const sub = Subst { variable: variableName, f: f, kind: kind, text: text, next: next }
+        walkBody(copy, sub)
+        c.nextId = next.id
+        for (const i of sub.index) { c.refl.fieldIndex.add(i) }
+        sub.index = []
+        if (before.size > 0 && !refused) {
+            const bad = sharedSites(c, copy, before)
+            if (bad.length > 0) {
+                refused = true
+                refuseShared(c, bad, `\`${variableName}\`, the field of the \`comptime for\``)
+            }
+        }
+        const bsp = copy.span
+        stmts.push(Stmt { kind: StmtKind.Expr(c.node(bsp, ExprKind.Block(copy))) })
+    }
+    const whole = c.node(sp, ExprKind.Block(Block { stmts: stmts, tail: null, span: sp }))
+    s.kind = StmtKind.Expr(whole)
+    const mark = c.diags.length
+    const r = c.stmt(s)
+    reflectDedupe(c, mark, null)
+    return r
+}
+
+// The errors after `mark` once each (a copy per field or type repeats them), with a note.
+function reflectDedupe(c: Checker, mark: integer, note: string || null) {
+    const seen: Set<string> = new Set()
+    const key = (d: Diagnostic): string => {
+        const p = d.primarySpan()
+        return `${d.code}\u{0}${if (p != null) { spanKey(p) } else { "-" }}\u{0}${d.msg}`
+    }
+    for (let k = 0; k < mark && k < c.diags.length; k += 1) { seen.add(key(c.diags[k])) }
+    const kept: Diagnostic[] = []
+    for (let k = 0; k < c.diags.length; k += 1) {
+        const d = c.diags[k]
+        if (k < mark) {
+            kept.push(d)
+            continue
+        }
+        const kk = key(d)
+        if (!seen.has(kk)) {
+            seen.add(kk)
+            kept.push(d)
+        }
+    }
+    c.diags = kept
+    if (note != null) {
+        const start = if (mark < c.diags.length) { mark } else { c.diags.length }
+        for (let k = start; k < c.diags.length; k += 1) {
+            const d = c.diags[k]
+            if (!d.notes.includes(note)) {
+                d.notes.push(note)
+            }
+        }
+    }
+}
+
+// A value of type `t` made of zeros (`0`, `""`, `false`, `[]`, `null`, empty maps and sets, objects of
+// zeros); fields with a default value get it.
+function zeroOf(c: Checker, t: Ty, sp0: Span, depth: integer): Expr || null {
+    if (depth > 16) {
+        return null
+    }
+    // A class of another file, named by code the compiler writes: `checkVisible`
+    const sp = span(sp0.file, sp0.lo, sp0.lo)
+    c.refl.putSpans.add(spanKey(sp))
+    let kind = ExprKind.Null
+    switch (t) {
+        case Ty.Int: kind = ExprKind.Int(0); break
+        case Ty.Num(k): kind = if (k.isFloat()) { ExprKind.Float(0.0) } else { ExprKind.Int(0) }; break
+        case Ty.Float: kind = ExprKind.Float(0.0); break
+        case Ty.Bool: kind = ExprKind.Bool(false); break
+        case Ty.Str: kind = ExprKind.Str(""); break
+        case Ty.Array(_): kind = ExprKind.Array([]); break
+        case Ty.Nullable(_): kind = ExprKind.Null; break
+        case Ty.Enum(_):
+            const p = c.placeholder(t, sp)
+            if (p is ExprKind.Null) { return null }
+            kind = p
+            break
+        case Ty.App(n, _):
+            if (n == "Map" || n == "Set") {
+                kind = ExprKind.New(Ident { name: n, span: sp }, [])
+                break
+            }
+            const k = zeroObject(c, t, n, sp, depth)
+            if (k == null) { return null }
+            kind = k
+            break
+        case Ty.Struct(n):
+            const k = zeroObject(c, t, n, sp, depth)
+            if (k == null) { return null }
+            kind = k
+            break
+        default:
+            return null
+    }
+    return c.node(sp, kind)
+}
+
+function zeroObject(c: Checker, t: Ty, n: string, sp: Span, depth: integer): ExprKind || null {
+    const fields = reflectFields(c, t)
+    if (fields == null) { return null }
+    const si = c.info.structs.get(n)
+    if (si == null) { return null }
+    // A field the program cannot see has no zero to give
+    for (const (f, _) of si.fields) {
+        if (!fields.some((d) => d.name == f) && !c.cls.defaults.has(pairKey(n, f))) {
+            return null
+        }
+    }
+    const out: (Ident, Expr)[] = []
+    for (const f of fields) {
+        if (f.optional) { continue }
+        const z = zeroOf(c, f.ty, sp, depth + 1)
+        if (z == null) { return null }
+        out.push((Ident { name: f.name, span: sp }, z))
+    }
+    return ExprKind.StructLit(Ident { name: n, span: sp }, out)
+}
+
+// `if (comptime c)` whose condition is made of literals and `kindOf<T>()`: only the side it picks (called
+// from `exprInner`); `null` when the condition is something else.
+export function comptimeIf(c: Checker, e: Expr, expected: Ty || null): Ty || null {
+    if (!(e.kind is ExprKind.If)) { return null }
+    if (e.kind is ExprKind.If(cond, then, els)) {
+        if (!(cond.kind is ExprKind.Call)) { return null }
+        if (cond.kind is ExprKind.Call(callee, args)) {
+            let isComptime = false
+            if (callee.kind is ExprKind.Ident(n)) { isComptime = n == COMPTIME }
+            if (!isComptime || args.length != 1) {
+                return null
+            }
+            const v = fold(c, args[0].value)
+            if (v == null) { return null }
+            if (!(v is Val.Bool)) { return null }
+            if (v is Val.Bool(yes)) {
+                e.kind = ExprKind.Null
+                if (yes) {
+                    e.kind = ExprKind.Block(then)
+                } else if (els != null) {
+                    e.kind = els.kind
+                } else {
+                    e.kind = ExprKind.Block(Block { stmts: [], tail: null, span: e.span })
+                }
+                return c.exprInner(e, expected)
+            }
+        }
+    }
+    return null
+}
+
+// The value of a condition made of literals, `==`, `!=`, `&&`, `||`, `!` and `kindOf<T>()`.
+function fold(c: Checker, e: Expr): Val || null {
+    switch (e.kind) {
+        case ExprKind.Bool(b): return Val.Bool(b)
+        case ExprKind.Str(s): return Val.Str(s)
+        case ExprKind.Int(n): return Val.Int(n)
+        case ExprKind.Unary(op, x):
+            if (op != UnOp.Not) { return null }
+            const v = fold(c, x)
+            if (v != null && v is Val.Bool(b)) { return Val.Bool(!b) }
+            return null
+        case ExprKind.Binary(op, a, b):
+            if (op == BinOp.Eq || op == BinOp.Ne) {
+                const x = fold(c, a)
+                if (x == null) { return null }
+                const y = fold(c, b)
+                if (y == null) { return null }
+                let same = false
+                if (x is Val.Str(p) && y is Val.Str(q)) {
+                    same = p == q
+                } else if (x is Val.Int(p) && y is Val.Int(q)) {
+                    same = p == q
+                } else if (x is Val.Bool(p) && y is Val.Bool(q)) {
+                    same = p == q
+                } else {
+                    return null
+                }
+                return Val.Bool(if (op == BinOp.Eq) { same } else { !same })
+            }
+            if (op == BinOp.And || op == BinOp.Or) {
+                const x = fold(c, a)
+                if (x == null) { return null }
+                const y = fold(c, b)
+                if (y == null) { return null }
+                if (x is Val.Bool(p) && y is Val.Bool(q)) {
+                    return Val.Bool(if (op == BinOp.And) { p && q } else { p || q })
+                }
+                return null
+            }
+            return null
+        case ExprKind.Call(callee, args):
+            let isKind = false
+            if (callee.kind is ExprKind.Ident(n)) { isKind = n == "kindOf" }
+            if (!(args.length == 0 && isKind && c.lookup("kindOf") == null && !c.info.fns.has("kindOf"))) { return null }
+            const tys = c.typeArgs.get(e.id)
+            if (tys == null) { return null }
+            if (tys.length != 1) {
+                return null
+            }
+            const mark = c.diags.length
+            const t = c.resolve(tys[0])
+            if (t is Ty.Err || hasParam(t)) {
+                while (c.diags.length > mark) { c.diags.pop() }
+                return null
+            }
+            return Val.Str(kindOf(t, c.info))
+        default:
+            return null
+    }
+}
+
+// Is `t`, without `|| null`, an object type, and not a `Map`.
+function objectLike(bt: Ty): boolean {
+    const nn = nonNull(bt)
+    if (!(nn is Ty.Struct || nn is Ty.App)) { return false }
+    if (bt is Ty.App(n, _)) { return n != "Map" }
+    return true
+}
+
+// `obj[f.name]` of an unrolled `comptime for`, when `obj` is an object: `obj.x` (called from `exprInner`'s
+// `Index` arm with the type of `obj`).
+export function reflectIndex(c: Checker, e: Expr, bt: Ty, expected: Ty || null): Ty || null {
+    if (!c.refl.fieldIndex.has(e.id) || !objectLike(bt)) {
+        return null
+    }
+    const k = e.kind
+    e.kind = ExprKind.Null
+    if (k is ExprKind.Index(base, idx)) {
+        if (idx.kind is ExprKind.Str(f)) {
+            e.kind = ExprKind.Field(base, Ident { name: f, span: idx.span })
+            return c.exprInner(e, expected)
+        }
+    }
+    panic("unreachable")
+}
+
+// `obj[f.name] = v` of an unrolled `comptime for`, when `obj` is an object: `obj.x = v` (called from `stmt`).
+export function reflectAssign(c: Checker, s: Stmt): boolean || null {
+    if (!(s.kind is StmtKind.Assign)) { return null }
+    if (s.kind is StmtKind.Assign(_, target, _, _)) {
+        if (!c.refl.fieldIndex.has(target.id)) {
+            return null
+        }
+        if (!(target.kind is ExprKind.Index)) { return null }
+        if (target.kind is ExprKind.Index(base, idx)) {
+            const mark = c.diags.length
+            const bt = c.expr(base, null)
+            while (c.diags.length > mark) { c.diags.pop() }
+            if (!objectLike(bt)) {
+                c.refl.fieldIndex.delete(target.id)
+                return c.stmt(s)
+            }
+            target.kind = ExprKind.Null
+            if (idx.kind is ExprKind.Str(f)) {
+                target.kind = ExprKind.Field(base, Ident { name: f, span: idx.span })
+            } else {
+                panic("unreachable")
+            }
+            c.refl.fieldIndex.delete(target.id)
+            return c.stmt(s)
+        }
+    }
+    return null
+}
+
+// Is `name` a template (`findTemplates`)?
+export function isTemplate(c: Checker, name: string): boolean => c.refl.on && c.refl.templates.has(name)
+
+// Is `f` the declaration of a template (not a method of the same name)?
+export function isTemplateDecl(c: Checker, f: FnDecl): boolean {
+    if (!c.refl.on) { return false }
+    const t = c.refl.templates.get(f.name.name)
+    return t != null && t.name.span == f.name.span
+}
+
+class Sites implements VisitMut {
+    declare {
+        conds: Set<integer> = new Set()
+        found: (NodeId, Span, boolean, Expr)[] = []
+    }
+    function expr(e: Expr) {
+        if (e.kind is ExprKind.If(cond, _, _)) {
+            self.conds.add(cond.id)
+        }
+        if (comptimeSite(e)) {
+            let arg = e.copy()
+            if (e.kind is ExprKind.Call(_, args)) {
+                if (args.length == 1) { arg = args[0].value.copy() }
+            }
+            self.found.push((e.id, e.span, self.conds.has(e.id), arg))
+        }
+    }
+}
+
+// The compile-time sites of `b` that `mentions` and that are not an `if (comptime ...)` condition
+// `comptimeIf` works out: their value would be worked out once for every copy.
+function sharedSites(c: Checker, b: Block, before: Set<integer>): Span[] {
+    const copy = b.copy()
+    const s = Sites {}
+    walkBody(copy, s)
+    const bad: Span[] = []
+    for (const (id, sp, cond, arg) of s.found) {
+        if (!before.has(id)) {
+            continue
+        }
+        if (cond && fold(c, arg) != null) {
+            continue
+        }
+        bad.push(sp)
+    }
+    return bad
+}
+
+interface ExprTest {
+    function test(e: Expr): boolean
+}
+
+class IdentIs implements ExprTest {
+    declare {
+        name: string
+    }
+    function test(e: Expr): boolean {
+        if (e.kind is ExprKind.Ident(n)) { return n == self.name }
+        return false
+    }
+}
+
+// A name of `names`, or an expression whose type arguments name one: `reflectInstance`.
+class UsesParams implements ExprTest {
+    declare {
+        names: Set<string>
+        typed: Set<integer>
+    }
+    function test(e: Expr): boolean {
+        if (e.kind is ExprKind.Ident(n)) {
+            if (self.names.has(n)) { return true }
+        }
+        return self.typed.has(e.id)
+    }
+}
+
+class FindSites implements VisitMut {
+    declare {
+        uses: ExprTest
+        found: Set<integer> = new Set()
+    }
+    function expr(e: Expr) {
+        if (comptimeSite(e) && exprAny(e, (x: Expr): boolean => self.uses.test(x))) {
+            self.found.add(e.id)
+        }
+    }
+}
+
+// The ids of the compile-time sites of `b` whose expression `uses`.
+function sitesUsing(b: Block, uses: ExprTest): Set<integer> {
+    const copy = b.copy()
+    const f = FindSites { uses: uses }
+    walkBody(copy, f)
+    return f.found
+}
+
+function refuseShared(c: Checker, spans: Span[], what: string) {
+    for (const sp of spans) {
+        c.err(
+            Diagnostic.error("E0479", `this compile-time value depends on ${what}`)
+                .primary(sp, "worked out once, but each copy would need its own value")
+                .help("make it a plain `const`: in each copy it is a value of its own"),
+        )
+    }
+}
+
+// A call of a template, checked against its generic signature (`t` is what that gave): the call goes to the
+// copy for its types instead (called from `call`).
+export function templateCall(c: Checker, e: Expr, name: string, sig: FnSig, t: Ty, expected: Ty || null): Ty {
+    const id = e.id
+    if (!(e.kind is ExprKind.Call)) { return t }
+    if (e.kind is ExprKind.Call(callee, args)) {
+        const map: Map<string, Ty> = new Map()
+        const tys = c.typeArgs.get(id)
+        if (tys != null) {
+            if (tys.length == sig.tparams.length) {
+                for (let k = 0; k < tys.length; k += 1) {
+                    const r = c.resolve(tys[k])
+                    map.set(sig.tparams[k].0, r)
+                }
+            }
+        }
+        for (let k = 0; k < args.length; k += 1) {
+            const at = c.info.types.get(args[k].value.id)
+            if (k < sig.params.length && at != null) {
+                unify(sig.params[k].1, at, map)
+            }
+        }
+        if (expected != null && !expected.lenient() && !(expected is Ty.Void)) {
+            unify(sig.ret, expected, map)
+        }
+        const types: Ty[] = []
+        for (const (p, _) of sig.tparams) {
+            const x = map.get(p)
+            if (x != null && x is Ty.Err) {
+                return Ty.Err
+            }
+            if (x != null && !hasParam(x) && !(x is Ty.Infer) && !(x is Ty.Null)) {
+                types.push(x)
+            } else if (x != null && hasParam(x)) {
+                const shownName = demangle(name)
+                c.err(
+                    Diagnostic.error("E0485", `\`${shownName}\` is called with a type parameter here`)
+                        .primary(callee.span, "the type is not known in this code")
+                        .note(`\`${shownName}\` looks at the fields of its type parameter: the compiler makes a copy of it for each type; a method of a generic class is not copied`)
+                        .help("call it from a generic function (`function f<T>(x: T)`), which is copied too"),
+                )
+                return Ty.Err
+            } else {
+                const shownName = demangle(name)
+                c.err(
+                    Diagnostic.error("E0368", `cannot tell which type \`${p}\` of \`${shownName}\` is`)
+                        .primary(callee.span, "the type parameter is not determined by the arguments")
+                        .help(`write it: \`${shownName}<Point>(...)\``),
+                )
+                return Ty.Err
+            }
+        }
+        const inst = reflectInstance(c, name, types, callee.span)
+        if (inst == null) { return Ty.Err }
+        const isig = c.info.fns.get(inst) ?? sig
+        if (callee.kind is ExprKind.Ident(_)) {
+            callee.kind = ExprKind.Ident(inst)
+        }
+        c.typeArgs.delete(id)
+        c.info.calls.set(id, CallKind.Fn(inst))
+        let callees = c.callGraph.get(c.curKey)
+        if (callees == null) {
+            callees = new Set()
+            c.callGraph.set(c.curKey, callees!)
+        }
+        callees!.add(inst)
+        // The copy's parameters may be narrower than the generic ones: `keyof P`
+        if (!sig.variadic) {
+            const checks: (Ty, Ty, Span)[] = []
+            for (let k = 0; k < args.length && k < isig.params.length; k += 1) {
+                const at = c.info.types.get(args[k].value.id)
+                if (at != null) { checks.push((isig.params[k].1, at, args[k].value.span)) }
+            }
+            for (const (pt, at, sp) of checks) {
+                if (!compat(pt, at)) {
+                    c.mismatch(pt, at, sp, null)
+                }
+            }
+        }
+        return isig.ret
+    }
+    return t
+}
+
+class Put implements VisitMut {
+    declare {
+        subs: Map<string, TypeExpr>
+    }
+    function ty(t: TypeExpr) {
+        t.set(put(t, self.subs))
+    }
+}
+
+// The copy of template `name` for `types` (made once; checked by `reflectFinish`).
+function reflectInstance(c: Checker, name: string, types: Ty[], at: Span): string || null {
+    const shownTypes: string[] = []
+    for (const t of types) { shownTypes.push(t.show()) }
+    const key1 = shownTypes.join(", ")
+    const key = pairKey(name, key1)
+    const have = c.refl.instances.get(key)
+    if (have != null) {
+        return have
+    }
+    if (c.refl.instances.size >= INSTANCE_LIMIT) {
+        const shownName = demangle(name)
+        c.err(Diagnostic.error("E0485", `\`${shownName}\` is copied for more than ${INSTANCE_LIMIT} types`).primary(at, "one more here").note("a function that calls itself with a bigger type each time (`T` then `T[]`) never ends"))
+        return null
+    }
+    const tmpl0 = c.refl.templates.get(name)
+    if (tmpl0 == null) { return null }
+    const tmpl = tmpl0.copy()
+    const tmplParams: string[] = []
+    for (const (t, _) of tmpl.tparams) { tmplParams.push(t.name) }
+    const tmplBody = tmpl.body.copy()
+    const demangled: string[] = []
+    for (const t of types) { demangled.push(demangle(t.show())) }
+    const shown = `${demangle(name)}<${demangled.join(", ")}>`.replaceAll("\"", "'")
+    const inst = hiddenName(`${name}<${key1}>`, shown)
+    c.refl.instances.set(key, inst)
+    const f = tmpl
+    f.name.name = inst
+    // The types put in for the type parameters are written at a place of their own
+    const sp = span(f.name.span.file, f.name.span.lo, f.name.span.lo)
+    c.refl.putSpans.add(spanKey(sp))
+    const subs: Map<string, TypeExpr> = new Map()
+    for (let k = 0; k < f.tparams.length && k < types.length; k += 1) { subs.set(f.tparams[k].0.name, decided.typeExpr(types[k], sp)) }
+    f.tparams = []
+    // The types of the copy: in the signature, in the body and at calls inside it
+    for (const p of f.params) {
+        const t = p.ty
+        if (t != null) {
+            p.ty = put(t, subs)
+        }
+    }
+    const r0 = f.ret
+    if (r0 != null) {
+        f.ret = put(r0, subs)
+    }
+    const next = NextId { id: c.nextId }
+    const r = Renumber { next: next }
+    for (const p of f.params) {
+        const d = p.default
+        if (d != null) {
+            walkExpr(d, r)
+        }
+    }
+    walkBody(f.body, r)
+    c.nextId = next.id
+    const moved = r.moved
+    reflectMoved(c, moved)
+    for (const (_, nw) of moved) {
+        const list = c.typeArgs.get(nw)
+        if (list != null) {
+            for (let k = 0; k < list.length; k += 1) {
+                list[k] = put(list[k], subs)
+            }
+        }
+    }
+    walkBody(f.body, Put { subs: subs })
+    // A compile-time site that uses a type parameter would be worked out once for all the copies
+    if (!c.refl.siteChecked.has(name)) {
+        c.refl.siteChecked.add(name)
+        const names: Set<string> = new Set()
+        for (const p of tmplParams) { names.add(p) }
+        const typed: Set<integer> = new Set()
+        for (const (tid, ts) of c.typeArgs) {
+            if (ts.some((t) => mentions(t, names))) { typed.add(tid) }
+        }
+        const before = sitesUsing(tmplBody, UsesParams { names: names, typed: typed })
+        if (before.size > 0) {
+            const bad = sharedSites(c, f.body, before)
+            const what = `the type parameter${if (names.size == 1) { "" } else { "s" }} of \`${demangle(name)}\``
+            refuseShared(c, bad, what)
+        }
+    }
+    const sig = c.sigOf(f, null)
+    c.info.fns.set(inst, sig)
+    c.refl.pending.push((f, shown))
+    return inst
+}
+
+// After the bodies (`program`, 7b): the copies of templates checked and added to the program, the templates
+// left out of it, `Readonly<P>` checked.
+export function reflectFinish(c: Checker, prog: Program) {
+    if (!c.refl.on) {
+        return
+    }
+    while (c.refl.pending.length > 0) {
+        const (f, shown) = c.refl.pending[0]
+        c.refl.pending.remove(0)
+        const sig0 = c.info.fns.get(f.name.name)
+        if (sig0 == null) { continue }
+        const sig = sig0.copy()
+        const outer = c.curKey
+        c.curKey = f.name.name
+        const mark = c.diags.length
+        c.fnBody(f, sig, null)
+        c.curKey = outer
+        reflectDedupe(c, mark, `in \`${shown}\`, the copy the compiler made for this type`)
+        prog.items.push(Item.Fn(f))
+    }
+    if (c.refl.templates.size > 0) {
+        templateValues(c, prog)
+    }
+    const templates = c.refl.templates
+    c.refl.templates = new Map()
+    const kept: Item[] = []
+    for (const it of prog.items) {
+        let drop = false
+        if (it is Item.Fn(f)) {
+            const t = templates.get(f.name.name)
+            drop = t != null && t.name.span == f.name.span
+        }
+        if (!drop) { kept.push(it) }
+    }
+    prog.items = kept
+    for (const (n, _) of templates) {
+        c.info.fns.delete(n)
+    }
+    c.refl.templates = templates
+    readonlyCheck(c, prog)
+}
+
+class ReadonlyWalk implements VisitMut {
+    declare {
+        info: Info
+        vars: Set<string>
+        fns: Set<string>
+        fields: Set<string>
+        found: (Span, string, string)[] = []
+    }
+
+    // Is `e` a place declared `Readonly<...>`?
+    function ro(e: Expr): string || null {
+        switch (e.kind) {
+            case ExprKind.Ident(n):
+                const d = self.info.defs.get(e.id)
+                if (d != null && self.vars.has(spanKey(d))) { return demangle(n) }
+                return null
+            case ExprKind.Field(b, f):
+                const bt = nonNull(self.info.ty(b.id))
+                let cn: string || null = null
+                if (bt is Ty.Struct(x)) {
+                    cn = x
+                } else if (bt is Ty.App(x, _)) {
+                    cn = x
+                }
+                if (cn == null) { return null }
+                return if (self.fields.has(pairKey(cn, f.name))) { f.name } else { null }
+            case ExprKind.Call(callee, _):
+                if (callee.kind is ExprKind.Ident(n)) {
+                    if (self.fns.has(n)) { return `${demangle(n)}()` }
+                }
+                return null
+            case ExprKind.Binary(op, a, _):
+                if (op == BinOp.Coalesce) { return self.ro(a) }
+                return null
+            default:
+                return null
+        }
+    }
+
+    function stmt(s: Stmt) {
+        switch (s.kind) {
+            case StmtKind.Assign(_, target, _, _):
+                if (target.kind is ExprKind.Field(base, f)) {
+                    const text = self.ro(base)
+                    if (text != null) {
+                        self.found.push((target.span, text, f.name))
+                    }
+                }
+                break
+            case StmtKind.Let(_, _, name, ty, value, _):
+                if (ty == null && self.ro(value) != null) {
+                    self.vars.add(spanKey(name.span))
+                }
+                break
+            default:
+                break
+        }
+    }
+}
+
+// `p.x = v` where `p` was declared `Readonly<P>` (a variable, a parameter, a field, the result of a
+// function): E0382.
+function readonlyCheck(c: Checker, prog: Program) {
+    if (c.refl.roVars.size == 0 && c.refl.roFns.size == 0 && c.refl.roFields.size == 0) {
+        return
+    }
+    const vars: Set<string> = new Set()
+    for (const v of c.refl.roVars.values()) { vars.add(v) }
+    const w = ReadonlyWalk { info: c.info, vars: vars, fns: c.refl.roFns, fields: c.refl.roFields }
+    walkProgramExprs(prog, w)
+    for (const (sp, text, f) of w.found) {
+        c.err(
+            Diagnostic.error("E0382", `cannot assign to \`${text}.${f}\`: \`${text}\` is \`Readonly\``)
+                .primary(sp, "assigned here")
+                .note("a place declared `Readonly<P>` (a variable, a parameter, a field, a result) gives the object to read only; the object itself may still change through other names")
+                .help("declare it as `P` to change the object here, or make a copy: `{ ...p, x: 1 }`"),
+        )
+    }
+}
+
+// A value `fold` worked out.
+enum Val {
+    Bool(value: boolean)
+    Str(value: string)
+    Int(value: integer)
+}
+
+// Does `t` hold a type parameter?
+function hasParam(t: Ty): boolean {
+    switch (t) {
+        case Ty.Param(_, _): return true
+        case Ty.Array(x): return hasParam(x)
+        case Ty.Nullable(x): return hasParam(x)
+        case Ty.Ptr(x): return hasParam(x)
+        case Ty.App(_, xs): return xs.some((x) => hasParam(x))
+        case Ty.Union(xs): return xs.some((x) => hasParam(x))
+        case Ty.Fn(ps, r): return ps.some((x) => hasParam(x)) || hasParam(r)
+        case Ty.FnPtr(ps, r): return ps.some((x) => hasParam(x)) || hasParam(r)
+        default: return false
+    }
+}
+
+function paramNames(t: Ty, out: Set<string>) {
+    switch (t) {
+        case Ty.Param(n, _): out.add(n); break
+        case Ty.Array(x): paramNames(x, out); break
+        case Ty.Nullable(x): paramNames(x, out); break
+        case Ty.Ptr(x): paramNames(x, out); break
+        case Ty.App(_, xs):
+            for (const x of xs) { paramNames(x, out) }
+            break
+        case Ty.Union(xs):
+            for (const x of xs) { paramNames(x, out) }
+            break
+        case Ty.Fn(ps, r):
+            for (const x of ps) { paramNames(x, out) }
+            paramNames(r, out)
+            break
+        case Ty.FnPtr(ps, r):
+            for (const x of ps) { paramNames(x, out) }
+            paramNames(r, out)
+            break
+        default:
+            break
+    }
+}
+
+// A `break` / `continue` of the loop whose body `b` is (not of a loop inside it).
+function leavesLoop(b: Block): Span || null {
+    for (const s of b.stmts) {
+        const sp = leavesStmt(s)
+        if (sp != null) { return sp }
+    }
+    return null
+}
+
+function leavesStmt(s: Stmt): Span || null {
+    switch (s.kind) {
+        case StmtKind.Break(sp): return sp
+        case StmtKind.Continue(sp): return sp
+        case StmtKind.Try(body, handler, finallyBlock, _):
+            const a = leavesLoop(body)
+            if (a != null) { return a }
+            if (handler != null) {
+                const h = leavesLoop(handler.1)
+                if (h != null) { return h }
+            }
+            if (finallyBlock != null) { return leavesLoop(finallyBlock) }
+            return null
+        case StmtKind.Expr(e): return leavesExpr(e)
+        default: return null
+    }
+}
+
+function leavesExpr(e: Expr): Span || null {
+    switch (e.kind) {
+        case ExprKind.If(_, then, els):
+            const a = leavesLoop(then)
+            if (a != null) { return a }
+            if (els != null) { return leavesExpr(els) }
+            return null
+        case ExprKind.Block(b): return leavesLoop(b)
+        case ExprKind.Match(_, arms):
+            for (const a of arms) {
+                const sp = leavesExpr(a.body)
+                if (sp != null) { return sp }
+            }
+            return null
+        default: return null
+    }
+}
+
+class AssignedByName implements VisitMut {
+    declare {
+        variable: string
+        found: string[] = []
+    }
+    function stmt(s: Stmt) {
+        if (s.kind is StmtKind.Assign(_, target, _, _)) {
+            if (target.kind is ExprKind.Index(base, idx)) {
+                if (base.kind is ExprKind.Ident(v)) {
+                    if (idx.kind is ExprKind.Field(x, p)) {
+                        let isVar = false
+                        if (x.kind is ExprKind.Ident(n)) { isVar = n == self.variable }
+                        if (isVar && p.name == "name" && !self.found.includes(v)) {
+                            self.found.push(v)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The variables `v` with `v[f.name] = ...` in `b` (`f` is the loop variable).
+function assignedByName(b: Block, variable: string): string[] {
+    const copy = b.copy()
+    const f = AssignedByName { variable: variable }
+    walkBody(copy, f)
+    return f.found
+}
+
+// Puts one field's facts into a copy of a `comptime for` body: `f.name` and the others become literals,
+// `obj[f.name]` is marked (`fieldIndex`), `f` alone becomes a `FieldInfo` object.
+class Subst implements VisitMut {
+    declare {
+        variable: string
+        f: FieldDesc
+        kind: string
+        text: string
+        next: NextId
+        index: NodeId[] = []
+    }
+
+    function isVar(e: Expr): boolean {
+        if (e.kind is ExprKind.Ident(n)) { return n == self.variable }
+        return false
+    }
+
+    function prop(p: string): ExprKind || null {
+        switch (p) {
+            case "name": return ExprKind.Str(self.f.name)
+            case "type": return ExprKind.Str(self.text)
+            case "kind": return ExprKind.Str(self.kind)
+            case "optional": return ExprKind.Bool(self.f.optional)
+            case "readonly": return ExprKind.Bool(self.f.readonly)
+            default: return null
+        }
+    }
+
+    function expr(e: Expr) {
+        switch (e.kind) {
+            case ExprKind.Index(_, idx):
+                if (idx.kind is ExprKind.Field(x, p)) {
+                    if (p.name == "name" && self.isVar(x)) {
+                        idx.kind = ExprKind.Str(self.f.name)
+                        self.index.push(e.id)
+                    }
+                }
+                break
+            case ExprKind.Field(x, p):
+                if (self.isVar(x)) {
+                    const k = self.prop(p.name)
+                    if (k != null) {
+                        e.kind = k
+                    }
+                }
+                break
+            case ExprKind.Ident(n):
+                if (n == self.variable) {
+                    const at = e.span
+                    const fields: (Ident, Expr)[] = []
+                    for (const fname of ["name", "type", "kind", "optional", "readonly"]) {
+                        self.next.id += 1
+                        fields.push((Ident { name: fname, span: at }, Expr { id: self.next.id, span: at, kind: self.prop(fname)! }))
+                    }
+                    e.kind = ExprKind.StructLit(Ident { name: FIELD_INFO, span: at }, fields)
+                }
+                break
+            default:
+                break
+        }
+    }
+}
