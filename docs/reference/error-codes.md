@@ -138,7 +138,7 @@ E044. value types), E09.. building for a target, W.... warnings.
 | `E0128` | `return`, `break` or `continue` in a `try` that gives a value |
 | `E0129` | `defer` used wrongly (not a call), or `defer` / `using` outside a function or block |
 | `E0130` | An `operator` method written wrongly |
-| `E0131` | A spelling removed in language 0.7 |
+| `E0131` | A removed spelling (language 0.7, and `from pkg.x` in 0.9) |
 | `E0132` | A `declare` block in the wrong place |
 | `E0133` | A `switch` written wrongly: used as a value, `\|` in a `case`, a second `default:`, a `case` without `:` |
 | `E0134` | A case of a `switch` runs on into a case that names values |
@@ -146,6 +146,7 @@ E044. value types), E09.. building for a target, W.... warnings.
 | `E0136` | A form of TypeScript that Aevium does not have, with the Aevium form to write: `constructor(public x: T)`, a class field `x = 1`, `instanceof`, `Promise<T>` / `new Promise`, `namespace`, `type A = { ... }`, an overload signature without a body, `export default`, `declare const`, a tuple type `[A, B]` |
 | `E0137` | `random.seed` was removed: `internal.random` takes every number from the operating system; for repeatable numbers make a generator, `const rng = random.seeded(42)`, and call `rng.int(1, 7)`, `rng.random()`, ... (the numbers `random.seed(42)` gave). |
 | `E0138` | A library name written the old way: `fs.read_file` is `fs.readFile` since language 0.7; `xs.len()` is `xs.length` (`m.size` for a `Map` or a `Set`), `upper` / `lower` are `toUpperCase` / `toLowerCase`, `contains` is `includes`, `replace` is `replaceAll`, `codeAt` is `codePointAt`, `each` / `any` / `all` are `forEach` / `some` / `every` since language 0.8 |
+| `E0139` | `internal.` and `library.` mixed up: a module of the library folders imported as `internal.<name>` (write `library.<name>`), or one of the language's own as `library.<name>` (language 0.9) |
 | `E0145` | A type parameter limited to more than one interface (no longer given: `T extends A & B` is built) |
 | `E0146` | A generic interface written with a type parameter as the type of a value (no longer given: `c: Container<T>` is built) |
 | `E0147` | Names given by `x is Enum.Variant(a, b)` outside the `&&` chain of an `if` / `while` condition (under `!`, in `\|\|`, in a value), or something other than names in its `( )` |
@@ -326,7 +327,7 @@ E044. value types), E09.. building for a target, W.... warnings.
 | `E0660` | A page built as an app has a script that is JavaScript ([apps](apps.md#mistakes)) |
 | `W0001` | Unreachable case |
 | `W0002` | `${...}` in a quoted string |
-| `W0003` | `??` on a value that is never null |
+| `W0003` | `??` or `?.` on a value that is never null |
 | `W0004` | A method named `destructor` |
 | `W0005` | A line that starts with `-` and does nothing |
 | `W0006` | A `case` that is a plain name of a variable, parameter or local constant (`case limit:`): it takes the value, it does not compare (write `case x if x == limit:`) |
@@ -358,7 +359,7 @@ These codes belong to the groups above; `av explain` explains each of them too:
 | `E0957` | not supported by the wasi target yet (`--os wasi`: stand-alone WebAssembly without a C compiler; the message names the feature, such as `asm` or sockets) |
 | `E0958` | the wasi target could not make the module (a problem in Aevium's own runtime or backend) |
 | `E0959` | several cores (`av_smp_begin`) in an arm64 or x86 program for an operating system: only a kernel (`--freestanding`) can start cores |
-| `E0969` | `-t arm64 --freestanding --boot file.S`: the boot file defines `_start`, which the arm64 target's kernel has itself (a boot file only adds routines; a C-route boot file goes with `-t native`) |
+| `E0969` | `-t arm64 --freestanding --boot file.S`: the boot file defines `_start`, which the arm64 target's kernel has itself (a boot file only adds routines, unless the kernel has `aevium_more`; a C-route boot file goes with `-t native`) |
 | `E0922` | the program cannot be built freestanding |
 | `E0970` | `av build --sign` / `av cert`: the key file cannot sign (unreadable, no key or certificate, they do not belong together, not for code signing, expired) ([tools](tools.md#signing-windows-programs---sign-av-cert)) |
 | `W0010` | a project setting cannot be followed ([projects and settings](projects-and-settings.md#settings-the-compiler-cannot-follow)) |

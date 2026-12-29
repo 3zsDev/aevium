@@ -175,6 +175,11 @@ QEMU `virt`.
 - A kernel has the language, `internal.mem`, `asm`, and the parts of the library written in Aevium alone; `print`
   goes to the program's `aevium_putc`. `internal.json`, `regex`, `text`, `path`, `bits` (but for `band`, `bor`,
   `bxor`, `bnot` and the shifts), `fs`, `time`, `process` and tasks are refused there (E0954).
+- A kernel with `function aevium_more` ([low-level](low-level.md#programs-without-an-operating-system---freestanding))
+  is one with a start file of its own: `--boot start.S` has `_start`, sets up a stack and paging, clears the memory of
+  `.bss` and calls the function `--entry` names. Its heap grows, it may have many stacks and up to 64 cores, and
+  `internal.json`, `regex`, `text`, `path`, `random`, `math` and `bits` work there. Without `--boot` the result is the object
+  file, for `av link`.
 
 ## Stand-alone WebAssembly: `--os wasi`
 
@@ -276,6 +281,9 @@ Microsoft x64 convention (the same convention `fnptr` calls use in this program,
 through `fnptr`s). The heap is a block of the image (`--heap`). `print` calls the program's
 `aevium_putc(c: u8)`, which can write through the firmware's ConOut. Copy the file to `EFI\BOOT\BOOTX64.EFI`
 on a FAT disk to start it.
+
+`av build app.av -t arm64 --freestanding --uefi [--heap 1M]` makes the same for ARM computers
+(`EFI\BOOT\BOOTAA64.EFI`). A program without an `aevium_putc` of its own prints to the firmware's console there.
 
 Windows programs, DLLs and UEFI applications can be signed with `--sign key.pem` (Authenticode;
 `av cert` makes a key and a certificate to test with): [signing](tools.md#signing-windows-programs---sign-av-cert).

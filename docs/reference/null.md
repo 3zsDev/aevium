@@ -226,6 +226,8 @@ print(name?.length, name?.toUpperCase() ?? "anonymous")
 null anonymous
 ```
 
+On a value that can never be `null`, `?.` does what `.` does (the result is a plain `T`) and gives warning W0003.
+
 `x?.field = value` (also `+=` and the other assignments) sets the field when `x` is not
 `null`, and does nothing when it is: then `value` is not computed either. It is short for
 `if (x != null) { x.field = value }`; `x` is worked out once (`querySelector(...)?.textContent = "..."` calls

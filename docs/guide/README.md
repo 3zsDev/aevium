@@ -68,5 +68,7 @@ there it is optional.
 
 - [What's new in 0.7](whats-new-0.7.md): for programmers who know TypeScript and used Aevium 0.6.
   How to run `av fix`, the removed spellings, and the new features.
+- [What's new in 0.9](whats-new-0.9.md): `library.` for every library that is not the language's own;
+  `internal.` names the language's libraries only.
 - [What's new in 0.8](whats-new-0.8.md): TypeScript's names for everyday calls (`length`, `size`,
   `toUpperCase`, `includes`, ...) in place of `len()`, `upper()`, `contains()`, ...

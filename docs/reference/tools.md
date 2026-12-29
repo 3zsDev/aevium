@@ -451,7 +451,7 @@ starting the REPL.)
 
 ```text
 $ av
-Aevium 0.8.0 - type :help for help, :quit to leave
+Aevium 0.9.0 - type :help for help, :quit to leave
 >>> 1 + 2
 3
 >>> const x = 5
@@ -516,7 +516,7 @@ Node `av` downloads when there is none: [environments](projects-and-settings.md#
 
 ## `av version`
 
-Prints the version of `av` and of the language it reads: `aevium 0.8.0 (language 0.8)`.
+Prints the version of `av` and of the language it reads: `aevium 0.9.0 (language 0.9)`.
 
 ## `av asm`
 
@@ -586,8 +586,8 @@ av build app.av -t x86 --arch x86_64 --os windows --sign key.pem   a signed 64-b
 av build lib.av -t x86 --os windows --shared --sign key.pem        a signed 32-bit DLL
 ```
 
-`--sign key.pem` gives a Windows program or DLL (32- or 64-bit) or a UEFI application (`--uefi`) of
-the x86 target an Authenticode signature, the kind `signtool` writes: the SHA-256 hash of the file
+`--sign key.pem` gives a UEFI application (`--uefi`), or a Windows program or DLL (32- or 64-bit) of
+the x86 target, an Authenticode signature, the kind `signtool` writes: the SHA-256 hash of the file
 in a PKCS #7 signature, at the end of the file, with the checksum computed again. The PEM file holds
 the private key (an unencrypted `PRIVATE KEY`, `RSA PRIVATE KEY` or `EC PRIVATE KEY`: RSA of 2048
 to 4096 bits, or EC on P-256 or P-384), the certificate that belongs to it, and any chain
@@ -689,7 +689,7 @@ av regs device.svd --peripheral UART0 -o uart.av
 | `--stack size` | (run, build: a program on an operating system) the main task's stack, `1M` to `16G` | `av run deep.av --stack 1G` |
 | `--shared` | (x86) a DLL or `.so` of the file's `export function`s | `av build lib.av -t x86 --os windows --shared` |
 | `--module` | (x86, with `--freestanding`) a kernel module, `name.o` ([targets](targets.md#shared-libraries-kernel-modules-uefi-applications---shared---module---uefi)) | `av build mod.av -t x86 --freestanding --module` |
-| `--uefi` | (x86, with `--arch x86_64 --freestanding`) a UEFI application, `name.efi` | `av build app.av -t x86 --arch x86_64 --freestanding --uefi` |
+| `--uefi` | (with `--freestanding`; x86 with `--arch x86_64`, or arm64) a UEFI application, `name.efi` | `av build app.av -t x86 --arch x86_64 --freestanding --uefi` |
 | `--board name` | (firmware) the board, which sets the processor and the memory ([firmware](firmware.md)) | `av build hello.av --board lm3s6965evb` |
 | `--link file` | (firmware) link a C library or object file into the image; may be repeated | `av build app.av --board lm3s6965evb --link libhal.a` |
 | `--app` | (run, build, check) treat the page as an app ([apps](apps.md)) | `av check --app index.avp` |

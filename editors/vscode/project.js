@@ -225,11 +225,11 @@ const FILES = {
     package: {
       name: { doc: "The name of this project.", kind: "string", values: [] },
       version: { doc: "The version of this project.", kind: "string", values: [], example: "0.1.0" },
-      language: { doc: "The version of the Aevium language the code is written in (`av fix` updates it). New projects: `0.8`.", kind: "string", values: [{ text: "0.8", doc: "The current language version." }], example: "0.8" },
+      language: { doc: "The version of the Aevium language the code is written in (`av fix` updates it). New projects: `0.9`.", kind: "string", values: [{ text: "0.9", doc: "The current language version." }], example: "0.9" },
       entry: { doc: "The file `av run` starts when you name none (a `.avp` page for a web project: `av build` and `av serve` start from it).", kind: "string", values: [], example: "src/main.av" },
     },
     dependencies: {
-      "*": { doc: "Another project this one uses, by folder (`shapes = \"../shapes\"`) or from a git host (`av install` writes the line). Then, in code: `import { area } from pkg.shapes`.", kind: "string", values: [] },
+      "*": { doc: "Another project this one uses, by folder (`shapes = \"../shapes\"`) or from a git host (`av install` writes the line). Then, in code: `import { area } from library.shapes`.", kind: "string", values: [] },
     },
     pylib: {
       "*": { doc: "A Python package and its exact version (`av install pylib:requests` writes the line). Then, in code: `import * as requests from py.requests`.", kind: "string", values: [] },

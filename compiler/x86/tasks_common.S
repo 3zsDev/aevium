@@ -8,6 +8,43 @@
    gets its segments from the system (64 KiB or more, growing with the heap) and gives them back
    when the task ends; a message gets them from the memory all threads share (av_shared_get). */
 
+/* av_mark_range: marks every block whose address is a word from %esi up to %edi, and all it refers to.
+   Blocks that are still to be looked at are a list through the second word of their headers, so nothing
+   here calls itself however long a chain of objects is. Changes %eax, %ecx, %esi, %edi. */
+av_mark_range:
+    pushl %ebx
+    xorl %ebx, %ebx
+1:  cmpl %edi, %esi
+    jae 3f
+    movl (%esi), %eax
+    addl $4, %esi
+    testl $15, %eax
+    jnz 1b
+    call av_is_block
+    testl %ecx, %ecx
+    jz 1b
+    testl $10, %ecx
+    jnz 1b
+    orl $2, -8(%eax)
+    testl $4, %ecx
+    jnz 1b
+    movl %ebx, -4(%eax)
+    movl %eax, %ebx
+    jmp 1b
+3:  testl %ebx, %ebx
+    jz 4f
+    movl %ebx, %esi
+    movl -4(%esi), %ebx
+    movl %esi, %ecx
+    xorl $0x5AFEB10C, %ecx
+    movl %ecx, -4(%esi)
+    movl -8(%esi), %ecx
+    andl $-16, %ecx
+    leal -8(%esi,%ecx,1), %edi
+    jmp 1b
+4:  popl %ebx
+    ret
+
 /* av_is_block: %eax = any number -> %ecx the header word of the block in use that starts there, or 0. */
 av_is_block:
     xorl %ecx, %ecx

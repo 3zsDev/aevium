@@ -109,7 +109,7 @@ What it created:
 
 - `control/package.avm`: what the project is: its name, which file starts it
   (`entry = "src/main.av"`), and which version of the Aevium language its code is written in
-  (`language = "0.8"`). When a newer `av` reads the language differently, it tells you, and
+  (`language = "0.9"`). When a newer `av` reads the language differently, it tells you, and
   `av fix` updates the code for you.
 - `control/config.avc`: how its code is read, built and formatted. For example
   `typing = "static"` makes every variable say its type, and `[build] target = "native"` makes

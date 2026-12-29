@@ -57,11 +57,11 @@ the line. Blank lines are ignored.
 [package]
 name = "demo"
 version = "0.1.0"               // the version of this project
-language = "0.8"                // the version of the Aevium language the code is written in
+language = "0.9"                // the version of the Aevium language the code is written in
 entry = "src/main.av"           // the file `av run` starts when you name none
 
 [dependencies]
-shapes = "../shapes"            // another project, by folder: import { area } from pkg.shapes
+shapes = "../shapes"            // another project, by folder: import { area } from library.shapes
 colors = { git = "https://example.org/someone/colors", version = "1.2" }   // from a git host
 ```
 
@@ -71,7 +71,7 @@ colors = { git = "https://example.org/someone/colors", version = "1.2" }   // fr
 | `[package] version` | the project's own version (any text) | |
 | `[package] language` | the Aevium language version the code is written for ([below](#language-versions-and-av-fix)) | (no check) |
 | `[package] entry` | the file `av run` starts | `src/main.av` |
-| `[dependencies] name = "folder"` | another Aevium project used as `pkg.name` ([modules](modules-and-imports.md#packages-other-aevium-projects)) | |
+| `[dependencies] name = "folder"` | another Aevium project used as `library.name` ([modules](modules-and-imports.md#packages-other-aevium-projects)) | |
 | `[dependencies] name = { git = "https://...", version = "1.2" }` | a package from a git host, the newest `1.x.y` from 1.2.0 ([below](#packages-from-git-the-lock-file-and-the-store)) | |
 
 ## Packages from git: the lock file and the store
@@ -92,7 +92,7 @@ Publishing a version is pushing such a tag; nothing is built or uploaded.
 | `av update` / `av update colors` | moves every package (or only `colors`) to the newest version `package.avm` allows; rewrites the lock |
 | `av remove colors` | takes it out of `package.avm` and the lock |
 
-The name is the last part of the address (without `.git`; `-` and `.` become `_`): `pkg.colors`.
+The name is the last part of the address (without `.git`; `-` and `.` become `_`): `library.colors`.
 An address with `://` is a package from git. A bare name (`av install colors`) is always looked up in
 your index; `av install npm:lodash` is an npm package (for programs built to JavaScript).
 
@@ -407,7 +407,7 @@ print(7 / 2, half(7))
 
 ## Language versions and `av fix`
 
-`language = "0.8"` in `package.avm` says which version of the language the code was written for.
+`language = "0.9"` in `package.avm` says which version of the language the code was written for.
 When the language changes in a way that affects old code, its version goes up, and `av fix`
 updates a project:
 
@@ -478,7 +478,7 @@ A project recorded as 0.5 keeps the 0.5 behaviour of both until `av fix`.
 
 ```text
 $ av fix --check
-Checking how `demo` would be updated from language 0.1 to 0.8 (nothing is written):
+Checking how `demo` would be updated from language 0.1 to 0.9 (nothing is written):
 
 language 0.1 -> 0.2: control/package.avm + control/config.avc replace aevium.toml; settings go under [language] (typing, strict, division, float, memory); the built-in library is imported as `internal.` (`std.` still works); raw memory, placed objects, assembly and outside code need "use manual memory"
     aevium.toml -> control/package.avm (what the project is) + control/config.avc (how its code is read)
@@ -502,6 +502,9 @@ language 0.6 -> 0.7: one spelling for each thing: `from internal.x` (not `std.` 
 
 language 0.7 -> 0.8: TypeScript's names for the built-in kinds: `x.length` (strings and arrays) and `m.size` (`Map`, `Set`) as properties instead of `len()`, `toUpperCase()` / `toLowerCase()` (not `upper` / `lower`), `includes` (not `contains`), `replaceAll` (not `replace`), `codePointAt` (not `codeAt`), `forEach` / `some` / `every` (not `each` / `any` / `all`), and `length` / `size` of the library's collections (`internal.collections`, `asn1`, `pack`)
     control/package.avm: language = "0.8"
+
+language 0.8 -> 0.9: `internal.` names the libraries that come with Aevium and nothing else; a library that is made or installed is imported as `library.<name>`: another project this one depends on (before: `pkg.<name>`) and a module of the library folders (before: `internal.<name>`)
+    control/package.avm: language = "0.9"
 
 To do by hand:
     src/main.av:9:11: `==` / `!=` (or `contains`, `index_of`) here compares `define` objects or arrays: since language 0.4 by their content, before by identity (the same object); check that the code does not depend on the old meaning

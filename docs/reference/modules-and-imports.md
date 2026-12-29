@@ -3,9 +3,9 @@
 > **In short.** Each `.av` file is a *module* with its own names. A file shares a name by marking
 > it `export`; another file takes it with `import { name } from "./file.av"` or
 > `import * as geo from "./file.av"`. The library that comes with Aevium is imported from
-> `internal.` (`import * as fs from internal.fs`). Other
-> Aevium projects are imported as `pkg.name`, JavaScript libraries as `npm.name` / `node.name`,
-> and Python libraries as `py.name`.
+> `internal.` (`import * as fs from internal.fs`), and `internal.` names nothing else. A library
+> that you make or install is imported from `library.` (`import { area } from library.shapes`).
+> JavaScript libraries are `npm.name` / `node.name`, and Python libraries `py.name`.
 
 **On this page**
 
@@ -13,6 +13,7 @@
 - [Importing from a file](#importing-from-a-file)
 - [Import forms](#import-forms) (and [types of a namespace import](#types-of-a-namespace-import))
 - [The built-in library: `internal.`](#the-built-in-library-internal)
+- [Libraries you make or install: `library.`](#libraries-you-make-or-install-library)
 - [Packages: other Aevium projects](#packages-other-aevium-projects)
 - [npm, Node and Python](#npm-node-and-python)
 - [Files that import each other](#files-that-import-each-other)
@@ -65,6 +66,9 @@ print(geo.area(1.0, 1.0), geo.Kind.Solid, geo.UNIT)
   files import it.
 - Paths may go into subfolders and back up: `"./shapes/circle.av"`, `"../util.av"`. A path
   without `./` (`"geometry.av"`) is also read relative to the importing file.
+- `{arch}` and `{os}` in a path are what the program is built for (`target.arch`, `target.os`):
+  `import * as pages from "./{arch}/pages.av"` reads `x86_64/pages.av` or `arm64/pages.av`, and the other file is not
+  part of the program at all. Both files export what the program uses.
 - A file that is run directly can have a `main`; an imported file cannot (error E0407).
 
 ## Import forms
@@ -170,10 +174,38 @@ stack trace through them shows lines such as `internal/csv.av:42`. A class of su
 made through an imported name (`import { Writer } from internal.pack`, then `new Writer()`) or
 through a namespace import (`new pack.Writer()`).
 
+## Libraries you make or install: `library.`
+
+Everything that is not part of Aevium itself is imported from `library.`. So an import says at
+a glance where its code comes from: `internal.json` came with the language, `library.shapes`
+did not.
+
+`library.<name>` is looked for in two places, in this order:
+
+1. **A module of the library folders.** A library folder holds `.av` files (also in folders of
+   its own); the file `shapes.av` is `library.shapes`. The folders are named by the environment
+   variable `AEVIUM_LIB_DIR`: one folder, or several with `;` between them (`:` on Linux and
+   macOS). Such a module can import the language's libraries and other modules of the library
+   folders, not files by their path.
+2. **A package**: another project that this one lists under `[dependencies]`, by folder or from
+   a git host. That is the next section.
+
+```sh
+AEVIUM_LIB_DIR=libraries av run main.av     # libraries/shapes.av is library.shapes
+```
+
+`internal.<name>` with the name of a module of the library folders is error E0139, and
+`library.<name>` with the name of one of the language's own libraries is the same error:
+the two words never stand for the same thing. Before language 0.9 a package was `pkg.<name>` and
+a module of the library folders `internal.<name>`; `av fix` rewrites both.
+
+(A file in a library folder with the name of one of the language's own modules takes that
+module's place under `internal.`. That is for working on the language's library itself.)
+
 ## Packages: other Aevium projects
 
 A project can use another project's code. List it under `[dependencies]` in its
-`control/package.avm`, by folder, and import from `pkg.<name>`:
+`control/package.avm`, by folder, and import from `library.<name>`:
 
 ```text file=shapes/control/package.avm
 [package]
@@ -194,7 +226,7 @@ shapes = "../shapes"
 ```
 
 ```aevium name=app/src/main.av
-import { area } from pkg.shapes
+import { area } from library.shapes
 print(area(2.0, 4.0))
 ```
 
@@ -204,7 +236,7 @@ print(area(2.0, 4.0))
 
 - The folder is relative to the project that lists it.
 - A package's code starts at its `src/lib.av` (or `lib.av`, or its `entry`). Its exports are what
-  `pkg.name` offers.
+  `library.name` offers.
 - A package name not listed under `[dependencies]` is error E0411.
 - A package can also come from a git host, by version:
   `colors = { git = "https://example.org/someone/colors", version = "1.2" }`. `av install` writes

@@ -1691,7 +1691,7 @@ name/
 
 Both control files are plain text made of `[section]` lines and `key = value` lines; `//` starts
 a comment. Other projects can be used as packages: list them in `package.avm` under
-`[dependencies]` as `name = "../path"` and write `import { thing } from pkg.name`. A package
+`[dependencies]` as `name = "../path"` and write `import { thing } from library.name`. A package
 from a git host is `name = { git = "https://...", version = "1.2" }`: `av install <address>` writes
 that line, fetches it and records the exact version and a hash of its files in
 `control/package.lock`; `av fetch`, `av update` and `av remove` do the rest
@@ -1704,7 +1704,7 @@ same sections, is the older form and is still read.)
 [package]
 name = "hello"
 version = "0.1.0"           // the version of this project
-language = "0.8"            // the version of the Aevium language its code is written in
+language = "0.9"            // the version of the Aevium language its code is written in
 entry = "src/main.av"
 ```
 
@@ -1866,6 +1866,7 @@ intent of the code decides) are listed as "to do by hand", with file, line and c
 | `0.6` | `try_receive()` never waits: `null` when nothing is in the channel right now (before, it waited while the channel was open); a range whose start and end are numbers written out and that would count down without `step` (`10..0`) is an error (E0961). New, changing no old code: plain object literals `{ name: value }` where the type is known (E0960 elsewhere), `protected` members (E0962), `{ a, ...rest }` in object patterns (a `Map<string, any>`), enums in JSON, and the setting `full_ranges` (W0013). Added later in 0.6, changing no old code either: `operator` lines in interfaces with `Self`, used on type parameters (E0964, E0965), and the type `usize`. A project recorded as 0.5 keeps the 0.5 behaviour until `av fix`, which lists each `try_receive()` call and each such range to look at by hand. |
 | `0.7` | Released 2026-11-25. One spelling for each thing. Removed (E0131 in a 0.7 project; `av fix` rewrites them): `std.` / `module.` imports (`internal.`), `js.` / `python.` (`npm.` / `py.`), `and` `or` `not`, `\|` and `or` in types (`\|\|`), `int float str bool dyn byte` and friends, `fn`, `x is null`, `x is not T`, `for (x in xs)`, `function (x) { }` as a value (arrows), `fnptr(f)`, `===` between different types, `async` / `await` in web scripts, `console.log`, bare `sqrt` / `abs` / `min` (`Math.`), `define` / `create` (now `class` with `declare { }`, and `value` / `raw` / `packed` / `union class`), `match` (`switch` / `case`), methods without `function`, `T: Named` (`T extends Named`), `T.sizeOf()` (`sizeOf(T)`), `Error(..)` without `new` and the `Error { }` literal, an explicit `self` parameter, firmware handler aliases (only the documented names), short web names beside the browser names, `///` doc comments (`/** */`), and built names (`app.js`) in web pages. `internal.http` replaces `internal.httpClient`: `get` and `post` now return `Response \|\| Error` (no error for a status such as 404; `post`'s third argument is a map of headers). Library and language names are camelCase: `fs.read_file` is `fs.readFile`, `text.to_base` is `text.toBase`, `internal.glyph_raster` is `internal.glyphRaster` (module files too: `lib/graphics/glyphRaster.av`), `target.pointer_bits` is `target.pointerBits`, `static_assert` is `staticAssert`, `embed_bytes` is `embedBytes`, and a type's text hook `to_string()` is `toString()` (after `av fix` without `--names`, a class's own `to_string()` is no longer what `print` uses: W0018 points at it, and `av fix --names` renames it). The fields and methods of library classes changed with them, so the JSON keys and printed fields of library classes changed too (`sample_rate` is `sampleRate`, `content_type` is `contentType`). `web.Document.find_all` is gone: `querySelectorAll`. Values inside values must have one type: a `Dog[]` is not an `Animal[]` (write `function feed<T extends Animal>(xs: T[])`). Old names keep working in projects below 0.7: a project recorded as 0.6 or older is read as it was written (old library names, `fn`, `and`, `match`, ...) with warning W0011 until you run `av fix`; at 0.7 an old library name is error E0138, and a snake_case declaration of your own warns (W0018). `av fix` moves a project to 0.7 (`av fix --step 0.7` runs the code changes on any folder without recording a version); `av fix --names` also renames your own snake_case names and every use of them. A class of yours that implements a library interface, or overrides a library method, with the old name must be renamed by hand. |
 | `0.8` | Released 2026-11-26. TypeScript's names for the built-in kinds: `x.length` (strings, arrays) and `m.size` (`Map`, `Set`) are properties and replace `len()`; `toUpperCase()` / `toLowerCase()` replace `upper()` / `lower()`, `includes` replaces `contains`, `replaceAll` replaces `replace`, `codePointAt` replaces `codeAt`, `forEach` / `some` / `every` replace `each` / `any` / `all`; the library's collections have `length` / `size` too. An old name is error E0138 in a 0.8 project (`av fix` rewrites it; a project recorded as 0.7 still reads the old names). On a value held in an `any` the name is looked up when the program runs: an old name stops there with "cannot call `len` (now `length`) ...", and `av fix` lists those places. A program's own methods keep their names. See [what's new in 0.8](guide/whats-new-0.8.md). |
+| `0.9` | Released 2026-12-28. `internal.` names the libraries that come with Aevium and nothing else. A library that is made or installed is imported as `library.<name>`: another project listed under `[dependencies]` (before: `pkg.<name>`, removed: E0131 in a 0.9 project) and a module of the library folders (before: `internal.<name>`, now E0139). `av fix` rewrites both. |
 
 ## 18. Built-in library
 
@@ -2173,6 +2174,7 @@ called `address` (`e.address` is the field, `e.address()` is where the object is
 | `writeU8` ... `writeU64` `(address, value)` | store a value at an address |
 | `copy(to, from, count)`, `fill(address, value, count)` | move or set bytes |
 | `data(array)` | the address of an array's elements |
+| `textData(text)`, `textSize(text)` | the address of a text's bytes and how many there are |
 | `bytesAt(address, count)`, `stringAt(address, length)` | copy memory into a `u8[]` or a `string` |
 
 ```text

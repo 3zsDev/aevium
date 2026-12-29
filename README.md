@@ -41,7 +41,7 @@ distance: 5.0
 ["zero", "digit", "negative", "big"]
 ```
 
-> **Status:** version 0.8, before 1.0. The language can still change between versions; `av fix`
+> **Status:** version 0.9, before 1.0. The language can still change between versions; `av fix`
 > updates your code when it does.
 
 ## What you can make with it

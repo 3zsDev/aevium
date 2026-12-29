@@ -950,6 +950,9 @@ function cpuidB(leaf: integer): integer => asm("cpuid; mov %ebx, %eax", a: leaf,
   `AEVIUM_CC`, or build with `--freestanding`); with Microsoft's compiler it is error E0910
   ("inline assembly with the Microsoft C compiler").
 - On the **x86** target it always works, in 32-bit and 64-bit code.
+- On the **arm64** target the instructions are A64 ones: `a` `b` `c` `d` `si` `di` are x0 to x5, and the result is
+  x0. The instructions may change x0 to x18 and the flags without saying so; x19 to x28 and x30 are kept when they
+  name them. `changes:` and `result:` belong to x86 code.
 - The interpreter, JS and wasm cannot run it (E0913).
 
 ## Programs without an operating system: `--freestanding`
@@ -984,11 +987,17 @@ av build kernel.av -t x86 --freestanding --boot boot.S        (no outside tools 
   otherwise (`--heap 64M`, at least 64K; native code and `-t x86`), or a first line
   `"use heap 64M"` in the program (`--heap` wins); the garbage collector works there too. Running out stops the program with a message that names `--heap`. Firmware sets
   it with `heap` under `[firmware]` instead.
+- A 64-bit kernel (`-t x86 --arch x86_64` or `-t arm64`) can give the memory itself, so that its heap grows with the need:
+  with `function aevium_more(end: integer, bytes: integer): integer` the fixed block is not used. It is first
+  called with 0 and answers where the heap begins, later with the heap's end: it makes at least `bytes` more
+  bytes usable there, filled with zeros, and answers the new end, or 0 when there is no more. It runs in the
+  middle of making an object, so it makes none itself, and the program's variables may not have their values yet.
+  The heap grows only when a collection has not freed enough.
 - `mem.cString`, `mem.readCString` and the wide-string forms work here too.
 - The whole language works (classes, arrays, maps, closures, `try`), but no tasks (E0927). Of the library, the
   modules written in Aevium alone work (`internal.bigint`, `csv`, `hash`, `collections`, ...), and `internal.mem`,
   `bits` and `text`. `internal.json`, `regex` and `path` work with `-t x86` and in firmware of the own backends.
-  A kernel made with `-t arm64` has fewer ([targets](targets.md#aeviums-own-arm64-backend--t-arm64)).
+  A simple kernel made with `-t arm64` has fewer ([targets](targets.md#aeviums-own-arm64-backend--t-arm64)).
   Modules that need an operating system (`fs`, `net`, `process`, `time`) have nothing to call there.
 - Turning the generated C into machine code needs clang or gcc (`AEVIUM_CC`, `clang` / `gcc` on
   the PATH, or a Zig toolchain under `~/.aevium/zig`); for ARM a compiler that can build for ARM

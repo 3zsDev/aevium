@@ -14,6 +14,7 @@ Language support for the Aevium programming language (`.av` files).
 - **Snippets:** `function`, `class`, `switch`, `for`, `forof`, `importpy`, `staticget`, `destructure`, `jsonparse`, and more.
 
 ## Changelog
+- **0.29.0 (language 0.9):** `library.` is highlighted as an import source: every library that is not the language's own is imported from it (`from library.shapes`; before: `pkg.shapes`). The settings help for `control/package.avm` names language 0.9.
 - **0.28.1:** the snippets write today's forms (methods with `function`, `|| Error`, `assertEq`, `toString`); *Run tests in this file* also stands over `testName` functions; *Aevium: Explain Error* asks for a code when none is under the cursor; two color settings describe what they color.
 - **0.28.0:** app pages: warnings in styles and pages, the newest CSS properties and HTML attributes in completion (the CSS names also reach plain `.css` files). Web scripts may use `selectedOptions`, `complete`, `style.priority`, `style.names` and `webkitRelativePath` (needs the `av` that has them), and in an app project the modules a program has.
 - **0.27.14:** the extension is open source: the Apache License 2.0, at [github.com/3zsDev/aevium](https://github.com/3zsDev/aevium). Files that import very much (such as the compiler's own) are checked to the end instead of being given up after 15 seconds; the status bar shows it, and says when a check failed.

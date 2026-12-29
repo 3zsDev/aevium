@@ -3,7 +3,7 @@
 > **In short.** Raw memory, for native programs that talk to hardware, C code or binary data:
 > addresses are plain `integer`s; `alloc` / `free` manage blocks outside the garbage collector;
 > `readU8` ... `readF64` and `writeU8` ... `writeF64` read and store values at an address;
-> `copy`, `fill`, `data`, `bytesAt` and `stringAt` move bytes. Only on the native and x86
+> `copy`, `fill`, `data`, `textData`, `bytesAt` and `stringAt` move bytes. Only on the native and x86
 > targets, and only in files with manual memory (`"use manual memory"`).
 
 **On this page**
@@ -11,7 +11,7 @@
 - [Before you start](#before-you-start)
 - [Blocks: `alloc`, `free`](#memallocsize-and-memfreeaddress)
 - [Reading and writing values](#reading-and-writing-values): `readU8` `readU16` `readU32` `readU64` `readI8` `readI16` `readI32` `readI64` `readF32` `readF64` `readUsize`, and the `write_` forms
-- [Bytes: `copy`, `fill`, `bytesAt`, `stringAt`, `data`](#bytes-copy-fill-bytesat-stringat-data)
+- [Bytes: `copy`, `fill`, `bytesAt`, `stringAt`, `data`, `textData`, `textSize`](#bytes-copy-fill-bytesat-stringat-data-textdata-textsize)
 - [Atomic operations](#atomic-operations): `atomic_load` `atomic_store` `atomic_add` `atomic_exchange` `atomic_compare_exchange` (each `_u32`, `_u64`, `_usize`), `atomicFence`
 - [Mistakes and their cost](#mistakes-and-their-cost)
 
@@ -128,7 +128,7 @@ mem.free(p)
 
 <a id="bytes"></a>
 
-## Bytes: `copy`, `fill`, `bytesAt`, `stringAt`, `data`
+## Bytes: `copy`, `fill`, `bytesAt`, `stringAt`, `data`, `textData`, `textSize`
 
 ### `mem.copy(to, from, count)`
 
@@ -158,6 +158,14 @@ pointer (`u8[]`, `i32[]`, ...), does not keep the array alive: native code never
 those for pointers. The same goes for an address kept only as an `integer` in a field or an
 element of another object: keep the array itself (a real reference) for as long as its address
 is in use.
+
+### `mem.textData(text)` and `mem.textSize(text)`
+
+`textData(text: string): integer`: the address of the first byte of a text (UTF-8).
+`textSize(text: string): integer`: how many bytes the text has, which is more than `text.length`
+when it has characters beyond ASCII. Together they let a program copy or send a text without
+making anything new, for example in an interrupt handler. Only read there: texts are shared and
+never change. The address is valid while the text itself is still in use.
 
 ```aevium target=native
 "use manual memory"

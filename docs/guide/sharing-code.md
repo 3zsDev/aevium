@@ -16,7 +16,7 @@ av install https://github.com/someone/colors
 ```text
 Fetching colors 1.4.2 from https://github.com/someone/colors
 Locked colors 1.4.2
-Added colors 1.4.2: import { ... } from pkg.colors
+Added colors 1.4.2: import { ... } from library.colors
 ```
 
 Three things happened:
@@ -37,7 +37,7 @@ Three things happened:
 Now your code can use it, like a package from a folder:
 
 ```text
-import { mix } from pkg.colors
+import { mix } from library.colors
 ```
 
 ## Finding a package by its name
@@ -59,7 +59,7 @@ av install colors          # or: av install colors@1.2
 colors is https://github.com/someone/colors (Shared colours), from the index https://example.org/team/package-index
 Fetching colors 1.4.2 from https://github.com/someone/colors
 ...
-Added colors 1.4.2: import { ... } from pkg.colors
+Added colors 1.4.2: import { ... } from library.colors
 ```
 
 `av install` says which address the name stood for, then does exactly what `av install <address>` does:
@@ -112,7 +112,7 @@ av update colors     # only this one
 ## Publishing your own package
 
 A package is an ordinary Aevium project (`av new`) whose code starts at `src/lib.av`: what that
-file exports is what `pkg.<name>` offers. To publish a version, put the project in a git
+file exports is what `library.<name>` offers. To publish a version, put the project in a git
 repository on a host that can be read over `https://`, and push a tag named `v` and the version:
 
 ```sh

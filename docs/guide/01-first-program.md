@@ -78,7 +78,7 @@ av version
 It should answer with something like:
 
 ```text
-aevium 0.8.0 (language 0.8)
+aevium 0.9.0 (language 0.9)
 ```
 
 If the terminal says it does not know the command `av`, the folder is not on your PATH yet.
