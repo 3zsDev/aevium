@@ -222,9 +222,9 @@ E044. value types), E09.. building for a target, W.... warnings.
 | `E0387` | A bitfield used wrongly |
 | `E0388` | A wrong value for an enum variant |
 | `E0389` | A big-endian type outside a `raw` type |
-| `E0390` | Static typing: a variable without a written type |
+| `E0390` | Static typing: a variable without a written type ([`av fix --static`](tools.md#av-fix---static) writes them) |
 | `E0391` | `/=` on a whole number, in a file with exact division |
-| `E0392` | Static typing: a `=>` function parameter without a written type |
+| `E0392` | Static typing: a `=>` function parameter without a written type (`av fix --static` writes them too) |
 | `E0393` | A low-level feature in a file with safe memory |
 | `E0395` | A type alias that stands for itself |
 | `E0396` | `...` with no rest parameter to receive it |
@@ -336,6 +336,7 @@ E044. value types), E09.. building for a target, W.... warnings.
 | `W0014` | `///` directly above a declaration (write `/** */` for a doc comment) |
 | `W0015` | A case of a `switch` runs on into the next one (no `break` at its end) |
 | `W0016` | `setAttribute("id" / "class" / "style" / "hidden", ...)`: the element has a property for it |
+| `W0019` | `fs.removeAll` with `force` (`true`): it deletes the folders it otherwise refuses. Only editors show it ([how to hide it](tools.md#hiding-errors-and-warnings-in-the-editor)) |
 | `W0018` | A snake_case name in a declaration: write it in camelCase (language 0.7) |
 | `W0013` | `full_ranges` is on: `..=` loops are slower ([settings](projects-and-settings.md)) |
 

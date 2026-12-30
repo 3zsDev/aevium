@@ -1,11 +1,14 @@
 // Language modes (`"use strict types"`, `"use manual memory"`, ...): settings that change which programs are
 // accepted.
 
-import { Item, Program, ExprKind, StmtKind, Expr, Stmt, Block, FnDecl, Ident, UseKind, REF_ARRAY, refPlace } from "./ast.av"
-import { ModuleCtx, Info, Ty, externSymbol, spanKey } from "./check.av"
+import { toBytes } from internal.text
+import { Item, Program, ExprKind, StmtKind, Expr, Stmt, Block, FnDecl, Ident, UseKind, VisitMut, REF_ARRAY, refPlace, walkProgramExprs } from "./ast.av"
+import { ModuleCtx, Info, Ty, externSymbol, sameTy, spanKey } from "./check.av"
 import { writtenForMember } from "./check_lowlevel.av"
 import { Visit, visitStmt, visitExprs } from "./cgen.av"
 import * as fix from "./fix.av"
+import * as unions from "./check_unions.av"
+import { COMPTIME_FOR } from "./parse_reflect.av"
 import { Diagnostic } from "./diag.av"
 import { Sources, Span, demangle } from "./source.av"
 import * as tools from "./tools.av"
@@ -148,8 +151,8 @@ export function take(sources: Sources, prog: Program, ctx: ModuleCtx): Modes {
         const found = directive(it)
         if (found == null) {
             const at = itemAt(it)
-            // Items made by the compiler itself have no place in a file
-            if (!(at.file == 0 && at.lo == 0 && at.hi == 0) && !readyFlag(it)) {
+            // Items made by the compiler itself have no place in a file (also the import that `123n` stands for)
+            if (!(at.lo == 0 && at.hi == 0) && !readyFlag(it)) {
                 begun.add(at.file)
             }
             kept.push(it)
@@ -366,6 +369,32 @@ function patternTmp(name: string): boolean {
     return false
 }
 
+// The hidden variable in the value of a part that has a default or takes the rest (`tmp.x ?? 0`,
+// `__object_rest(tmp, "x")`).
+class FirstPattern implements Visit {
+    declare {
+        name: string || null = null
+    }
+    function expr(e: Expr) {
+        if (self.name == null && e.kind is ExprKind.Ident(n)) {
+            if (patternTmp(n)) { self.name = n }
+        }
+    }
+}
+
+function patternIn(e: Expr): string || null {
+    const f = FirstPattern {}
+    visitExprs(e, f)
+    return f.name
+}
+
+// Is the name written in the file? The checker writes loops and variables of its own, for `a == b` on arrays and
+// for objects as text, with names that stand on other text.
+function isWritten(name: Ident): boolean {
+    const width = name.span.hi - name.span.lo
+    return width == name.name.length || (width > 0 && width == toBytes(demangle(name.name)).length)
+}
+
 function root(e: Expr): string || null {
     switch (e.kind) {
         case ExprKind.Ident(n): return n
@@ -373,6 +402,39 @@ function root(e: Expr): string || null {
         case ExprKind.Index(inner, _): return root(inner)
         case ExprKind.MethodCall(inner, _, _): return root(inner)
         default: return null
+    }
+}
+
+// What a place is that static typing asks for a type at.
+export enum PlaceKind {
+    // `const n = 5`, `let`, `ref`, `using`, `comptime const`
+    Name
+    // A parameter of a `=>` function
+    Param
+    // `for (const x of xs)`
+    Loop
+    // `a` of `const (a, b) = pair`
+    Part
+}
+
+// A pattern: where it begins, and the type of the value it takes apart.
+export class Whole {
+    declare {
+        at: Span
+        ty: Ty || null
+    }
+}
+
+// A place without a written type, in a file that asks for one (`staticPlaces`).
+export class Place {
+    declare {
+        kind: PlaceKind
+        name: Ident
+        // What the checker has for it
+        ty: Ty || null
+        whole: Whole || null
+        // In code the checker made a copy of: a parent's method in its child, a generic function for one use
+        copied: string || null
     }
 }
 
@@ -386,11 +448,13 @@ function writable(t: Ty): boolean {
         case Ty.Void: return false
         case Ty.Array(x): return writable(x)
         case Ty.Nullable(x): return writable(x)
-        case Ty.Fn(ps, r): return ps.every((p) => writable(p)) && (r is Ty.Void || writable(r))
+        case Ty.Fn(ps, r): return ps.every((p) => writable(p)) && (r is Ty.Void || r is Ty.Never || writable(r))
         case Ty.App(_, xs): return xs.every((x) => writable(x))
         default: return true
     }
 }
+
+const BY_TOOL = "`av fix --static` writes every type that is missing"
 
 class Finder implements Visit {
     declare {
@@ -400,6 +464,25 @@ class Finder implements Visit {
         // The hidden variables of patterns whose type is written as a whole, so that their parts need no
         // types of their own.
         typed: Set<string>
+        // `staticPlaces`: the places are collected here, not reported.
+        places: Place[] || null = null
+        // The program is as the parser made it: no types are known.
+        raw: boolean = false
+        copied: string || null = null
+        wholes: Map<string, Whole> = new Map()
+    }
+    // Keeps the place when places are collected.
+    function kept(kind: PlaceKind, name: Ident, ty: Ty || null, whole: Whole || null): boolean {
+        if (self.places == null) { return false }
+        self.places!.push(Place { kind: kind, name: name, ty: ty, whole: whole, copied: self.copied })
+        return true
+    }
+    function local(id: integer): Ty || null => unions.writtenLocal(self.info, id)
+    // The hidden variable `name` stands for a pattern at `at`, or for a part of the pattern of `from`.
+    function pattern(name: string, at: Span, ty: Ty || null, from: string || null) {
+        if (self.places == null || !patternTmp(name)) { return }
+        const outer = if (from != null) { self.wholes.get(from) } else { null }
+        self.wholes.set(name, outer ?? Whole { at: at, ty: ty })
     }
     function isStatic(sp: Span): boolean => sp.file < self.modes.staticFiles.length && self.modes.staticFiles[sp.file]
     function typeOf(id: integer): string || null {
@@ -413,24 +496,39 @@ class Finder implements Visit {
             return
         }
         if (e.kind is ExprKind.Lambda(params, _, _)) {
-            for (const p of params) {
+            // The parameters' types of this very function: a copy of it may have others
+            let own: Ty[] = []
+            if (self.places != null) {
+                const t = unions.writtenFn(self.info, e.id)
+                if (t != null && t is Ty.Fn(ps, _)) { own = ps }
+            }
+            for (let k = 0; k < params.length; k++) {
+                const p = params[k]
                 if (p.ty != null && patternTmp(p.name.name)) {
                     self.typed.add(p.name.name)
                 }
+                self.pattern(p.name.name, p.name.span, if (k < own.length) { own[k] } else { null }, null)
             }
-            for (const p of params) {
+            for (let k = 0; k < params.length; k++) {
+                const p = params[k]
                 // Parameters the compiler made up have no place for a type: a tuple taken apart
-                if (p.ty != null || p.name.name.startsWith("__") || p.name.span == e.span) {
+                if (p.ty != null || p.name.name.startsWith("__") || p.name.span == e.span || !isWritten(p.name)) {
+                    continue
+                }
+                if (self.raw) {
+                    self.kept(PlaceKind.Param, p.name, null, null)
                     continue
                 }
                 // Only when the type is known exactly; anything else already has its own error.
                 const d = self.info.decls.get(spanKey(p.name.span))
                 if (d == null || !writable(d!.0)) { continue }
+                if (self.kept(PlaceKind.Param, p.name, if (k < own.length) { own[k] } else { d!.0 }, null)) { continue }
                 const t = demangle(d!.0.show())
                 self.diags.push(
                     Diagnostic.error("E0392", `static typing: parameter \`${p.name.name}\` needs its type written`)
                         .primary(p.name.span, "no type here")
                         .help(`write the type after the name, in brackets: \`(${p.name.name}: ${t}) => ...\``)
+                        .help(BY_TOOL)
                         .note("this file uses static typing (`typing = \"static\"` in control/config.avc, or a `\"use static\"` line); with dynamic typing the compiler takes the type from where the function is used"),
                 )
             }
@@ -440,14 +538,23 @@ class Finder implements Visit {
         // Since language 0.4: loop variables and the parts of patterns need their types too.
         const since04 = fix.atLeast(0, 4)
         const note = "this file uses static typing (`typing = \"static\"` in control/config.avc, or a `\"use static\"` line); with dynamic typing the compiler works the type out"
-        if (s.kind is StmtKind.For(id, mutable, variable, _, _, _)) {
-            if (since04 && self.isStatic(variable.span) && !variable.name.startsWith("__")) {
+        if (s.kind is StmtKind.For(id, mutable, variable, iter, _, _)) {
+            // `comptime for` is no loop: its variable stands for what is written out
+            if (self.raw && iter.kind is ExprKind.Call(callee, _)) {
+                if (callee.kind is ExprKind.Ident(n)) {
+                    if (n == COMPTIME_FOR) { return }
+                }
+            }
+            self.pattern(variable.name, variable.span, self.local(id), null)
+            if (since04 && self.isStatic(variable.span) && !variable.name.startsWith("__") && isWritten(variable)) {
+                if (self.kept(PlaceKind.Loop, variable, self.local(id), null)) { return }
                 const word = if (mutable) { "let" } else { "const" }
                 const t = self.typeOf(id) ?? "integer"
                 self.diags.push(
                     Diagnostic.error("E0390", `static typing: the loop variable \`${variable.name}\` needs its type written`)
                         .primary(variable.span, "no type here")
                         .help(`write the type after the name: \`for (${word} ${variable.name}: ${t} of ...)\``)
+                        .help(BY_TOOL)
                         .note(note),
                 )
             }
@@ -459,14 +566,16 @@ class Finder implements Visit {
     }
     function letStmt(id: integer, mutable: boolean, name: Ident, hasTy: boolean, value: Expr, span: Span, since04: boolean, note: string) {
         // A pattern's hidden variable with a written type: its parts are typed through it
-        const r0 = root(value)
+        let r0 = root(value)
+        if (r0 == null && span.lo == name.span.lo && span.hi == name.span.hi) { r0 = patternIn(value) }
+        self.pattern(name.name, name.span, self.local(id), r0)
         if (patternTmp(name.name) && (hasTy || (r0 != null && self.typed.has(r0!)))) {
             self.typed.add(name.name)
         }
         // A `comptime const` without a written type got one from the compiler: since language 0.5 it needs
         // one written, like any `const`
         const comptimeTyped = self.info.comptimeTyped.has(id)
-        if ((hasTy && !(comptimeTyped && fix.atLeast(0, 5))) || !self.isStatic(name.span)) {
+        if ((hasTy && !(comptimeTyped && fix.atLeast(0, 5))) || !self.isStatic(name.span) || !(name.name.startsWith("__") || isWritten(name))) {
             return
         }
         // A function declared inside a function is such a `const`, made by the parser, whose types are
@@ -478,6 +587,7 @@ class Finder implements Visit {
         if (partOf != null) {
             const r = partOf!
             if (since04 && !self.typed.has(r)) {
+                if (self.kept(PlaceKind.Part, name, self.local(id), self.wholes.get(r))) { return }
                 const t = self.typeOf(id) ?? "integer"
                 const n = name.name
                 const help = if (r.startsWith("__obj")) {
@@ -489,6 +599,7 @@ class Finder implements Visit {
                     Diagnostic.error("E0390", `static typing: \`${n}\` needs its type written`)
                         .primary(name.span, "no type here")
                         .help(help)
+                        .help(BY_TOOL)
                         .note(note),
                 )
             }
@@ -501,11 +612,13 @@ class Finder implements Visit {
         }
         if (mapEntry) {
             if (since04) {
+                if (self.kept(PlaceKind.Loop, name, self.local(id), null)) { return }
                 const t = self.typeOf(id) ?? "integer"
                 self.diags.push(
                     Diagnostic.error("E0390", `static typing: the loop variable \`${name.name}\` needs its type written`)
                         .primary(name.span, "no type here")
                         .help(`write the type after the name: \`for (${word} ${name.name}: ${t} of ...)\``)
+                        .help(BY_TOOL)
                         .note(note),
                 )
             }
@@ -514,6 +627,7 @@ class Finder implements Visit {
         if (madeUp(name, value) || nestedFn) {
             return
         }
+        if (self.kept(PlaceKind.Name, name, self.local(id), null)) { return }
         const lt = self.info.locals.get(id)
         const t = if (lt != null) { demangle(lt!.show()) } else { "integer" }
         // `ref y = place` and `for (ref y of xs)` are `let`s of the hidden call `__ref(...)`
@@ -534,7 +648,7 @@ class Finder implements Visit {
         } else {
             `write the type after the name: \`${word} ${name.name}: ${t} = ...\``
         }
-        self.diags.push(Diagnostic.error("E0390", `static typing: \`${name.name}\` needs its type written`).primary(name.span, "no type here").help(help).note(note))
+        self.diags.push(Diagnostic.error("E0390", `static typing: \`${name.name}\` needs its type written`).primary(name.span, "no type here").help(help).help(BY_TOOL).note(note))
     }
 }
 
@@ -555,20 +669,92 @@ export function checkStatic(prog: Program, info: Info, modes: Modes): Diagnostic
         return start
     }
     const f = Finder { modes: modes, info: info, diags: start, typed: new Set() }
+    findIn(prog, f)
+    return f.diags
+}
+
+function findIn(prog: Program, f: Finder) {
     for (const it of prog.items) {
+        f.copied = null
         if (it is Item.Stmt(s)) {
             visitStmt(s, f)
         } else if (it is Item.Fn(d)) {
             if (!d.external) {
+                if (d.name.name.startsWith("__refl")) { f.copied = d.name.name }
                 typedParams(d, f)
                 visitBody(d.body, f)
             }
         } else if (it is Item.Impl(im)) {
             for (const m of im.methods) {
+                const at = m.name.span
+                const here = at.file == im.span.file && at.lo >= im.span.lo && at.hi <= im.span.hi
+                f.copied = if (!here || im.target.name.startsWith("__refl")) { im.target.name } else { null }
+                typedParams(m, f)
+                visitBody(m.body, f)
+            }
+        } else if (f.raw && it is Item.Interface(i)) {
+            for (const m of i.defaults) {
                 typedParams(m, f)
                 visitBody(m.body, f)
             }
         }
     }
-    return f.diags
+}
+
+// The places without a written type in the files `wanted` says, as `checkStatic` finds them. Without `info`:
+// of a program that is only parsed.
+export function staticPlaces(prog: Program, info: Info || null, wanted: boolean[]): Place[] {
+    const all = Modes { strict: false, staticFiles: wanted, manualFiles: [], misplaced: [], stack: null }
+    const out: Place[] = []
+    const f = Finder { modes: all, info: info ?? Info {}, diags: [], typed: new Set(), places: out, raw: info == null }
+    findIn(prog, f)
+    return out
+}
+
+// `for (const x: T of xs)` is read as a loop with a hidden variable and `const x: T = hidden` in its body.
+// Where `T` is the type of the items, `x` is the loop's own variable, as without the type.
+class PlainLoops implements VisitMut {
+    declare {
+        info: Info
+    }
+    function same(a: integer, b: integer): boolean {
+        const x = self.info.locals.get(a)
+        const y = self.info.locals.get(b)
+        return x != null && y != null && sameTy(x!, y!)
+    }
+    function stmt(s: Stmt) {
+        if (s.kind is StmtKind.For(id, _, variable, iter, body, span)) {
+            if (!variable.name.startsWith(LOOP) || body.stmts.length == 0) { return }
+            if (body.stmts[0].kind is StmtKind.Let(lid, mutable, name, _, value, _)) {
+                if (value.kind is ExprKind.Ident(n)) {
+                    if (n != variable.name || !self.same(id, lid)) { return }
+                    body.stmts = body.stmts.slice(1)
+                    s.kind = StmtKind.For(lid, mutable, name, iter, body, span)
+                }
+            }
+        }
+    }
+    // A loop over a map gives the hidden variable its entry in the body
+    function block(b: Block) {
+        for (let i = 0; i + 1 < b.stmts.length; i++) {
+            if (b.stmts[i].kind is StmtKind.Let(id, _, hidden, _, value, _)) {
+                if (!hidden.name.startsWith(LOOP)) { continue }
+                if (b.stmts[i + 1].kind is StmtKind.Let(lid, mutable, name, ty, second, sp)) {
+                    if (second.kind is ExprKind.Ident(n)) {
+                        if (n != hidden.name || !self.same(id, lid)) { continue }
+                        b.stmts[i + 1].kind = StmtKind.Let(lid, mutable, name, ty, value, sp)
+                        b.stmts = b.stmts.slice(0, i).concat(b.stmts.slice(i + 1))
+                    }
+                }
+            }
+        }
+    }
+}
+
+const LOOP = "__loop"
+
+// A checked program in which a loop variable with a written type costs nothing: to be called before code is
+// made, after everything that asks whether a type is written.
+export function plainLoops(prog: Program, info: Info) {
+    walkProgramExprs(prog, PlainLoops { info: info })
 }

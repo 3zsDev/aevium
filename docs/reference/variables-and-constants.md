@@ -481,6 +481,7 @@ error[E0390]: static typing: `n` needs its type written
    |
    = note: this file uses static typing (`typing = "static"` in control/config.avc, or a `"use static"` line); with dynamic typing the compiler works the type out
    = help: write the type after the name: `const n: integer = ...`
+   = help: `av fix --static` writes every type that is missing
 ```
 
 With static typing, everything that makes a variable needs its type written (since language
@@ -493,7 +494,7 @@ With static typing, everything that makes a variable needs its type written (sin
 | a loop variable | `for (const x: integer of xs)` |
 | the parts of a tuple / array | `const (a: integer, b: string) = pair`, `const [x: integer, y: integer] = xs` |
 | a pattern as a whole | `const (a, b): (integer, string) = pair`, `const [x, y]: integer[] = xs` |
-| an object pattern | the whole: `const { x, y }: Point = p` (inside the braces, `x: px` names the variable) |
+| an object pattern | the whole: `const { x, y }: Point = p` (inside the braces, `x: px` names the variable; `y = 0` and `...rest` take their types from the whole too) |
 | a loop over parts | `for (const (k: string, v: integer) of pairs)` |
 | a pattern parameter | `((a: integer, b: integer)) => a + b`, or `((a, b): (integer, integer)) => a + b` |
 
@@ -521,6 +522,9 @@ print(word, xs.map((x: integer) => x + 1))
 3.5
 seven [2, 3, 4]
 ```
+
+[`av fix --static`](tools.md#av-fix---static) writes these types into existing code: the ones the
+compiler has worked out.
 
 The type of a loop variable may also be wider than the items: `for (const y: number of xs)` takes
 each whole number as a `number`. The names of a `case` pattern and the variable of a

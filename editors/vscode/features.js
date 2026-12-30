@@ -437,6 +437,10 @@ const quickFixProvider = {
         a.command = { command: "aevium.explain", title: `Explain ${code}`, arguments: [code] };
         a.diagnostics = [d];
         out.push(a);
+        const hide = new vscode.CodeAction(`Hide ${code} in this project or everywhere...`, vscode.CodeActionKind.QuickFix);
+        hide.command = { command: "aevium.hideProblem", title: `Hide ${code}`, arguments: [code] };
+        hide.diagnostics = [d];
+        out.push(hide);
       }
     }
     return out;
@@ -476,11 +480,23 @@ function updateStatus() {
   if (!status || !ed || !isAv(ed.document) || !cfg().get("statusBar.enabled", true)) return status && status.hide();
   const ds = vscode.languages.getDiagnostics(ed.document.uri);
   const errors = ds.filter((d) => d.severity === 0).length, warnings = ds.filter((d) => d.severity === 1).length;
-  status.text = errors || warnings ? `$(error) ${errors} $(warning) ${warnings}  Aevium` : "$(check) Aevium";
-  status.tooltip = "Aevium: click to run this file";
+  const hidden = ctx.analyses?.get(ed.document.uri.toString())?.hidden || [];
+  status.text = (errors || warnings ? `$(error) ${errors} $(warning) ${warnings}  Aevium` : "$(check) Aevium") + (hidden.length ? ` $(eye-closed) ${hidden.length}` : "");
+  status.tooltip = "Aevium: click to run this file" + (hidden.length ? `\nHidden here: ${[...new Set(hidden)].join(", ")}. av still reports them when it builds.` : "");
   status.show();
 }
 
+
+// Adds a code to `aevium.hideProblems`, of this project or of the user.
+async function hideProblem(code) {
+  if (!/^[EW]\d{4}$/.test(code)) return;
+  const places = [{ label: "Everywhere", description: "your user settings", target: vscode.ConfigurationTarget.Global, key: "globalValue" }];
+  if (vscode.workspace.workspaceFolders && code !== "W0019") places.unshift({ label: "In this project", description: ".vscode/settings.json", target: vscode.ConfigurationTarget.Workspace, key: "workspaceValue" });
+  const pick = await vscode.window.showQuickPick(places, { placeHolder: `Where should the editor hide ${code}? av still reports it when it builds.` });
+  if (!pick) return;
+  const now = cfg().inspect("hideProblems")?.[pick.key] || [];
+  if (!now.includes(code)) await cfg().update("hideProblems", [...now, code], pick.target);
+}
 
 async function toggle(key, label) {
   const now = !userGet(cfg(), key, false);
@@ -512,6 +528,7 @@ function activate(context, shared) {
     vscode.languages.registerCodeLensProvider(runnable, codeLensProvider),
     vscode.languages.registerCodeActionsProvider(checked, quickFixProvider, { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] }),
     vscode.languages.onDidChangeDiagnostics(() => { updateAllLens(); updateStatus(); }),
+    vscode.commands.registerCommand("aevium.hideProblem", hideProblem),
     vscode.window.onDidChangeVisibleTextEditors(refresh),
     vscode.window.onDidChangeActiveTextEditor(refresh),
     vscode.window.onDidChangeTextEditorSelection((e) => { if (isAv(e.textEditor.document) && combineMode() === "symbols") scheduleSymbols(); }),

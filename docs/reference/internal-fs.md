@@ -14,7 +14,7 @@
 - [Writing](#writing): [`writeFile`](#fswritefilepath-text), [`appendFile`](#fsappendfilepath-text), [`writeBytes`](#fswritebytespath-data), [`createFile`](#fscreatefilepath-mode)
 - [Asking about a path](#asking-about-a-path): [`exists`](#fsexistspath), [`isFile`](#fsisfilepath-and-fsisdirpath), [`isDir`](#fsisfilepath-and-fsisdirpath), [`size`](#fssizepath), [`modified`](#fsmodifiedpath), [`setModified`](#fssetmodifiedpath-time)
 - [Folders](#folders): [`readDir`](#fsreaddirpath), [`walk`](#fswalkpath), [`mkdir`](#fsmkdirpath-exclusive), [`tempDir`](#fstempdir)
-- [Moving and deleting](#moving-and-deleting): [`copy`](#fscopyfrom-to), [`rename`](#fsrenamefrom-to), [`remove`](#fsremovepath), [`removeAll`](#fsremoveallpath)
+- [Moving and deleting](#moving-and-deleting): [`copy`](#fscopyfrom-to), [`rename`](#fsrenamefrom-to), [`remove`](#fsremovepath), [`removeAll`](#fsremoveallpath-force)
 - [Links and permissions](#links-and-permissions): [`realPath`](#fsrealpathpath), [`isLink`](#fsislinkpath), [`setMode`](#fssetmodepath-mode)
 - [Errors](#errors)
 - [Where it works](#where-it-works)
@@ -165,7 +165,30 @@ is one that only this call made (a private work folder that nobody prepared befo
 ### `fs.tempDir()`
 
 `tempDir(): string`: the folder for temporary files (from `TMP` / `TEMP` on Windows, `TMPDIR` or
-`/tmp` elsewhere).
+`/tmp` elsewhere). Every program on the computer uses this folder: put your files in one that
+`makeTempDir` gives, and remove that one.
+
+### `fs.makeTempDir(name?)`
+
+`makeTempDir(name?: string): string`: makes a new, empty folder in `tempDir()` and returns its path.
+The folder's name is `name` (`av` when left out), a `-` and 32 random characters, so nobody can
+prepare it beforehand, and only its owner can use it. The program removes it when it is done; nothing
+does that by itself. Not for WASI programs and boards.
+
+```aevium
+import * as fs from internal.fs
+
+const dir = fs.makeTempDir("report")
+fs.writeFile(`${dir}/part.txt`, "hello")
+print(fs.readDir(dir))
+fs.removeAll(dir)
+print(fs.exists(dir))
+```
+
+```text
+["part.txt"]
+false
+```
 
 ```aevium
 import * as fs from internal.fs
@@ -206,11 +229,15 @@ replaced.
 error (use `removeAll`). A link (a symbolic link, or a junction on Windows) is removed itself, never
 what it leads to; the same holds for `removeAll`.
 
-### `fs.removeAll(path)`
+### `fs.removeAll(path, force?)`
 
-`removeAll(path: string)`: deletes a file, or a folder **with everything inside it**. There is no
+`removeAll(path: string, force?: boolean)`: deletes a file, or a folder **with everything inside it**. There is no
 undo and no recycle bin. Double-check the path (a mistake like `removeAll("")` or a path built
-from user input can delete far more than intended).
+from user input can delete far more than intended). It refuses the folders that are never meant: a
+root folder, the home folder and the folders it is in, `tempDir()` itself (remove what `makeTempDir`
+gave), and the working folder and the folders it is in. With `force` true these are deleted too, as far
+as the system lets the program do it: `fs.removeAll(path, true)`. An empty path is always an error.
+Editors show warning W0019 at such a call ([how to hide it](tools.md#hiding-errors-and-warnings-in-the-editor)).
 
 ```aevium
 import * as fs from internal.fs

@@ -259,7 +259,7 @@ of them, with an explanation, so the file is the list of what can be chosen.
 
 | Setting | Values | Meaning |
 |---|---|---|
-| `typing` | `"dynamic"` (default), `"static"` | With `"static"`, every `let`, `const`, `=>` parameter, loop variable and part of a pattern must have its type written (error E0390 / E0392). With `"dynamic"`, the compiler works types out. Either way every type is checked before the program runs ([types](types.md#static-and-dynamic-typing)). |
+| `typing` | `"dynamic"` (default), `"static"` | With `"static"`, every `let`, `const`, `=>` parameter, loop variable and part of a pattern must have its type written (error E0390 / E0392). With `"dynamic"`, the compiler works types out. Either way every type is checked before the program runs ([types](types.md#static-and-dynamic-typing)). [`av fix --static`](tools.md#av-fix---static) writes the types into existing code and sets this to `"static"`. |
 | `strict` | `false` (default), `true` | A type fits an interface only when it names it (`implements`) ([classes](classes.md#strict-mode-implements)). |
 | `division` | `"whole"` (default), `"exact"` | What `/` gives for two whole numbers: `7 / 2` is `3`, or `3.5` ([numbers](numbers.md#number-settings-exact-division-single-floats)). |
 | `float` | `"double"` (default), `"single"` | What a number written with a fraction, like `1.5`, is when nothing else decides: a 64-bit `number`, or a 32-bit `f32`. |

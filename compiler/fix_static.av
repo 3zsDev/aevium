@@ -1,0 +1,1327 @@
+// `av fix --static`: writes down the types the checker works out, and turns static typing on.
+
+import * as process from internal.process
+import { toBytes, fromBytes } from internal.text
+import * as fs from "./inputs.av"
+import * as pathbuf from "./pathbuf.av"
+import * as modules from "./modules.av"
+import { FileScope } from "./modules.av"
+import * as modes from "./modes.av"
+import { Place, PlaceKind } from "./modes.av"
+import * as check from "./check.av"
+import { Ty, Info } from "./check.av"
+import * as comptime from "./check_comptime.av"
+import * as constgen from "./check_constgen.av"
+import * as reflect from "./check_reflect.av"
+import * as unions from "./check_unions.av"
+import * as heapRelease from "./heap_release.av"
+import * as stdlib from "./stdlib.av"
+import * as tools from "./tools.av"
+import * as fix from "./fix.av"
+import { Program, Item, UseDecl, UseKind, OR_TYPE, CHANNEL_TYPE, TASK_TYPE, emptyProgram } from "./ast.av"
+import { sumsOf, Sum } from "./fix_static_same.av"
+import { Token, Tk, StrPiece, lex } from "./lexer.av"
+import { parse } from "./parser.av"
+import { Diagnostic, Level, render } from "./diag.av"
+import { Sources, SourceFile, sourceFile, Span, span, demangle } from "./source.av"
+import { Opts } from "./main_shared.av"
+
+// A change of a file: `gone` bytes at `at` (an offset in the file as it was) become `text`.
+class Change {
+    declare {
+        at: integer
+        gone: integer = 0
+        text: string
+    }
+}
+
+// A type written at a place.
+class Mark {
+    declare {
+        key: string
+        name: string
+        // Where the name or the pattern starts, in the file as it was
+        at: integer
+        parts: Change[]
+        type: string
+        // The imports the type needs, `Rec.wants`
+        wants: string[]
+        // The names at the place (a pattern has several)
+        names: Set<integer>
+    }
+}
+
+// A name to import for a type.
+class Want {
+    declare {
+        name: string
+        local: string
+        // Where it goes into the braces of an import the file has (-1: an import of its own, from `spec`)
+        brace: integer
+        // What stands before the names there, when each has a line of its own
+        indent: string
+        spec: string
+    }
+}
+
+// Why a place has no type.
+enum Why {
+    Private
+    Unreachable
+    NoName
+    Differs
+    Refused
+    Changes
+    Unseen
+}
+
+class Left {
+    declare {
+        name: string
+        at: integer
+        why: Why
+        text: string
+        names: Set<integer>
+    }
+}
+
+// What the checker had for a place, from the best of the copies of its code it has seen.
+class Seen {
+    declare {
+        kind: PlaceKind
+        name: string
+        at: integer
+        // Where the name ends, or the closing bracket of a pattern
+        end: integer
+        rank: integer
+        spelled: Spelled
+        differs: boolean = false
+        names: Set<integer> = new Set()
+    }
+}
+
+class Spelled {
+    declare {
+        text: string
+        // With internal names, to compare
+        exact: string
+        wants: string[]
+        fail: (Why, string) || null
+    }
+}
+
+// A file the run may change. Offsets are those of the file as it was, unless they are said to be of now.
+class Rec {
+    declare {
+        path: string
+        name: string
+        // The paths a program may have it under: its own, and `<internal>/x.av` for a library module
+        keys: string[]
+        original: string
+        before: u8[]
+        newline: string = "\n"
+        typeParams: Set<string> = new Set()
+        importEnd: integer = -1
+        imports: string[] = []
+        // The program is one the command line names
+        given: boolean = false
+        reached: boolean = false
+        // Why the file cannot be done at all
+        broken: string || null = null
+        marks: Mark[] = []
+        wants: Map<string, Want> = new Map()
+        left: Map<string, Left> = new Map()
+        // The names the checker has a type for
+        looked: Set<integer> = new Set()
+        // The file as it is now, and what was changed in it, in order
+        text: string
+        toks: Token[] || null = null
+        changes: Change[] = []
+        // How much longer the first n changes make the file
+        sums: integer[] = [0]
+        source: SourceFile || null = null
+        // The names without a written type in the file as it is now: (start, end) of now
+        open: (integer, integer, string)[] || null = null
+    }
+
+    // The file with everything that is written into it so far.
+    function build() {
+        const parts: Change[] = []
+        const used: Set<string> = new Set()
+        for (const m of self.marks) {
+            for (const c of m.parts) { parts.push(c) }
+            for (const w of m.wants) { used.add(w) }
+        }
+        const lines: Map<string, string[]> = new Map()
+        for (const (key, w) of self.wants) {
+            if (!used.has(key)) { continue }
+            const item = if (w.name == w.local) { w.name } else { `${w.name} as ${w.local}` }
+            if (w.brace >= 0) {
+                parts.push(Change { at: w.brace, text: `,${w.indent}${item}` })
+            } else if (lines.has(w.spec)) {
+                lines.get(w.spec)!.push(item)
+            } else {
+                lines.set(w.spec, [item])
+            }
+        }
+        for (const (spec, items) of lines) {
+            parts.push(Change { at: self.importEnd, text: `${self.newline}import { ${items.join(", ")} } from ${spec}` })
+        }
+        // (changes at one place stay in this order)
+        const numbered: (Change, integer)[] = []
+        for (const c of parts) { numbered.push((c, numbered.length)) }
+        numbered.sort((a, b) => if (a.0.at != b.0.at) { a.0.at - b.0.at } else { a.1 - b.1 })
+        self.changes = []
+        self.sums = [0]
+        self.toks = null
+        self.open = null
+        self.source = null
+        const out: string[] = []
+        let pos = 0
+        for (const (c, _) of numbered) {
+            out.push(fromBytes(self.before.slice(pos, c.at)))
+            out.push(c.text)
+            pos = c.at + c.gone
+            self.changes.push(c)
+            self.sums.push(self.sums[self.sums.length - 1] + toBytes(c.text).length - c.gone)
+        }
+        out.push(fromBytes(self.before.slice(pos)))
+        self.text = out.join("")
+    }
+
+    // How many changes are before the place `at`, of now or (`old`) of the file as it was.
+    function changesBefore(at: integer, old: boolean): integer {
+        let lo = 0
+        let hi = self.changes.length
+        while (lo < hi) {
+            const mid = div(lo + hi, 2)
+            const c = self.changes[mid]
+            const end = c.at + c.gone + (if (old) { 0 } else { self.sums[mid + 1] })
+            if (end <= at) { lo = mid + 1 } else { hi = mid }
+        }
+        return lo
+    }
+
+    // The place of now for the start of a name.
+    function now(at: integer): integer => at + self.sums[self.changesBefore(at, true)]
+
+    // The place in the file as it was for the start of a name of now.
+    function was(at: integer): integer => at - self.sums[self.changesBefore(at, false)]
+
+    function tokens(): Token[] {
+        if (self.toks == null) { self.toks = lex(self.text, 0, []) }
+        return self.toks!
+    }
+
+    // The names static typing asks a type for, by the text alone.
+    function opened(): (integer, integer, string)[] {
+        if (self.open == null) {
+            const (prog, _, _) = parse(self.tokens(), 0)
+            const out: (integer, integer, string)[] = []
+            for (const p of modes.staticPlaces(prog, null, [true])) { out.push((p.name.span.lo, p.name.span.hi, p.name.name)) }
+            self.open = out
+            // The parser marks some tokens as read
+            self.toks = null
+        }
+        return self.open!
+    }
+
+    // The line and the column of now for a place.
+    function lineCol(at: integer): (integer, integer) {
+        if (self.source == null) { self.source = sourceFile(self.name, self.path, self.text) }
+        return self.source!.lineCol(self.now(at))
+    }
+
+    // Takes the type of a place back.
+    function drop(m: Mark, why: Why, text: string) {
+        self.marks = self.marks.filter((x) => x.key != m.key)
+        self.left.set(m.key, Left { name: m.name, at: m.at, why: why, text: text, names: m.names })
+    }
+
+    function putBack(why: Why, text: string) {
+        for (const m of self.marks.copy()) { self.drop(m, why, text) }
+    }
+}
+
+// The token of a list, or of the code inside a text of the list, that starts at `lo`.
+function tokenAt(toks: Token[], lo: integer): (Token[], integer) || null {
+    let a = 0
+    let b = toks.length
+    while (a < b) {
+        const mid = div(a + b, 2)
+        if (toks[mid].span.lo <= lo) { a = mid + 1 } else { b = mid }
+    }
+    // Before the first token, or in one that ends before `lo`
+    for (let i = a - 1; i >= 0 && i >= a - 3; i--) {
+        const t = toks[i]
+        if (t.span.lo == lo && !(t.kind is Tk.Eof)) { return (toks, i) }
+        if (t.kind is Tk.Str(pieces) && t.span.lo < lo && lo < t.span.hi) {
+            for (const p of pieces) {
+                if (p is StrPiece.Code(inner, _)) {
+                    const found = tokenAt(inner, lo)
+                    if (found != null) { return found }
+                }
+            }
+        }
+    }
+    return null
+}
+
+function isP(toks: Token[], i: integer, p: string): boolean {
+    if (i < 0 || i >= toks.length) { return false }
+    if (toks[i].kind is Tk.P(x)) { return x == p }
+    return false
+}
+
+function isWord(toks: Token[], i: integer, w: string): boolean {
+    if (i < 0 || i >= toks.length) { return false }
+    if (toks[i].kind is Tk.Ident(x)) { return x == w }
+    return false
+}
+
+function opens(toks: Token[], i: integer): boolean => isP(toks, i, "(") || isP(toks, i, "[") || isP(toks, i, "{")
+function closes(toks: Token[], i: integer): boolean => isP(toks, i, ")") || isP(toks, i, "]") || isP(toks, i, "}")
+
+// The closing bracket of the pattern that opens at `at`, and whether only the whole of it can have a type:
+// the parts of `{ x, y }` and the rest in `[a, ...rest]` have no place for one.
+function patternShape(toks0: Token[], at: integer): (integer, boolean) || null {
+    const found = tokenAt(toks0, at)
+    if (found == null) { return null }
+    const (toks, start) = found
+    if (!opens(toks, start)) { return null }
+    let whole = isP(toks, start, "{")
+    let depth = 0
+    // Inside a default value: the depth its part is at
+    let skip = -1
+    for (let i = start; i < toks.length; i++) {
+        if (skip >= 0 && depth == skip && (isP(toks, i, ",") || closes(toks, i))) { skip = -1 }
+        if (opens(toks, i)) {
+            depth += 1
+            if (skip < 0 && isP(toks, i, "{")) { whole = true }
+        } else if (closes(toks, i)) {
+            depth -= 1
+            if (depth == 0) { return (toks[i].span.lo, whole) }
+        } else if (skip < 0 && isP(toks, i, "=")) {
+            skip = depth
+        } else if (skip < 0 && isP(toks, i, "...")) {
+            whole = true
+        }
+    }
+    return null
+}
+
+// Something the compiler says about a program, with the places it names in the files of the run.
+class Problem {
+    declare {
+        text: string
+        // (file, start, end) of now
+        at: (Rec, integer, integer)[]
+    }
+}
+
+function isWordChar(c: string): boolean {
+    if (c == "_" || c == "$") { return true }
+    const n = c.codePointAt(0)
+    return (n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122) || n >= 128
+}
+
+class Run {
+    declare {
+        o: Opts
+        recs: Rec[] = []
+        byPath: Map<string, Rec> = new Map()
+        // Of the program being looked at
+        files: (Rec || null)[] = []
+        sources: Sources = Sources {}
+        scopes: Map<integer, FileScope> = new Map()
+        entry: integer = 0
+        reach: Map<integer, Set<integer>> = new Map()
+        seen: Map<string, Seen> = new Map()
+        sums: Map<string, Sum> = new Map()
+        sumsAfter: Map<string, Sum> = new Map()
+    }
+
+    // The type `t` as the file `file` can write it.
+    function spell(t: Ty || null, file: integer): Spelled {
+        const s = Speller { run: self, file: file, rec: self.files[file]!, scope: self.scopes.get(file) ?? FileScope {} }
+        const text = if (t == null) { "" } else { s.ty(t!) }
+        if (t == null) { s.failed(Why.NoName, "the checker has no type for it") }
+        return Spelled { text: text, exact: if (t == null) { "" } else { t!.show() }, wants: s.wants, fail: s.fail }
+    }
+
+    // Does the file `from` import `to`, itself or through others?
+    function reaches(from: integer, to: integer): boolean {
+        const have = self.reach.get(from)
+        if (have != null) { return have.has(to) }
+        const seen: Set<integer> = new Set()
+        const todo = [from]
+        while (todo.length > 0) {
+            const f = todo.pop()!
+            const sc = self.scopes.get(f)
+            if (sc == null) { continue }
+            for (const (dep, _) of sc.imports) {
+                if (!seen.has(dep)) {
+                    seen.add(dep)
+                    todo.push(dep)
+                }
+            }
+        }
+        self.reach.set(from, seen)
+        return seen.has(to)
+    }
+
+    // What an import in the file `from` writes for the file `to`; null when it cannot be imported there.
+    function importSpec(from: integer, to: integer): string || null {
+        const a = self.sources.files[from].path
+        const b = self.sources.files[to].path
+        const lib = stdlib.avModuleOf(b)
+        if (lib != null) {
+            if (stdlib.isAddedModule(lib)) { return `library.${lib}` }
+            return if (stdlib.isLibraryModule(lib)) { `internal.${lib}` } else { null }
+        }
+        if (stdlib.avModuleOf(a) != null) { return null }
+        let target = b
+        for (const (f, sc) of self.scopes) {
+            for (const (dep, u) of sc.imports) {
+                if (dep != to) { continue }
+                // Another project: by its name, in the files of the project that names it
+                if (u.module.startsWith("pkg:")) {
+                    const x = tools.findManifest(pathbuf.parent(self.sources.files[f].path) ?? "")
+                    const y = tools.findManifest(pathbuf.parent(a) ?? "")
+                    return if (x != null && y != null && x.root == y.root) { `library.${u.module.slice(4)}` } else { null }
+                }
+                // A file for one processor stands behind `{arch}`: the same file must name another one there
+                if (u.module.includes("{")) {
+                    target = pathbuf.canonical(pathbuf.join(pathbuf.parent(self.sources.files[f].path) ?? "", u.module))
+                }
+            }
+        }
+        return `"${check.relativeImport(a, target)}"`
+    }
+
+    function problem(d: Diagnostic): Problem {
+        const at: (Rec, integer, integer)[] = []
+        for (const primary of [true, false]) {
+            for (const l of d.labels) {
+                if (l.primary != primary || l.span.file >= self.files.length) { continue }
+                const r = self.files[l.span.file]
+                if (r != null) { at.push((r!, l.span.lo, l.span.hi)) }
+            }
+        }
+        return Problem { text: fix.describe(d, self.sources), at: at }
+    }
+
+    // Checks the program `path`; `again`: with the types written, as static typing. Without problems the places
+    // (or the sums, `again`) are kept.
+    function look(path: string, again: boolean): Problem[] {
+        const texts: Map<string, string> = new Map()
+        for (const r of self.recs) {
+            if (r.marks.length > 0) {
+                for (const k of r.keys) { texts.set(k, r.text) }
+            }
+        }
+        const instead = modules.readInstead(texts)
+        modules.keepScopes(true)
+        unions.keepWritten(true)
+        try {
+            const out = self.lookIn(path, again)
+            self.lookEnd(instead)
+            return out
+        } catch (e) {
+            self.lookEnd(instead)
+            throw e
+        }
+    }
+
+    function lookEnd(instead: modules.ReadInstead) {
+        comptime.seeEverySide(null)
+        unions.keepWritten(false)
+        modules.keepScopes(false)
+        instead.drop()
+        check.forget()
+        heapRelease.release()
+    }
+
+    function lookIn(path: string, again: boolean): Problem[] {
+        const out: Problem[] = []
+        const loaded = modules.load(path)
+        self.sources = loaded.sources
+        self.scopes = loaded.scopes
+        self.reach = new Map()
+        self.files = []
+        const wanted: boolean[] = []
+        for (const f of loaded.sources.files) {
+            const r = self.byPath.get(f.path)
+            self.files.push(r)
+            wanted.push(r != null)
+        }
+        for (const (f, sc) of loaded.scopes) { if (sc.entry) { self.entry = f } }
+        for (const d of loaded.diags) {
+            if (d.level == Level.Error) { out.push(self.problem(d)) }
+        }
+        if (out.length > 0) { return out }
+        const prog = loaded.prog
+        const m = modes.take(loaded.sources, prog, loaded.ctx)
+        for (let i = 0; i < wanted.length; i++) {
+            if (wanted[i]) { m.staticFiles[i] = again }
+        }
+        comptime.seeEverySide((p: Program, i: Info, right: boolean) => { self.see(p, i, true, again, wanted, right) })
+        const (info, checked) = check.check(prog, self.o.strict || m.strict, loaded.ctx)
+        comptime.seeEverySide(null)
+        const all = checked.concat(modes.checkStatic(prog, info, m)).concat(modes.checkMemory(prog, info, m))
+        for (const d of all) {
+            if (d.level == Level.Error && !self.isLeft(d)) { out.push(self.problem(d)) }
+        }
+        if (out.length == 0) { self.see(prog, info, false, again, wanted, true) }
+        emptyProgram(prog)
+        check.emptyInfo(info)
+        return out
+    }
+
+    // An error about a place that is left without its type.
+    function isLeft(d: Diagnostic): boolean {
+        if (d.code != "E0390" && d.code != "E0392") { return false }
+        const sp = d.primarySpan()
+        if (sp == null || sp.file >= self.files.length) { return false }
+        const r = self.files[sp.file]
+        if (r == null) { return false }
+        const at = r.was(sp.lo)
+        for (const (_, l) of r.left) {
+            if (l.names.has(at)) { return true }
+        }
+        return false
+    }
+
+    // `right`: the program has no errors. (With some, `prog` goes on as it is.)
+    function see(prog: Program, info: Info, first: boolean, again: boolean, wanted: boolean[], right: boolean) {
+        if (!again) {
+            for (const p of modes.staticPlaces(prog, info, wanted)) { self.place(p, first) }
+            for (let i = 0; i < self.files.length; i++) {
+                const r = self.files[i]
+                if (r == null) { continue }
+                for (const (lo, hi, _) of r.opened()) {
+                    if (info.decls.has(check.spanKey(span(i, lo, hi)))) { r.looked.add(r.was(lo)) }
+                }
+                r.toks = null
+            }
+        }
+        if (!right) { return }
+        modes.plainLoops(prog, info)
+        sumsOf(prog, info, self.sources.files.map((f) => f.path), wanted, if (first) { "all" } else { "one" }, if (again) { self.sumsAfter } else { self.sums })
+    }
+
+    // Keeps what the checker has for a place.
+    function place(p: Place, first: boolean) {
+        const file = p.name.span.file
+        const r = self.files[file]!
+        const lo = r.was(p.name.span.lo)
+        let key = `n${lo}`
+        let at = lo
+        let end = lo + p.name.span.hi - p.name.span.lo
+        let ty = p.ty
+        let name = demangle(p.name.name)
+        let kind = p.kind
+        if (p.whole != null) {
+            const shape = patternShape(r.tokens(), p.whole!.at.lo)
+            if (shape != null && shape.1) {
+                at = r.was(p.whole!.at.lo)
+                end = r.was(shape.0) + 1
+                key = `w${at}`
+                ty = p.whole!.ty
+                name = fromBytes(r.before.slice(at, end))
+            } else {
+                kind = PlaceKind.Name
+            }
+        }
+        const s = self.spell(ty, file)
+        if (p.copied != null && s.fail == null && namesCopy(p.copied!, s.exact)) {
+            s.fail = (Why.Differs, "it is the type this code has for one use of it, and another use may have another one")
+        }
+        const rank = (if (p.copied == null) { 2 } else { 0 }) + (if (first) { 0 } else { 1 })
+        const id = `${r.path}\u{0}${key}`
+        const have = self.seen.get(id)
+        if (have == null || rank > have!.rank) {
+            const n = Seen { kind: kind, name: name, at: at, end: end, rank: rank, spelled: s }
+            if (have != null) { n.names = have!.names }
+            n.names.add(lo)
+            self.seen.set(id, n)
+            return
+        }
+        have!.names.add(lo)
+        if (rank == have!.rank && p.copied != null && have!.spelled.exact != s.exact) { have!.differs = true }
+    }
+
+    // Turns what was seen into types to write; how many are new.
+    function write(): integer {
+        const files: Map<string, (string, Seen)[]> = new Map()
+        for (const (id, s) of self.seen) {
+            const cut = id.indexOf("\u{0}")
+            const path = id.slice(0, cut)
+            if (!files.has(path)) { files.set(path, []) }
+            files.get(path)!.push((id.slice(cut + 1), s))
+        }
+        let n = 0
+        for (const (path, places) of files) {
+            const r = self.byPath.get(path)!
+            if (r.broken == null) { n += self.writeInto(r, places) }
+            r.build()
+        }
+        return n
+    }
+
+    function writeInto(r: Rec, places: (string, Seen)[]): integer {
+        let n = 0
+        for (const (key, s) of places) {
+            if (r.left.has(key)) { continue }
+            const leave = (why: Why, text: string) => {
+                r.left.set(key, Left { name: s.name, at: s.at, why: why, text: text, names: s.names })
+            }
+            if (s.differs) {
+                leave(Why.Differs, "its type is another one for each use of this code")
+                continue
+            }
+            if (s.spelled.fail != null) {
+                const (why, text) = s.spelled.fail!
+                leave(why, text)
+                continue
+            }
+            // `Map<string, integer>=` would read as `>=`
+            const tight = s.end < r.before.length && r.before[s.end] == u8(61) && s.spelled.text.endsWith(">")
+            const text = `: ${s.spelled.text}${if (tight) { " " } else { "" }}`
+            const parts = [Change { at: s.end, text: text }]
+            const found = tokenAt(r.tokens(), r.now(s.at))
+            if (found != null) {
+                const (toks, i) = found
+                if (s.kind == PlaceKind.Param && isP(toks, i + 1, "=>")) {
+                    parts.insert(0, Change { at: s.at, text: "(" })
+                    parts[1].text += ")"
+                } else if (s.kind == PlaceKind.Loop && isP(toks, i - 1, "(")) {
+                    parts.insert(0, Change { at: s.at, text: "const " })
+                } else if (s.kind == PlaceKind.Name && s.spelled.text.startsWith("fnptr<") && isP(toks, i + 1, "=") && isWord(toks, i + 2, "fnptr") && isP(toks, i + 3, "(") && isP(toks, i + 5, ")")) {
+                    // `const p = fnptr(f)`: where the type is known, `f` is enough
+                    const from = r.was(toks[i + 2].span.lo)
+                    parts.push(Change { at: from, gone: r.was(toks[i + 4].span.lo) - from, text: "" })
+                    parts.push(Change { at: r.was(toks[i + 5].span.lo), gone: 1, text: "" })
+                }
+            }
+            r.marks.push(Mark { key: key, name: s.name, at: s.at, parts: parts, type: s.spelled.text, wants: s.spelled.wants, names: s.names })
+            n += 1
+        }
+        return n
+    }
+
+    // Writes the types into the files the program `path` reaches; null, or why nothing could be done.
+    function program(path: string): string || null {
+        self.seen = new Map()
+        self.sums = new Map()
+        const before = self.look(path, false)
+        if (before.length > 0) {
+            // Types that another program of the run gave to its files may be the reason
+            const kept: (Rec, Mark[])[] = []
+            for (const r of self.files) {
+                if (r != null && r!.marks.length > 0) {
+                    kept.push((r!, r!.marks))
+                    r!.marks = []
+                    r!.build()
+                }
+            }
+            const alone = kept.length > 0 && self.look(path, false).length == 0
+            for (const (r, marks) of kept) {
+                r.marks = marks
+                if (alone) { r.putBack(Why.Refused, before[0].text) } else { r.build() }
+            }
+            if (!alone) { return before[0].text }
+        }
+        for (const r of self.files) { if (r != null) { r!.reached = true } }
+        const n = self.write()
+        self.seen = new Map()
+        if (n == 0) { return null }
+        for (let round = 1; round <= ROUNDS; round++) {
+            self.sumsAfter = new Map()
+            const wrong = self.look(path, true)
+            if (wrong.length == 0 && !self.takeBackChanged(round)) { break }
+            if ((wrong.length > 0 && !self.takeBack(wrong, round)) || round == ROUNDS) {
+                for (const r of self.files) { if (r != null) { r!.putBack(Why.Refused, if (wrong.length > 0) { wrong[0].text } else { "too many places had to be taken back" }) } }
+            }
+            let left = 0
+            for (const r of self.files) {
+                if (r != null) {
+                    r!.build()
+                    left += r!.marks.length
+                }
+            }
+            if (left == 0) { break }
+        }
+        self.sums = new Map()
+        self.sumsAfter = new Map()
+        return null
+    }
+
+    // Takes back the types that the problems are about; false when none has to do with them.
+    function takeBack(wrong: Problem[], round: integer): boolean {
+        const single: (Rec, Mark, string)[] = []
+        const whole: Map<string, string> = new Map()
+        for (const p of wrong) {
+            for (const (r, lo, hi) of p.at) {
+                if (r.marks.length == 0) { continue }
+                const near = if (round <= FINE) { nearMarks(r, lo, hi) } else { [] }
+                for (const m of near) { single.push((r, m, p.text)) }
+                if (near.length == 0) { whole.set(r.path, p.text) }
+                break
+            }
+        }
+        for (const (r, m, text) of single) {
+            if (!r.left.has(m.key)) { r.drop(m, Why.Refused, text) }
+        }
+        for (const (path, text) of whole) { self.byPath.get(path)!.putBack(Why.Refused, text) }
+        return single.length > 0 || whole.size > 0
+    }
+
+    // Takes back the types of statements that no longer mean the same; false when all do.
+    function takeBackChanged(round: integer): boolean {
+        let any = false
+        const unexplained: string[] = []
+        for (const (key, was) of self.sums) {
+            const now = self.sumsAfter.get(key)
+            const sp = if (now != null) { now!.span } else { was.span }
+            const list = if (now != null) { now!.changed(was) } else { null }
+            if (list != null && list!.length == 0) { continue }
+            const r = self.byPath.get(was.path)
+            if (r == null) { continue }
+            const marks: Set<string> = new Set()
+            if (list == null || round > FINE) {
+                for (const m of r!.marks) { if (isIn(r!.now(m.at), sp)) { marks.add(m.key) } }
+            } else {
+                for (const st of list!) {
+                    // The first type in the statement, or in the closest one around it that has any
+                    let best: Mark || null = null
+                    let size = 0
+                    for (const around of now!.spans.concat([sp])) {
+                        if (around.lo > st.lo || around.hi < st.hi || (best != null && around.hi - around.lo >= size)) { continue }
+                        let first: Mark || null = null
+                        for (const m of r!.marks) {
+                            if (isIn(r!.now(m.at), around) && (first == null || m.at < first!.at)) { first = m }
+                        }
+                        if (first != null) {
+                            best = first
+                            size = around.hi - around.lo
+                        }
+                    }
+                    if (best != null) { marks.add(best!.key) }
+                }
+            }
+            for (const m of r!.marks.copy()) {
+                if (marks.has(m.key)) { r!.drop(m, Why.Changes, "") }
+            }
+            if (marks.size > 0) { any = true } else { unexplained.push(demangle(key.slice(key.indexOf(" ") + 1))) }
+        }
+        // No type there explains it: nothing is kept
+        if (unexplained.length > 0 && !any) {
+            out(`    not the same with the types written: ${unexplained.slice(0, 10).join(", ")}`)
+            for (const r of self.files) {
+                if (r != null && r!.marks.length > 0) {
+                    any = true
+                    r!.putBack(Why.Changes, "")
+                }
+            }
+        }
+        return any
+    }
+}
+
+// So many times single types are taken back, after that all those of a file or a function (`AEVIUM_FIX_STATIC_FINE`:
+// for tests).
+const FINE = integer(process.env("AEVIUM_FIX_STATIC_FINE") ?? "4")
+// How often a program is checked with types in it at most.
+const ROUNDS = 8
+
+function isIn(at: integer, sp: Span): boolean => sp.lo <= at && at < sp.hi
+
+// The types written on the lines of `lo..hi` of now, else those of the names used there, else the last one before.
+function nearMarks(r: Rec, lo: integer, hi: integer): Mark[] {
+    const bytes = toBytes(r.text)
+    let a = lo
+    while (a > 0 && bytes[a - 1] != u8(10)) { a -= 1 }
+    let b = hi
+    while (b < bytes.length && bytes[b] != u8(10)) { b += 1 }
+    const here = r.marks.filter((m) => { const at = r.now(m.at); return a <= at && at <= b })
+    if (here.length > 0) { return here }
+    const out: Map<string, Mark> = new Map()
+    const words = wordsOf(fromBytes(bytes.slice(a, b)))
+    for (const m of r.marks) {
+        if (r.now(m.at) >= a || !words.includes(m.name)) { continue }
+        const have = out.get(m.name)
+        if (have == null || have!.at < m.at) { out.set(m.name, m) }
+    }
+    if (out.size > 0) { return out.values() }
+    let last: Mark || null = null
+    for (const m of r.marks) {
+        if (r.now(m.at) < lo && (last == null || m.at > last!.at)) { last = m }
+    }
+    return if (last == null) { [] } else { [last!] }
+}
+
+// Does the type `exact` name what the copy `copied` was made for?
+function namesCopy(copied: string, exact: string): boolean {
+    const words = wordsOf(exact)
+    if (words.includes(copied)) { return true }
+    const key = reflect.madeKey(copied)
+    if (key == null) { return false }
+    const lt = key.indexOf("<")
+    if (lt < 0) { return false }
+    return wordsOf(key.slice(lt)).some((w) => words.includes(w))
+}
+
+function wordsOf(s: string): string[] {
+    const out: string[] = []
+    let word = ""
+    for (const c of s.chars()) {
+        if (isWordChar(c)) {
+            word += c
+        } else if (word != "") {
+            out.push(word)
+            word = ""
+        }
+    }
+    if (word != "") { out.push(word) }
+    return out
+}
+
+// Writes types with the names one file has.
+class Speller {
+    declare {
+        run: Run
+        file: integer
+        rec: Rec
+        scope: FileScope
+        wants: string[] = []
+        fail: (Why, string) || null = null
+    }
+
+    function failed(why: Why, text: string) {
+        if (self.fail == null) { self.fail = (why, text) }
+    }
+
+    function list(ts: Ty[]): string => ts.map((t) => self.ty(t)).join(", ")
+
+    function ty(t: Ty): string {
+        switch (t) {
+            case Ty.Err:
+            case Ty.Infer:
+            case Ty.Never:
+            case Ty.Null:
+                self.failed(Why.NoName, `\`${t.show()}\` is not a type that can be written`)
+                return ""
+            case Ty.Array(x):
+                const inner = self.ty(x)
+                return if (x.writtenWithOr() || x is Ty.Fn) { `(${inner})[]` } else { `${inner}[]` }
+            case Ty.Fn(ps, r): return `(${self.list(ps)}) => ${if (r is Ty.Never) { "never" } else { self.ty(r) }}`
+            case Ty.FnPtr(ps, r): return `fnptr<${self.ty(Ty.Fn(ps, r))}>`
+            case Ty.Ptr(x): return `ptr<${self.ty(x)}>`
+            case Ty.Nullable(x):
+                const inner = self.ty(x)
+                let brackets = x is Ty.Fn
+                if (x is Ty.App(n, _)) { brackets = n == OR_TYPE }
+                return if (brackets) { `(${inner}) || null` } else { `${inner} || null` }
+            case Ty.Union(ms): return ms.map((m) => if (m is Ty.Fn) { `(${self.ty(m)})` } else { self.ty(m) }).join(" || ")
+            case Ty.Struct(n): return self.named(n)
+            case Ty.Enum(n): return self.named(n)
+            case Ty.Interface(n): return self.named(n)
+            case Ty.App(n, xs):
+                if (modules.isTuple(n)) { return `(${self.list(xs)})` }
+                if (n == OR_TYPE && xs.length == 2) {
+                    const value = self.ty(xs[0])
+                    return `${if (xs[0] is Ty.Fn) { `(${value})` } else { value }} || ${self.ty(xs[1])}`
+                }
+                if (n == CHANNEL_TYPE || n == TASK_TYPE) { return `${n.slice(2)}<${self.list(xs)}>` }
+                const made = constgen.madeFrom(n)
+                if (made != null) { return self.withNumbers(made!, xs) }
+                return `${self.named(n)}<${self.list(xs)}>`
+            default: return t.show()
+        }
+    }
+
+    // A class with constant parameters: its numbers and its other type arguments in the order written.
+    function withNumbers(m: constgen.MadeFrom, xs: Ty[]): string {
+        const parts: string[] = []
+        let next = 0
+        for (let i = 0; i < m.count; i++) {
+            const k = m.at.indexOf(i)
+            if (k >= 0) {
+                parts.push(`${m.nums[k]}`)
+            } else if (next < xs.length) {
+                parts.push(self.ty(xs[next]))
+                next += 1
+            }
+        }
+        return `${self.named(m.base)}<${parts.join(", ")}>`
+    }
+
+    // A text of types with internal names, as the names this file has.
+    function respell(s: string): string {
+        const out: string[] = []
+        let word = ""
+        let quote = false
+        const flush = () => {
+            if (word != "") {
+                const digit = "0123456789".includes(word.slice(0, 1))
+                out.push(if (quote || digit) { word } else { self.named(word) })
+                word = ""
+            }
+        }
+        for (const c of s.chars()) {
+            if (isWordChar(c)) {
+                word += c
+                continue
+            }
+            flush()
+            if (c == "\"") { quote = !quote }
+            out.push(c)
+        }
+        flush()
+        return out.join("")
+    }
+
+    function named(n: string): string {
+        const own = self.scope.names.get(n)
+        if (own != null && !self.rec.typeParams.has(own!)) { return own! }
+        const made = constgen.madeFrom(n)
+        if (made != null) { return self.withNumbers(made!, []) }
+        const key = reflect.madeKey(n)
+        if (key != null) {
+            if (key!.startsWith("and:")) {
+                self.failed(Why.NoName, `\`${demangle(n)}\` can only be the limit of a type parameter`)
+                return ""
+            }
+            const from = if (key!.startsWith("gi:")) { key!.slice(3) } else { key! }
+            const cut = from.indexOf("@")
+            return self.respell(if (cut < 0) { from } else { from.slice(0, cut) })
+        }
+        if (n.startsWith("__")) {
+            const shown = demangle(n)
+            if (shown.startsWith("__")) { self.failed(Why.NoName, "its type is one of the compiler's own") }
+            return shown
+        }
+        const cut = n.lastIndexOf("$")
+        const plain = if (cut > 0) { n.slice(0, cut) } else { n }
+        const from = if (cut > 0) { integer(n.slice(cut + 1)) } else { self.run.entry }
+        const sc = self.run.scopes.get(from)
+        // `Map`, `Error` and the others that every file has
+        if (sc == null || (cut <= 0 && !sc!.declared.has(n))) { return demangle(n) }
+        if (!sc!.exports.has(plain) && from != self.file) {
+            self.failed(Why.Private, `\`${plain}\` is private to \`${self.run.sources.files[from].name}\``)
+            return plain
+        }
+        for (const (alias, f) of self.scope.spaces) {
+            if (f == from) { return `${alias}.${plain}` }
+        }
+        // (a name that needs no import)
+        if (self.run.sources.files[from].path == stdlib.avModulePath("bigint") && plain == "Big") { return "bigint" }
+        return self.wanted(from, plain)
+    }
+
+    // A name that must be imported.
+    function wanted(from: integer, name: string): string {
+        const key = `${self.run.sources.files[from].path}\u{0}${name}`
+        const have = self.rec.wants.get(key)
+        if (have != null) {
+            self.wants.push(key)
+            return have!.local
+        }
+        let brace = -1
+        let indent = " "
+        for (const (f, u) of self.scope.imports) {
+            if (f == from && !u.namespace && u.names.length > 0 && u.span.hi > u.span.lo) {
+                const last = u.names[u.names.length - 1].1.span
+                const start = self.rec.was(last.lo)
+                brace = start + last.hi - last.lo
+                const b = self.rec.before
+                let i = start
+                while (i > 0 && (b[i - 1] == u8(32) || b[i - 1] == u8(9))) { i -= 1 }
+                if (i > 0 && b[i - 1] == u8(10)) { indent = `${self.rec.newline}${fromBytes(b.slice(i, start))}` }
+            }
+        }
+        let spec = ""
+        if (brace < 0) {
+            const s = if (self.run.reaches(self.file, from) && self.rec.importEnd >= 0) { self.run.importSpec(self.file, from) } else { null }
+            if (s == null) {
+                self.failed(Why.Unreachable, `\`${name}\` of \`${self.run.sources.files[from].name}\` cannot be imported here`)
+                return name
+            }
+            spec = s!
+        }
+        let local = name
+        for (let n = 1; self.isTaken(local); n++) {
+            const file = pathbuf.fileName(self.run.sources.files[from].path) ?? ""
+            const stem = file.slice(0, if (file.includes(".")) { file.indexOf(".") } else { file.length })
+            local = `${stem.slice(0, 1).toUpperCase()}${stem.slice(1)}${name}${if (n == 1) { "" } else { `${n}` }}`
+        }
+        self.rec.wants.set(key, Want { name: name, local: local, brace: brace, indent: indent, spec: spec })
+        self.wants.push(key)
+        return local
+    }
+
+    function isTaken(local: string): boolean {
+        if (self.scope.taken.has(local) || self.rec.typeParams.has(local)) { return true }
+        for (const (_, w) of self.rec.wants) {
+            if (w.local == local) { return true }
+        }
+        return false
+    }
+}
+
+function out(s: string) { process.write(`${s}\n`) }
+
+// Reads a file of the run; null when it cannot be one.
+function readRec(path: string): Rec || null {
+    const text = pathbuf.readToString(path)
+    if (text == null) { return null }
+    const r = Rec { path: path, name: pathbuf.displayName(path), keys: [path], original: text!, before: toBytes(text!), text: text! }
+    const nl = text!.indexOf("\n")
+    if (nl > 0 && text!.slice(nl - 1, nl) == "\r") { r.newline = "\r\n" }
+    const stem = pathbuf.fileName(path) ?? ""
+    if (stem.endsWith(".av")) {
+        const module = stem.slice(0, stem.length - 3)
+        const from = stdlib.moduleFile(module)
+        if (from != null && pathbuf.canonical(from!) == path) { r.keys.push(stdlib.avModulePath(module)) }
+    }
+    const (prog, _, _) = parse(lex(text!, 0, []), 0)
+    const dir = pathbuf.parent(path) ?? "."
+    let end = 0
+    for (const it of prog.items) {
+        if (it is Item.Use(u)) {
+            if (u.span.hi > end) { end = u.span.hi }
+            const to = importedPath(dir, u)
+            if (to != null) { r.imports.push(to!) }
+        } else if (it is Item.Fn(f)) {
+            for (const (t, _) of f.tparams) { r.typeParams.add(t.name) }
+        } else if (it is Item.Struct(s)) {
+            for (const t of s.tparams) { r.typeParams.add(t.name) }
+        } else if (it is Item.Enum(e)) {
+            for (const t of e.tparams) { r.typeParams.add(t.name) }
+        } else if (it is Item.Interface(i)) {
+            for (const t of i.tparams) { r.typeParams.add(t.name) }
+        } else if (it is Item.Impl(im)) {
+            for (const m of im.methods) {
+                for (const (t, _) of m.tparams) { r.typeParams.add(t.name) }
+            }
+        }
+    }
+    if (end > 0) {
+        while (end < r.before.length && r.before[end] != u8(10)) { end += 1 }
+        if (end > 0 && r.before[end - 1] == u8(13)) { end -= 1 }
+        r.importEnd = end
+    }
+    return r
+}
+
+// The file on disk that an import in the folder `dir` names, if it is one.
+function importedPath(dir: string, u: UseDecl): string || null {
+    let library = ""
+    if (u.kind == UseKind.Std) {
+        library = u.module
+    } else if (u.kind == UseKind.Local) {
+        if (!u.module.startsWith("pkg:")) { return modules.importedFile(dir, u.module) }
+        library = u.module.slice(4)
+        if (!stdlib.isAddedModule(library)) {
+            switch (tools.resolvePackage(dir, library)) {
+                case p: string: return modules.canonical(p)
+                default: return null
+            }
+        }
+    } else {
+        return null
+    }
+    const f = stdlib.moduleFile(library)
+    return if (f != null) { pathbuf.canonical(f!) } else { null }
+}
+
+function isSetting(t: Token): string || null {
+    if (t.kind is Tk.Str(pieces) && pieces.length == 1) {
+        if (pieces[0] is StrPiece.Lit(s)) {
+            if (modes.DIRECTIVES.includes(s) || s.startsWith("use heap ") || s.startsWith("use stack ")) { return s }
+        }
+    }
+    return null
+}
+
+// The settings a file starts with.
+function settingsOf(text: string): (string, integer, integer)[] {
+    const found: (string, integer, integer)[] = []
+    for (const t of lex(text, 0, [])) {
+        const s = isSetting(t)
+        if (s != null) {
+            found.push((s!, t.span.lo, t.span.hi))
+        } else if (!isP([t], 0, ";")) {
+            break
+        }
+    }
+    return found
+}
+
+// `text` with the line `"use static"`: after its other settings, else after the comment it starts with.
+function withStaticLine(text: string, newline: string): string {
+    const bytes = toBytes(text)
+    const line = "\"use static\""
+    const found = settingsOf(text)
+    for (const (s, lo, hi) of found) {
+        if (s == "use static") { return text }
+        if (s == "use dynamic") { return `${fromBytes(bytes.slice(0, lo))}${line}${fromBytes(bytes.slice(hi))}` }
+    }
+    const lineEnd = (from: integer): integer => {
+        let i = from
+        while (i < bytes.length && bytes[i] != u8(10)) { i += 1 }
+        return if (i > from && bytes[i - 1] == u8(13)) { i - 1 } else { i }
+    }
+    const after = (at: integer): string => `${fromBytes(bytes.slice(0, at))}${newline}${line}${fromBytes(bytes.slice(at))}`
+    if (found.length > 0) { return after(lineEnd(found[found.length - 1].2)) }
+    const lines = text.split("\n").map((l) => l.trim())
+    let n = 0
+    if (lines[0].startsWith("/*")) {
+        while (n < lines.length && !lines[n].includes("*/")) { n += 1 }
+        n += 1
+    } else {
+        while (n < lines.length && lines[n].startsWith("//")) { n += 1 }
+    }
+    // A comment right above a declaration belongs to it
+    const next = if (n < lines.length) { lines[n] } else { "" }
+    if (n > 0 && (next == "" || next.startsWith("import ") || lines[0].startsWith("//!"))) {
+        let at = 0
+        for (let k = 0; k < n; k++) { at = lineEnd(at) + (if (k + 1 < n) { newline.length } else { 0 }) }
+        return after(at)
+    }
+    return `${line}${newline}${newline}${text}`
+}
+
+function plural(n: integer, w: string): string => `${n} ${w}${if (n == 1) { "" } else { "s" }}`
+
+function failed(msg: string, o: Opts): integer {
+    process.printErr(`${if (o.color) { "\u{1b}[1;31merror\u{1b}[0m" } else { "error" }}: ${msg}`)
+    return 1
+}
+
+const GROUPS: (Why, string)[] = [
+    (Why.Private, "the type is private to another file: `export` it there, or write the types here by hand"),
+    (Why.Unreachable, "the type cannot be imported here"),
+    (Why.NoName, "there is no type that can be written"),
+    (Why.Differs, "the code is used with different types"),
+    (Why.Refused, "with the type written, the program does not compile"),
+    (Why.Changes, "with the type written, the code would mean something else (numbers would be of another type, or the name another one)"),
+    (Why.Unseen, "no program of this run compiles the code (a generic function nobody uses, or code for another target)"),
+]
+
+// `av fix --static [PATH...]`; `prepare` sets the target up for a program as `av check` does.
+export function cmdStatic(o: Opts, prepare: (string) => boolean): integer {
+    if (o.from != null || o.step != null || o.names) {
+        return failed("`--static` works on code of the current language and goes with no other change: run it after `av fix`", o)
+    }
+    const run = Run { o: o }
+    const given: string[] = []
+    let project: tools.Manifest || null = null
+    if (o.file == null) {
+        project = tools.findManifest(process.cwd())
+        if (project == null) {
+            return failed("no project here (no control/package.avm); name the files or folders, e.g. `av fix --static src/main.av src`", o)
+        }
+        given.push(project!.root)
+    } else {
+        given.push(o.file!)
+        for (const x of o.extra) { given.push(x) }
+    }
+    const nested: string[] = []
+    const add = (path: string, named: boolean) => {
+        const have = run.byPath.get(path)
+        const r = have ?? readRec(path)
+        if (r == null) { return }
+        if (named) { r.given = true }
+        if (have != null) { return }
+        run.recs.push(r)
+        for (const k of r.keys) { run.byPath.set(k, r) }
+    }
+    const folders: string[] = []
+    for (const g of given) {
+        if (!fs.exists(g)) { return failed(`\`${pathbuf.displayName(g)}\` does not exist`, o) }
+        const path = modules.canonical(g)
+        if (fs.isDir(path)) {
+            folders.push(path)
+        } else if (path.endsWith(".av") || path.endsWith(".avw")) {
+            add(path, true)
+        } else {
+            return failed(`\`${pathbuf.displayName(g)}\` is not an \`.av\` file: \`av fix --static\` works on code`, o)
+        }
+    }
+    for (const f of folders) {
+        const files: string[] = []
+        fix.sourceFiles(f, fix.isProjectFolder(f), files, nested)
+        for (const x of files) { add(x, false) }
+    }
+    if (run.recs.length == 0) { return failed("no `.av` files there", o) }
+    // The language version the code is written for
+    const lc = fix.languageCheck(run.recs[0].path)
+    const old = lc.err ?? lc.ok
+    if (old != null) {
+        process.writeErr(render(old!, Sources {}, o.color))
+        return failed("`av fix --static` needs code of the current language: run `av fix` first", o)
+    }
+    const check_ = if (o.check) { "Looking for" } else { "Writing down" }
+    out(`${check_} the types in ${plural(run.recs.length, "file")}${if (o.check) { " (nothing is written)" } else { "" }}:`)
+    programs(run, prepare)
+    for (const n of nested) { out(`    ${pathbuf.displayName(n)}: a project of its own, not looked at`) }
+    return finish(run, project, folders)
+}
+
+// Every program of the run: the files named, else those no other file imports.
+function programs(run: Run, prepare: (string) => boolean) {
+    const one = (r: Rec) => {
+        if (!prepare(r.path)) {
+            r.broken = "its target is not one that can be built"
+            return
+        }
+        const why = run.program(r.path)
+        if (why != null) {
+            r.broken = `it does not compile: ${why!}`
+            out(`    ${r.name}: ${r.broken!}`)
+        } else {
+            let n = 0
+            for (const f of run.files) { if (f != null) { n += 1 } }
+            out(`    ${r.name}${if (n > 1) { ` and ${plural(n - 1, "file")} it imports` } else { "" }}: checked`)
+        }
+        process.flush()
+    }
+    const named = run.recs.filter((r) => r.given)
+    if (named.length > 0) {
+        for (const r of named) { one(r) }
+        return
+    }
+    const imported: Set<string> = new Set()
+    for (const r of run.recs) {
+        for (const i of r.imports) { if (i != r.path) { imported.add(i) } }
+    }
+    for (const r of run.recs) {
+        if (!imported.has(r.path)) { one(r) }
+    }
+    // Files that only import each other
+    for (const r of run.recs) {
+        if (!r.reached && r.broken == null) { one(r) }
+    }
+}
+
+// Writes the files and says what was done.
+function finish(run: Run, project0: tools.Manifest || null, folders: string[]): integer {
+    const o = run.o
+    const dry = o.check
+    let written = 0
+    let places = 0
+    let changed = 0
+    let failedFiles = 0
+    const done: Set<string> = new Set()
+    const undone: string[] = []
+    const groups: Map<string, string[]> = new Map()
+    for (const (_, title) of GROUPS) { groups.set(title, []) }
+    for (const r of run.recs) {
+        if (!r.reached || r.broken != null) { continue }
+        for (const (lo, _, name) of r.opened()) {
+            const at = r.was(lo)
+            let known = r.looked.has(at)
+            for (const (_, l) of r.left) { if (l.names.has(at)) { known = true } }
+            if (!known) { 
+                const names: Set<integer> = new Set()
+                names.add(at)
+                r.left.set(`n${at}`, Left { name: demangle(name), at: at, why: Why.Unseen, text: "", names: names })
+            }
+        }
+        const lefts: Left[] = []
+        for (const (_, l) of r.left) { lefts.push(l) }
+        lefts.sort((a, b) => a.at - b.at)
+        for (const l of lefts) {
+            const (line, col) = r.lineCol(l.at)
+            const title = GROUPS.find((g) => g.0 == l.why)!.1
+            groups.get(title)!.push(`${r.name}:${line}:${col}: \`${l.name}\`${if (l.text == "") { "" } else { `: ${l.text}` }}`)
+        }
+        places += lefts.length
+        if (lefts.length == 0) { done.add(r.path) } else { undone.push(`${r.name} (${lefts.length})`) }
+    }
+    // Static typing for the whole project, when every file of it is ready
+    let whole: tools.Manifest || null = project0
+    if (whole == null && folders.length == 1) {
+        const m = tools.findManifest(folders[0])
+        if (m != null && modules.canonical(m!.root) == folders[0]) { whole = m }
+    }
+    let byConfig = false
+    if (whole != null && fs.exists(pathbuf.join(whole!.root, fix.CONFIG_PATH))) {
+        const all: string[] = []
+        fix.sourceFiles(whole!.root, true, all, [])
+        byConfig = all.every((p) => done.has(modules.canonical(p)))
+    }
+    for (const r of run.recs) {
+        if (!r.reached || r.broken != null) { continue }
+        const n = r.marks.length
+        written += n
+        let text = r.text
+        const settings = settingsOf(text).map((s) => s.0)
+        const line = done.has(r.path) && (if (byConfig) { settings.includes("use dynamic") } else { !settings.includes("use static") })
+        if (line) {
+            text = withStaticLine(text, r.newline)
+            if (!settingsOf(text).some((s) => s.0 == "use static")) { text = r.text }
+        }
+        if (text == r.original) { continue }
+        changed += 1
+        if (dry) {
+            const sorted = r.marks.copy()
+            sorted.sort((a, b) => a.at - b.at)
+            for (const m of sorted) {
+                const (l, c) = r.lineCol(m.at)
+                out(`    ${r.name}:${l}:${c}: \`${m.name}\`: ${m.type}`)
+            }
+            for (const w of importsOf(r)) { out(`    ${r.name}: ${w}`) }
+        } else {
+            try {
+                fs.writeFile(r.path, text)
+            } catch (e) {
+                failedFiles += 1
+                out(`    ${r.name}: cannot be written (${e.message})`)
+                continue
+            }
+        }
+        out(`    ${r.name}: ${plural(n, "type")}${if (text != r.text) { ", static typing" } else { "" }}`)
+    }
+    if (byConfig && !whole!.typingStatic) {
+        const why = fix.setTyping(whole!.root, !dry)
+        if (why == null) {
+            changed += 1
+            out(`    ${pathbuf.displayName(pathbuf.join(whole!.root, fix.CONFIG_PATH))}: typing = "static"`)
+        } else {
+            failedFiles += 1
+            out(`    ${why!}`)
+        }
+    }
+    for (const (title, list) of groups) {
+        if (list.length == 0) { continue }
+        out(`\nLeft, ${title}:`)
+        for (const l of list) { out(`    ${l}`) }
+    }
+    const broken = run.recs.filter((r) => r.broken != null)
+    const never = run.recs.filter((r) => !r.reached && r.broken == null)
+    if (never.length > 0) {
+        out("\nNot reached by the programs of this run, left as they were:")
+        for (const r of never) { out(`    ${r.name}`) }
+    }
+    if (undone.length > 0) {
+        out(`\nNot switched to static typing, because of the places left in them: ${undone.join(", ")}`)
+    }
+    out(`\n${plural(changed, "file")} ${if (dry) { "would change" } else { "changed" }}, ${plural(written, "type")} ${if (dry) { "to write" } else { "written" }}, ${plural(places, "place")} left${if (broken.length > 0) { `, ${plural(broken.length, "program")} not done` } else { "" }}.`)
+    return if (places == 0 && broken.length == 0 && failedFiles == 0) { 0 } else { 1 }
+}
+
+// The imports the types of a file need, as shown by `--dry-run`.
+function importsOf(r: Rec): string[] {
+    const used: Set<string> = new Set()
+    for (const m of r.marks) {
+        for (const w of m.wants) { used.add(w) }
+    }
+    const lines: string[] = []
+    for (const (key, w) of r.wants) {
+        if (used.has(key)) { lines.push(`imports \`${w.name}\`${if (w.name == w.local) { "" } else { ` as \`${w.local}\`` }}${if (w.spec == "") { "" } else { ` from ${w.spec}` }}`) }
+    }
+    return lines
+}

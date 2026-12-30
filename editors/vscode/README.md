@@ -14,6 +14,7 @@ Language support for the Aevium programming language (`.av` files).
 - **Snippets:** `function`, `class`, `switch`, `for`, `forof`, `importpy`, `staticget`, `destructure`, `jsonparse`, and more.
 
 ## Changelog
+- **0.30.0:** warning W0019 at `fs.removeAll(path, true)`, which also deletes folders that `removeAll` otherwise refuses (needs `av` 0.10). Any error or warning can be hidden in the editor: quick fixes hide it on its line (`// av-ignore E0301`), in the file (`// av-ignore-file E0301`), in the project or everywhere (`aevium.hideProblems`). The status bar shows how many are hidden, and `av` still reports them when it builds.
 - **0.29.0 (language 0.9):** `library.` is highlighted as an import source: every library that is not the language's own is imported from it (`from library.shapes`; before: `pkg.shapes`). The settings help for `control/package.avm` names language 0.9.
 - **0.28.1:** the snippets write today's forms (methods with `function`, `|| Error`, `assertEq`, `toString`); *Run tests in this file* also stands over `testName` functions; *Aevium: Explain Error* asks for a code when none is under the cursor; two color settings describe what they color.
 - **0.28.0:** app pages: warnings in styles and pages, the newest CSS properties and HTML attributes in completion (the CSS names also reach plain `.css` files). Web scripts may use `selectedOptions`, `complete`, `style.priority`, `style.names` and `webkitRelativePath` (needs the `av` that has them), and in an app project the modules a program has.
@@ -55,6 +56,7 @@ The `av` compiler must be installed. Either put it on your `PATH`, or set `aeviu
 | `aevium.inlayHints.blockEndsMinLines` | `20` | How many lines a block needs before `blockEnds` names it |
 | `aevium.inlayHints.constantValues` | `true` | Show the value of a `const` that is worked out before the program runs, and the number of an enum member written without a value |
 | `aevium.format.numberSeparators` | `false` | Format Document writes `_` into long numbers, even when the project does not set `[format] number_separators` |
+| `aevium.hideProblems` | `[]` | Errors and warnings the editor does not show, by code, such as `["E0301", "W0011"]`: everywhere (user settings) or in one project (folder settings) |
 | `aevium.inlineErrors.enabled` | `true` | Write the error or warning of a line after its code |
 | `aevium.inlineErrors.show` | `"all"` | Which problems are written inline: `"all"` or `"errors"` |
 | `aevium.inlineErrors.highlightLine` | `true` | Tint lines that have a problem |

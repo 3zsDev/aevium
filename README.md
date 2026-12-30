@@ -41,7 +41,7 @@ distance: 5.0
 ["zero", "digit", "negative", "big"]
 ```
 
-> **Status:** version 0.9, before 1.0. The language can still change between versions; `av fix`
+> **Status:** version 0.10, before 1.0. The language can still change between versions; `av fix`
 > updates your code when it does.
 
 ## What you can make with it
@@ -110,6 +110,70 @@ av explain E0301              # what an error means, with an example
 
 New to the language? Read the [guide](docs/guide/README.md). It starts at the beginning and assumes
 nothing.
+
+## New in 0.10
+
+### Write every type down: `av fix --static`
+
+Aevium works out the types you leave out. In a large program you may want to see them all in the code.
+This command writes them for you and switches the project to static typing, where a missing type is an error:
+
+```sh
+av fix --static --dry-run        # list the types it would write, change nothing
+av fix --static                  # the project of this folder
+av fix --static src/main.av      # one program
+```
+
+```av
+// before
+const names = ["Ada", "Bob"]
+for (const name of names) { print(name) }
+
+// after
+"use static"
+
+const names: string[] = ["Ada", "Bob"]
+for (const name: string of names) { print(name) }
+```
+
+It checks the program again afterwards and takes back any type that would change what the code does. The
+places it leaves are listed with the reason. Commit your work first, so that you can look at the changes.
+[More about it](docs/reference/tools.md#av-fix---static).
+
+### A temporary folder of your own: `fs.makeTempDir`
+
+```av
+import * as fs from internal.fs
+
+const dir = fs.makeTempDir("report")      // a new, empty folder only you can use
+fs.writeFile(`${dir}/part.txt`, "hello")
+fs.removeAll(dir)                         // remove it when you are done
+```
+
+`fs.removeAll` now refuses the home folder and the shared temporary folder itself, as it already did for a
+root folder and the folder the program runs in. If you do mean one of them, say so with `true`:
+`fs.removeAll(path, true)`. Your editor warns about such a call. [More about it](docs/reference/internal-fs.md#fsmaketempdirname).
+
+### Hide an error or a warning in the editor
+
+For code that is wrong on purpose, such as a test that must not compile:
+
+```av
+const n: integer = "five"      // av-ignore E0301
+```
+
+`// av-ignore-file E0301` in a line of its own hides it in the whole file, and the VS Code setting `aevium.hideProblems`
+in a project or everywhere. The light bulb at an error offers all of these. Only the editor hides them: `av run`,
+`av build` and `av check` still report every error.
+[More about it](docs/reference/tools.md#hiding-errors-and-warnings-in-the-editor).
+
+### Less memory for the same code
+
+Nothing to change for these: in programs for x86-64 and 64-bit ARM, a function that returns a tuple makes no
+object when the caller takes it apart at once, as in `const (low, high) = range(xs)`.
+
+Code for 0.9 needs no update, with one thing to look at: a `=>` function with a plain `return` in it now gives
+nothing. [Everything that changed](docs/guide/whats-new-0.10.md).
 
 ## Libraries
 

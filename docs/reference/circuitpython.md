@@ -210,7 +210,7 @@ On a board, some of the library has nothing to work on. These are refused when b
 
 | Module | On a board |
 | --- | --- |
-| `internal.fs` | the files of the board's own drive: `readFile`, `readBytes`, `readLines`, `writeFile`, `appendFile`, `writeBytes`, `exists`, `isDir`, `isFile`, `readDir`, `walk`, `mkdir`, `remove`, `removeAll`, `rename`, `copy`, `size`, `modified`. Writing needs the drive made writable for the program (`storage.remount("/", False)` in `boot.py`), as for any CircuitPython code. Refused: `tempDir`, `realPath`, `isLink`, `setMode`, `setModified`. |
+| `internal.fs` | the files of the board's own drive: `readFile`, `readBytes`, `readLines`, `writeFile`, `appendFile`, `writeBytes`, `exists`, `isDir`, `isFile`, `readDir`, `walk`, `mkdir`, `remove`, `removeAll`, `rename`, `copy`, `size`, `modified`. Writing needs the drive made writable for the program (`storage.remount("/", False)` in `boot.py`), as for any CircuitPython code. Refused: `tempDir`, `makeTempDir`, `realPath`, `isLink`, `setMode`, `setModified`. |
 | `internal.process` | `args()` is `[]`, `platform()` is `"circuitpython"`, `env(name)` reads the board's `settings.toml`; `exit`, `cwd`, `chdir`, `write`, `writeErr`, `printErr`, `flush` and `readLine` (the serial console) work. Refused: starting programs (`run`, `exec`), `lastOutput`, `lastError`, `setEnv`, `removeEnv`, `envList`, `pid`, `isTerminal`, `readAll`, `readBytes`, `exePath`, `arch`. |
 | `internal.random` | `random.seeded(n)` on every board with long integers. Everything else takes its bytes from `os.urandom`, the board's hardware generator; on a board without one the program stops at the first draw. Python's own `random` module, whose numbers can be guessed, is never used. |
 

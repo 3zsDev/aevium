@@ -42,6 +42,7 @@
 | `av new <name>` | make a new project folder | `av new site --web` |
 | `av init [folder]` | make an existing folder (default: this one) a project | `av init` |
 | `av fix [--check]` | update a project to this `av`'s language version | `av fix --check` |
+| `av fix --static [path...]` | write down every type and switch to static typing ([below](#av-fix---static)) | `av fix --static` |
 | `av internal [module]` | list the built-in library, or one module | `av internal fs` |
 | `av doc [file\|folder] [--out dir]` | documentation from `/** */` comments, as Markdown pages and an index | `av doc src --out docs/api` |
 | `av explain <CODE>` | explain an error code | `av explain E0301` |
@@ -369,6 +370,78 @@ Updates a project's code and control files to the language version this `av` rea
 `--check` (or `--dry-run`) lists the changes and writes nothing (exit code 1 if something would
 change). Outside a project: `av fix <file|folder> --from <version>`.
 
+### `av fix --static`
+
+Writes down every type the compiler has worked out, at each place where
+[static typing](types.md#static-and-dynamic-typing) asks for one, and switches the code to static
+typing. (Since `av` 0.10.0.)
+
+```aevium
+const names = ["Ada", "Bob"]
+for (const name of names) {
+    print(name)
+}
+print(names.map(n => n.length))
+```
+
+becomes
+
+```aevium
+"use static"
+
+const names: string[] = ["Ada", "Bob"]
+for (const name: string of names) {
+    print(name)
+}
+print(names.map((n: string) => n.length))
+```
+
+```text
+Ada
+Bob
+[3, 3]
+```
+
+| Command | What it does |
+|---|---|
+| `av fix --static` | the project of this folder |
+| `av fix --static src/main.av` | one file, which is checked as a program of its own |
+| `av fix --static src/main.av src lib` | the program `src/main.av`, and every file of the folders `src` and `lib` that it reaches |
+| `av fix --static src` | every file of the folder; the files that no other one imports are the programs |
+| `--dry-run` | writes nothing and lists every type with its place |
+
+- A program is checked as `av check` does it, and the options that say what it is built for count:
+  `-t`, `--arch`, `--os`, `--board`, `--freestanding`, `--strict`, and the folders of
+  `AEVIUM_LIB_DIR`. Files that a program imports but that are not among the files and folders named
+  stay as they are.
+- Both sides of an `if (comptime ...)` get their types in one run. A file behind `{arch}` or `{os}`
+  in an import is only seen in a run for that target: run it once for each. A later run adds what
+  the ones before could not see, and changes nothing where nothing is missing.
+- A type is written with the names the file has: the name itself, `m.Name` where the file has
+  `import * as m`, or else a name added to the file's imports.
+- Nothing else in the file changes: spaces, comments and line ends stay.
+- The program is checked again with the types in it, as static typing, and compared with what it
+  was, statement by statement. A type with which it would not compile, or would mean something
+  else, is taken back; if that does not help, the file is put back as it was.
+- When every file of a project is done, `typing = "static"` is set in `control/config.avc`.
+  Otherwise each file that is done gets the line `"use static"`, after the
+  [settings it starts with](projects-and-settings.md#first-line-settings-for-one-file-use-).
+
+At the end it lists the places it left, with the reason, and the files they keep from static typing.
+The exit code is 0 when nothing was left, else 1. It leaves a place when
+
+- the type is private to another file: `export` it there, and run the command again;
+- the type cannot be imported in that file (a file of a library cannot import one of a program);
+- the code is used with different types: a function that uses `fieldsOf<T>()` or a type operator is
+  compiled once for each type, and a default method of an interface once for each class;
+- no program of the run compiles the code, such as a generic function with `fieldsOf<T>()` that
+  nobody calls;
+- the type would change what the code does. In `const x = 7 / 2 * 1.5` the division is one of whole
+  numbers and `x` is 4.5; with `: number` written, 7 and 2 are `number`s too and it would be 5.25
+  (write `div(7, 2) * 1.5`). In `const print = (s: string) => { print(s) }` the inner `print` is the
+  built-in one, and with a written type the variable itself;
+- the value never comes (`const x = panic("...")`), so there is no type.
+
 ## `av internal`
 
 `av internal` lists the modules of the built-in library (`av std` and `av module` are older spellings that still work); `av internal fs` lists one module's functions with
@@ -451,7 +524,7 @@ starting the REPL.)
 
 ```text
 $ av
-Aevium 0.9.0 - type :help for help, :quit to leave
+Aevium 0.10.0 - type :help for help, :quit to leave
 >>> 1 + 2
 3
 >>> const x = 5
@@ -516,7 +589,7 @@ Node `av` downloads when there is none: [environments](projects-and-settings.md#
 
 ## `av version`
 
-Prints the version of `av` and of the language it reads: `aevium 0.9.0 (language 0.9)`.
+Prints the version of `av` and of the language it reads: `aevium 0.10.0 (language 0.9)`.
 
 ## `av asm`
 
@@ -709,6 +782,7 @@ av regs device.svd --peripheral UART0 -o uart.av
 | `--dry-run` | (fix) the same as `--check` | `av fix --dry-run` |
 | `--from version` | (fix, outside a project) the language version the code is written for | `av fix old.av --from 0.6` |
 | `--step version` | (fix) only that version's changes; records nothing | `av fix --step 0.7` |
+| `--static` | (fix) write down every type and switch to [static typing](#av-fix---static) | `av fix --static` |
 | `--names` | (fix, with the changes of 0.7) also rename your own `snake_case` names to `camelCase` | `av fix --step 0.7 --names` |
 | `--global` / `--project` | (install, remove) the shared environment, or the project's | `av install --global npm:lodash` |
 | `--out dir` | (doc) write the pages and an index into a folder | `av doc --out docs/api` |
@@ -766,3 +840,24 @@ Programs made with Aevium read these when they run:
 
 See also: [targets](targets.md), [projects and settings](projects-and-settings.md),
 [error codes](error-codes.md).
+
+## Hiding errors and warnings in the editor
+
+Some code is wrong on purpose: a test that must not compile, an example of a mistake. An editor can leave its
+errors and warnings out, by their code (since `av` 0.10.0):
+
+| Where | How |
+|---|---|
+| on one line | `// av-ignore E0301` at the end of the line, or in a comment line above it |
+| in one file | `// av-ignore-file E0301` in a line of its own, anywhere in the file |
+| in a project | VS Code: `aevium.hideProblems` in the folder's settings, such as `["E0301", "W0011"]` |
+| everywhere | VS Code: `aevium.hideProblems` in your user settings |
+
+- Several codes: `// av-ignore E0301, W0019`.
+- The comments work in `.av` and `.avw` files. For pages and styles (`.avp`, `.avs`) use the setting.
+- VS Code offers all four at the light bulb of an error, and its status bar shows how many are hidden in the file.
+- A folder's settings count once you trust the folder. They cannot hide W0019, a forced `fs.removeAll`: a comment
+  or your user settings can.
+- Other editors send the codes when they start `av lsp`: `initializationOptions: { "hideProblems": ["E0301"] }`.
+- Only the editor hides them. `av run`, `av build` and `av check` report every error, and a program with an error
+  is not built. For warnings there, see `warnings` in [the settings](projects-and-settings.md).

@@ -296,7 +296,7 @@ A *lambda* is a function without a name, written where a value goes:
 | `() => 42` | no parameters |
 | `(x: integer) => x * 2` | parameter with its type written |
 | `(x: integer): integer => x * 2` | with the result type written |
-| `(x: integer) => { ... }` | a body with several lines; its value is the last line, or `return` |
+| `(x: integer) => { ... }` | a body with several lines; its value is the last line, or `return`; with a plain `return` in it, it gives nothing (`void`) |
 | `function(x: integer): integer { ... }` | the long form |
 
 ```aevium

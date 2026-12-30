@@ -980,6 +980,10 @@ av build kernel.av -t x86 --freestanding --boot boot.S        (no outside tools 
   or typed.
 - Execution starts in the function `kernel_main` (`--entry name` picks another), after the
   top-level statements.
+- With `-t x86 --arch x86_64` the top-level statements lie in a section of their own, `.text.start`.
+  Nothing in it runs again once the entry function has been called, so a layout that gives it a part
+  of its own (`take = [".text.start"]`, before the part that takes `.text.*`) lets the kernel use that
+  memory for something else.
 - Everything `print` writes goes, byte by byte, to `function aevium_putc(c: u8)`, which you
   write (a screen or serial-port driver). `function aevium_halt()` is called when the program ends
   or stops on an uncaught error.
@@ -992,7 +996,9 @@ av build kernel.av -t x86 --freestanding --boot boot.S        (no outside tools 
   called with 0 and answers where the heap begins, later with the heap's end: it makes at least `bytes` more
   bytes usable there, filled with zeros, and answers the new end, or 0 when there is no more. It runs in the
   middle of making an object, so it makes none itself, and the program's variables may not have their values yet.
-  The heap grows only when a collection has not freed enough.
+  The heap grows only when a collection has not freed enough. An odd `bytes` is only a wish, made after a
+  collection that left little room so that the next one comes later: the kernel may give that much, less, or
+  nothing (0), and decides so how much memory its objects take against how often it collects.
 - `mem.cString`, `mem.readCString` and the wide-string forms work here too.
 - The whole language works (classes, arrays, maps, closures, `try`), but no tasks (E0927). Of the library, the
   modules written in Aevium alone work (`internal.bigint`, `csv`, `hash`, `collections`, ...), and `internal.mem`,

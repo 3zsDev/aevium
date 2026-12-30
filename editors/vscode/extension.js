@@ -170,11 +170,23 @@ function startAnalyze(doc, key) {
   return work;
 }
 
+// The codes of `aevium.hideProblems`: the user's and the folder's together. W0019 (a forced `fs.removeAll`) counts
+// only from the user, so that a project cannot hide it.
+function hiddenCodes(doc) {
+  const s = vscode.workspace.getConfiguration("aevium", doc.uri).inspect("hideProblems") || {};
+  const list = (v) => (Array.isArray(v) ? v.map(String) : []);
+  return new Set([...list(s.globalValue), ...[...list(s.workspaceValue), ...list(s.workspaceFolderValue)].filter((c) => c !== "W0019")]);
+}
+
 async function analyze(doc) {
   if (!isChecked(doc) || doc.uri.scheme !== "file") return;
   const version = doc.version;
   const result = await runAnalyze(doc);
   if (!result || doc.version !== version) return; // stale or failed: keep the previous results
+  const codes = hiddenCodes(doc);
+  const all = result.diagnostics || [];
+  result.diagnostics = all.filter((d) => !d.ignored && !codes.has(d.code));
+  result.hidden = all.filter((d) => d.ignored || codes.has(d.code)).map((d) => d.code);
   // The text these results describe, line by line: while you type, older results are only used on lines that
   // have not changed since.
   result.lines = doc.getText().split(/\r?\n/);
@@ -438,6 +450,7 @@ function activate(context) {
     vscode.languages.registerDocumentSemanticTokensProvider(sel, semanticProvider, legend),
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration("aevium.inlayHints")) hintsChanged.fire();
+      if (e.affectsConfiguration("aevium.hideProblems")) vscode.workspace.textDocuments.forEach(analyze);
     }),
     vscode.languages.registerInlayHintsProvider(sel, inlayProvider),
     vscode.languages.registerDefinitionProvider(sel, definitionProvider),

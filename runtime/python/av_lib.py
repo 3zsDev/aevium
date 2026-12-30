@@ -1622,12 +1622,24 @@ def _av_fislink(p):
     except Exception:
         return False
 
-def _av_fremoveall(p):
+def _av_fremoveall(p, force=None):
     _av_nonul(p)
+    if p == "":
+        _av_panic("refusing to remove ``: the path is empty")
     t = _av_pabs(p).lower()
-    h = _av_pnorm(_av_cwd()).lower()
-    if p == "" or t.endswith("/") or (len(t) == 2 and _av_pdrive(t)) or h == t or h.startswith(t + "/"):
-        _av_panic("refusing to remove `" + p + "`: it is empty, a root folder, or the folder the program is running in")
+    # A board has no environment, so no home folder and no folder for temporary files
+    e = getattr(_av_os, "environ", {})
+    win = sys.platform == "win32"
+    held = [_av_pnorm(_av_cwd()).lower()]
+    home = e.get("USERPROFILE" if win else "HOME")
+    if home:
+        held.append(_av_pabs(home).lower())
+    tmp = ""
+    if hasattr(_av_os, "environ"):
+        tmp = (e.get("TMP") or e.get("TEMP") or home or "C:\\Windows\\Temp") if win else (e.get("TMPDIR") or "/tmp")
+        tmp = _av_pabs(tmp).lower()
+    if not force and (t.endswith("/") or (len(t) == 2 and _av_pdrive(t)) or t == tmp or any([h == t or h.startswith(t + "/") for h in held])):
+        _av_panic("refusing to remove `" + p + "`: it is a root folder, the home folder, the folder for temporary files, the folder the program is running in, or a folder above one of these (`fs.removeAll(path, true)` removes it anyway)")
     if not _av_fexists(p) and not _av_fislink(p):
         _av_panic("cannot remove `" + p + "`: no such file or folder")
     _av_frm(p)
@@ -1703,6 +1715,17 @@ def _av_ftempdir():
     while len(d) > 1 and _av_psep(d[-1]) and not (len(d) == 3 and _av_pdrive(d)):
         d = d[:-1]
     return d
+
+def _av_fmaketempdir(name=None):
+    name = "av" if name is None else name
+    if any(c in name for c in "/\\:\0"):
+        _av_panic("cannot make a temporary folder named `" + name + "`: the name must not contain `/`, `\\` or `:`")
+    p = _av_ftempdir() + "/" + name + "-" + _av_os.urandom(16).hex()
+    try:
+        _av_os.mkdir(p, 0o700)
+    except OSError as e:
+        _av_ferr("cannot create folder", p, e)
+    return p
 
 def _av_frealpath(p):
     _av_nonul(p)

@@ -275,7 +275,9 @@ print(names.map((n: string) => n.length + limit))
 [13]
 ```
 
-Without the types, a static file gets error E0390 (a variable) or E0392 (a `=>` parameter). See
+Without the types, a static file gets error E0390 (a variable) or E0392 (a `=>` parameter).
+[`av fix --static`](tools.md#av-fix---static) writes them all into code that has none, and switches it to
+static typing. See
 [projects and settings](projects-and-settings.md) and
 [variables](variables-and-constants.md#static-typing).
 

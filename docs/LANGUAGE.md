@@ -1774,6 +1774,8 @@ for (const x: integer of [1, 2]) {
 }
 ```
 
+`av fix --static` writes all of these types into code that has none.
+
 **Exact division.** With `division = "exact"`, `/` on two whole numbers gives a `number`, so
 no fraction is lost by accident. This holds for the sized whole numbers too (`u8`, `i32`, ...).
 Whole-number division is then asked for by name, with `div`, which works the same with either
@@ -1879,7 +1881,7 @@ Import a module with `import * as fs from internal.fs` or single functions with
 | `Math` (a global) | `sin cos tan asin acos atan atan2 exp log log2 log10 sqrt cbrt hypot floor ceil round trunc sign clamp abs pow min max random isNan isFinite sinh cosh tanh asinh acosh atanh`, on integers `gcd(a, b)` `lcm(a, b)` `powMod(base, exponent, modulus)`, constants `PI E TAU INFINITY NAN` (`Math.abs`, `Math.min`, `Math.max` and `Math.pow` of whole numbers give whole numbers) |
 | `internal.random` | from the operating system's secure generator: `int(min, max)`, `random()`, `choice(items)`, `shuffle(items)`, `sample(items, count)`, `normal(mean?, deviation?)`, `bytes(count)`, `bits(count)`, `bigBelow(bound)`, `string(length, alphabet)`, `tokenHex(count)`, `tokenUrl(count)`, `uuid()`; repeatable numbers: `seeded(n)`, a generator object with `int`, `random`, `choice`, `shuffle`, `sample`, `normal` |
 | `internal.time` | `now()` (ms since 1970), `clock()`, `sleep(ms)`, `iso(ms)`, `parseIso(text)` (`2026-01-31`, `2026-01-31T12:00:00Z`, `...+02:00`; a date that doesn't exist is an error) |
-| `internal.fs` | `readFile`, `writeFile`, `appendFile`, `readBytes`, `writeBytes`, `readLines`, `exists`, `isFile`, `isDir`, `size`, `modified`, `readDir`, `walk`, `mkdir`, `copy(from, to)`, `rename(from, to)`, `remove`, `removeAll` (a whole folder: no undo), `tempDir()` |
+| `internal.fs` | `readFile`, `writeFile`, `appendFile`, `readBytes`, `writeBytes`, `readLines`, `exists`, `isFile`, `isDir`, `size`, `modified`, `readDir`, `walk`, `mkdir`, `copy(from, to)`, `rename(from, to)`, `remove`, `removeAll(path, force?)` (a whole folder: no undo), `tempDir()`, `makeTempDir(name?)` |
 | `internal.json` | `stringify(value)`, `parse(text)` |
 | `internal.process` | `args()`, `env(name)`, `exit(code)`, `cwd()`, `platform()`, `arch()`, `chdir(path)`, `pid()`, `setEnv(name, value)`, `envList()`, `run(command, args)`, `exec(command, args, input?, folder?, env?)` with `lastOutput()` and `lastError()`, `readLine()`, `readBytes(count, ms?)`, `readAll()`, `write(text)`, `writeErr(text)`, `printErr(text)`, `flush()`, `isTerminal(stream?)`, `allocCount()`, `allocBytes()` (and `spawn` with its calls: [internal.process](reference/internal-process.md)) |
 | `internal.bits` | `band bor bxor bnot shl shr ushr popcount leadingZeros trailingZeros rotateLeft rotateRight`, `floatBytes(x)`, `floatFromBytes(data)` |

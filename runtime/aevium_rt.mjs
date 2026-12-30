@@ -2839,14 +2839,24 @@ function tempDir() {
   while (dir.length > 1 && isSep(dir[dir.length - 1]) && !(dir.length === 3 && hasDrive(dir))) dir = dir.slice(0, -1);
   return dir;
 }
+function makeTempDir(name = "av") {
+  if (/[\/\\:\0]/.test(name)) panic(`cannot make a temporary folder named \`${name}\`: the name must not contain \`/\`, \`\\\` or \`:\``);
+  const p = `${tempDir()}/${name}-${Array.from(secureBytes(16), (b) => b.toString(16).padStart(2, "0")).join("")}`;
+  fsTry("cannot create folder", p, () => nodeFs.mkdirSync(p, { mode: 0o700 }));
+  return p;
+}
 const lowerAscii = (s) => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
 function removeRefused(path) {
-  const t = lowerAscii(pathAbsolute(path)), h = lowerAscii(pathNormalize(cwdText()));
-  return path === "" || t.endsWith("/") || (t.length === 2 && hasDrive(t)) || h === t || h.startsWith(t + "/");
+  const t = lowerAscii(pathAbsolute(path)), full = (p) => lowerAscii(pathAbsolute(p));
+  const holds = (h) => h === t || h.startsWith(t + "/");
+  const home = process.env[process.platform === "win32" ? "USERPROFILE" : "HOME"];
+  return path === "" || t.endsWith("/") || (t.length === 2 && hasDrive(t)) || holds(lowerAscii(pathNormalize(cwdText())))
+    || (home ? holds(full(home)) : false) || t === full(tempDir());
 }
-function removeAll(p) {
+function removeAll(p, force = false) {
   needNode("std.fs");
-  if (removeRefused(p)) panic(`refusing to remove \`${p}\`: it is empty, a root folder, or the folder the program is running in`);
+  if (p === "") panic("refusing to remove ``: the path is empty");
+  if (!force && removeRefused(p)) panic(`refusing to remove \`${p}\`: it is a root folder, the home folder, the folder for temporary files, the folder the program is running in, or a folder above one of these (\`fs.removeAll(path, true)\` removes it anyway)`);
   fsTry("cannot remove", p, () => {
     // A link to a folder is removed itself; what it points to is left alone
     if (nodeFs.lstatSync(p).isDirectory()) nodeFs.rmSync(p, { recursive: true });
@@ -3107,6 +3117,7 @@ export const std = {
     readLines: (p) => lines(std.fs.readFile(p)),
     walk,
     tempDir: tempDir,
+    makeTempDir: makeTempDir,
   },
   json: {
     stringify: (v, indent) => jsonWrite(toJson(v), " ".repeat(Math.min(Math.max(Math.trunc(indent ?? 0), 0), 10)), ""),

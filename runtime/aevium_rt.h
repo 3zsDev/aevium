@@ -5014,12 +5014,23 @@ static AvStr av_temp_dir(void) {
 }
 static int av_lower_ascii(int c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
 static int av_same_start(AvStr a, AvStr b, int64_t n) { for (int64_t i = 0; i < n; i++) if (av_lower_ascii(a.p[i]) != av_lower_ascii(b.p[i])) return 0; return 1; }
-/* Whether `remove_all` must not touch this path: nothing, a root folder, or a folder that the current working
- * folder is inside. */
+/* Whether `inner` is the folder `t` or a path inside it. */
+static int av_path_holds(AvStr t, AvStr inner) {
+  return inner.len >= t.len && av_same_start(inner, t, t.len) && (inner.len == t.len || inner.p[t.len] == '/');
+}
+/* Whether `remove_all` must not touch this path: nothing, a root folder, the folder for temporary files, or a
+ * folder that the current working folder or the home folder is inside. */
 static int av_remove_refused(AvStr path) {
-  AvStr t = av_path_absolute(path), h = av_path_normalize(av_cwd());
-  return path.len == 0 || t.p[t.len - 1] == '/' || (t.len == 2 && av_has_drive(t)) || (h.len == t.len && av_same_start(h, t, t.len))
-      || (h.len > t.len && av_same_start(h, t, t.len) && h.p[t.len] == '/');
+  if (path.len == 0) return 1;
+  AvStr t = av_path_absolute(path), tmp = av_path_absolute(av_temp_dir());
+  if (t.p[t.len - 1] == '/' || (t.len == 2 && av_has_drive(t)) || av_path_holds(t, av_path_normalize(av_cwd()))) return 1;
+#ifdef _WIN32
+  AvStr* home = av_win_env(AV_S("USERPROFILE"));
+#else
+  AvStr* home = av_process_env(AV_S("HOME"));
+#endif
+  if (home && home->len && av_path_holds(t, av_path_absolute(*home))) return 1;
+  return tmp.len == t.len && av_same_start(tmp, t, t.len);
 }
 /* `removeAll`: each folder is opened once without following a link, and what is in it is found and removed
  * through that open folder, never by its path again: whoever swaps a folder for a link meanwhile only gets
@@ -5150,6 +5161,7 @@ static int av_remove_tree(AvStr p) {
 #ifdef _WIN32
 __declspec(dllimport) int __stdcall ConvertStringSecurityDescriptorToSecurityDescriptorW(const unsigned short*, unsigned long, void**, unsigned long*);
 __declspec(dllimport) void* __stdcall LocalFree(void*);
+__declspec(dllimport) int __stdcall CreateDirectoryW(const unsigned short*, void*);
 #endif
 static void av_create_file(AvStr p, int64_t mode) {
   if (mode < 0 || mode > 0777) {
@@ -5174,8 +5186,36 @@ static void av_create_file(AvStr p, int64_t mode) {
   close(fd);
 #endif
 }
-static void av_remove_all(AvStr p) {
-  if (av_remove_refused(p)) av_panic_str(av_cat(3, (AvStr[]){ AV_S("refusing to remove `"), p, AV_S("`: it is empty, a root folder, or the folder the program is running in") }));
+#ifndef __wasi__
+/* fs.makeTempDir: a new folder with 128 random bits in its name, which only its owner may use. */
+static AvStr av_make_temp_dir(AvStr name) {
+  static const char hex[] = "0123456789abcdef";
+  for (int64_t i = 0; i < name.len; i++) {
+    if (av_is_sep(name.p[i]) || name.p[i] == ':' || name.p[i] == 0) {
+      av_panic_str(av_cat(3, (AvStr[]){ AV_S("cannot make a temporary folder named `"), name, AV_S("`: the name must not contain `/`, `\\` or `:`") }));
+    }
+  }
+  unsigned char r[16]; char t[33];
+  av_os_random(r, sizeof r);
+  for (int i = 0; i < 16; i++) { t[2 * i] = hex[r[i] >> 4]; t[2 * i + 1] = hex[r[i] & 15]; }
+  t[32] = 0;
+  AvStr p = av_cat(5, (AvStr[]){ av_temp_dir(), AV_S("/"), name, AV_S("-"), av_cs(t) });
+#ifdef _WIN32
+  AvSecurity sa = { sizeof sa, NULL, 0 };
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(av_win_wide_c("D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"), 1, &sa.descriptor, NULL)) { av_win_errno(); av_fs_fail("cannot create folder", p); }
+  int ok = CreateDirectoryW(av_win_wide(p.p, p.len), &sa);
+  if (!ok) av_win_errno();
+  LocalFree(sa.descriptor);
+  if (!ok) av_fs_fail("cannot create folder", p);
+#else
+  if (mkdir(av_cpath(p), 0700) != 0) av_fs_fail("cannot create folder", p);
+#endif
+  return p;
+}
+#endif
+static void av_remove_all(AvStr p, bool force) {
+  if (p.len == 0) av_panic_str(AV_S("refusing to remove ``: the path is empty"));
+  if (!force && av_remove_refused(p)) av_panic_str(av_cat(3, (AvStr[]){ AV_S("refusing to remove `"), p, AV_S("`: it is a root folder, the home folder, the folder for temporary files, the folder the program is running in, or a folder above one of these (`fs.removeAll(path, true)` removes it anyway)") }));
   if (av_remove_tree(p) != 0) av_fs_fail("cannot remove", p);
 }
 
