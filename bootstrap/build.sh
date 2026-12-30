@@ -6,7 +6,7 @@
 #   (a seed older than the sources may make a first bin/av that differs from what that bin/av makes of itself:
 #   --check then installs the second one and wants a third build to equal it)
 set -e
-tag=v0.10.0
+tag=v0.10.1
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 

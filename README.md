@@ -167,10 +167,16 @@ in a project or everywhere. The light bulb at an error offers all of these. Only
 `av build` and `av check` still report every error.
 [More about it](docs/reference/tools.md#hiding-errors-and-warnings-in-the-editor).
 
-### Less memory for the same code
+### Faster programs
 
-Nothing to change for these: in programs for x86-64 and 64-bit ARM, a function that returns a tuple makes no
-object when the caller takes it apart at once, as in `const (low, high) = range(xs)`.
+Nothing to change for these, in programs for x86-64 and 64-bit ARM:
+
+- A function that returns a tuple makes no object when the caller takes it apart at once, as in
+  `const (low, high) = range(xs)`.
+- Calls of short functions and methods, and the operations of `atomic<T>`, are written in place (0.10.1).
+
+0.10.1 also repairs reads of device registers on x86-64: two reads right after each other could become one. Build
+drivers again with it.
 
 Code for 0.9 needs no update, with one thing to look at: a `=>` function with a plain `return` in it now gives
 nothing. [Everything that changed](docs/guide/whats-new-0.10.md).

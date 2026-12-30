@@ -1,0 +1,163 @@
+// What arm64 code does itself instead of calling: atomic operations, the runtime's shortest routines (as
+// x86/inplace.av). Off with `AEVIUM_ARM64_NO_INPLACE=1`.
+
+import { Expr, ExprKind, Arg, refPlace } from "../ast.av"
+import { Ty, NumKind, isNumKind, sameTy } from "../check.av"
+import { ATOMIC_CELLS } from "../parser.av"
+import { Gen, Place, norm } from "../arm64.av"
+import * as dbg from "./dbg.av"
+import * as heap from "./heap.av"
+import * as kernel from "./kernel.av"
+import * as opt from "./opt.av"
+import * as process from internal.process
+
+// Read once.
+let ON: boolean || null = null
+
+export function on(g: Gen): boolean {
+    if (ON == null) {
+        ON = process.env("AEVIUM_ARM64_NO_INPLACE") == null
+    }
+    return ON! && opt.on() && !dbg.on() && !g.rt
+}
+
+// The methods of `atomic<T>` as (what they do, how many values they take).
+const METHODS: (string, string, integer)[] = [
+    ("load", "load", 0), ("store", "store", 1), ("add", "add", 1), ("sub", "sub", 1), ("exchange", "exchange", 1),
+    ("cas", "cas", 2), ("bitAnd", "and", 1), ("bitOr", "orr", 1), ("bitXor", "eor", 1),
+]
+
+// A method of an `atomic<T>` (the hidden class `cell`, modules.av `atomicPrelude`): its instructions themselves, with
+// the same order between memory accesses as the method. False: not one of them, or a call written another way.
+export function atomicMethod(g: Gen, cell: string, recv: Expr, name: string, args: Arg[]): boolean {
+    if (!cell.startsWith("__atomic") || !on(g)) { return false }
+    let t: Ty || null = null
+    for (const (w, c, _) of ATOMIC_CELLS) {
+        if (c == cell) {
+            t = if (w == "u32") { Ty.Num(NumKind.U32) } else if (w == "i32") { Ty.Num(NumKind.I32) } else if (w == "integer") { Ty.Int } else { Ty.Num(NumKind.U64) }
+        }
+    }
+    if (t == null || args.some((a) => a.name != null || refPlace(a.value) != null)) { return false }
+    for (const (m, op, n) of METHODS) {
+        if (m == name && args.length == n) {
+            atomicOp(g, op, t, recv, args)
+            return true
+        }
+    }
+    return false
+}
+
+// Whether `e` as a value of type `t` is a constant or a variable: working it out changes x0 only.
+function simple(g: Gen, e: Expr, t: Ty): boolean {
+    if (!sameTy(norm(g.ty(e)), norm(t))) { return false }
+    if (g.constInt(e) != null) { return true }
+    if (e.kind is ExprKind.Ident(n) && !g.info.refIdents.has(e.id) && !g.info.casts.has(e.id)) {
+        const v = g.lookup(n)
+        return v != null && (v.place is Place.Reg || v.place is Place.Frame) && sameTy(v.ty, t)
+    }
+    return false
+}
+
+// Operation `op` on the value of type `t` at the address `at` works out, with `args` worked out in order: the address in
+// x1, the values in x2 and x3, the result in x0.
+function atomicOp(g: Gen, op: string, t: Ty, at: Expr, args: Arg[]) {
+    const small = isNumKind(t, NumKind.U32) || isNumKind(t, NumKind.I32)
+    const w = if (small) { "w" } else { "x" }
+    if (op == "load") {
+        g.expr(at)
+        g.emit(`ldar ${w}0, [x0]`)
+        signed(g, t)
+        return
+    }
+    if (args.every((a) => simple(g, a.value, t))) {
+        g.expr(at)
+        g.emit("mov x1, x0")
+        for (let k = 0; k < args.length; k++) {
+            const c = g.constInt(args[k].value)
+            if (c != null) {
+                g.loadImm(`${w}${k + 2}`, c)
+            } else {
+                g.expr(args[k].value)
+                g.emit(`mov x${k + 2}, x0`)
+            }
+        }
+    } else {
+        const saved = g.frame
+        g.expr(at)
+        const slots: integer[] = [heap.keep(g, 1)]
+        for (const a of args) {
+            g.expr(a.value)
+            g.convert(g.ty(a.value), t)
+            slots.push(heap.keep(g, 1))
+        }
+        for (let k = 0; k < slots.length; k++) { g.frameOp("ldr", `x${k + 1}`, slots[k]) }
+        g.frame = saved
+    }
+    if (op == "store") {
+        g.emit(`stlr ${w}2, [x1]`)
+        g.emit("dmb ish")
+        return
+    }
+    const again = g.label()
+    g.placeLabel(again)
+    g.emit(`ldaxr ${w}0, [x1]`)
+    if (op == "cas") {
+        const no = g.label()
+        const done = g.label()
+        g.emit(`cmp ${w}0, ${w}2`)
+        g.emit(`b.ne ${no}`)
+        g.emit(`stlxr w4, ${w}3, [x1]`)
+        g.emit(`cbnz w4, ${again}`)
+        g.emit("mov w0, #1")
+        g.emit(`b ${done}`)
+        g.placeLabel(no)
+        g.emit("mov w0, #0")
+        g.placeLabel(done)
+        g.emit("dmb ish")
+        return
+    }
+    let from = `${w}2`
+    if (op != "exchange") {
+        from = `${w}5`
+        g.emit(`${op} ${w}5, ${w}0, ${w}2`)
+    }
+    g.emit(`stlxr w4, ${from}, [x1]`)
+    g.emit(`cbnz w4, ${again}`)
+    g.emit("dmb ish")
+    signed(g, t)
+}
+
+// An `i32` as its register holds it.
+function signed(g: Gen, t: Ty) {
+    if (isNumKind(t, NumKind.I32)) { g.convert(Ty.Num(NumKind.U32), t) }
+}
+
+// The routines looked at so far; empty: not one that is written in place.
+const LEAVES: Map<string, string[]> = new Map()
+
+// The instructions of the kernel runtime's routine `name`, without its `ret`, when all it does is read variables of the
+// running stack or core into x0 (it may change x9); null: another routine.
+function leafLines(name: string): string[] || null {
+    if (!LEAVES.has(name)) {
+        const lines = kernel.routine(name)
+        let ok = lines.length > 0 && lines.length <= 6 && lines[lines.length - 1].endsWith("ret")
+        for (let k = 0; k + 1 < lines.length && ok; k++) {
+            const l = lines[k].trim()
+            ok = ["mrs x0,", "mrs x9,", "ldr x0,", "ldr x9,", "mov x0,", "cbz x9, 1f"].some((p) => l.startsWith(p)) && !l.includes("@") && !l.includes("sp")
+        }
+        LEAVES.set(name, if (ok) { lines } else { [] })
+    }
+    const kept = LEAVES.get(name)!
+    return if (kept.length == 0) { null } else { kept }
+}
+
+// A call of the runtime's routine `name` that only reads a variable: the routine's instructions themselves.
+export function leafCall(g: Gen, name: string, args: Arg[]): boolean {
+    if (!on(g) || !kernel.on() || args.length > 0 || !name.startsWith("av_smp_")) { return false }
+    const lines = leafLines(name)
+    if (lines == null) { return false }
+    const end = g.label()
+    for (let k = 0; k + 1 < lines.length; k++) { g.emit(lines[k].trim().replaceAll("1f", end)) }
+    g.placeLabel(end)
+    return true
+}

@@ -46,3 +46,13 @@ It checks the program again afterwards and takes back a type that would change w
 - A function that returns a tuple makes no object when the caller takes it apart at once (x86-64 and 64-bit ARM).
 - `is` on a value that may be `null` is faster on x86.
 - Freestanding programs contain less code that nothing uses.
+
+## 0.10.1
+
+- **Device registers (x86-64).** Two reads of the same address right after each other became one in optimized
+  programs, though the [reference](../reference/low-level.md#volatile) says that each read is done. That holds again
+  for `mem.read...`, for a `ptr<T>` and for `volatile` fields. A driver or a program with shared memory should be
+  built again.
+- **Faster calls.** On x86-64 and 64-bit ARM a call of a short function or method is replaced by what it does, and
+  so are the operations of `atomic<T>`. Nothing to change in your code.
+  `--debug` builds stay as they were.

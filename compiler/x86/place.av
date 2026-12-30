@@ -1,0 +1,290 @@
+// Calls of short functions and methods put in place of the call (64-bit code). Off with `AEVIUM_X86_NO_PLACE=1`.
+//
+// The body is written with its parameters as variables of the caller's frame and its `return`s as jumps to its end. It
+// is written once on trial first, to learn how large it is.
+
+import { Expr, ExprKind, Arg, FnDecl, Program, Stmt, refPlace, walkProgramExprs } from "../ast.av"
+import { FnSig, Info, Ty, pairKey, sameTy, spanKey } from "../check.av"
+import { Gen, Os, Place, Recv, Var, isNoSpan } from "../x86.av"
+import { isTuple } from "../modules.av"
+import { toBytes } from internal.text
+import { Line, Look, Sites, fits, fnKey, look as lookAt, methodKey, readyFlag, weigh, SITES } from "../place_look.av"
+import { Span } from "../source.av"
+import * as inplace from "./inplace.av"
+import * as opt from "./opt.av"
+import * as parts from "./parts.av"
+import * as shared from "./shared.av"
+import * as units from "./units.av"
+import * as process from internal.process
+
+// Read once.
+let ON: boolean || null = null
+
+export function on(): boolean {
+    if (ON == null) {
+        ON = process.env("AEVIUM_X86_NO_PLACE") == null
+    }
+    return ON! && inplace.on()
+}
+
+// How deep bodies are put into bodies.
+const DEPTH = 3
+
+// What is known of a function that was called: whether its body is put in place, the variables that writes to.
+export class Placed {
+    declare {
+        isWorth: boolean = false
+        writes: Set<string> = new Set()
+    }
+}
+
+// `lookAt` for this processor. The generator keeps the bodies it says yes to until its end (`Gen.dropBody`).
+export function look(info: Info, f: FnDecl): Look || null => lookAt(info, f, (args) => units.read(args) != null)
+
+// Counts the calls of the whole program: before the first function is written.
+export function countSites(g: Gen, prog: Program) {
+    if (!on()) { return }
+    walkProgramExprs(prog, Sites { info: g.info, count: g.sites })
+}
+
+// The bodies being written into others now, innermost last, and how many of them count for `DEPTH`.
+const INSIDE: string[] = []
+let LEVEL = 0
+
+// A call of the function `name` put in place, its result left as the call leaves it (`to`: as in `Gen.callFn`). False:
+// nothing was written, the call must be made.
+export function call(g: Gen, e: Expr, name: string, args: Arg[], to: parts.Parts || null): boolean {
+    if (!on() || g.inLib) { return false }
+    const f = g.genericFns.get(name)
+    const sig = g.info.fns.get(name)
+    if (f == null || sig == null || f.hasSelf || g.info.externs.has(name)) { return false }
+    return body(g, fnKey(name), f, sig, null, Recv.None, args, to)
+}
+
+// A call of the method `name` of `cls` that the object's class does not decide, put in place.
+export function method(g: Gen, cls: string, name: string, sig: FnSig, recv: Recv, args: Arg[], to: parts.Parts || null): boolean {
+    if (!on() || g.inLib || name == "constructor" || name.startsWith("__super_")) { return false }
+    const f = g.implFns.get(pairKey(cls, name))
+    if (f == null || isNoSpan(f.name.span) || recv is Recv.Slot) { return false }
+    return body(g, methodKey(cls, name), f, sig, if (recv is Recv.None) { null } else { cls }, recv, args, to)
+}
+
+function body(g: Gen, key: string, f: FnDecl, sig: FnSig, cls: string || null, recv: Recv, args: Arg[], to: parts.Parts || null): boolean {
+    if (INSIDE.includes(key)) {
+        // It calls itself: never put in place
+        g.placed.set(key, new Placed())
+        return false
+    }
+    if (LEVEL >= DEPTH || g.libFiles.has(f.name.span.file) || args.length != f.params.length || sig.params.length != args.length) { return false }
+    if (args.some((a) => a.name != null || refPlace(a.value) != null)) { return false }
+    const ret = g.norm(sig.ret)
+    if (ret is Ty.Never) { return false }
+    if (ret is Ty.Struct(k) && isTuple(g.baseOf(k)) && to == null) { return false }
+    if (!g.placed.has(key)) {
+        const made = measure(g, key, f, sig, cls, ret)
+        // (a call of itself met on the way has said no already)
+        if (!g.placed.has(key)) { g.placed.set(key, made) }
+    }
+    const p = g.placed.get(key)!
+    if (!p.isWorth) { return false }
+    // The object, then the arguments: each worked out once, in order, into a slot of the frame
+    const saved = g.frame
+    const scope: Map<string, Var> = new Map()
+    if (recv is Recv.Expr(r)) { scope.set("this", object(g, r, cls!, args)) }
+    for (let k = 0; k < args.length; k++) {
+        const name = f.params[k].name.name
+        scope.set(name, variable(g, args[k].value, g.norm(sig.params[k].1), args, k + 1, p.writes.has(name)))
+    }
+    inplace.barrier(g)
+    write(g, key, f, scope, ret, to)
+    inplace.barrier(g)
+    g.frame = saved
+    return true
+}
+
+// The parameter that takes `ex`: a slot, or the variable of the frame `ex` names when nothing changes it before the body
+// is over (`later`: the arguments from `from` on are still to come; `written`: the body writes to the parameter).
+function variable(g: Gen, ex: Expr, t: Ty, later: Arg[], from: integer, written: boolean): Var {
+    let same = !written && g.recvOverride == null && asItStands(g.info, ex)
+    for (let j = from; j < later.length; j++) {
+        if (!opt.noBlocks(later[j].value)) { same = false }
+    }
+    if (same && ex.kind is ExprKind.Ident(n)) {
+        const v = g.lookup(n)
+        const et = g.ty(ex)
+        if (v != null && v.place is Place.Frame && sameTy(et, t) && sameTy(v.ty, t)) { return v }
+    }
+    const w = g.words(t, ex.span)
+    inplace.value(g, ex, t)
+    const slot = g.alloc(w)
+    g.store(slot, w)
+    return Var { place: slot, ty: t }
+}
+
+// Is `e` read without a change of its form and without a copy?
+function asItStands(i: Info, e: Expr): boolean {
+    return !(i.casts.has(e.id) || i.refIdents.has(e.id) || i.ifaceCasts.has(e.id) || i.fnCasts.has(e.id) || i.anyContainerReads.has(e.id) || i.copies.has(e.id) || i.deepCopies.has(e.id))
+}
+
+// `this` in a method of `cls` put in place: the variable of the frame that holds the object, or a slot with its address.
+function object(g: Gen, r: Expr, cls: string, args: Arg[]): Var {
+    const ty = if (g.isEnum(cls)) { Ty.Enum(cls) } else { Ty.Struct(cls) }
+    if (g.recvOverride == null && asItStands(g.info, r) && args.every((a) => opt.noBlocks(a.value)) && r.kind is ExprKind.Ident(n)) {
+        const v = g.lookup(n)
+        // (`C | null` narrowed to `C`: the same address)
+        if (v != null && v.place is Place.Frame && sameTy(g.ty(r), ty)) {
+            let held = sameTy(v.ty, ty)
+            if (v.ty is Ty.Nullable(inner) && g.isClass(cls) && sameTy(inner, ty)) { held = true }
+            if (held) { return Var { place: v.place, ty: ty } }
+        }
+    }
+    g.expr(r)
+    const slot = g.alloc(1)
+    g.store(slot, 1)
+    return Var { place: slot, ty: ty }
+}
+
+// Writes the body of `f` with only the variables in `scope` in sight; its result as a call leaves it.
+function write(g: Gen, key: string, f: FnDecl, scope: Map<string, Var>, ret: Ty, to: parts.Parts || null) {
+    const scopes = g.scopes
+    const retLabel = g.retLabel
+    const retTy = g.retTy
+    const outer = g.parts
+    const tries = g.tries
+    const loops = g.loops
+    const end = g.label()
+    const from = g.out.length
+    g.scopes = [scope]
+    g.retLabel = end
+    g.retTy = ret
+    g.parts = to
+    g.tries = []
+    g.loops = []
+    INSIDE.push(key)
+    LEVEL += 1
+    const tail = g.block(f.body, to)
+    LEVEL -= 1
+    INSIDE.pop()
+    if (tail != null && to == null) { g.convert(tail, ret) }
+    // The end needs no label when only the last line goes there
+    const jump = `    jmp ${end}`
+    if (g.out.length > from && g.out[g.out.length - 1] == jump) { g.out.pop() }
+    for (let k = from; k < g.out.length; k++) {
+        if (g.out[k] == jump) {
+            g.placeLabel(end)
+            break
+        }
+    }
+    g.scopes = scopes
+    g.retLabel = retLabel
+    g.retTy = retTy
+    g.parts = outer
+    g.tries = tries
+    g.loops = loops
+    if (to != null) { to.filled = true }
+}
+
+// Whether the body of `f` is put in place.
+function measure(g: Gen, key: string, f: FnDecl, sig: FnSig, cls: string || null, ret: Ty): Placed {
+    const no = new Placed()
+    if (g.droppedBodies.has(spanKey(f.name.span))) { return no }
+    const l = look(g.info, f)
+    if (l == null) { return no }
+    if (f.params.some((p) => p.isRef || p.default != null || g.boxed.has(spanKey(p.name.span))) || sig.variadic || sig.refs.some((r) => r)) { return no }
+    // A variable that a lambda or a `ref` shares lives in a box
+    if (l.lets.some((s) => g.boxed.has(spanKey(s)))) { return no }
+    const types: Ty[] = [ret]
+    for (const (_, t) of sig.params) { types.push(g.norm(t)) }
+    for (const t of types) {
+        if (g.wordsOf(t) == null || !g.realType(t)) { return no }
+        // Value types are copied where they are read
+        if (t is Ty.Struct(s) && g.info.valueTypes.has(s)) { return no }
+    }
+    if (cls != null && g.info.valueTypes.has(cls)) { return no }
+    if (cls != null && !g.isClass(cls) && !g.isEnum(cls) && !g.realRaw(cls)) { return no }
+    // On trial
+    const out = g.out
+    const opaque = g.opaque
+    const frame = g.frame
+    const maxFrame = g.maxFrame
+    const known = g.readyKnown
+    const wrong = g.diags.length
+    const level = LEVEL
+    g.out = []
+    g.opaque = []
+    g.readyKnown = []
+    const scope: Map<string, Var> = new Map()
+    let words = 0
+    if (cls != null) {
+        scope.set("this", Var { place: g.alloc(1), ty: if (g.isEnum(cls)) { Ty.Enum(cls) } else { Ty.Struct(cls) } })
+        words += 1
+    }
+    for (let k = 0; k < f.params.length; k++) {
+        const w = g.words(types[k + 1], f.name.span)
+        scope.set(f.params[k].name.name, Var { place: g.alloc(w), ty: types[k + 1] })
+        words += w
+    }
+    let to: parts.Parts || null = null
+    const tuple = parts.keyOf(g, ret)
+    if (tuple != null) { to = parts.room(g, tuple) }
+    LEVEL = 0
+    write(g, key, f, scope, ret, to)
+    LEVEL = level
+    const w = weigh(g.out, lineBytes, lineKind)
+    // (a kernel says of each function whether it may use the vector registers)
+    const vectors = g.opts.os == Os.Freestanding && g.out.some((l) => l.includes("%xmm"))
+    const bad = g.opaque.length > 0 || g.diags.length > wrong || vectors
+    while (g.diags.length > wrong) { g.diags.pop() }
+    g.out = out
+    g.opaque = opaque
+    g.frame = frame
+    g.maxFrame = maxFrame
+    g.readyKnown = known
+    if (bad) { return no }
+    const isWorth = fits(key, w, if (words > 0) { 13 + 5 * words } else { 5 }, g.sites.get(key) ?? SITES)
+    return if (isWorth) { Placed { isWorth: true, writes: l.writes } } else { no }
+}
+
+function lineKind(l: string): Line {
+    if (l.startsWith("    jmp pan_") || l == "    jmp av_throw" || l.startsWith("    call av_panic")) { return Line.Stop }
+    if (l.startsWith("    call ")) { return Line.Call }
+    return if (l.startsWith("    j") || !l.startsWith(" ")) { Line.Turn } else { Line.Plain }
+}
+
+// About how many bytes a line of the generator's text becomes.
+function lineBytes(l: string): integer {
+    if (!l.startsWith(" ") || l == "    m64 membar") { return 0 }
+    if (l.startsWith("    m64 unit ")) { return 3 * (l.split(" | ").length - 1) }
+    if (l.includes("av_pos")) { return 16 }
+    if (l.startsWith("    call ")) { return 5 }
+    if (l.startsWith("    j")) { return 3 }
+    if (l.includes("$cls_")) { return 10 }
+    if (l.includes("$av_") || l.includes(" g_") || l.includes("leaf")) { return 8 }
+    return 4
+}
+
+// The check `s` of a flag that was looked at before on every way here is left out: a flag that was set stays set. False:
+// another statement, or the first look.
+export function readyBefore(g: Gen, s: Stmt): boolean {
+    if (!on()) { return false }
+    const flag = readyFlag(s)
+    if (flag == "") { return false }
+    if (g.readyKnown.includes(flag)) { return true }
+    g.readyKnown.push(flag)
+    return false
+}
+
+// `panic` with a text known now, in a kernel: here only the place, the rest once for all such panics. False: nothing was
+// written.
+export function panicText(g: Gen, at: Span, text: string): boolean {
+    if (!on() || g.opts.os != Os.Freestanding || shared.on() || g.inLib || isNoSpan(at)) { return false }
+    const words = g.string(text)
+    const label = words.replaceAll("av_str", "pan_")
+    if (!g.stubs.has(label)) {
+        g.stubs.add(label)
+        g.eqRoutines.push((label, `${label}:\n    movl %eax, av_pos\n    pushl $${toBytes(text).length}\n    pushl $${words}\n    pushl $0\n    pushl $${g.string("")}\n    call av_panic\n`))
+    }
+    g.emit(`movl $${g.position(at)}, %eax`)
+    g.emit(`jmp ${label}`)
+    return true
+}

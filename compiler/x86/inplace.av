@@ -1,0 +1,293 @@
+// What 64-bit code does itself instead of calling: atomic operations, the runtime's shortest routines, inline
+// assembly of known instructions. Off with `AEVIUM_X86_NO_INPLACE=1`.
+
+import { Expr, ExprKind, Arg, refPlace } from "../ast.av"
+import { CallKind, Ty, NumKind, isNumKind } from "../check.av"
+import { ATOMIC_CELLS } from "../parser.av"
+import { Gen, Os, Opnd, open } from "../x86.av"
+import * as dbg from "./dbg.av"
+import * as fexpr from "./fexpr.av"
+import * as ffi from "./ffi.av"
+import * as m64 from "./m64.av"
+import * as m64Smp from "./m64_smp.av"
+import * as shared from "./shared.av"
+import * as process from internal.process
+
+// Read once.
+let ON: boolean || null = null
+
+export function on(): boolean {
+    if (ON == null) {
+        ON = process.env("AEVIUM_X86_NO_INPLACE") == null
+    }
+    return ON! && m64.on() && fexpr.on() && !dbg.on()
+}
+
+// The lines that become instructions only when the whole text is written: `membar` (nothing: what was read from
+// memory before it is read again after it), `leaf NAME` (the routine's own lines), `unit ...` (inline assembly).
+export function isPseudo(t: string): boolean {
+    return t.startsWith("m64 membar") || t.startsWith("m64 fresh") || t.startsWith("m64 leaf ") || t.startsWith("m64 unit ")
+}
+
+// Whether the program runs on several processors: decided with the whole text (`x86.av` `finishText`).
+let SEVERAL = false
+
+export function setSeveral(v: boolean) {
+    SEVERAL = v
+}
+
+// The instructions of a line that `isPseudo` knows (without its `m64 `), indented, each ended by a newline.
+export function lowered(t: string): string {
+    if (t.startsWith("leaf ")) {
+        if (!SEVERAL) { return "    xorl %eax, %eax\n" }
+        const out: string[] = []
+        for (const l of leafLines(t.slice(5))!) { out.push(`${l}\n`) }
+        return out.join("")
+    }
+    if (t.startsWith("unit ")) {
+        const out: string[] = []
+        const parts = t.split(" | ")
+        for (let k = 1; k < parts.length; k++) { out.push(`    ${parts[k]}\n`) }
+        return out.join("")
+    }
+    return ""
+}
+
+// The registers a `unit` line (without `unit `) reads, and the ones it changes.
+export function unitRegs(rest: string): (string[], string[]) {
+    const head = rest.split(" | ")[0].split(" ")
+    const list = (s: string): string[] => s.slice(2).split(",").filter((x) => x != "")
+    return (list(head[0]), list(head[1]))
+}
+
+// The routines looked at so far.
+const LEAVES: Map<string, string[]> = new Map()
+
+// The lines of the runtime routine `name` without its last `ret` when all it does is read variables of the runtime
+// into %rax (it may change %rcx); null: another routine.
+export function leafLines(name: string): string[] || null {
+    const had = LEAVES.get(name)
+    if (had != null) { return if (had!.length == 0) { null } else { had! } }
+    const lines = m64Smp.routine(name)
+    const out: string[] = []
+    let ok = lines.length > 0 && lines.length <= 8
+    for (let k = 0; k < lines.length && ok; k++) {
+        const c = m64.labelEnd(lines[k].trim())
+        const label = if (c == null) { "" } else { lines[k].trim().slice(0, c! + 1) }
+        const ins = lines[k].trim().slice(label.length).trim()
+        const m = ins.split(" ")[0]
+        if (k == lines.length - 1) {
+            ok = ins == "ret"
+            if (label != "") { out.push(label) }
+            continue
+        }
+        ok = label == "" && ["movq", "movl", "leaq", "xorl", "testq", "cmpq", "je", "jz"].includes(m) && !ins.includes("%rsp") && !ins.includes("%rbp")
+        for (const r of ["%rbx", "%rdx", "%rsi", "%rdi", "%r8", "%r9", "%r10", "%r11"]) {
+            if (ins.includes(r)) { ok = false }
+        }
+        // Nothing is stored
+        if (m.startsWith("mov") && !ins.endsWith(", %rax") && !ins.endsWith(", %eax") && !ins.endsWith(", %rcx")) { ok = false }
+        out.push(`    ${ins}`)
+    }
+    LEAVES.set(name, if (ok) { out } else { [] })
+    return if (ok) { out } else { null }
+}
+
+// Memory as another processor or an interrupt may have left it from here on: written around what was a call.
+export function barrier(g: Gen) {
+    g.emit("m64 membar")
+}
+
+// The next line reads memory that something else may change (a device register): it is read each time it is
+// written, never taken from an earlier read.
+export function fresh(g: Gen) {
+    if (m64.on()) { g.emit("m64 fresh") }
+}
+
+// The same before a field of a `raw` object: in freestanding programs these are `volatile`, elsewhere those marked so.
+export function freshField(g: Gen) {
+    if (g.opts.os == Os.Freestanding || g.info.volatileFields.size > 0) { fresh(g) }
+}
+
+// The label of the runtime's routine `name` when `leafCall` puts it in place; "": it is called.
+function leafOf(g: Gen, name: string): string {
+    if (!on() || g.opts.os != Os.Freestanding || shared.on()) { return "" }
+    const target = ffi.cNameOf(g, name)
+    return if (target.startsWith("av_smp_") && leafLines(target) != null) { target } else { "" }
+}
+
+// Is the call `e`, without arguments, one that `leafCall` puts in place?
+export function isLeaf(g: Gen, e: Expr): boolean {
+    const ck = g.info.calls.get(e.id)
+    if (ck == null) { return false }
+    if (ck is CallKind.Fn(name)) { return g.info.externs.has(name) && leafOf(g, name) != "" }
+    return false
+}
+
+// A call of the runtime's routine `name` that only reads a variable: the routine's lines themselves.
+export function leafCall(g: Gen, name: string, args: Arg[]): boolean {
+    const target = if (args.length > 0) { "" } else { leafOf(g, name) }
+    if (target == "") { return false }
+    barrier(g)
+    g.emit(`m64 leaf ${target}`)
+    barrier(g)
+    return true
+}
+
+// `ex` as a call passes it to a parameter of type `t`, in the registers.
+export function value(g: Gen, ex: Expr, t: Ty) {
+    const et = g.ty(ex)
+    const odd = open(et) || ((ex.kind is ExprKind.Int || ex.kind is ExprKind.Float) && !et.isNumeric())
+    if (!(odd && g.literalAs(ex, t))) {
+        g.expr(ex)
+        g.convert(g.ty(ex), t)
+    }
+}
+
+// The methods of `atomic<T>` as (what they do, how many values they take).
+const METHODS: (string, string, integer)[] = [
+    ("load", "load", 0), ("store", "store", 1), ("add", "add", 1), ("sub", "sub", 1), ("exchange", "exchange", 1),
+    ("cas", "cas", 2), ("bitAnd", "and", 1), ("bitOr", "or", 1), ("bitXor", "xor", 1),
+]
+
+// A method of an `atomic<T>` (the hidden class `cell`, modules.av `atomicPrelude`): the instruction itself, with the
+// same order between memory accesses as the method. False: not one of them, or a call written another way.
+export function atomicMethod(g: Gen, e: Expr, cell: string, recv: Expr, name: string, args: Arg[]): boolean {
+    if (!cell.startsWith("__atomic") || !on()) { return false }
+    let t: Ty || null = null
+    for (const (w, c, _) of ATOMIC_CELLS) {
+        if (c == cell) {
+            t = if (w == "u32") { Ty.Num(NumKind.U32) } else if (w == "i32") { Ty.Num(NumKind.I32) } else if (w == "integer") { Ty.Int } else { Ty.Num(NumKind.U64) }
+        }
+    }
+    if (t == null || args.some((a) => a.name != null || refPlace(a.value) != null)) { return false }
+    for (const (m, op, n) of METHODS) {
+        if (m == name && args.length == n) {
+            atomicOp(g, op, t!, recv, args, g.unused == e.id)
+            return true
+        }
+    }
+    return false
+}
+
+// The functions `mem.atomic*` (`name`: snake case, without `atomic_`) on the address `args[0]`.
+export function atomicCall(g: Gen, e: Expr, name: string, args: Arg[]): boolean {
+    if (!on()) { return false }
+    const cut = name.lastIndexOf("_")
+    if (cut < 0) { return false }
+    const t = if (name.slice(cut + 1) == "u32") { Ty.Num(NumKind.U32) } else { Ty.Num(NumKind.U64) }
+    const op0 = name.slice(0, cut)
+    atomicOp(g, if (op0 == "compare_exchange") { "cas" } else { op0 }, t, args[0].value, args.slice(1), g.unused == e.id)
+    return true
+}
+
+// Operation `op` on the value of type `t` at the address `at` works out, with `args`: worked out in order, then one
+// instruction (or, for `and`, `or` and `xor` whose old value is wanted, one that is tried again until no other
+// processor was faster). `unused`: nothing reads the result.
+function atomicOp(g: Gen, op: string, t: Ty, at: Expr, args: Arg[], unused: boolean) {
+    const long = !(isNumKind(t, NumKind.U32) || isNumKind(t, NumKind.I32))
+    const s = if (long) { "q" } else { "l" }
+    const a = if (long) { "%rax" } else { "%eax" }
+    const d = if (long) { "%rdx" } else { "%edx" }
+    const saved = g.frame
+    if (op == "load") {
+        g.expr(at)
+        g.emit(`m64 mov${s} (%rax), ${a}`)
+        // What is read after it is read after it
+        barrier(g)
+        signed(g, t)
+        return
+    }
+    const last = args[args.length - 1].value
+    const simple = g.simple(last, t)
+    if (op == "cas") {
+        const first = g.simple(args[0].value, t)
+        if (first != null && simple != null) {
+            g.expr(at)
+            g.emit("movl %eax, %ecx")
+            g.emit(`movl ${simple!.lo()}, %edx`)
+            g.emit(`movl ${first!.lo()}, %eax`)
+        } else {
+            const place = g.alloc(1)
+            const expected = g.alloc(1)
+            g.expr(at)
+            g.store(place, 1)
+            value(g, args[0].value, t)
+            g.store(expected, 1)
+            value(g, last, t)
+            g.emit("movl %eax, %edx")
+            g.emit(`movl ${expected.at(0)}, %eax`)
+            g.emit(`movl ${place.at(0)}, %ecx`)
+        }
+        g.emit(`m64 lock cmpxchg${s} ${d}, (%rcx)`)
+        g.emit("sete %al")
+        g.emit("movzbl %al, %eax")
+        g.frame = saved
+        return
+    }
+    const bits = op == "and" || op == "or" || op == "xor"
+    if (bits && !unused) {
+        // The value stays where the loop can read it again: a constant, or a slot of the frame
+        const place = g.alloc(1)
+        const v = g.alloc(1)
+        g.expr(at)
+        g.store(place, 1)
+        let operand = v.at(0)
+        if (simple != null && simple! is Opnd.Imm) {
+            operand = simple!.lo()
+        } else {
+            value(g, last, t)
+            g.store(v, 1)
+        }
+        g.emit(`movl ${place.at(0)}, %ecx`)
+        g.emit(`m64 mov${s} (%rcx), ${a}`)
+        const again = g.label()
+        g.placeLabel(again)
+        g.emit("movl %eax, %edx")
+        g.emit(`${op}l ${operand}, %edx`)
+        g.emit(`m64 lock cmpxchg${s} ${d}, (%rcx)`)
+        g.emit(`jne ${again}`)
+        signed(g, t)
+        g.frame = saved
+        return
+    }
+    let negate = op == "sub"
+    if (unused && op != "store" && op != "exchange" && simple != null && simple! is Opnd.Imm(n) && n > -2147483648) {
+        g.expr(at)
+        g.emit(`m64 lock ${if (bits) { op } else { "add" }}${s} $${if (negate) { -n } else { n }}, (%rax)`)
+        return
+    }
+    if (simple != null) {
+        g.expr(at)
+        g.emit("movl %eax, %ecx")
+        let from = simple!.lo()
+        if (negate && simple! is Opnd.Imm(v) && v > -2147483648) {
+            from = `$${-v}`
+            negate = false
+        }
+        g.emit(`movl ${from}, %eax`)
+    } else {
+        const place = g.alloc(1)
+        g.expr(at)
+        g.store(place, 1)
+        value(g, last, t)
+        g.emit(`movl ${place.at(0)}, %ecx`)
+    }
+    if (negate) { g.emit(`m64 neg${s} ${a}`) }
+    if (op == "store" || op == "exchange") {
+        g.emit(`m64 xchg${s} ${a}, (%rcx)`)
+    } else if (bits) {
+        g.emit(`m64 lock ${op}${s} ${a}, (%rcx)`)
+    } else if (unused) {
+        g.emit(`m64 lock add${s} ${a}, (%rcx)`)
+    } else {
+        g.emit(`m64 lock xadd${s} ${a}, (%rcx)`)
+    }
+    if (op != "store" && !unused) { signed(g, t) }
+    g.frame = saved
+}
+
+// An `i32` fills its whole word with its sign.
+function signed(g: Gen, t: Ty) {
+    if (isNumKind(t, NumKind.I32)) { g.emit("m64 movslq %eax, %rax") }
+}
