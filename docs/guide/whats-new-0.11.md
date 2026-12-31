@@ -1,0 +1,48 @@
+# What's new in Aevium 0.11
+
+Version 0.11 lets a function say what it needs and what it promises, and checks it. The language version stays 0.9:
+there is nothing to run after the update, and code for 0.10 works as it is.
+
+What changed in 0.10 is on [its own page](whats-new-0.10.md).
+
+## Contracts
+
+```av
+function withdraw(balance: integer, amount: integer): integer
+    requires amount > 0 && amount <= balance
+    ensures result >= 0
+{
+    return balance - amount
+}
+```
+
+- `requires` says what must be true when the function is called, `ensures` what it promises when it returns. `result` is
+  what it gives back, `old(x)` the value `x` had when it was called.
+- A broken rule stops the program with an error. A call that can never be right, such as `withdraw(100, -5)`, does not
+  even build.
+- `contracts` in `control/config.avc` says what is checked: `"force"` (both), `"requires"`, or `"ignore"`, with nothing of
+  the rules in the program. `av test` always checks both.
+
+[All about contracts](../reference/contracts.md).
+
+## A function that needs no memory
+
+`allocates nothing` after a signature: the build stops when the function, or anything it calls, could ask for memory,
+and shows the way there. For interrupt handlers, sound callbacks and everything else that must not wait.
+[More](../reference/contracts.md#a-function-that-needs-no-memory-allocates-nothing).
+
+## An enum's values by name
+
+```av
+switch (shape) {
+    case Shape.Circle(radius: r): print(r)      // before: Shape.Circle(_, _, r, _)
+    case Shape.Dot: print("dot")
+}
+```
+
+The values you do not name are left out. The way with `_` still works. [More](../reference/pattern-matching.md#values-by-name).
+
+## Tests: only what changed
+
+`av test` leaves out the tests that passed and that nothing has changed for: their code, the files they read and the
+settings are the same. `av test --all` runs every one. [More](../reference/tools.md#only-what-changed).

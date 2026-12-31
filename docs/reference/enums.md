@@ -65,7 +65,8 @@ print(shapes)
 ```
 
 The values can be given by name, as in `Shape.Circle(radius: 2.5)`. They cannot be read with a
-dot (`s.radius` is error E0310): use `switch`. They also cannot be changed after the value is made.
+dot (`s.radius` is error E0310): use `switch`, where they can be picked
+[by name](pattern-matching.md#values-by-name) too. They also cannot be changed after the value is made.
 
 A variant can carry a value of its own enum, which is how trees and expressions are described:
 

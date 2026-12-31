@@ -35,7 +35,7 @@
 | `av check [file]` | report errors and warnings without running | `av check app.av` |
 | `av serve [folder\|page.avp]` | build a web page and serve it on this computer | `av serve --port 8081` |
 | `av debug [file] [--commands f] [-- args]` | run a file in the debugger: breakpoints, stepping, variables ([debugging](debugging.md)); `-t x86` (32-bit) or `-t x86 --arch x86_64` for the compiled program; `--dap` for editors | `av debug app.av` |
-| `av test [file\|folder] [text]` | run `testX` functions | `av test tests average` |
+| `av test [file\|folder] [text]` | run the `testX` functions that something changed for (`--all`: every one) | `av test tests average` |
 | `av bench [file\|folder] [text]` | time `benchX` functions (`--save` / `--compare` a run) | `av bench tests --time 50` |
 | `av profile [file] [-- args]` | run a file and show where its time went: per function and per line, and the hot call paths (`--folded`, `--trace`; `-t native` / `-t x86` sample a compiled program) | `av profile app.av --top 10` |
 | `av fmt [files...] [--check]` | format code | `av fmt --check` |
@@ -133,6 +133,7 @@ test result: FAILED. 1 passed; 1 failed (0.03s)
 ```
 
 - A text after the folder (or `--filter text`) runs only tests with that text in their name.
+- Tests that nothing has changed for are not run again: see [below](#only-what-changed).
 - `beforeEach()` and `afterEach()` in a test file run before and after each of its tests.
 - `-t js` / `-t native` run the tests on that target.
 - The exit code is 1 when a test fails. Checks are in [internal.test](internal-test.md).
@@ -148,6 +149,30 @@ coverage (lines run / lines with code):
     57.1%      4 / 7      src/mathx.av
     57.1%      4 / 7      total
 ```
+
+### Only what changed
+
+A test that passed is not run again while nothing it depends on has changed (since `av` 0.11.0):
+
+```text
+$ av test
+tests/num_test.av (5 tests)
+  same 4 tests, nothing they depend on has changed
+  ok   testHalf 0.1 ms
+
+test result: ok. 1 passed; 0 failed; 4 the same as before (`--all` runs them too) (0.02s)
+```
+
+- A test depends on its own function and everything that can be reached from it: functions, classes, enums, constants,
+  the statements outside functions, `beforeEach` and `afterEach`; on the contents of the files it read; on
+  `control/config.avc`; and on the version of `av`.
+- These always run: a test that failed last time, and one that uses something that changes by itself, such as the clock,
+  random numbers, the network, other programs, environment variables, `spawn` or `input`.
+- When a test fails and others of its file were left out, the whole file runs: a test may need what an earlier one
+  left behind.
+- `av test --all` runs every test. Do that before you give a program to others. `--coverage` and `-t <target>` always
+  run every test.
+- What is remembered is in `.aevium/tests.json` of the project. Without that file every test runs.
 
 ## `av bench`
 
@@ -524,7 +549,7 @@ starting the REPL.)
 
 ```text
 $ av
-Aevium 0.10.1 - type :help for help, :quit to leave
+Aevium 0.11.0 - type :help for help, :quit to leave
 >>> 1 + 2
 3
 >>> const x = 5
@@ -589,7 +614,7 @@ Node `av` downloads when there is none: [environments](projects-and-settings.md#
 
 ## `av version`
 
-Prints the version of `av` and of the language it reads: `aevium 0.10.1 (language 0.9)`.
+Prints the version of `av` and of the language it reads: `aevium 0.11.0 (language 0.9)`.
 
 ## `av asm`
 

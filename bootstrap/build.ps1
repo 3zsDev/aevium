@@ -6,7 +6,7 @@
 #   -Check then installs the second one and wants a third build to equal it)
 param([switch]$Check)
 $ErrorActionPreference = "Stop"
-$tag = "v0.10.1"
+$tag = "v0.11.0"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 

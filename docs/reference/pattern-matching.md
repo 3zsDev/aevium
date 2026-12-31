@@ -240,6 +240,7 @@ print(show(null), show(""), show("Ada"))
 
 `Enum.Variant` matches that variant; `Enum.Variant(a, b)` also names the values it carries, in
 order (all of them: use `_` for the ones you do not need; the wrong count is error E0366).
+To pick only some of them, use [their names](#values-by-name).
 `case Enum.A: case Enum.B:` (stacked) handles two variants with the same statements.
 To ask about one variant only, `c is Command.Quit` is a `boolean`, and
 `if (c is Command.Move(dx, dy)) { ... }` names the values for the block
@@ -271,6 +272,39 @@ print(run(Command.Say("hi")), run(Command.Quit))
 stay go left move by 2, 5
 say "hi" stop
 ```
+
+### Values by name
+
+`Enum.Variant(name: pattern)` picks a value by the name the `enum` gives it (since `av` 0.11.0). The values that are
+not named are left out, and the order does not matter:
+
+```aevium
+enum Shape {
+    Circle(x: integer, y: integer, radius: integer, color: string)
+    Dot
+}
+
+function tell(s: Shape): string {
+    switch (s) {
+        case Shape.Circle(color: "red", radius: r): return `a red circle of ${r}`
+        case Shape.Circle(radius: r): return `a circle of ${r}`
+        case Shape.Dot: return "a dot"
+    }
+}
+print(tell(Shape.Circle(1, 2, 5, "red")), tell(Shape.Circle(1, 2, 9, "blue")), tell(Shape.Dot))
+
+const s = Shape.Circle(1, 2, 5, "red")
+if (s is Shape.Circle(color: c)) { print(c) }
+```
+
+```text
+a red circle of 5 a circle of 9 a dot
+red
+```
+
+Prefer names for a variant with several values: with `Shape.Circle(_, _, r, _)` a reader has to count, and `r` in the
+wrong place can go unnoticed. A name the variant does not have, a name written twice, and names mixed with places are
+error E0465.
 
 ## Nested patterns
 

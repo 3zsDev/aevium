@@ -60,6 +60,16 @@ const FILES = {
         ],
         default: "wrap",
       },
+      contracts: {
+        doc: "Which rules of functions (`requires`, `ensures`) does the program check while it runs? `av test` always checks both.",
+        kind: "string",
+        values: [
+          { text: "force", doc: "Both: a broken rule stops the program with an error." },
+          { text: "requires", doc: "Only `requires`: what must be true when a function is called." },
+          { text: "ignore", doc: "None, and nothing of them is in the program. Never use a contract to check input." },
+        ],
+        default: "force",
+      },
       full_ranges: {
         doc: "Must an inclusive range (`a..=b`) that ends at the largest `integer` end properly on every target? Loops over `..=` are then slower, and each build says so once (warning W0013). One file can choose with a first line `\"use full ranges\"` or `\"use fast ranges\"`.",
         kind: "bool",

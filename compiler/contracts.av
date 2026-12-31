@@ -1,0 +1,629 @@
+// Contracts: `requires` and `ensures` after a function's signature. The parser writes them into the body as
+// ordinary checks (`lower`), so every target has them; when the program is checked, the setting `contracts`
+// decides which of them stay (`settle`).
+
+import { Arg, BinOp, Block, Expr, ExprKind, FnDecl, Ident, Item, NodeId, Pattern, Program, Stmt, StmtKind, TypeExpr, TypeKind, UnOp, VisitMut, declaredBy, variableOf, walkBody, walkExpr, walkProgramExprs } from "./ast.av"
+import { CallKind, Info, MethodKind, Ty } from "./check.av"
+import { Diagnostic } from "./diag.av"
+import { Span } from "./source.av"
+
+export class Rule {
+    declare {
+        ensures: boolean
+        cond: Expr
+        word: Span
+    }
+}
+
+// What `lower` needs from the parser: new expressions and their numbers.
+export interface Maker {
+    function mk(sp: Span, kind: ExprKind): Expr
+    function id(): NodeId
+}
+
+// Hidden names that mark a check as a contract's, so that `settle` can find it.
+const PRE = "__pre$"
+const POST = "__post$"
+const OLD = "__old$"
+const ENTRY = "__in$"
+
+function at(sp: Span): Span => Span { file: sp.file, lo: sp.lo, hi: sp.lo }
+
+function letOf(m: Maker, name: string, ty: TypeExpr || null, value: Expr, sp: Span): Stmt {
+    return Stmt { kind: StmtKind.Let(m.id(), false, Ident { name: name, span: at(sp) }, ty, value, sp) }
+}
+
+// `if (mark && !cond) { panic(message) }`
+function checkOf(m: Maker, mark: string, cond: Expr, message: string): Stmt {
+    const sp = cond.span
+    const negated = m.mk(sp, ExprKind.Unary(UnOp.Not, cond))
+    const both = m.mk(sp, ExprKind.Binary(BinOp.And, m.mk(at(sp), ExprKind.Ident(mark)), negated))
+    const call = m.mk(sp, ExprKind.Call(m.mk(at(sp), ExprKind.Ident("panic")), [Arg { name: null, value: m.mk(sp, ExprKind.Str(message)) }]))
+    const then = Block { stmts: [Stmt { kind: StmtKind.Expr(call) }], tail: null, span: sp }
+    return Stmt { kind: StmtKind.Expr(m.mk(sp, ExprKind.If(both, then, null))) }
+}
+
+class Names implements VisitMut {
+    declare {
+        declared: Set<string> = new Set()
+    }
+    function stmt(s: Stmt) {
+        const variable = variableOf(s)
+        if (variable != null) { self.declared.add(variable!.name) }
+    }
+    function expr(e: Expr) {
+        if (e.kind is ExprKind.Lambda(ps, ret, body)) {
+            for (const p of ps) { self.declared.add(p.name.name) }
+        }
+    }
+    function pat(p: Pattern): Pattern || null {
+        if (p is Pattern.Bind(n)) { self.declared.add(n.name) }
+        return null
+    }
+}
+
+// The `return`s of a function. Those inside its lambdas leave the lambda only, so they are told apart.
+class Returns implements VisitMut {
+    declare {
+        all: Stmt[] = []
+        inner: Set<integer> = new Set()
+    }
+    function stmt(s: Stmt) {
+        if (s.kind is StmtKind.Return(value, span)) { self.all.push(s) }
+    }
+    function expr(e: Expr) {
+        if (e.kind is ExprKind.Lambda(ps, ret, body)) {
+            const r = Returns {}
+            walkExpr(body, r)
+            for (const s of r.all) { self.inner.add(startOf(s)) }
+        }
+    }
+}
+
+function startOf(s: Stmt): integer {
+    if (s.kind is StmtKind.Return(value, span)) { return span.lo }
+    return -1
+}
+
+// `ensures` is checked at the end, so `old(x)` is saved at the start. So is a parameter whose name the body uses
+// again for something else.
+class Entry implements VisitMut {
+    declare {
+        m: Maker
+        copied: Set<string>
+        lets: Stmt[] = []
+        count: integer
+        bad: Span || null = null
+    }
+    function expr(e: Expr) {
+        if (e.kind is ExprKind.Call(f, args) && f.kind is ExprKind.Ident(n)) {
+            if (n != "old") { return }
+            if (args.length != 1) {
+                self.bad = e.span
+                return
+            }
+            self.count += 1
+            const name = `${OLD}${self.count}`
+            self.lets.push(letOf(self.m, name, null, args[0].value, e.span))
+            e.kind = ExprKind.Ident(name)
+            return
+        }
+        if (e.kind is ExprKind.Ident(n)) {
+            if (self.copied.has(n)) { e.kind = ExprKind.Ident(`${ENTRY}${n}`) }
+        }
+    }
+}
+
+class Used implements VisitMut {
+    declare { names: Set<string> = new Set() }
+    function expr(e: Expr) {
+        if (e.kind is ExprKind.Ident(n)) { self.names.add(n) }
+    }
+}
+
+// Writes the rules of `f` into its body as checks. Returns the mistakes in them.
+export function lower(m: Maker, f: FnDecl, rules: Rule[], arrow: boolean): Diagnostic[] {
+    const out: Diagnostic[] = []
+    const name = f.name.name
+    const post = rules.filter((r) => r.ensures)
+    const gives = f.ret != null && !isVoid(f.ret!)
+    if (post.length > 0 && arrow && f.ret == null) {
+        out.push(
+            Diagnostic.error("E0461", `\`${name}\` has an \`ensures\` rule but does not say what it gives back`)
+                .primary(post[0].word, "the rule is about the result")
+                .help(`write the type: \`function ${name}(...): Type ensures ... => ...\``),
+        )
+        return out
+    }
+    const starts: Stmt[] = []
+    const first = rules[0].word
+    const yes = (): Expr => m.mk(at(first), ExprKind.Bool(true))
+    if (rules.length > post.length) { starts.push(letOf(m, PRE, null, yes(), first)) }
+    if (post.length > 0) { starts.push(letOf(m, POST, null, yes(), first)) }
+    for (const r of rules) {
+        if (r.ensures) { continue }
+        starts.push(checkOf(m, PRE, r.cond, `\`${name}\` was called in a way that this \`requires\` rule does not allow`))
+    }
+    if (post.length > 0) {
+        const names = Names {}
+        walkBody(f.body, names)
+        const params: Set<string> = new Set()
+        const copied: Set<string> = new Set()
+        for (const p of f.params) {
+            params.add(p.name.name)
+            if (names.declared.has(p.name.name)) { copied.add(p.name.name) }
+        }
+        let count = 0
+        const checks: Expr[] = []
+        for (const r of post) {
+            const used = Used {}
+            walkExpr(r.cond, used)
+            for (const n of used.names.values()) {
+                const hidden = names.declared.has(n) && !params.has(n) && n != "result" && n != "old"
+                if (hidden || (n == "result" && params.has(n))) {
+                    out.push(
+                        Diagnostic.error("E0461", `\`${n}\` means two things in this \`ensures\` rule`)
+                            .primary(r.cond.span, if (n == "result") { "`result` is what the function gives back, and a parameter has that name too" } else { `the function has a variable \`${n}\` of its own` })
+                            .help("give the variable or parameter another name"),
+                    )
+                }
+            }
+            if (!gives && used.names.has("result")) {
+                out.push(
+                    Diagnostic.error("E0461", `\`${name}\` gives nothing back, so there is no \`result\``)
+                        .primary(r.cond.span, "`result` is the value the function returns")
+                        .help("say what the function returns, or write a rule about what it changes"),
+                )
+            }
+            const en = Entry { m: m, copied: copied, count: count }
+            walkExpr(r.cond, en)
+            count = en.count
+            for (const s of en.lets) { starts.push(s) }
+            if (en.bad != null) {
+                out.push(Diagnostic.error("E0461", "`old` takes one value").primary(en.bad!, "write `old(x)`: what `x` was when the function was called"))
+            }
+            checks.push(r.cond)
+        }
+        for (const n of copied.values()) {
+            starts.push(letOf(m, `${ENTRY}${n}`, null, m.mk(at(first), ExprKind.Ident(n)), first))
+        }
+        const said = `\`${name}\` did not do what this \`ensures\` rule says`
+        const after = (): Stmt[] => checks.map((c) => checkOf(m, POST, fresh(m, c), said))
+        const rs = Returns {}
+        walkBody(f.body, rs)
+        for (const s of rs.all) {
+            if (rs.inner.has(startOf(s))) { continue }
+            if (s.kind is StmtKind.Return(v, sp)) {
+                const stmts: Stmt[] = []
+                if (v != null && gives) {
+                    stmts.push(letOf(m, "result", f.ret!.copy(), v, sp))
+                } else if (v != null) {
+                    stmts.push(Stmt { kind: StmtKind.Expr(v) })
+                }
+                for (const c of after()) { stmts.push(c) }
+                const back: Expr || null = if (v != null && gives) { m.mk(at(sp), ExprKind.Ident("result")) } else { null }
+                stmts.push(Stmt { kind: StmtKind.Return(back, sp) })
+                s.kind = StmtKind.Expr(m.mk(sp, ExprKind.Block(Block { stmts: stmts, tail: null, span: sp })))
+            }
+        }
+        const tail = f.body.tail
+        if (tail != null && gives) {
+            f.body.stmts.push(letOf(m, "result", f.ret!.copy(), tail!, tail!.span))
+            for (const c of after()) { f.body.stmts.push(c) }
+            f.body.tail = m.mk(at(tail!.span), ExprKind.Ident("result"))
+        } else if (!gives) {
+            if (tail != null) { f.body.stmts.push(Stmt { kind: StmtKind.Expr(tail!) }) }
+            f.body.tail = null
+            if (!endsInReturn(f.body)) {
+                for (const c of after()) { f.body.stmts.push(c) }
+            }
+        }
+    }
+    for (const s of f.body.stmts) { starts.push(s) }
+    f.body.stmts = starts
+    return out
+}
+
+function isVoid(t: TypeExpr): boolean {
+    if (t.kind is TypeKind.Named(n)) { return n.name == "void" }
+    return false
+}
+
+// Whether the body already ends in a `return`, so that a check after it would never run.
+function endsInReturn(b: Block): boolean {
+    if (b.stmts.length == 0) { return false }
+    const s = b.stmts[b.stmts.length - 1]
+    if (s.kind is StmtKind.Return(value, span)) { return true }
+    if (s.kind is StmtKind.Expr(e) && e.kind is ExprKind.Block(x)) { return endsInReturn(x) }
+    return false
+}
+
+class Renumber implements VisitMut {
+    declare { m: Maker }
+    function expr(e: Expr) { e.id = self.m.id() }
+}
+
+function fresh(m: Maker, c: Expr): Expr {
+    const e = c.copy()
+    walkExpr(e, Renumber { m: m })
+    return e
+}
+
+// The setting `contracts` of the program being built: `force`, `requires` or `ignore`.
+let MODE = "force"
+// `av test` and `--contracts` come before the project's setting.
+let FIXED = false
+
+export function setMode(mode: string) {
+    if (!FIXED) { MODE = mode }
+}
+
+export function fixMode(mode: string) {
+    MODE = mode
+    FIXED = true
+}
+
+export function mode(): string => MODE
+
+// Runs after type checking, so that a rule is checked for mistakes even when the setting leaves it out.
+export function settle(prog: Program, info: Info): Diagnostic[] {
+    const fns = functionsOf(prog)
+    const s = Settle { info: info, fns: fns }
+    const calls = Calls { info: info, fns: fns }
+    walkProgramExprs(prog, calls)
+    walkProgramExprs(prog, s)
+    for (const d of calls.out) { s.out.push(d) }
+    return s.out
+}
+
+function functionsOf(prog: Program): Map<string, FnDecl> {
+    const m: Map<string, FnDecl> = new Map()
+    for (const it of prog.items) {
+        if (it is Item.Fn(f)) { m.set(f.name.name, f) }
+        if (it is Item.Impl(i)) {
+            for (const f of i.methods) { m.set(`${i.target.name}.${f.name.name}`, f) }
+        }
+    }
+    return m
+}
+
+class Settle implements VisitMut {
+    declare {
+        info: Info
+        fns: Map<string, FnDecl>
+        out: Diagnostic[] = []
+    }
+    function block(b: Block) {
+        let any = false
+        for (const s of b.stmts) {
+            if (marked(s) != "") {
+                any = true
+                break
+            }
+        }
+        if (!any) { return }
+        const kept: Stmt[] = []
+        for (const s of b.stmts) {
+            const mark = marked(s)
+            if (mark == "") {
+                kept.push(s)
+                continue
+            }
+            const on = MODE == "force" || (MODE == "requires" && mark == PRE)
+            const made = declaredBy(s)
+            if (made != null) {
+                const name = made!.name.name
+                if (name.startsWith(OLD)) { self.oldOf(made!.value, made!.span) }
+                if (on && name != PRE && name != POST) { kept.push(s) }
+                continue
+            }
+            if (s.kind is StmtKind.Expr(e) && e.kind is ExprKind.If(c, then, els) && c.kind is ExprKind.Binary(both, left, negated)) {
+                const rule = ruleOf(s)
+                if (rule != null) { self.pure(rule!) }
+                if (on) {
+                    e.kind = ExprKind.If(negated, then, els)
+                    kept.push(s)
+                }
+            }
+        }
+        b.stmts = kept
+        if (MODE != "force") { plainReturn(b) }
+    }
+
+    // An array or object is not copied, so `old(xs)` would show the changes made since.
+    function oldOf(value: Expr, sp: Span) {
+        const t = self.info.ty(value.id)
+        if (isPlain(t, self.info)) { return }
+        self.out.push(
+            Diagnostic.error("E0461", `\`old\` cannot keep a \`${t.show()}\``)
+                .primary(sp, "this is the same object as at the end, with what the function changed in it")
+                .help("keep the part the rule is about, such as `old(xs.length)`"),
+        )
+    }
+
+    function pure(rule: Expr) {
+        const p = Pure { info: self.info, fns: self.fns }
+        walkExpr(rule, p)
+        if (p.why == null) { return }
+        const (sp, what) = p.why!
+        self.out.push(
+            Diagnostic.error("E0462", "a rule of a contract may not change anything")
+                .primary(sp, what)
+                .note("a rule can be left out (`contracts = \"ignore\"`), and the program must do the same without it"),
+        )
+    }
+}
+
+// The mark of a contract's check, or "" for any other statement.
+function marked(s: Stmt): string {
+    const made = declaredBy(s)
+    if (made != null) {
+        const name = made!.name.name
+        if (name == PRE) { return PRE }
+        return if (name == POST || name.startsWith(OLD) || name.startsWith(ENTRY)) { POST } else { "" }
+    }
+    if (s.kind is StmtKind.Expr(e) && e.kind is ExprKind.If(cond, then, els) && cond.kind is ExprKind.Binary(op, mark, rule)) {
+        if (mark.kind is ExprKind.Ident(name)) { return if (name == PRE || name == POST) { name } else { "" } }
+    }
+    return ""
+}
+
+// With the checks gone, `const result = e; return result` is `return e` again, so nothing of the contract is left.
+function plainReturn(b: Block) {
+    const n = b.stmts.length
+    if (n >= 2 && b.stmts[n - 1].kind is StmtKind.Return(back, span)) {
+        const value = resultOf(b.stmts[n - 2])
+        if (value != null && back != null && back!.kind is ExprKind.Ident(name)) {
+            b.stmts = b.stmts.slice(0, n - 2)
+            b.stmts.push(Stmt { kind: StmtKind.Return(value, span) })
+        }
+        return
+    }
+    if (n >= 1 && b.tail != null && b.tail!.kind is ExprKind.Ident(name)) {
+        const value = resultOf(b.stmts[n - 1])
+        if (value != null) {
+            b.stmts = b.stmts.slice(0, n - 1)
+            b.tail = value
+        }
+    }
+}
+
+// The value of the hidden `const result = value` that `lower` writes.
+function resultOf(s: Stmt): Expr || null {
+    const made = declaredBy(s)
+    if (made == null || made!.name.name != "result" || made!.name.span.lo != made!.name.span.hi) { return null }
+    return made!.value
+}
+
+function isPlain(t: Ty, info: Info): boolean {
+    switch (t) {
+        case Ty.Int: return true
+        case Ty.Num(_): return true
+        case Ty.Float: return true
+        case Ty.Bool: return true
+        case Ty.Str: return true
+        case Ty.Null: return true
+        case Ty.Nullable(x): return isPlain(x, info)
+        case Ty.Enum(n): return true
+        case Ty.Struct(n): return info.valueTypes.has(n)
+        default: return false
+    }
+}
+
+// Library modules whose functions only compute.
+const QUIET: string[] = ["math", "text", "path", "regex", "bits", "json", "hash", "digest", "idna", "htmlEntities"]
+// Built-in functions with an effect.
+const LOUD: string[] = ["print", "input", "panic", "sleep", "spawn"]
+// The built-in methods that change what they are called on.
+const CHANGES: string[] = ["push", "pop", "insert", "remove", "clear", "reserve", "sort", "reverse", "set", "delete", "add"]
+
+// Finds the first thing in a condition that may change something.
+class Pure implements VisitMut {
+    declare {
+        info: Info
+        fns: Map<string, FnDecl>
+        why: (Span, string) || null = null
+        // Functions being looked at, and the variables of the one being looked at.
+        seen: Set<string> = new Set()
+        own: Set<string> || null = null
+    }
+    function no(sp: Span, what: string) {
+        if (self.why == null) { self.why = (sp, what) }
+    }
+    function called(name: string, sp: Span) {
+        if (self.seen.has(name)) { return }
+        self.seen.add(name)
+        const f = self.fns.get(name)
+        if (f == null || f!.external) {
+            self.no(sp, "what this call does is not known here")
+            return
+        }
+        const names = Names {}
+        walkBody(f!.body, names)
+        const inner = Pure { info: self.info, fns: self.fns, seen: self.seen, own: names.declared }
+        walkBody(f!.body, inner)
+        if (inner.why != null) { self.no(sp, `\`${f!.name.name}\` changes something: ${inner.why!.1}`) }
+    }
+    function stmt(s: Stmt) {
+        if (s.kind is StmtKind.Assign(op, target, value, sp)) {
+            if (target.kind is ExprKind.Ident(n) && self.own != null && self.own!.has(n)) { return }
+            self.no(sp, "this changes a value")
+        }
+    }
+    function expr(e: Expr) {
+        switch (e.kind) {
+            case ExprKind.Await(_): self.no(e.span, "this waits"); break
+            case ExprKind.New(name, args): self.no(e.span, "this makes an object"); break
+            case ExprKind.Call(callee, args):
+                const c = self.info.calls.get(e.id)
+                if (c == null) { break }
+                switch (c!) {
+                    case CallKind.Fn(n): self.called(n, e.span); break
+                    case CallKind.Builtin(n):
+                        if (LOUD.includes(n)) { self.no(e.span, `\`${n}\` does more than work something out`) }
+                        break
+                    case CallKind.Std(f):
+                        if (!QUIET.includes(f.module)) { self.no(e.span, `\`${f.module}.${f.name}\` does more than work something out`) }
+                        break
+                    default: self.no(e.span, "what this call does is not known here"); break
+                }
+                break
+            case ExprKind.MethodCall(object, name, args): self.method(e, name); break
+            case ExprKind.OptMethodCall(object, name, args): self.method(e, name); break
+            default: break
+        }
+    }
+    function method(e: Expr, m: Ident) {
+        const k = self.info.methods.get(e.id)
+        if (k == null) { return }
+        switch (k!) {
+            case MethodKind.Struct(n): self.called(`${n}.${m.name}`, e.span); break
+            case MethodKind.Static(n): self.called(`${n}.${m.name}`, e.span); break
+            case MethodKind.Array(n): self.look(e, n); break
+            case MethodKind.Str(n): self.look(e, n); break
+            case MethodKind.Map(n): self.look(e, n); break
+            case MethodKind.Set(n): self.look(e, n); break
+            default: self.no(e.span, "what this call does is not known here"); break
+        }
+    }
+    function look(e: Expr, n: string) {
+        if (CHANGES.includes(n)) { self.no(e.span, `\`${n}\` may change it`) }
+    }
+}
+
+// A value known while the program is built: a whole number, a text or a yes/no.
+class Known {
+    declare {
+        n: integer || null = null
+        s: string || null = null
+        b: boolean || null = null
+    }
+}
+
+const num = (n: integer): Known => Known { n: n }
+const yesNo = (b: boolean): Known => Known { b: b }
+
+// Larger numbers are left to the running program, so that nothing here can overflow.
+const FAR = 1000000000000
+
+// The value of `e` with the values in `args`, or null when only the running program can know it.
+function known(e: Expr, args: Map<string, Known>): Known || null {
+    switch (e.kind) {
+        case ExprKind.Int(n): return if (n > FAR || n < -FAR) { null } else { num(n) }
+        case ExprKind.Str(t): return Known { s: t }
+        case ExprKind.Bool(b): return yesNo(b)
+        case ExprKind.Ident(name): return args.get(name)
+        case ExprKind.Field(value, name): return lengthOf(value, name.name, args)
+        case ExprKind.MethodCall(object, name, none): return if (none.length == 0) { lengthOf(object, name.name, args) } else { null }
+        case ExprKind.Unary(op, x):
+            const v = known(x, args)
+            if (v == null) { return null }
+            if (op == UnOp.Not && v!.b != null) { return yesNo(!v!.b!) }
+            if (op == UnOp.Neg && v!.n != null) { return num(-v!.n!) }
+            return null
+        case ExprKind.Binary(op, left, right): return knownBoth(op, known(left, args), known(right, args))
+        default: return null
+    }
+}
+
+function lengthOf(e: Expr, name: string, args: Map<string, Known>): Known || null {
+    if (name != "length" && name != "len") { return null }
+    const text = known(e, args)?.s
+    return if (text == null) { null } else { num(text!.length) }
+}
+
+function knownBoth(op: BinOp, a: Known || null, b: Known || null): Known || null {
+    // `false && x` is false whatever x is
+    if (op == BinOp.And && ((a != null && a!.b == false) || (b != null && b!.b == false))) { return yesNo(false) }
+    if (op == BinOp.Or && ((a != null && a!.b == true) || (b != null && b!.b == true))) { return yesNo(true) }
+    if (a == null || b == null) { return null }
+    if (a!.b != null && b!.b != null) {
+        const (x, y) = (a!.b!, b!.b!)
+        switch (op) {
+            case BinOp.And: return yesNo(x && y)
+            case BinOp.Or: return yesNo(x || y)
+            case BinOp.Eq: return yesNo(x == y)
+            case BinOp.Ne: return yesNo(x != y)
+            default: return null
+        }
+    }
+    if (a!.s != null && b!.s != null) {
+        if (op == BinOp.Eq) { return yesNo(a!.s! == b!.s!) }
+        return if (op == BinOp.Ne) { yesNo(a!.s! != b!.s!) } else { null }
+    }
+    if (a!.n == null || b!.n == null) { return null }
+    const (x, y) = (a!.n!, b!.n!)
+    switch (op) {
+        case BinOp.Lt: return yesNo(x < y)
+        case BinOp.Le: return yesNo(x <= y)
+        case BinOp.Gt: return yesNo(x > y)
+        case BinOp.Ge: return yesNo(x >= y)
+        case BinOp.Eq: return yesNo(x == y)
+        case BinOp.Ne: return yesNo(x != y)
+        case BinOp.Add: return num(x + y)
+        case BinOp.Sub: return num(x - y)
+        case BinOp.Mul: return if (x > 1000000 || x < -1000000 || y > 1000000 || y < -1000000) { null } else { num(x * y) }
+        case BinOp.Rem: return if (y == 0) { null } else { num(x % y) }
+        default: return null
+    }
+}
+
+// Calls that break a `requires` rule whatever the program does, as `withdraw(100, -5)`.
+class Calls implements VisitMut {
+    declare {
+        info: Info
+        fns: Map<string, FnDecl>
+        out: Diagnostic[] = []
+    }
+    function expr(e: Expr) {
+        if (e.kind is ExprKind.Call(callee, args)) {
+            const c = self.info.calls.get(e.id)
+            if (c != null && c! is CallKind.Fn(name)) { self.look(name, args, e.span) }
+        }
+        if (e.kind is ExprKind.MethodCall(object, name, args)) {
+            const k = self.info.methods.get(e.id)
+            if (k == null) { return }
+            if (k! is MethodKind.Struct(owner)) { self.look(`${owner}.${name.name}`, args, e.span) }
+            if (k! is MethodKind.Static(type)) { self.look(`${type}.${name.name}`, args, e.span) }
+        }
+    }
+    function look(name: string, args: Arg[], sp: Span) {
+        const f = self.fns.get(name)
+        if (f == null) { return }
+        let values: Map<string, Known> || null = null
+        for (const s of f!.body.stmts) {
+            if (marked(s) != PRE) { continue }
+            const rule = ruleOf(s)
+            if (rule == null) { continue }
+            if (values == null) { values = given(f!, args) }
+            const v = known(rule!, values!)
+            if (v == null || v!.b != false) { continue }
+            self.out.push(
+                Diagnostic.error("E0463", `this call of \`${f!.name.name}\` breaks one of its \`requires\` rules`)
+                    .primary(sp, "with these values the rule does not hold")
+                    .secondary(rule!.span, "the rule"),
+            )
+            return
+        }
+    }
+}
+
+// The rule that the check `s` was made from.
+function ruleOf(s: Stmt): Expr || null {
+    if (s.kind is StmtKind.Expr(e) && e.kind is ExprKind.If(cond, then, els) && cond.kind is ExprKind.Binary(op, mark, negated)) {
+        if (negated.kind is ExprKind.Unary(not_, rule)) { return rule }
+    }
+    return null
+}
+
+// The parameters whose values are written as constants in a call.
+function given(f: FnDecl, args: Arg[]): Map<string, Known> {
+    const out: Map<string, Known> = new Map()
+    const nothing: Map<string, Known> = new Map()
+    for (let i = 0; i < args.length; i++) {
+        const v = known(args[i].value, nothing)
+        const name = if (args[i].name != null) { args[i].name!.name } else if (i < f.params.length) { f.params[i].name.name } else { "" }
+        if (v != null && name != "") { out.set(name, v!) }
+    }
+    return out
+}

@@ -165,6 +165,11 @@ log("error", parts: ["by", "name"])
 - A function with a rest parameter, used as a value, has a function type that takes the array:
   `log` above is a `(string, string[]) => void`.
 
+## Rules for calls and results
+
+`requires` and `ensures` after the signature say what must be true when a function is called and when it returns:
+see [contracts](contracts.md).
+
 ## Default values
 
 `name: type = value` gives a parameter a value to use when the call leaves it out. Parameters

@@ -46,6 +46,7 @@ complete program and is run before each release, so the outputs shown are what t
 - [Pattern matching](pattern-matching.md): `switch` and every pattern form
 - [Errors](errors.md): `throw`, `try` / `catch` / `finally`, `Error`, panics, `assert`
 - [Built-in functions](builtins.md): `print`, `input`, conversions, `min` / `max`, ...
+- [Contracts](contracts.md): `requires`, `ensures`, `old`, the setting `contracts`, `allocates nothing`
 - [Compile time](compile-time.md): `comptime const`, `comptime function`, `staticAssert`, constants as array sizes, `embed`
 - [Concurrency](concurrency.md): tasks (`spawn`), `Channel<T>`, `parallel`, `sleep`
 - [Shaders](shaders.md): `shader vertex function`, `shader fragment function`, `uniform`, `shaderSource` (GLSL, WGSL), `shaderBinary` (SPIR-V)
@@ -429,6 +430,7 @@ their name: `xs.slice` is under "slice"). `xs` stands for an array, `s` for a st
 - `s.endsWith(text)` · [Strings](strings.md#sstartswithtext-and-sendswithtext)
 - `crypto.equal(a, b)` · [internal.crypto](internal-crypto.md#cryptoequala-b)
 - `xml.escape(s)` · [internal.xml](internal-xml.md#xmlescapes-and-xmlunescapes)
+- `ensures <condition>`: what a function promises · [Contracts](contracts.md#writing-rules)
 - `enum`: one of several variants · [Enums](enums.md)
 - `Enum.fromName(text)`, `Enum.fromValue(v)`: the variant of a plain enum · [Enums](enums.md#values-names-and-conversions)
 - `collections.enumerate(xs)` · [internal.collections](internal-collections.md#collectionsenumeratexs)
@@ -1073,6 +1075,7 @@ their name: `xs.slice` is under "slice"). `xs` stands for an array, `s` for a st
 - `s.replaceAll(from, to)` · [Strings](strings.md#sreplaceallfrom-to)
 - `webserver.Request` · [internal.webserver](internal-webserver.md#request)
 - `webserver.Response` · [internal.webserver](internal-webserver.md#response)
+- `requires <condition>`: what must be true when a function is called · [Contracts](contracts.md#writing-rules)
 - `xs.reserve(capacity)` · [Arrays](arrays.md#xsreservecapacity)
 - `return` · [Functions](functions.md#the-result-return-and-the-last-line)
 - `audio.resample(buffer, sampleRate)` · [internal.audio](internal-audio.md#audioresamplebuffer-samplerate)

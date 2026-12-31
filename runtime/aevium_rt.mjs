@@ -2770,7 +2770,7 @@ const everyChar = (which) => (s) => {
   return true;
 };
 // The random source of JS and wasm: crypto.getRandomValues, at most 64 KiB a call. lib/crypto/random.av checks what
-// it gives (design 4.2); without it the program stops.
+// it gives; without it the program stops.
 function secureBytes(n) {
   const out = new Uint8Array(Math.max(0, n));
   const source = globalThis.crypto ?? (nodeCrypto && nodeCrypto.webcrypto);
