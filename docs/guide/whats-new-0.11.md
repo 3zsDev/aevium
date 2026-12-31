@@ -46,3 +46,11 @@ The values you do not name are left out. The way with `_` still works. [More](..
 
 `av test` leaves out the tests that passed and that nothing has changed for: their code, the files they read and the
 settings are the same. `av test --all` runs every one. [More](../reference/tools.md#only-what-changed).
+
+## Version 0.11.1
+
+- The compiler and the libraries now use contracts and `allocates nothing` themselves. A wrong call of a library function
+  that has a rule is an error at that call, for example `daysInMonth(2026, 13)` of `internal.date` or a `count` over 8 for
+  `put` of `internal.pack`; before, the result was wrong without a word.
+- `parallel` uses every processor of a very large computer. On Windows it stopped at 64; on Linux, more than 1024 were not counted.
+- `indexFrom` of `internal.strings` stays quick when it is called again and again on a long text.

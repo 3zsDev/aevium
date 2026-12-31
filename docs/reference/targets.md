@@ -177,7 +177,7 @@ QEMU `virt`.
   `bxor`, `bnot` and the shifts), `fs`, `time`, `process` and tasks are refused there (E0954).
 - A kernel with `function aevium_more` ([low-level](low-level.md#programs-without-an-operating-system---freestanding))
   is one with a start file of its own: `--boot start.S` has `_start`, sets up a stack and paging, clears the memory of
-  `.bss` and calls the function `--entry` names. Its heap grows, it may have many stacks and up to 64 cores, and
+  `.bss` and calls the function `--entry` names. Its heap grows, it may have many stacks and up to 256 cores, and
   `internal.json`, `regex`, `text`, `path`, `random`, `math` and `bits` work there. Without `--boot` the result is the object
   file, for `av link`.
 
