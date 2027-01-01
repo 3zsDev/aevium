@@ -177,7 +177,8 @@ QEMU `virt`.
   `bxor`, `bnot` and the shifts), `fs`, `time`, `process` and tasks are refused there (E0954).
 - A kernel with `function aevium_more` ([low-level](low-level.md#programs-without-an-operating-system---freestanding))
   is one with a start file of its own: `--boot start.S` has `_start`, sets up a stack and paging, clears the memory of
-  `.bss` and calls the function `--entry` names. Its heap grows, it may have many stacks and up to 256 cores, and
+  `.bss` and calls the function `--entry` names. Its heap grows, it may have many stacks and up to 256 cores
+  (more once it has given memory for them, `av_smp_room(at, count)`: 320 zeroed bytes for each core from number 256 on), and
   `internal.json`, `regex`, `text`, `path`, `random`, `math` and `bits` work there. Without `--boot` the result is the object
   file, for `av link`.
 
@@ -378,6 +379,9 @@ Everything not listed here is the same on every target: the output, the order of
 | what a program prints when it stops | programs of the own backends print the message and the place, without the source line and the stack trace ([errors](errors.md#differences-between-targets)) |
 | the column in an error's place | can point at another part of the same call on compiled targets |
 | recursion depth | the depth at which "stack overflow" comes differs |
+| `v.field = f()` or `xs[i].field += f()` where `f` puts another value of a value type into `v` or `xs[i]` | the field of the new value is written with `-t native`, that of the value from before (so the write is lost) elsewhere |
+| a `sort` comparison that changes the length of the array it sorts | the array has its old length again on the interpreter and `-t x86`; elsewhere what was added or removed can stay |
+| a `ref` to a whole fixed-size array field (`ref o.bytes`) | refused with `-t native` and `-t wasm` (E0910) |
 | tasks | at the same time in compiled programs, in turns elsewhere; what has no fixed order is listed under [concurrency](concurrency.md#what-is-ordered-and-what-is-not) |
 | a function that waits for a channel, passed as a value | refused for JS and wasm (E0928) |
 

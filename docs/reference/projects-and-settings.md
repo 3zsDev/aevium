@@ -195,6 +195,9 @@ demo/
 ```
 
 `av new` puts `.aevium/` into `.gitignore`: the environment is made again from the files in `control/`.
+An `.aevium/env/python` that `av` did not make on this computer (it came with the project's files) is never used by
+`av install`, `av remove` and `av fetch`: they delete it and make it again from the lock. (`av` notes the ones it made in
+`.aevium/made/` of your home folder.)
 `--global` installs into the *shared environment* instead, `.aevium/env/` in your home folder (a venv in
 `python/`, npm packages in `node_modules/`, Aevium packages listed in its own `control/package.avm` and lock);
 `--project` is the opposite. A package installed with `--global` is not written into the project. Outside a
@@ -224,8 +227,32 @@ venv with exactly the packages of `control/pylib.lock` (without the lock: the ve
 written). The lock has a line `name==version --hash=sha256:...` for each package, with the hash of every file that
 version has on PyPI; pip installs only files with those hashes, so a package that was changed since is refused. A line
 that is not written so stops `av fetch` (pip would take options from it). With another package index the lock has only
-the hash of the file pip took on your system: it then works on systems that get the same files. npm's
-own `npm install` (or `npm ci`) does the same for `package.json`.
+the hash of the file pip took on your system: it then works on systems that get the same files. The
+npm packages come from `package-lock.json`, when the project has one and `node_modules` is missing or older.
+
+**What an installation runs.** Packages run no code of their own when `av install`, `av remove` and `av fetch` work with
+them, unless you allow it. Aevium packages have no way to. npm runs without install scripts (`--ignore-scripts`), also those of
+the project's own `package.json`; pip takes only ready files (wheels, `--only-binary :all:`), also for what it needs to build
+another. Most packages work so. When one wants more, `av` names it and says what to do:
+
+```text
+av install --scripts npm:esbuild        // its install scripts run, and only its
+av install --scripts pylib:oldthing     // pip builds it from its source
+```
+
+The project remembers it in `control/package.avm` (`av remove` takes the line out with the package; with `--global` it is noted in
+your home folder only):
+
+```text
+[scripts]
+npm:esbuild = true
+pylib:oldthing = true
+```
+
+`av fetch` then does the same on another computer and says so. The lines of somebody else's project count only when you say so
+once on your computer: until then `av fetch` stops, names the packages and asks for `av fetch --scripts`. (What you allowed is
+noted in `.aevium/made/` of your home folder.) Allowing a package means its code runs as you, with your files. And a package's
+code runs in any case when a program that imports it runs, or when you start the Python of the environment yourself.
 
 **No Python or Node on the computer.** `av install pylib:...` needs a Python 3 that can make a venv; `av
 install npm:...` needs npm. When there is none (`AEVIUM_PYTHON` not set, no `python3` / `python` on the PATH that
@@ -234,15 +261,18 @@ is, and keeps it in your home folder:
 
 | | Version | From | Into | Size |
 |---|---|---|---|---|
-| Python | 3.12.8 | python-build-standalone 20241206 (`install_only`), github.com/astral-sh | `~/.aevium/python/3.12.8/` | 15 to 67 MB |
-| Node.js (with npm) | 22.12.0 LTS | nodejs.org/dist | `~/.aevium/node/22.12.0/` | 30 to 54 MB |
+| Python | 3.14.11 | python-build-standalone 20261215 (`install_only`), github.com/astral-sh | `~/.aevium/python/3.14.11/` | 23 to 65 MB |
+| Node.js (with npm) | 24.24.0 LTS | nodejs.org/dist | `~/.aevium/node/24.24.0/` | 32 to 56 MB |
+
+These versions change with new versions of `av`. An environment keeps the Python it was made with: to move it, delete
+`.aevium/env/python` and run `av fetch`.
 
 Each build is pinned with its SHA-256 (from the release's own list of sums) for Windows (x86-64; Windows on
 ARM gets the x86-64 Python, and its own Node), Linux and macOS (x86-64 and ARM64). The archive is checked
 before anything is unpacked; one with another hash is deleted and nothing is installed:
 
 ```text
-error: cpython-3.12.8+20241206-x86_64-pc-windows-msvc-install_only.tar.gz does not have the SHA-256 `av` expects (767b4be3...; it has 2c26b46b...): it was deleted and nothing was installed
+error: cpython-3.14.11+20261215-x86_64-pc-windows-msvc-install_only.tar.gz does not have the SHA-256 `av` expects (39653187...; it has 2c26b46b...): it was deleted and nothing was installed
 ```
 
 The download uses `curl` where there is one (Windows 10 and later, macOS, most Linux), else `av`'s own HTTPS
@@ -290,6 +320,7 @@ Three more sections of `config.avc` belong to one kind of work each:
 | `[app]` | `width`, `height`, `min_width`, `min_height`, `resizable`, `title`, `console`, `server` | [apps: the window](apps.md#the-window) |
 | `[firmware]` | `board`, `cpu`, `flash`, `ram`, `heap`, `stack`, `interrupts`, `optimize`, `ram_functions`, `early_console`, `link` | [firmware](firmware.md) |
 | `[packages]` | `install` | [environments](#environments-npm-and-python-packages) |
+| `[scripts]` (in `package.avm`) | `npm:<name>`, `pylib:<name>` | [what an installation runs](#environments-npm-and-python-packages) |
 
 ```text
 [language]

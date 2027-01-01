@@ -749,6 +749,7 @@ error[E0610]: `./app.avw` does not exist
 - `json<T>()` on a `Response`: `json.parse<T>(answer.text())` instead.
 - Only the browser's most used parts are typed; anything else is reached with `raw` and
   `import ... from js "./file.mjs"`.
-- `av serve` serves files only (no server code); live reload cannot be turned off yet.
+- `av serve` serves files only (no server code); live reload cannot be turned off yet. It answers requests for `localhost`
+  and `127.0.0.1` only (403 for another host name), so that no page of another site can read yours.
 - Editors: pages and styles are edited as HTML and CSS (with the editor's own HTML and CSS
   support); the Aevium extension adds the messages above.

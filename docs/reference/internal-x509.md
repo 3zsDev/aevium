@@ -116,10 +116,11 @@ roots, intermediates and leaves, alone or mixed with the others.
 one without a hash of its own (Ed25519, ML-DSA) or one not known here: TLS channel binding
 (`tls-server-end-point`, RFC 5929) hashes the certificate with it.
 
-### `x509.verifyChain(leaf, intermediates, roots, host?, timeMs?, purpose?)`
+### `x509.verifyChain(leaf, intermediates, roots, host?, timeMs?, purpose?, refused?)`
 
 `verifyChain(leaf: Certificate, intermediates: Certificate[], roots: Certificate[], host: string
-= "", timeMs: integer = 0, purpose: string = "serverAuth"): Certificate[] or Error`: whether
+= "", timeMs: integer = 0, purpose: string = "serverAuth", refused:
+string[] = []): Certificate[] or Error`: whether
 `leaf` leads, through some of `intermediates` (in any order; extras are fine), to one of the
 trusted `roots`. Checked on the way: every signature; every validity period at `timeMs` (0:
 now); that every issuer is a CA (basic constraints; a version 1 root is taken as one) allowed to
@@ -132,6 +133,11 @@ leaf must allow `purpose` when it lists extended key usages (`""`: any), and mat
 it is given. The result is the chain from the leaf to its root, or a `CertError` that says what
 failed. The search checks at most 100 signatures (as Go's): intermediates chosen by a peer (many
 CAs of one name) cannot make it try every order of them.
+
+Two kinds of certificates are refused wherever they stand in the chain: those that `refused` names, by their SHA-256
+(lowercase hex of `cert.fingerprint()`) or by the MD5 of the bits of their public key (`x509.isRefused(cert, refused)`;
+`certstore.refusedCertificates()` gives what Windows refuses), and those with a
+key on the module's own list of keys whose private half everybody has: eight CAs of eMudhra, found in October 2026.
 
 ```aevium target=native
 import * as x509 from internal.x509
@@ -157,6 +163,12 @@ switch (x509.verifyChain(site, [], [ca], "other.test", now)) {
 2
 x509: the certificate is not for `other.test` (it is for app.test)
 ```
+
+### `x509.isRefused(cert, refused)`
+
+`isRefused(c: Certificate, refused: string[]): boolean`: whether `refused` names the certificate, by its SHA-256 (hex) or by the
+MD5 (hex) of the bits of its public key. `verifyChain` asks it for every certificate of a chain;
+`certstore.refusedCertificates()` gives what Windows refuses.
 
 ## OCSP
 

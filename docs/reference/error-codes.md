@@ -107,6 +107,7 @@ E044. value types), E09.. building for a target, W.... warnings.
 | `E0004` | Invalid escape sequence |
 | `E0005` | Number too large, or `_` in the wrong place |
 | `E0006` | Bad interpolation in a template string |
+| `E0007` | A character that turns the direction of the text (U+202A to U+202E, U+2066 to U+2069) stands in the source, also in a comment or a string: write `\u{...}` |
 | `E0100` | Unexpected token |
 | `E0101` | Two statements on one line |
 | `E0102` | Missing closing bracket |
@@ -342,6 +343,8 @@ E044. value types), E09.. building for a target, W.... warnings.
 | `W0015` | A case of a `switch` runs on into the next one (no `break` at its end) |
 | `W0016` | `setAttribute("id" / "class" / "style" / "hidden", ...)`: the element has a property for it |
 | `W0019` | `fs.removeAll` with `force` (`true`): it deletes the folders it otherwise refuses. Only editors show it ([how to hide it](tools.md#hiding-errors-and-warnings-in-the-editor)) |
+| `W0020` | A name has a letter that shows nothing (such as U+3164) |
+| `W0021` | A name mixes letters of different scripts (Latin and Cyrillic); Chinese, Japanese and Korean letters may stand with Latin ones |
 | `W0018` | A snake_case name in a declaration: write it in camelCase (language 0.7) |
 | `W0013` | `full_ranges` is on: `..=` loops are slower ([settings](projects-and-settings.md)) |
 

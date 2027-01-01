@@ -54,3 +54,21 @@ settings are the same. `av test --all` runs every one. [More](../reference/tools
   `put` of `internal.pack`; before, the result was wrong without a word.
 - `parallel` uses every processor of a very large computer. On Windows it stopped at 64; on Linux, more than 1024 were not counted.
 - `indexFrom` of `internal.strings` stays quick when it is called again and again on a long text.
+
+## Version 0.11.2
+
+A security update. Please update, also when nothing seems wrong.
+
+- `av install npm:...` and `pylib:...` run no code of the packages when they are installed. A package that needs it says so;
+  `av install --scripts npm:<name>` allows that one. [More](../reference/projects-and-settings.md)
+- `av install` and `av fetch` start no program that came with the project: not its `npm`, not its Python, not one its `.npmrc` names.
+  A Python environment that `av` did not make on this computer is made again.
+- TLS refuses certificates below eight CA keys that became known in 2026, and everything Windows refuses, wherever it stands in the chain.
+- Source with characters that turn the direction of text is an error (E0007); names with invisible letters or letters of several scripts
+  get a warning (W0020, W0021).
+- `unzip` refuses an archive whose entries share their bytes, and one that comes to more than 1 GiB unless the program allows more.
+- `av serve` answers only `localhost`.
+- Where `av` downloads Python or Node, it takes Python 3.14.11 and Node 24.24.0.
+- Compile-time code has a limit for memory too.
+- When two files import each other, `Math.max` could give a wrong number without a message in programs made by `av`'s own backends. It is right now:
+  build such programs again.

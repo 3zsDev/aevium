@@ -50,7 +50,7 @@
 | `av install <name>[@version]` | look a name up in your package index, then `av install <address>` | `av install colors` |
 | `av index [<address>\|clear]` | show, set or remove your package index (a git repository of `names/<name>` files) | `av index https://example.org/team/index` |
 | `av search <word>` | list the names in your package index that contain the word, with their descriptions | `av search color` |
-| `av fetch` | get exactly the packages of `control/package.lock` | `av fetch` |
+| `av fetch` | get exactly the packages of `control/package.lock`, `control/pylib.lock` and `package-lock.json` | `av fetch` |
 | `av update [name]` | move packages to the newest versions `package.avm` allows | `av update colors` |
 | `av remove <package>...` | take packages out (`npm:` / `pylib:` too; `--global`) | `av remove colors` |
 | `av install npm:<package>[@version]...` | install npm packages (`package.json` of the project) | `av install npm:lodash@4` |
@@ -172,7 +172,8 @@ test result: ok. 1 passed; 0 failed; 4 the same as before (`--all` runs them too
   left behind.
 - `av test --all` runs every test. Do that before you give a program to others. `--coverage` and `-t <target>` always
   run every test.
-- What is remembered is in `.aevium/tests.json` of the project. Without that file every test runs.
+- What is remembered is in `.aevium/tests.json` of the project, with a seal made by a key in your home folder (`.aevium/made/tests-key`).
+  Without that file every test runs, and so they do when the file came from another computer.
 
 ## `av bench`
 
@@ -549,7 +550,7 @@ starting the REPL.)
 
 ```text
 $ av
-Aevium 0.11.1 - type :help for help, :quit to leave
+Aevium 0.11.2 - type :help for help, :quit to leave
 >>> 1 + 2
 3
 >>> const x = 5
@@ -608,13 +609,14 @@ adds that address as above ([the index](projects-and-settings.md#packages-from-g
 the project's venv (`.aevium/env/python`, made on first use) for `import ... from py.requests`. A bare word is
 never npm or Python. Words of every kind can be mixed in one command. `--global` installs into the shared
 environment in the home folder instead (`--project` the opposite; `[packages] install` decides when neither is
-given); outside a project `av install` needs `--global` or that setting. `av i` is short for `av install`;
+given); outside a project `av install` needs `--global` or that setting. npm and Python packages run no code of their own
+when they are installed; `--scripts` allows it for the ones named. `av i` is short for `av install`;
 `av add`, the older name, only says to use `av install`. Where the packages go, the setting and the Python and
 Node `av` downloads when there is none: [environments](projects-and-settings.md#environments-npm-and-python-packages).
 
 ## `av version`
 
-Prints the version of `av` and of the language it reads: `aevium 0.11.1 (language 0.9)`.
+Prints the version of `av` and of the language it reads: `aevium 0.11.2 (language 0.9)`.
 
 ## `av asm`
 
@@ -651,6 +653,7 @@ More options of `av link`:
 | `--float-abi soft\|single\|double` | (ARM) refuse object files built for another way of passing floating-point values | `av link -o app.elf app.o --float-abi soft` |
 | `--tls-slot name` | (32-bit `.so`) the word that receives the offset of the thread-local word | `av link -o lib.so lib.o --format so --export run --tls-slot slot` |
 | `-s` | leave the symbol table out | `av link -o app.elf app.o -s` |
+| `--noexecstack` | an ELF program that says it runs nothing on its stack (PT_GNU_STACK; `av build` gives it for Linux programs) | `av link -o app app.o --noexecstack` |
 | `-q` | print nothing on success (also `av asm`) | `av link -o app.elf app.o -q` |
 
 `--format pe` makes a Windows program, 32-bit or 64-bit as the object files are (`pe64` asks
@@ -809,6 +812,7 @@ av regs device.svd --peripheral UART0 -o uart.av
 | `--step version` | (fix) only that version's changes; records nothing | `av fix --step 0.7` |
 | `--static` | (fix) write down every type and switch to [static typing](#av-fix---static) | `av fix --static` |
 | `--names` | (fix, with the changes of 0.7) also rename your own `snake_case` names to `camelCase` | `av fix --step 0.7 --names` |
+| `--scripts` | (install, fetch) let the npm and Python packages named, or listed by the project, run code of their own when they are installed ([what an installation runs](projects-and-settings.md#environments-npm-and-python-packages)) | `av install --scripts npm:esbuild` |
 | `--global` / `--project` | (install, remove) the shared environment, or the project's | `av install --global npm:lodash` |
 | `--out dir` | (doc) write the pages and an index into a folder | `av doc --out docs/api` |
 | `--no-cache` | (run, build, test) compile even when the [build cache](#the-build-cache) has the program | `av build app.av --no-cache` |

@@ -71,7 +71,8 @@ export enum Place {
     Global(label: string)
     // Shared with a lambda: offset(x29) holds the address of the box that holds the value.
     Boxed(off: integer)
-    // A `ref` name: offset(x29) holds two words (base, index): index >= 0 is the element of the array `base`
+    // A `ref` name: offset(x29) holds two words (base, index): index >= 0 is the element of the array `base`, from 2^40 on
+    // a field of the value in it; the negative ones are listed in `refAccess`
     Ref(slot: integer, ty: Ty, span: Span)
     // In x`n` (19..28, the optimizer: arm64/opt.av), a one-word value.
     Reg(r: integer)
@@ -1442,6 +1443,50 @@ export class Gen {
         }
     }
 
+    // The same for a part of a value, whose own values lie in it.
+    function refPart(store: boolean, ty: Ty) {
+        const size = lang.inlineValue(self, ty)
+        if (size == null) {
+            self.refSized(store, ty)
+        } else if (store) {
+            self.pop("x0", "x1")
+            self.emit("mov x1, x0")
+            self.emit("mov x0, x2")
+            self.loadImm("x2", size!)
+            gcinc.wbCopy(self)
+            self.emit("bl av_memmove")
+        } else {
+            self.emit("mov x0, x2")
+        }
+    }
+
+    // A whole fixed-size array field of a value, index -2^58 - (n << 24) - offset with the reference of the value at the base
+    // (x2:x0), made one of an object: the value is looked up now.
+    function refFixedPart(span: Span) {
+        const other = self.label()
+        const saved = self.frame
+        self.loadImm("x3", -(1 << 58))
+        self.emit("cmp x0, x3")
+        self.emit(`b.gt ${other}`)
+        self.loadImm("x3", -(1 << 60))
+        self.emit("cmp x0, x3")
+        self.emit(`b.le ${other}`)
+        self.loadImm("x3", (1 << 58) - (1 << 56))
+        self.emit("add x0, x0, x3")
+        const index = heap.keep(self, 1)
+        self.emit("ldp x0, x1, [x2]")
+        const pair = heap.keep(self, 2)
+        // (read as any value type: what comes is the address of the value)
+        for (const s of self.info.valueTypes.values()) {
+            self.refAccess(pair, Ty.Struct(s), span, false)
+            break
+        }
+        self.emit("mov x2, x0")
+        self.frameOp("ldr", "x0", index)
+        self.frame = saved
+        self.placeLabel(other)
+    }
+
     // A read (into x0:x1) or a write (of x0:x1) of the place the `ref` at `slot` names.
     function refAccess(slot: integer, ty0: Ty, span: Span, store: boolean) {
         const neg = self.label()
@@ -1453,8 +1498,24 @@ export class Gen {
         }
         self.frameOp("ldr", "x2", slot)
         self.frameOp("ldr", "x0", slot + 8)
+        const values = self.info.valueTypes.size > 0
+        if (values && ty is Ty.Array) { self.refFixedPart(span) }
         self.emit("cmp x0, #0")
         self.emit(`b.lt ${neg}`)
+        if (values) {
+            // A field of a value in an array: index + ((offset + 1) << 40). The element is looked up as it is now
+            const whole = self.label()
+            self.emit("lsr x5, x0, #40")
+            self.emit(`cbz x5, ${whole}`)
+            self.emit("and x0, x0, #0xFFFFFFFFFF")
+            heap.elementAt(self, Ty.Int, span)
+            self.emit("ldr x2, [x2]")
+            self.emit("add x2, x2, x5")
+            self.emit("sub x2, x2, #1")
+            self.refPart(store, ty)
+            self.emit(`b ${done}`)
+            self.placeLabel(whole)
+        }
         heap.elementAt(self, ty, span)
         self.refSized(store, ty)
         self.emit(`b ${done}`)
@@ -1478,6 +1539,21 @@ export class Gen {
         }
         self.emit(`b ${done}`)
         self.placeLabel(field)
+        if (values) {
+            // A field of a value that a field of an object holds: index -2^60 - (the field's offset << 24) - offset
+            const other = self.label()
+            self.loadImm("x3", -(1 << 60))
+            self.emit("cmp x0, x3")
+            self.emit(`b.gt ${other}`)
+            self.emit("sub x0, x3, x0")
+            self.emit("lsr x4, x0, #24")
+            self.emit("and x0, x0, #0xFFFFFF")
+            self.emit("ldr x2, [x2, x4]")
+            self.emit("add x2, x2, x0")
+            self.refPart(store, ty)
+            self.emit(`b ${done}`)
+            self.placeLabel(other)
+        }
         if (ty is Ty.Array(et0)) {
             // A whole fixed-size array field of a `raw` object: index -2^56 - (n << 24) - offset
             const et = norm(et0)
@@ -1537,19 +1613,7 @@ export class Gen {
             self.emit("sub x0, x3, x0")
             self.emit("ldr x2, [x2]")
             self.emit("add x2, x2, x0")
-            const iv = lang.inlineValue(self, ty)
-            if (iv != null && store) {
-                self.pop("x0", "x1")
-                self.emit("mov x1, x0")
-                self.emit("mov x0, x2")
-                self.loadImm("x2", iv!)
-                gcinc.wbCopy(self)
-                self.emit("bl av_memmove")
-            } else if (iv != null) {
-                self.emit("mov x0, x2")
-            } else {
-                self.refSized(store, ty)
-            }
+            self.refPart(store, ty)
             self.emit(`b ${done}`)
             self.placeLabel(other)
         }
@@ -1657,6 +1721,125 @@ export class Gen {
         return true
     }
 
+    // A field `p` of a value (or of a value in it): the value's place and the field's offset in it. Null for other places.
+    function partOfValue(p: Expr): (Expr, integer) || null {
+        let off = 0
+        let cur = p
+        while (cur.kind is ExprKind.Field(obj, f)) {
+            const t = self.ty(obj)
+            let value = false
+            if (t is Ty.Struct(s)) { value = self.info.valueTypes.has(s) }
+            if (!value) { break }
+            // A value between must lie in the outer one
+            if (cur != p && lang.inlineValue(self, self.ty(cur)) == null) { return null }
+            const fl = self.fieldOf(obj, f.name, cur.span)
+            if (fl == null) { return null }
+            off += fl!.0
+            cur = obj
+        }
+        if (cur == p || off >= (1 << 22)) { return null }
+        return (cur, off)
+    }
+
+    // `ref` of the part at `off` of the value in the place `v`, which is looked up at every use: the place may get another
+    // value, and an array may lose the element. False, with nothing emitted, for a place that is not kept that way.
+    function makeRefPart(v: Expr, off: integer, part: Ty): boolean {
+        if (v.kind is ExprKind.Ident(n)) {
+            const at = self.lookup(n)
+            if (at == null) { return false }
+            switch (at!.place) {
+                case Place.Frame(o):
+                    self.loadImm("x16", o)
+                    self.emit("add x0, x29, x16")
+                    break
+                case Place.Global(l):
+                    self.addressOf("x0", l)
+                    break
+                case Place.Boxed(o):
+                    self.frameOp("ldr", "x0", o)
+                    break
+                case Place.Ref(slot: slot):
+                    self.load(Place.Frame(slot), 2)
+                    self.refInto(off, lang.inlineValue(self, part) != null)
+                    return true
+                default:
+                    return false
+            }
+            self.loadImm("x1", -(1 << 48) - off)
+            return true
+        }
+        if (v.kind is ExprKind.Index(base, idx)) {
+            if (!(self.ty(base) is Ty.Array) || heap.isFixed(self, base)) { return false }
+            if (!self.makeRefIndex(v, base, idx)) { return true }
+            self.loadImm("x3", (off + 1) << 40)
+            self.emit("orr x1, x1, x3")
+            return true
+        }
+        if (v.kind is ExprKind.Field(obj, f)) {
+            const ot = self.ty(obj)
+            if (!(ot is Ty.Struct)) { return false }
+            const fl = self.fieldOf(obj, f.name, v.span)
+            if (fl == null) { return true }
+            const (at, vt) = fl!
+            if (at + off >= (1 << 24)) { return false }
+            self.expr(obj)
+            if (rawStruct(self.info, ot) && lang.inlineValue(self, vt) != null) {
+                self.loadImm("x1", if (lang.inlineValue(self, part) != null) { -(1 << 32) - at - off } else { -2 - at - off })
+            } else {
+                self.loadImm("x1", -(1 << 60) - (at << 24) - off)
+            }
+            return true
+        }
+        return false
+    }
+
+    // The reference in x0:x1 names a value: now the part at `off` of it (`whole`: itself a value that lies in it).
+    function refInto(off: integer, whole: boolean) {
+        const neg = self.label()
+        const field = self.label()
+        const more = self.label()
+        const done = self.label()
+        self.emit("cmp x1, #0")
+        self.emit(`b.lt ${neg}`)
+        // An element: the whole one, or already a part
+        self.emit("lsr x3, x1, #40")
+        self.emit("cmp x3, #0")
+        self.emit("cset x3, eq")
+        self.loadImm("x4", off)
+        self.emit("add x3, x3, x4")
+        self.emit("add x1, x1, x3, lsl #40")
+        self.emit(`b ${done}`)
+        self.placeLabel(neg)
+        self.emit("cmn x1, #1")
+        self.emit(`b.ne ${field}`)
+        self.loadImm("x1", -(1 << 48) - off)
+        self.emit(`b ${done}`)
+        self.placeLabel(field)
+        self.loadImm("x3", -(1 << 32))
+        self.emit("cmp x1, x3")
+        self.emit(`b.le ${more}`)
+        // The field of an object that holds the value: -2 - its offset
+        self.emit("mvn x1, x1")
+        self.emit("sub x1, x1, #1")
+        self.loadImm("x3", -(1 << 60) - off)
+        self.emit("sub x1, x3, x1, lsl #24")
+        self.emit(`b ${done}`)
+        self.placeLabel(more)
+        if (!whole) {
+            // A value that lies in an object (-2^32 - its offset): its parts are fields of that object
+            const deeper = self.label()
+            self.loadImm("x3", -(1 << 48))
+            self.emit("cmp x1, x3")
+            self.emit(`b.le ${deeper}`)
+            self.loadImm("x3", (1 << 32) - 2)
+            self.emit("add x1, x1, x3")
+            self.placeLabel(deeper)
+        }
+        self.loadImm("x3", off)
+        self.emit("sub x1, x1, x3")
+        self.placeLabel(done)
+    }
+
     function makeRefField(p: Expr, obj: Expr, f: Ident): boolean {
         if (heap.isFixed(self, p)) {
             // An array on the field's own bytes when read: `refAccess`
@@ -1667,46 +1850,27 @@ export class Gen {
                 self.unsupported(p.span, "a `ref` to a fixed-size array field of values (copy it with `let a = o.vs` and write it back with `o.vs = a`)")
                 return false
             }
+            const ot = self.ty(obj)
+            if (ot is Ty.Struct(s) && self.info.valueTypes.has(s)) {
+                // In a value, which is looked up at every use, through a reference of its own in the frame
+                if (!self.makeRef(obj)) { return false }
+                const at = self.alloc(2)
+                self.store(Place.Frame(at), 2)
+                self.loadImm("x16", at)
+                self.emit("add x0, x29, x16")
+                self.loadImm("x1", -(1 << 58) - (n << 24) - off)
+                return true
+            }
             self.expr(obj)
             self.loadImm("x1", -(1 << 56) - (n << 24) - off)
             return true
         }
+        const part = self.partOfValue(p)
+        if (part != null && self.makeRefPart(part!.0, part!.1, self.ty(p))) { return true }
         const fl = self.fieldOf(obj, f.name, p.span)
         if (fl == null) { return false }
         const (off, ft) = fl!
         const raw = rawStruct(self.info, self.ty(obj))
-        // A field of a variable holding a value: the reference follows the variable, which a later assignment
-        // may point at another value
-        const ot = self.ty(obj)
-        if (obj.kind is ExprKind.Ident(n) && ot is Ty.Struct(s)) {
-            if (self.info.valueTypes.has(s)) {
-                const v = self.lookup(n)
-                if (v != null) {
-                    let base = false
-                    switch (v!.place) {
-                        case Place.Frame(o):
-                            self.loadImm("x16", o)
-                            self.emit("add x0, x29, x16")
-                            base = true
-                            break
-                        case Place.Global(l):
-                            self.addressOf("x0", l)
-                            base = true
-                            break
-                        case Place.Boxed(o):
-                            self.frameOp("ldr", "x0", o)
-                            base = true
-                            break
-                        default:
-                            break
-                    }
-                    if (base) {
-                        self.loadImm("x1", -(1 << 48) - off)
-                        return true
-                    }
-                }
-            }
-        }
         self.expr(obj)
         // A value held in place: its own kind of index, `refAccess`
         if (raw && lang.inlineValue(self, ft) != null) {

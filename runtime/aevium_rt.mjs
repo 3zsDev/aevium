@@ -1428,7 +1428,7 @@ export function report(err) {
   }
   if (e instanceof PyError && e.name === "ModuleNotFoundError") {
     const m = /'([^']+)'/.exec(e.message);
-    out += `\n ${C.blue("=")} ${C.cyan("help")}: install it with \`pip install ${m ? m[1].split(".")[0] : "<package>"}\`\n`;
+    out += `\n ${C.blue("=")} ${C.cyan("help")}: install it with \`av install pylib:${m ? m[1].split(".")[0] : "<package>"}\`\n`;
   }
   if (isNode) process.stderr.write("\n" + out);
   else {

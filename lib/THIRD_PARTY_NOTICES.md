@@ -116,6 +116,11 @@ mapping of every code point, General_Category Mark, the viramas, and the code po
 derived from IdnaMappingTable.txt 18.0.0 (https://www.unicode.org/Public/18.0.0/idna/) and UnicodeData.txt of the Unicode
 Character Database 18.0.0 by tools/genIdnaData.av.  Unicode License V3, whose full text is in the lib/text/bidi.av section above.
 
+## compiler/name_scripts.av (the scripts of letters)
+
+The table is derived from Scripts.txt and DerivedCoreProperties.txt of the Unicode Character Database 18.0.0 by
+tools/genNameScripts.av. Unicode License V3, whose full text is in the lib/text/bidi.av section above.
+
 ## lib/js/jsParse.av (JavaScript parser: Unicode identifier tables)
 
 The tables between the `BEGIN GENERATED UNICODE ID` and `END GENERATED UNICODE ID` lines of lib/js/jsParse.av

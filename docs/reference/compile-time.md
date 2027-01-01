@@ -317,7 +317,7 @@ where in the code it happened.
 | Error | What happened |
 |---|---|
 | E0470 | the code does something that cannot run at compile time (`print`, a file, the clock, ...) |
-| E0471 | the code stopped: a panic, an uncaught error, a division by zero, or more than 10,000,000 steps (loop rounds and calls), which is how an endless loop ends |
+| E0471 | the code stopped: a panic, an uncaught error, a division by zero, more than 10,000,000 steps (loop rounds and calls), which is how an endless loop ends, or too much memory |
 | E0472 | the value cannot be stored (a function, an object with `private` fields, ...) |
 | E0473 | a `staticAssert` failed |
 | E0474 | a value of the running program is used (a variable, a parameter, a constant computed by a call) |
@@ -560,7 +560,9 @@ replaces. Code that uses these as names keeps working, and no `av fix` step is n
 ## Limits
 
 - A compile-time value may take 10,000,000 steps (loop rounds and calls), and recursion may go
-  20,000 calls deep.
+  20,000 calls deep. While it is worked out, a text may have 16 Mi characters, an array made of others or
+  of the parts of a text 4 Mi values, and everything together may take 1 GiB of memory (looked at before a step that may
+  need much, so the compiler can hold up to about twice that for a moment).
 - A stored value may have 1,000,000 values and 16 MiB of text in all; `embedBytes` reads files of
   up to 128 MiB (a call of its own, `const font = embedBytes("f.ttf")`, is not such a value and
   costs only its bytes; inside another compile-time value it counts one value per byte).

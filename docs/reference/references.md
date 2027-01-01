@@ -543,7 +543,8 @@ x86 target (`-t x86`), and they agree exactly, including the `index out of bound
 element is gone. In native code a `ref` to a variable or a field is a plain address; a `ref` that
 may name an element of an array keeps the array and the index, as described
 [above](#what-a-ref-keeps). On x86 every `ref` keeps where its place is (variable, object and
-field, or array and index) and finds the place again at each use.
+field, or array and index) and finds the place again at each use. On the other own targets (ARM64, WASI,
+microcontrollers) a `ref` to a part of a value (`ref xs[i].x`, `ref o.v.x`) does the same.
 
 ## What references cannot do
 

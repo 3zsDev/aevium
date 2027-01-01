@@ -57,6 +57,10 @@ the targets (numbers, text, messages) have a table of their own in
   PyPI.
 - Windows: files and folders whose full path is longer than about 250 characters are not opened ("The filename or
   extension is too long"). This holds for `av` and for the programs it makes.
+- Linux programs of the own backends (`-t x86`, `-t arm64`) and 32-bit Windows programs always load at the same address. The
+  system still picks the places of their stacks, heap and C libraries anew at every start, and no memory of the program can
+  be both written and run. Code that calls C with memory that came from outside is harder to attack when built with
+  `-t native`: there the C compiler of the system decides, and most make programs that load anywhere.
 - Not run on real devices yet: programs for Windows on ARM, and app windows on macOS. macOS programs are tested on
   Apple Silicon only (Intel programs through Rosetta 2).
 

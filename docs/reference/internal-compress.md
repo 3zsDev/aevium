@@ -182,13 +182,16 @@ folder.
 
 ### `compress.unzip(archive, limit?)`
 
-`unzip(archive: u8[], limit: integer = 0): ZipEntry[]`: every entry of a ZIP archive, in the order of its central
+`unzip(archive: u8[], limit: integer = compress.UNZIP_LIMIT): ZipEntry[]`: every entry of a ZIP archive, in the order of its central
 directory, decompressed and checked against its CRC-32 and size. Folders are entries too (their
 names end in `/` and they have no data). An entry whose name is absolute (`/etc/x`, `\x`), has a
 drive letter (`C:x`), a `..` part (with either slash) or a NUL character is an error, so that
 `folder + "/" + entry.name` never leaves `folder`; an entry that unpacks to more than its size
-field says is stopped there. With `limit` above 0, an archive whose entries are together larger than
-`limit` bytes (by their size fields) is an error before anything is unpacked past it.
+field says is stopped there. So is an archive whose entries share the same bytes. An archive whose entries are together
+larger than `limit` bytes (by their size fields; 1 GiB unless you give another number, 0 for no limit) is an error before
+anything is unpacked past it.
+
+`compress.UNZIP_LIMIT` is that default, 1 GiB (1,073,741,824).
 
 ```aevium
 import * as compress from internal.compress

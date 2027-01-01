@@ -497,9 +497,6 @@ cost more there.
 
 Aevium has no ... yet:
 
-- safety for a method of a value type that changes the size of the very array its value is in
-  (for example, a method of `points[0]` that pushes to `points`): native code keeps working on the
-  old storage. Do not do that;
 - JSON for value types with sized number fields such as `i32`: `json.parse` into such a type is
   refused (E0372), as for any type with such fields; read the JSON as `any` and make the value
   from its fields. (Value types with `integer`, `number`, `boolean`, `string` and other

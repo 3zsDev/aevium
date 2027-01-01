@@ -205,7 +205,8 @@ abcd
 
 - A name is made of letters, digits and underscores (`_`) and does not start with a digit:
   `total`, `firstName`, `player2`, `_unused`. Letters from other alphabets are allowed
-  (`café`, `größe`).
+  (`café`, `größe`); a name that mixes alphabets, such as Latin and Cyrillic, compiles with warning W0021, because
+  their letters can look the same.
 - Capitals matter: `Total` and `total` are two names.
 - Keywords (`const`, `let`, `if`, `for`, `class`, ...) cannot be names; the full list is in the
   [index](README.md#keywords).

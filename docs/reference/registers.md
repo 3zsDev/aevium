@@ -136,8 +136,8 @@ two constants:
 
 ```text
 /** GRBM_STATUS: at 0x0DA4 (32-bit words) in segment 0; its byte address is 4 * (segment base + offset). */
-export const GRBM_STATUS_OFFSET = 0x0DA4
-export const GRBM_STATUS_BASE_IDX = 0
+export const GRBM_STATUS_OFFSET: integer = 0x0DA4
+export const GRBM_STATUS_BASE_IDX: integer = 0
 ```
 
 The offsets are in 32-bit words from the start of a segment whose base the driver learns at

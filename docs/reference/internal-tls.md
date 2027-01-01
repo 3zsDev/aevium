@@ -160,7 +160,7 @@ A client takes a ticket out of its cache when it offers it (each ticket is used 
 C.4), and falls back to a full handshake when the server does not take it. A resumed client
 connection has `resumed` true and the `peerCertificates` and `verifiedChain` of the connection
 that got the ticket. A ticket got with `verify: false` is offered only by connections with
-`verify: false`. The cache keeps at most 4 tickets per server name and 64 in all
+`verify: false`, and one that was checked only by connections that trust the same `roots`. The cache keeps at most 4 tickets per server name and 64 in all
 (`tls.ticketCache(max, perServer)`). No 0-RTT early data (see Limits).
 
 ### `tls.ticketKeys(key?)`
@@ -172,9 +172,9 @@ random when empty). A `TicketKeys` has `lifetime` (seconds), `rotate(key?)` and 
 
 `ticketCache(max: integer = 64, perServer: integer = 4): TicketCache`: a client's tickets. A
 `TicketCache` has `count(serverName)`, `forServer(serverName)` (the `Ticket`s, oldest first),
-`take(serverName, nowMs, verify, suites)` (takes one out) and `add(ticket)`. A `Ticket` holds the
+`take(serverName, nowMs, verify, suites, trust?)` (takes one out) and `add(ticket)`. A `Ticket` holds the
 server name, suite code, the opaque ticket, its PSK, age_add, lifetime, the time it came, whether
-the certificate was checked, and the certificates of that connection.
+the certificate was checked and against which roots (`trust`), and the certificates of that connection.
 
 ## Certificate status
 
@@ -411,6 +411,11 @@ Debian), else, in native code, the system's own store (`certstore.systemRoots()`
 "ROOT" store, and no file: `/etc/ssl/cert.pem` there would be a file on the current drive, which
 any user of the computer may be able to make). The main task reads them once. When there are none (a web build has no system store),
 the handshake fails (`unknown_ca`): give `roots` in the options or call `useRoots`.
+
+### `tls.defaultRefused()`
+
+`defaultRefused(): string[]`: the certificates that a connection with the default roots takes at no place of a chain:
+what Windows refuses (`certstore.refusedCertificates()`), nothing on other systems.
 
 ### `tls.useRoots(roots)`
 

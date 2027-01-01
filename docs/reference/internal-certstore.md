@@ -1,7 +1,7 @@
 # internal.certstore
 
 > **In short.** The certificates the operating system trusts, for
-> [`x509.verifyChain`](internal-x509.md#x509verifychainleaf-intermediates-roots-host-timems-purpose):
+> [`x509.verifyChain`](internal-x509.md#signatures-and-chains):
 > on Windows the "ROOT" store, read through `crypt32.dll`; on Linux and macOS the bundle file
 > of the system. Native code and the x86 target (32- and 64-bit, Windows and Linux), because it calls C (on the other
 > targets the import is error E0913); there, give `verifyChain` roots of your own from `x509.parsePem`.
@@ -33,6 +33,19 @@ switch (certstore.systemRoots()) {
 ```text
 the system trusts true
 ```
+
+### `certstore.refusedCertificates()`
+
+`refusedCertificates(): string[]`: what Windows refuses: the SHA-256 (hex) of the certificates in its "Disallowed" store, and
+the keys of the list it updates by itself (`refusedKeys`), for the last parameter of [`x509.verifyChain`](internal-x509.md#signatures-and-chains): `systemRoots` leaves such roots out, but a
+server can also send such a CA. TLS connections that trust the system's roots do this by themselves. Empty on Linux and
+macOS, whose bundles only leave out what they refuse.
+
+### `certstore.refusedKeys(ctl)`
+
+`refusedKeys(ctl: u8[]): string[]`: the keys named in a certificate trust list of Windows (`disallowedcert.stl`, or the value
+`DisallowedCertEncodedCtl` that Windows keeps in the registry), each as the MD5 (hex) of the bits of the public key: what
+`x509.isRefused` compares. The list's own signature is not checked. Empty for another kind of list.
 
 ### `certstore.windowsStore(name?)`
 
