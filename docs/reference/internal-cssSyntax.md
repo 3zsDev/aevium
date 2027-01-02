@@ -38,6 +38,12 @@ A token, a component value, a rule or a declaration; `kind` tells which. Tokens:
 
 `parseStylesheet(source: string): CssNode[]`: a list of at-rules and qualified rules (`error` items for what is invalid).
 
+### `SheetText`
+
+`new SheetText(source: string)`: a style sheet that is read a piece at a time, for large sheets of which little is used. `rules(of?)`
+gives the rules of the sheet, or those inside the block of its rule `of`, without what is in their blocks (`block` is empty);
+`contents(of)` gives the declarations and rules in the block of a rule, and `values(of)` all that is in it, as component values.
+
 ### `cssSyntax.parseListOfRules(source)`
 
 `parseListOfRules(source: string): CssNode[]`: like a stylesheet's rules, but `<!--` and `-->` are not ignored.

@@ -2,12 +2,12 @@
 
 Code in `lib/` that was translated from other projects, with the notices their licences ask to keep.
 
-## runtime/thumb/libm.av (exp, log, log2, pow)
+## runtime/math/functions.av (the exponential, the logarithm, the cube root)
 
-The functions `lm_exp`, `lm_log`, `lm_log2` and `lm_pow` (and their tables) are a port to Aevium of
-ARM's optimized-routines (`math/exp.c`, `exp_data.c`, `log.c`, `log_data.c`, `log2.c`, `log2_data.c`,
-`pow.c`, `pow_log_data.c`; https://github.com/ARM-software/optimized-routines), the code of the
-C libraries glibc and musl, used here under the MIT terms:
+In `lm_expt` and `lm_lnmul` the way an argument is taken apart, the sizes of the tables and the polynomials are those of
+ARM's optimized-routines (`math/exp.c`, `pow.c`, `pow_log_data.c`; https://github.com/ARM-software/optimized-routines),
+the code of the C libraries glibc and musl, used here under the MIT terms. The same goes for what is made from that file:
+runtime/aevium_math.h and the end of runtime/aevium_rt.mjs.
 
 ```text
 Copyright (c) 2018-2026, Arm Limited.
@@ -32,7 +32,16 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-`lm_log10` follows glibc's `e_log10.c` (Sun Microsystems fdlibm notice, as the rest of that file).
+The first guess of `lm_cbrt` (one constant and a polynomial) is that of FreeBSD's `s_cbrt.c`:
+
+```text
+Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+
+Developed at SunPro, a Sun Microsystems, Inc. business.
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
+```
 
 lib/js/jsBuiltins.av's `expm1` and `log1p` (JavaScript's Math.expm1 / Math.log1p) are fdlibm's `s_expm1.c` and `s_log1p.c`,
 with the Sun Microsystems notice above them in that file.

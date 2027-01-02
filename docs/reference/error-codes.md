@@ -280,11 +280,13 @@ E044. value types), E09.. building for a target, W.... warnings.
 | `E0910` | Not supported in compiled programs yet: a generic function as a plain value, a library function that needs an operating system in a freestanding program |
 | `E0911` | Not supported by the wasm target yet |
 | `E0380` | A method that replaces the parent's with another signature |
-| `E0461` | A rule (`requires`, `ensures`) that says nothing ([contracts](contracts.md)): `result` of a function that gives nothing back, a name that means two things, `old` of an array or object |
+| `E0461` | A rule (`requires`, `ensures`, `invariant`) that says nothing ([contracts](contracts.md)): `result` of a function that gives nothing back, a name that means two things, `old` of an array or object |
 | `E0462` | A rule of a contract that may change something |
 | `E0463` | A call that breaks a `requires` rule whatever the program does |
 | `E0464` | A function with `allocates nothing` that can ask for memory ([contracts](contracts.md#a-function-that-needs-no-memory-allocates-nothing)) |
 | `E0465` | A pattern picks an enum's value by a name it does not have, twice, or mixes names and places ([patterns](pattern-matching.md#values-by-name)) |
+| `E0466` | With `contracts = "prove"`: values were found that break a rule ([proofs](contracts.md#rules-that-are-proved-prove)) |
+| `E0467` | With `contracts = "prove"` and `unproved = "error"`: a rule that is not proved |
 | `E0394` | A `"use ..."` line after other code |
 | `E0913` | Only native code can do this |
 | `E0920` | No C compiler found |
@@ -345,6 +347,7 @@ E044. value types), E09.. building for a target, W.... warnings.
 | `W0019` | `fs.removeAll` with `force` (`true`): it deletes the folders it otherwise refuses. Only editors show it ([how to hide it](tools.md#hiding-errors-and-warnings-in-the-editor)) |
 | `W0020` | A name has a letter that shows nothing (such as U+3164) |
 | `W0021` | A name mixes letters of different scripts (Latin and Cyrillic); Chinese, Japanese and Korean letters may stand with Latin ones |
+| `W0022` | With `contracts = "prove"`: the rules that are not proved, and so checked while the program runs ([proofs](contracts.md#rules-that-are-proved-prove)) |
 | `W0018` | A snake_case name in a declaration: write it in camelCase (language 0.7) |
 | `W0013` | `full_ranges` is on: `..=` loops are slower ([settings](projects-and-settings.md)) |
 

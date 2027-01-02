@@ -40,8 +40,9 @@ imports it with `as bigint`, keeps that).
   `/` rounds towards zero and `%` takes the sign of the left side, as for TypeScript's `BigInt`;
   dividing by zero is an error.
 - A `bigint` and a number never mix (error E0301): write `bigint(n)` to go up and `integer(b)` or
-  `number(b)` to go down (an error when the value does not fit an `integer`: outside -2^63 to
-  2^63 - 1; on the JS and wasm targets 2^53 or more, where their numbers stop being exact).
+  `number(b)` to go down. `integer(b)` is an error when the value does not fit (outside -2^63 to
+  2^63 - 1; on the JS and wasm targets 2^53 or more, where their numbers stop being exact);
+  `number(b)` gives the nearest `number`, whatever the size.
   `string(b)`, `print(b)` and `${b}` give the decimal digits.
 - The same results on the interpreter, JS, wasm, native code and the x86 target. The type is
   `Big` in messages.
@@ -238,6 +239,20 @@ print((bi.big(2).pow(53) - bi.ONE).toInt())
 
 ```text
 9007199254740991
+```
+
+### `x.toNumber()`
+
+`toNumber(): number`: the nearest `number` (exactly between two: the even one), what `number(x)`
+gives. From 2^1024 on that is infinity.
+
+```aevium
+import * as bi from internal.bigint
+print(bi.big(10).pow(23).toNumber(), number(9007199254740993n), number(2n ** 2000n))
+```
+
+```text
+1e+23 9007199254740992.0 inf
 ```
 
 ## Bits

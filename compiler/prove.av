@@ -1,0 +1,699 @@
+// The setting `contracts = "prove"`: asks for a proof of each rule of a checked program, takes the checks of the
+// proved ones out of it, and tells of the others. `proof_code.av` reads the code.
+
+import { Arg, Block, Expr, ExprKind, FnDecl, Item, Program, Stmt, StmtKind, VisitMut, isLiteral, walkBody, walkExpr, walkProgramExprs } from "./ast.av"
+import { CallKind, FNPTR, I64_MAX, I64_MIN, IdentRes, Info, MethodKind, TO_FNPTR, Ty, spanKey, spanOfKey } from "./check.av"
+import * as contracts from "./contracts.av"
+import { RuleKind, Site } from "./contracts.av"
+import { Diagnostic } from "./diag.av"
+import { Effects } from "./proof_effects.av"
+import { Outcome, Val } from "./proof_facts.av"
+import { Reader } from "./proof_code.av"
+import { Value, arr } from "./interp.av"
+import { Const, Evaluator, FailKind } from "./interp_comptime.av"
+import { TooLarge } from "./linear.av"
+import { Sources, Span, demangle } from "./source.av"
+import * as pathbuf from "./pathbuf.av"
+import * as stdlib from "./stdlib.av"
+import * as process from internal.process
+import * as time from internal.time
+
+// Only `av build` and `av check` prove; other commands check every rule.
+let ON = false
+// Code that is not in the program may call its functions: a shared library, a kernel, firmware.
+let OPEN = false
+// The target the program is built for, by its name.
+let AIM = ""
+
+export function turnOn() { ON = true }
+
+// Sets what the program is built for. Gives whether proofs were made for something that behaves differently.
+export function aimAt(target: string, open: boolean): boolean {
+    const changed = ON && AIM != "" && contracts.mode() == "prove" && (OTHER_NUMBERS.includes(AIM) != OTHER_NUMBERS.includes(target) || open != OPEN)
+    AIM = target
+    OPEN = open
+    return changed
+}
+
+// Whole numbers behave differently there: they do not wrap around at 64 bits.
+const OTHER_NUMBERS: string[] = ["js", "wasm", "python", "circuitpython"]
+// Methods the language itself calls.
+const KNOWN_METHODS: string[] = ["toString", "close", "next"]
+// Calls and turns of loops one try with an example may take.
+const TRY_STEPS = 20000
+
+// Places of one rule that the list of a build shows; with `unproved = "error"` each has an error of its own.
+const MOST_SHOWN = 6
+
+// What became of the rules of a program.
+export class Report {
+    declare {
+        // Rules in the program, each text counted once, and how many of them are proved
+        rules: integer = 0
+        proved: integer = 0
+        // Rules with calls of them in the libraries that are not proved
+        inLibraries: integer = 0
+        // (the place, what stands there), and the rules that values break
+        unproved: (Span, string)[] = []
+        // The places of each rule that is not proved, by what is said of them
+        places: Map<string, Span[]> = new Map()
+        // What a proof is missing, by the same
+        hints: Map<string, string> = new Map()
+        broken: Diagnostic[] = []
+        goals: integer = 0
+        // Other code can run in between (`Facts.others`)
+        others: boolean = false
+        // The rules that are proved, by their place (`spanKey`)
+        sure: Set<string> = new Set()
+    }
+}
+
+// Proves what it can and takes it out of `prog`. Gives the errors and the list of what is left.
+export function prove(prog: Program, info: Info, sources: Sources): Diagnostic[] {
+    if (!ON || contracts.mode() != "prove" || contracts.sites().length == 0) { return [] }
+    const all = contracts.allProved()
+    if (OTHER_NUMBERS.includes(AIM)) {
+        const what = "rules are not proved for JavaScript, WebAssembly in a browser and Python"
+        const why = "whole numbers do not wrap around at 64 bits there, so every rule stays checked while the program runs"
+        return [(if (all) { Diagnostic.error("E0467", what) } else { Diagnostic.warning("W0022", what) }).note(why)]
+    }
+    const r = run(prog, info, sources, 0)
+    if (r.broken.length > 0) { return r.broken }
+    if (r.unproved.length == 0) { return [] }
+    if (all) {
+        return r.unproved.map((u): Diagnostic => {
+            const d = Diagnostic.error("E0467", "this rule is not proved").primary(u.0, u.1).help("`unproved = \"check\"` keeps such rules in the program, as checks")
+            const hint = r.hints.get(hintKey(u.0, u.1))
+            return if (hint == null) { d } else { d.note(hint!) }
+        })
+    }
+    const n = r.places.size
+    const d = Diagnostic.warning("W0022", `${if (n == 1) { "1 rule is" } else { `${n} rules are` }} not proved, and checked while the program runs`)
+    d.primary(r.unproved[0].0, r.unproved[0].1)
+    if (r.others) { d.note("an interrupt handler, or code outside of the program, can change memory at any time here: of fields, elements and lengths only what was copied into a `const` is known") }
+    for (const (what, all) of r.places) {
+        const hint = r.hints.get(hintKey(all[0], what))
+        const why = if (hint == null) { "" } else { ` (${hint!})` }
+        if (all.length == 1) {
+            if (n > 1) { d.note(`${place(sources, all[0])}: ${what}${why}`) } else if (hint != null) { d.note(hint!) }
+            continue
+        }
+        const shown = all.slice(0, MOST_SHOWN).map((sp): string => place(sources, sp)).join(", ")
+        d.note(`${what}, in ${all.length} places: ${shown}${if (all.length > MOST_SHOWN) { ", ..." } else { "" }}${why}`)
+    }
+    return [d]
+}
+
+function place(sources: Sources, sp: Span): string {
+    const f = sources.files[sp.file]
+    return `${pathbuf.displayName(f.path)}:${f.lineCol(sp.lo).0}`
+}
+
+// A call in the program that can run a function with `requires` rules.
+class Called {
+    declare {
+        id: integer
+        span: Span
+    }
+}
+
+// `tries`: how often to call each function afterwards, with values that should break what is proved (for tests).
+export function run(prog: Program, info: Info, sources: Sources, tries: integer): Report {
+    const fns = contracts.functionsOf(prog)
+    const effects = Effects.create(info, fns)
+    const reader = Reader { info: info, effects: effects, fns: fns, sites: new Map() }
+    for (const s of contracts.sites()) { reader.sites.set(s.check.id, s) }
+    topConstants(prog, reader)
+    for (const (key, f) of fns) { rulesOf(key, f, reader) }
+    const ways = waysIn(prog, info, fns, sources)
+    reader.others = OPEN || ways.code || ways.elements || ways.looked
+    // Says on stderr which functions take long
+    reader.timed = process.env("AEVIUM_PROVE_LOG") != null
+    const calls = CallFinder { info: info, effects: effects, before: reader.before }
+    const top: Stmt[] = []
+    const read: Set<string> = new Set()
+    for (const it of prog.items) {
+        if (it is Item.Stmt(s)) { top.push(s) }
+    }
+    walkProgramExprs(prog, calls)
+    for (const (key, f) of fns) {
+        if (f.external || f.mods.generator || f.mods.shader != 0 || !worth(f.body, reader, info)) { continue }
+        const m = reader.mark()
+        const (start, searched, goals) = (time.clock(), reader.searching, reader.goals)
+        try {
+            if (key == GIVE_UP) { throw new TooLarge() }
+            reader.function_(f, selfType(key, f, info), reader.effects.paramTypes(key) ?? [])
+            read.add(key)
+        } catch (e: TooLarge) {
+            while (reader.outcomes.length > m.outcomes) { reader.outcomes.pop() }
+        }
+        if (reader.timed && time.clock() - start > 20.0) {
+            process.printErr(`prove: ${key}: ${Math.round(time.clock() - start)} ms, ${Math.round(reader.searching - searched)} of them for ${reader.goals - goals} goals, ${reader.facts.length} facts`)
+        }
+    }
+    if (top.length > 0) {
+        const m = reader.mark()
+        try {
+            if (worth(Block { stmts: top, tail: null, span: top[0].span() }, reader, info)) { reader.top(top) }
+            read.add(TOP)
+        } catch (e: TooLarge) {
+            while (reader.outcomes.length > m.outcomes) { reader.outcomes.pop() }
+        }
+    }
+    const before = time.clock()
+    if (reader.timed) { process.printErr(`prove: ${read.size} functions, ${reader.goals} goals, ${reader.steps} steps, ${Math.round(reader.searching)} ms of searching`) }
+    const j = Judge { info: info, sources: sources, reader: reader, calls: calls, read: read, owners: ownersOf(fns, top, reader, calls), prog: prog }
+    j.judge()
+    if (reader.timed) { process.printErr(`prove: ${Math.round(time.clock() - before)} ms for the outcomes and examples`) }
+    if (tries > 0) { j.attack(tries) } else if (j.gone.size > 0) { walkProgramExprs(prog, Remove { gone: j.gone }) }
+    return j.report
+}
+
+// Can memory change between any two steps of the program? Tasks are not among the ways: each has copies of its own.
+export class WaysIn {
+    declare {
+        // Code of the program may run in between: an interrupt handler, a function that C code or assembly calls
+        code: boolean = false
+        // C code or a device has the address of an array's elements. It can set those, and neither the length nor which array
+        // a variable names: these lie elsewhere
+        elements: boolean = false
+        // Something that looks like the first, but is not: looked through by hand, or known by its name only. The proofs of
+        // rules count it all the same
+        looked: boolean = false
+    }
+}
+
+// The one file of the compiler with `asm`: it asks for a collection and sets numbers of the heap, and nothing of it runs
+// later. Any other `asm` counts: it can name a function or a variable of the program by its symbol.
+const LOOKED_THROUGH = "compiler/heap_release.av"
+
+export function waysIn(prog: Program, info: Info, fns: Map<string, FnDecl>, sources: Sources): WaysIn {
+    const h = Handlers { calls: info.calls, sources: sources }
+    for (const (key, f) of fns) {
+        if (!demangle(key).endsWith("_handler")) { continue }
+        // (one without a body is C code that has such a name)
+        if (f.external) { h.ways.looked = true } else { h.found(f.span) }
+    }
+    walkProgramExprs(prog, h)
+    return h.ways
+}
+
+class Handlers implements VisitMut {
+    declare {
+        calls: Map<integer, CallKind>
+        sources: Sources
+        ways: WaysIn = WaysIn {}
+    }
+    // The language's own library: looked through by hand. Its assembly and its callbacks run only while a call of it runs,
+    // and it gives arrays away only for the time of a call. (The sound library's callback from another thread writes one
+    // number outside of the program's objects.)
+    function own(sp: Span): boolean => stdlib.avModuleOf(self.sources.files[sp.file].path) != null
+    function found(sp: Span) {
+        if (!self.ways.code && process.env("AEVIUM_FACTS_LOG") != null) { process.printErr(`facts: code may run in between because of ${place(self.sources, sp)}`) }
+        self.ways.code = true
+    }
+    // The ways to give away the address of a function or an array, and `asm`, which can do it unseen.
+    function expr(e: Expr) {
+        const c = self.calls.get(e.id)
+        if (c == null) { return }
+        if (c! is CallKind.Builtin(b)) {
+            if (self.own(e.span)) { return }
+            if (b == "asm" && self.sources.files[e.span.file].path.replaceAll("\\", "/").endsWith(LOOKED_THROUGH)) {
+                self.ways.looked = true
+            } else if ([FNPTR, TO_FNPTR, "asm"].includes(b)) {
+                self.found(e.span)
+            }
+        }
+        if (c! is CallKind.Std(f)) {
+            if (f.module != "mem" || self.own(e.span)) { return }
+            if (["callback", "stdcallCallback", "interruptEntry", "stackSwitch"].includes(f.name)) { self.found(e.span) }
+            if (f.name == "data") { self.ways.elements = true }
+        }
+    }
+}
+
+// For tests: a function that the reader gives up on.
+let GIVE_UP = ""
+export function giveUpOn(key: string) { GIVE_UP = key }
+
+// The code at the top of the files, among the names of functions.
+const TOP = "(top)"
+
+// Rule or call (by expression) -> the functions it is in. More than one when a copy of a function kept the numbers.
+function ownersOf(fns: Map<string, FnDecl>, top: Stmt[], r: Reader, calls: CallFinder): Map<integer, string[]> {
+    const o = Owners { wanted: new Set(r.sites.keys()) }
+    for (const list of calls.calls.values()) {
+        for (const c of list) { o.wanted.add(c.id) }
+    }
+    for (const (key, f) of fns) {
+        o.key = key
+        walkBody(f.body, o)
+    }
+    o.key = TOP
+    if (top.length > 0) { walkBody(Block { stmts: top, tail: null, span: top[0].span() }, o) }
+    return o.found
+}
+
+class Owners implements VisitMut {
+    declare {
+        wanted: Set<integer>
+        key: string = ""
+        found: Map<integer, string[]> = new Map()
+    }
+    function expr(e: Expr) {
+        if (!self.wanted.has(e.id)) { return }
+        const have = self.found.get(e.id)
+        if (have == null) { self.found.set(e.id, [self.key]) } else { have!.push(self.key) }
+    }
+}
+
+// Where what a proof is missing is kept in `Report.hints`.
+export function hintKey(sp: Span, what: string): string => `${spanKey(sp)} ${what}`
+
+// Is there anything to prove in this code?
+function worth(b: Block, r: Reader, info: Info): boolean {
+    const w = Worth { sites: r.sites, calls: info.calls, methods: info.methods, before: r.before }
+    walkBody(b, w)
+    return w.found
+}
+
+class Worth implements VisitMut {
+    declare {
+        sites: Map<integer, Site>
+        calls: Map<integer, CallKind>
+        methods: Map<integer, MethodKind>
+        before: Map<string, Site[]>
+        found: boolean = false
+    }
+    function expr(e: Expr) {
+        if (self.found) { return }
+        if (self.sites.has(e.id)) { self.found = true }
+        const c = self.calls.get(e.id)
+        if (c != null && c! is CallKind.Fn(n) && self.before.has(n)) { self.found = true }
+        if (e.kind is ExprKind.New(name, _) && self.before.has(`${name.name}.constructor`)) { self.found = true }
+        if (e.kind is ExprKind.MethodCall(_, name, _)) {
+            const k = self.methods.get(e.id)
+            if (k == null) { return }
+            if (k! is MethodKind.Struct(t) && self.before.has(`${t}.${name.name}`)) { self.found = true }
+            if (k! is MethodKind.Static(t) && self.before.has(`${t}.${name.name}`)) { self.found = true }
+        }
+    }
+}
+
+function selfType(key: string, f: FnDecl, info: Info): Ty || null {
+    const dot = key.indexOf(".")
+    if (dot < 0) { return null }
+    const name = key.slice(0, dot)
+    const s = info.structs.get(name)
+    if (s == null) { return Ty.Err }
+    if (s!.tparams.length > 0) { return Ty.App(name, s!.ownParams()) }
+    return if (s!.variants == null) { Ty.Struct(name) } else { Ty.Enum(name) }
+}
+
+function topConstants(prog: Program, r: Reader) {
+    for (const it of prog.items) {
+        if (!(it is Item.Stmt)) { continue }
+        if (it is Item.Stmt(s) && s.kind is StmtKind.Let(mutable: mutable, name: name, value: value)) {
+            if (mutable) { continue }
+            r.fixed.add(name.name)
+            if (isLiteral(value)) { r.constants.set(name.name, value) }
+        }
+    }
+}
+
+// Finds the rules of function `f`: not those of the functions inside it.
+function rulesOf(key: string, f: FnDecl, r: Reader) {
+    const own = OwnRules { sites: r.sites }
+    walkBody(f.body, own)
+    const before: Site[] = []
+    const after: Map<string, Site> = new Map()
+    for (const s of own.found) {
+        if (own.inner.has(s.check.id)) { continue }
+        switch (s.kind) {
+            case RuleKind.Requires: before.push(s); break
+            case RuleKind.Ensures:
+                if (!after.has(spanKey(s.rule.span))) { after.set(spanKey(s.rule.span), s) }
+                break
+            case RuleKind.Invariant: break
+        }
+    }
+    if (before.length > 0) { r.before.set(key, before) }
+    // A `finally` runs after the check at a `return`, and may change what the rule is about
+    if (after.size > 0 && !own.finals && !f.mods.generator) { r.after.set(key, [...after.values()]) }
+}
+
+class OwnRules implements VisitMut {
+    declare {
+        sites: Map<integer, Site>
+        found: Site[] = []
+        inner: Set<integer> = new Set()
+        finals: boolean = false
+    }
+    function stmt(s: Stmt) {
+        if (s.kind is StmtKind.Try(finallyBlock: last) && last != null) { self.finals = true }
+    }
+    function expr(e: Expr) {
+        const s = self.sites.get(e.id)
+        if (s != null) { self.found.push(s!) }
+        if (e.kind is ExprKind.Lambda(_, _, body)) {
+            const deeper = OwnRules { sites: self.sites }
+            walkExpr(body, deeper)
+            for (const x of deeper.found) { self.inner.add(x.check.id) }
+        }
+    }
+}
+
+// Every place of the program that can run a function with `requires` rules.
+class CallFinder implements VisitMut {
+    declare {
+        info: Info
+        effects: Effects
+        before: Map<string, Site[]>
+        // Function -> its calls
+        calls: Map<string, Called[]> = new Map()
+        // Functions that are used as values, and methods called through an interface or an `any`, by name
+        values: Set<string> = new Set()
+        loose: Set<string> = new Set(KNOWN_METHODS)
+        called: Set<integer> = new Set()
+    }
+    function add(key: string, e: Expr) {
+        if (!self.before.has(key)) { return }
+        const c = Called { id: e.id, span: e.span }
+        const have = self.calls.get(key)
+        if (have == null) { self.calls.set(key, [c]) } else { have!.push(c) }
+    }
+    function expr(e: Expr) {
+        switch (e.kind) {
+            case ExprKind.Call(callee, _):
+                const c = self.info.calls.get(e.id)
+                if (c != null && c! is CallKind.Fn(n)) {
+                    self.called.add(callee.id)
+                    self.add(n, e)
+                }
+                break
+            case ExprKind.Ident(n):
+                if (!self.called.has(e.id) && !(self.info.idents.get(e.id) is IdentRes.Local)) { self.values.add(n) }
+                break
+            case ExprKind.New(name, _): self.add(`${name.name}.constructor`, e); break
+            case ExprKind.MethodCall(_, name, _): self.method(e, name.name); break
+            case ExprKind.OptMethodCall(_, name, _): self.method(e, name.name); break
+            default: break
+        }
+    }
+    function method(e: Expr, name: string) {
+        const k = self.info.methods.get(e.id)
+        if (k == null) {
+            self.loose.add(name)
+            return
+        }
+        switch (k!) {
+            case MethodKind.Static(t): self.add(`${t}.${name}`, e); break
+            case MethodKind.Struct(t):
+                const keys = self.effects.targets(t, name)
+                if (keys == null) { self.loose.add(name) } else {
+                    for (const key of keys!) { self.add(key, e) }
+                }
+                break
+            case MethodKind.Iface(_): self.loose.add(name); break
+            case MethodKind.Dyn: self.loose.add(name); break
+            default: break
+        }
+    }
+}
+
+// Decides from the outcomes which checks go.
+class Judge {
+    declare {
+        info: Info
+        sources: Sources
+        reader: Reader
+        calls: CallFinder
+        read: Set<string>
+        owners: Map<integer, string[]>
+        prog: Program
+        gone: Set<integer> = new Set()
+        seen: Set<string> = new Set()
+        report: Report = Report {}
+        tries: Evaluator || null = null
+        refuted: Set<string> = new Set()
+    }
+    function judge() {
+        const byCheck: Map<integer, Outcome[]> = new Map()
+        const byCall: Map<string, Outcome> = new Map()
+        for (const o of self.reader.outcomes) {
+            if (o.call != null) {
+                const k = `${o.call!.id} ${spanKey(o.site.rule.span)}`
+                if (byCall.get(k)?.proved ?? true) { byCall.set(k, o) }
+                continue
+            }
+            const have = byCheck.get(o.site.check.id)
+            if (have == null) { byCheck.set(o.site.check.id, [o]) } else { have!.push(o) }
+        }
+        // By the text of the rule: whether all its copies are proved
+        const rules: Map<string, boolean> = new Map()
+        const count = (s: Site, ok: boolean) => {
+            const k = spanKey(s.rule.span)
+            rules.set(k, ok && (rules.get(k) ?? true))
+        }
+        const requires: Set<integer> = new Set()
+        for (const (key, sites) of self.reader.before) {
+            const calls = self.calls.calls.get(key) ?? []
+            const name = key.slice(key.indexOf(".") + 1)
+            const inside = if (key.includes(".")) { self.calls.loose.has(name) || name.startsWith("__op_") } else { self.calls.values.has(key) }
+            for (const s of sites) {
+                requires.add(s.check.id)
+                let ok = true
+                for (const c of calls) {
+                    const o = byCall.get(`${c.id} ${spanKey(s.rule.span)}`)
+                    if (o != null && o!.proved && !self.unread(c.id)) { continue }
+                    ok = false
+                    self.left(c.span, `this call of \`${demangle(self.reader.fns.get(key)!.name.name)}\` may break \`requires ${self.text(s)}\``, s, o)
+                }
+                if (calls.length == 0 && !inside) { continue }
+                if (inside) {
+                    ok = false
+                    self.left(s.rule.span, `\`requires ${self.text(s)}\`: not every call of \`${demangle(name)}\` can be seen`, s, null)
+                }
+                count(s, ok)
+                if (ok && !OPEN) { self.gone.add(s.check.id) }
+            }
+        }
+        for (const s of self.reader.sites.values()) {
+            if (requires.has(s.check.id)) { continue }
+            const found = byCheck.get(s.check.id) ?? []
+            if (s.kind is RuleKind.Requires) {
+                self.left(s.rule.span, `\`requires ${self.text(s)}\`: not every call can be seen`, s, null)
+                count(s, false)
+                continue
+            }
+            const ok = found.length > 0 && found.every((o) => o.proved) && !self.unread(s.check.id)
+            if (ok) { self.gone.add(s.check.id) }
+            // The code around it was gone through without coming to it: no run comes there
+            if (found.length == 0 && !self.unread(s.check.id)) { continue }
+            if (!ok) { self.left(s.rule.span, `\`${s.kind.word()} ${self.text(s)}\``, s, found.find((o) => !o.proved)) }
+            count(s, ok)
+        }
+        for (const (k, ok) of rules) {
+            self.report.rules += 1
+            if (ok) {
+                self.report.proved += 1
+                self.report.sure.add(k)
+            }
+        }
+        self.report.goals = self.reader.goals
+        self.report.others = self.reader.others
+    }
+    // Is this rule or call in a function that was not gone through to its end? Then nothing that was found counts.
+    function unread(id: integer): boolean {
+        const owners = self.owners.get(id)
+        return owners == null || owners!.some((k) => !self.read.has(k))
+    }
+    function text(s: Site): string {
+        const sp = s.rule.span
+        const t = self.sources.files[sp.file].textOf(sp.lo, sp.hi)
+        return t.split("\n").map((l): string => l.trim()).join(" ")
+    }
+    function left(sp: Span, what: string, s: Site, o: Outcome || null) {
+        const k = `${spanKey(sp)} ${spanKey(s.rule.span)}`
+        if (self.seen.has(k)) { return }
+        self.seen.add(k)
+        if (stdlib.avModuleOf(self.sources.files[sp.file].path) != null) {
+            self.report.inLibraries += 1
+            return
+        }
+        self.report.unproved.push((sp, what))
+        if (o != null && o!.hint != "") { self.report.hints.set(hintKey(sp, what), o!.hint) }
+        const have = self.report.places.get(what)
+        if (have == null) { self.report.places.set(what, [sp]) } else { have!.push(sp) }
+        const values = if (o == null) { null } else { self.example(o!) }
+        if (values == null) { return }
+        const d = Diagnostic.error("E0466", if (s.kind is RuleKind.Requires) { `this call of \`${demangle(o!.target)}\` can break one of its \`requires\` rules` } else { `this \`${s.kind.word()}\` rule does not hold for every value` })
+        d.primary(sp, `broken when ${values!}`)
+        if (s.kind is RuleKind.Requires) { d.secondary(s.rule.span, "the rule") }
+        d.help(if (s.kind is RuleKind.Ensures) { "change the function, or the rule, or say with `requires` which values it takes" } else if (s.kind is RuleKind.Requires) { "look at the value before the call, or say with `requires` which values this function takes" } else { "change the loop, or the rule" })
+        self.report.broken.push(d)
+    }
+
+    // ---- examples
+
+    // Values for the parameters with which the rule really breaks, as text. Each is tried out before it is shown.
+    function example(o: Outcome): string || null {
+        const f = o.inside
+        if (f == null || f!.params.length != o.params.length || o.params.length == 0 || f!.tparams.length > 0 || !self.reader.fns.has(f!.name.name)) { return null }
+        const choices: Value[][] = []
+        for (const (_, v) of o.params) {
+            const c = self.choices(v, o.example)
+            if (c == null) { return null }
+            choices.push(c!)
+        }
+        const at = choices.map((c): integer => 0)
+        for (let n = 0; n < 200; n++) {
+            const values = at.map((k): Value => intValue(0))
+            for (let i = 0; i < at.length; i++) { values[i] = choices[i][at[i]] }
+            if (self.breaks(f!, values, o)) {
+                const out: string[] = []
+                for (let i = 0; i < values.length; i++) { out.push(`\`${o.params[i].0}\` is ${shown(values[i])}`) }
+                return out.join(" and ")
+            }
+            let i = 0
+            while (i < at.length) {
+                at[i] += 1
+                if (at[i] < choices[i].length) { break }
+                at[i] = 0
+                i += 1
+            }
+            if (i == at.length) { return null }
+        }
+        return null
+    }
+    // What to try for a parameter: what the search came up with, then the edges of its type.
+    function choices(v: Val, found: Map<integer, integer> || null): Value[] || null {
+        if (v.at == null || v.at!.ids.length != 1) { return null }
+        const n = found?.get(v.at!.ids[0])
+        if (v.ty is Ty.Bool) { return if (n == 0) { [Value.Bool(false), Value.Bool(true)] } else { [Value.Bool(true), Value.Bool(false)] } }
+        let lo = I64_MIN
+        let hi = I64_MAX
+        if (v.ty is Ty.Num(k)) {
+            if (k.isFloat() || k.wide()) { return null }
+            const r = k.range()
+            lo = r.0
+            hi = r.1
+        } else if (!(v.ty is Ty.Int)) { return null }
+        const out: Value[] = []
+        for (const x of [n ?? 0, 0, 1, -1, lo, hi, 2]) {
+            if (x >= lo && x <= hi && !out.some((y) => y is Value.Int && shown(y) == `${x}`)) { out.push(intValue(x)) }
+        }
+        return out
+    }
+    function breaks(f: FnDecl, values: Value[], o: Outcome): boolean => self.brokenBy(f, values) == spanKey(o.site.rule.span)
+    // The rule that stops a call of `f` with these values, if one does (`spanKey`). Not a rule that the values
+    // themselves break.
+    function brokenBy(f: FnDecl, values: Value[]): string || null {
+        if (self.tries == null) {
+            const paths = self.sources.files.map((x): string => x.path)
+            const ev = Evaluator.create(self.prog, self.info, self.sources, paths)
+            for (const (name, e) of self.reader.constants) {
+                const c = constant(e)
+                if (c != null) { ev.define(name, c!) }
+            }
+            self.tries = ev
+        }
+        const r = self.tries!.call(f, values, TRY_STEPS)
+        if (r == null) { return null }
+        const (why, deep) = r!
+        if (why.kind != FailKind.Failed || why.at == null) { return null }
+        const k = spanKey(why.at!.0)
+        const own = self.reader.before.get(f.name.name) ?? []
+        return if (deep <= 2 && own.some((s) => spanKey(s.rule.span) == k)) { null } else { k }
+    }
+    // Calls every function that takes numbers, booleans and arrays of them, and notes each proved rule that breaks:
+    // that is a fault of the compiler.
+    function attack(times: integer) {
+        let seed = 1
+        const next = (n: integer): integer => {
+            seed = (seed * 1103515245 + 12345) & 0x7fffffff
+            return (seed >> 8) % n
+        }
+        const edges = [0, 1, -1, 2, -2, 3, 7, 10, 100, 127, 128, 255, 256, 1000, 2147483647, 2147483648, -2147483648, 4611686018427387904, I64_MAX, I64_MAX - 1, I64_MIN, I64_MIN + 1]
+        const any = (t: Ty): Value || null => {
+            if (t is Ty.Bool) { return Value.Bool(next(2) == 0) }
+            if (t is Ty.Float) { return Value.Float([0.0, -0.0, 1.0, -1.0, 0.5, 1e308, 5e-324, 0.0 / 0.0, 1.0 / 0.0, -1.0 / 0.0][next(10)]) }
+            if (t is Ty.Nullable(x)) { return if (next(3) == 0) { Value.Null } else { any(x) } }
+            if (t is Ty.Array(x) && !(x is Ty.Array)) {
+                const items: Value[] = []
+                for (let n = next(5); n > 0; n--) {
+                    const v = any(x)
+                    if (v == null) { return null }
+                    items.push(v!)
+                }
+                return arr(items)
+            }
+            let n = if (next(3) == 0) { next(20) - 5 } else { edges[next(edges.length)] }
+            if (t is Ty.Num(k)) {
+                if (k.isFloat() || k.wide()) { return null }
+                n = k.wrap(n)
+            } else if (!(t is Ty.Int)) { return null }
+            return Value.Int(n)
+        }
+        for (const (key, f) of self.reader.fns) {
+            if (key.includes(".") || f.external || f.mods.generator || f.params.length == 0 || stdlib.avModuleOf(self.sources.files[f.span.file].path) != null) { continue }
+            const types = self.reader.effects.paramTypes(key) ?? []
+            for (let i = 0; i < times; i++) {
+                const values: Value[] = []
+                for (const t of types) {
+                    const v = any(t)
+                    if (v == null) { break }
+                    values.push(v!)
+                }
+                if (values.length < types.length) { break }
+                const before = values.map((v): string => shown(v))
+                const k = self.brokenBy(f, values)
+                if (k != null && self.report.sure.has(k!)) {
+                    const at = spanOfKey(k!)
+                    self.report.broken.push(Diagnostic.error("E0466", "a proved rule is broken").primary(at, `FAULT: ${f.name.name}(${before.join(", ")})`))
+                    break
+                }
+            }
+        }
+    }
+}
+
+function intValue(n: integer): Value => Value.Int(n)
+
+function shown(v: Value): string {
+    switch (v) {
+        case Value.Int(n): return `${n}`
+        case Value.Bool(b): return `${b}`
+        case Value.Float(x): return `${x}`
+        case Value.Null: return "null"
+        case Value.Array(a): return `[${a.items.map((x): string => shown(x)).join(", ")}]`
+        default: return "?"
+    }
+}
+
+function constant(e: Expr): Const || null {
+    switch (e.kind) {
+        case ExprKind.Int(n): return Const.Int(n)
+        case ExprKind.Float(x): return Const.Float(x)
+        case ExprKind.Bool(b): return Const.Bool(b)
+        case ExprKind.Str(s): return Const.Str(s)
+        case ExprKind.Unary(_, x):
+            if (x.kind is ExprKind.Int(n)) { return Const.Int(-n) }
+            return null
+        default: return null
+    }
+}
+
+// Takes the checks out of the program.
+class Remove implements VisitMut {
+    declare { gone: Set<integer> }
+    function block(b: Block) {
+        const kept = b.stmts.filter((s) => {
+            if (s.kind is StmtKind.Expr(e)) { return !self.gone.has(e.id) }
+            return true
+        })
+        if (kept.length == b.stmts.length) { return }
+        b.stmts = kept
+        contracts.plainReturn(b)
+    }
+}

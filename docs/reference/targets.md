@@ -216,8 +216,7 @@ memory back.
 It compiles the whole language and the built-in library. Good to know:
 
 - **Numbers.** Arithmetic, `sqrt`, reading a number from text and printing one give the same digits as the other
-  targets; the last digit of `Math.sin`, `exp` and others can differ
-  ([differences](#known-differences-between-targets)). A result with a fraction is worked out with SSE2 and rounded once.
+  targets, and so do the functions of `Math`. A result with a fraction is worked out with SSE2 and rounded once.
 - **Arrays** of `u8`, `i8` and `boolean` keep each element in 1 byte, of `u16` and `i16` in 2, so `mem.data(xs)`
   of a `u8[]` is a byte buffer. A `ref` to such an element, or to a small field of a `raw` object, reads and
   writes just those bytes.
@@ -372,8 +371,9 @@ Everything not listed here is the same on every target: the output, the order of
 |---|---|
 | `integer` beyond 2^53 | rounded on JS and wasm ([numbers](numbers.md#differences-between-targets)) |
 | an `f32` held in an `any` | prints all its digits on JS, wasm and native (`0.10000000149011612`), the short form (`0.1`) elsewhere |
-| the last digit of `Math.sin`, `exp`, `log`, `asin`, `cosh`, `cbrt`, `hypot`, ..., and of `x ** y` with a fraction | JS uses the engine's functions, native the C library's, the interpreter and x86 programs the processor's, ARM64, WASI and firmware Aevium's own. `+`, `-`, `*`, `/`, `%`, `sqrt`, `floor` and `round` are the same everywhere |
+| the last digit of `Math.sin`, `exp`, `log`, `asin`, `cosh`, `cbrt`, `hypot`, ..., and of `x ** y` with a fraction | Python uses its own `math`, which is the system's C library. Every other target gives the same bits ([Math](internal-math.md#how-exact-the-results-are)) |
 | `==` of two enum values of different generic types (`Box<integer>`, `Box<number>`), both held in `any` | can be `true` on the interpreter, JS and wasm; `false` in compiled programs |
+| `toUpperCase()` / `toLowerCase()` of letters that are new in Unicode | JS, wasm and Python use the tables of Node, the browser or Python: an older one leaves the newest letters as they are (97 of 3078 in Node 20). Elsewhere Aevium's own tables count, Unicode 18 |
 | `toUpperCase()` / `toLowerCase()` on firmware (`-t thumb`, `-t riscv`) | a small built-in table (Latin, Greek, Cyrillic, Armenian, fullwidth letters, ß, İ, final sigma) to save flash; Georgian, Greek Extended, Cherokee, Deseret, Latin Extended-B and ligatures such as ﬁ stay as they are |
 | messages from the operating system | worded differently per system ([internal.fs](internal-fs.md#errors)) |
 | what a program prints when it stops | programs of the own backends print the message and the place, without the source line and the stack trace ([errors](errors.md#differences-between-targets)) |

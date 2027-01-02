@@ -234,6 +234,12 @@ The [`Navigation`](#navigation) the page asked for (a link, a form, `location = 
 
 What scripts changed since the last call, as [`Patch`](#patch)es for the app to apply.
 
+### `browser.pageShown(page)`
+
+`pageShown(page: Page)`: tells the page that the app has made its elements from `page.root`. An app whose
+[`Host`](#host) has `early` set calls it in `flush`, while the late scripts of the page are still to run: what they
+change then comes as patches, and not as a new tree.
+
 ## Time
 
 A page has its own clock, which stands still until the program moves it. That makes tests exact: no
@@ -349,6 +355,44 @@ Writes the cookies that outlive the session.
 
 Writes `localStorage` changes that are not on disk yet.
 
+### `browser.keptSites()`
+
+`keptSites(): Kept[]`: the sites that keep something in the profile, by name ([`Kept`](#kept)).
+
+### `browser.forgetSite(site)`
+
+`forgetSite(site: string)`: forgets the cookies and the storage of a site, with `""` those of every site. Pages that are
+open may write theirs again.
+
+### `browser.forgetCache()`
+
+Forgets every answer that was kept to load pages faster.
+
+## What pages may do
+
+### `browser.rules()`
+
+The [`Rules`](#rules) in use, for every page. A change counts from the next request or page on; a page that is open keeps the
+rules it was made with for its scripts.
+
+```aevium
+import * as browser from internal.browser
+
+const r = browser.rules()
+r.scripts = false
+r.sites.set("scripts example.com", "allow")
+print(browser.allows("scripts", "https://www.example.com/news"), browser.allows("scripts", "https://example.org/"))
+```
+
+```text
+true false
+```
+
+### `browser.allows(what, page)`
+
+`allows(what: string, page: string): boolean`: whether the page at this address may use `"scripts"`, `"images"` or
+`"cookies"`: the exception for its site, or else the rule for all.
+
 ## Types
 
 ### `Page`
@@ -395,7 +439,21 @@ A drawing call of a script on a `<canvas>`: `op`, `nums` and `text`.
 
 What scripts ask about the layout, as functions the app fills in: `box(uid)` (an element's rectangle),
 `view()` (the size of the view), `measure(font, text)` (the width of a text) and `flush(page)` (apply the
-patches now).
+patches now). With `early` set, `flush` is also called once before the scripts that a page loads last, so that the app can
+show the page sooner ([`pageShown`](#browserpageshownpage)).
+
+### `Rules`
+
+What the user allows pages: `scripts`, `images`, `cookies` (`"all"`, `"own"`: none to or from other sites than the page's, or
+`"none"`), `sites` (exceptions, such as `"scripts example.com"` to `"allow"` or `"block"`), `blocked` (hosts from which pages
+load nothing, with everything under them), `refused` (how many requests of each site `blocked` has stopped), `httpsOnly`,
+`privacySignal` (tells sites not to sell or share what they learn), `referrer` (whether a site learns from which page a request
+came), `languages` (the best first), `scheme` (`"light"`, `"dark"` or `""`: as the environment says), `isCalm` (a wish for less
+motion), and for text `fontSize`, `font` and `leastFont`.
+
+### `Kept`
+
+What a site keeps here: `site` (its name), `cookies` (how many) and `stored` (characters in its storage).
 
 ### `Dom`
 

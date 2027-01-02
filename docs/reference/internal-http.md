@@ -10,7 +10,8 @@
 **On this page**: [`send`](#httpsendurl-options) · [the answer: `Response`](#the-answer-response) ·
 [`Options`](#options) · [`get`](#httpgeturl-headers) · [`head`](#httpheadurl-headers) ·
 [`post`](#httpposturl-body-headers) · [`put`](#httpputurl-body-headers) ·
-[`patch`](#httppatchurl-body-headers) · [`delete`](#httpdeleteurl-headers) ·
+[`patch`](#httppatchurl-body-headers) · [`delete`](#httpdeleteurl-headers) · [`Connections`](#httpconnections) ·
+[`begin`](#httpbeginurl-options) ·
 [`serve`](#httpservelistener-handler-count) · [targets](#targets) · [limits](#limits) ·
 [language 0.6](#projects-written-for-language-06)
 
@@ -125,6 +126,8 @@ Every field is optional: `http.send(url, { method: "PUT", body: "x", timeout: 50
 | `cache` | none | an [internal.httpCache](internal-httpCache.md) `Cache`: per hop, a fresh stored answer is returned without the network, a stale one is revalidated (`If-None-Match` / `If-Modified-Since`, a `304` gives the stored answer; one within its `stale-while-revalidate` is given at once, see [`http.revalidate`](#httprevalidatecache-timeout)), answers are stored, a successful unsafe request invalidates; `Cache-Control: only-if-cached` in `headers` gives a 504 Response when nothing is stored; not on the JS-hosted targets |
 | `site` | the request's own site | the page the request belongs to, as an address or a host name: the "site for cookies" for `SameSite` (a request whose site differs is cross-site; without `site` the request counts as a top-level navigation) |
 | `allowPeer` | none | a function asked with the address the connection was made to (`net.peerAddress`), before anything is sent; `false` ends the request with an `Error`. It sees the real address, whatever name or redirect led there; the browser keeps public pages away from private addresses with it; not used on the JS-hosted targets |
+| `connections` | none | an `http.Connections`: connections that stay open for the next request to the same server ([below](#httpconnections)); not used on the JS-hosted targets |
+| `partition` | `""` | requests with another `partition` never share a kept connection, as a browser keeps sites apart |
 
 Messages name the address without a user name or password (`https://***@host/...`); an address
 with one is refused (send an `Authorization` header instead).
@@ -159,6 +162,39 @@ request with `body`.
 ### `http.delete(url, headers?)`
 
 `delete(url: string, headers?: Map<string, string>): Response || Error`.
+
+### `http.Connections`
+
+A new connection costs several ways to the server and back before the first byte of an answer. A program that asks the same servers again and again
+keeps them open: make one `new http.Connections()`, give it to each request, and close it at the end.
+
+```av
+import * as http from internal.http
+
+const open = new http.Connections()
+for (const name of ["a", "b", "c"]) {
+    switch (http.send(`https://example.com/${name}`, { connections: open })) {
+        case r: http.Response: print(r.status); break
+        case e: Error: print(e.message)
+    }
+}
+open.close()
+```
+
+- It keeps HTTP/1.1 connections that the server leaves open, and HTTP/2 ones; at most 6 to one place and 48 in all, each for 20 seconds without use.
+- A request that only asks (`GET`, `HEAD`) is asked once more on a new connection when the server had closed the kept one; others never go out twice.
+- `open.size` says how many are open. It belongs to one task.
+
+### `http.begin(url, options)`
+
+Sends a `GET` or `HEAD` and does not wait. A later `http.send` with the same address, headers and `partition` takes the answer, which may be there
+already. It needs `connections` in the options. With HTTP/2 all of them go out at once; with HTTP/1.1 each connection takes one, the others wait in
+line, and when many wait, more connections are made. An error is told by the later `send`, and an answer nobody asks for is dropped with the connection.
+
+```av
+for (const url of urls) { http.begin(url, { connections: open }) }
+const answers = urls.map((url) => http.send(url, { connections: open }))
+```
 
 ### `http.revalidate(cache, timeout?)`
 

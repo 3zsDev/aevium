@@ -205,6 +205,7 @@ print(random.string(6, "0123456789").length, random.tokenHex(16).length, random.
 run and every target, which makes tests and simulations repeatable and lets a game replay a level. It has
 `int`, `random`, `choice`, `shuffle`, `sample` and `normal`, used like the functions above. Each generator goes
 its own way: using one changes neither another one nor the functions of the module.
+Its numbers have 32 random bits: in a range wider than 2^32, `int` leaves most values out.
 
 It is **not** for secrets: it has 32 bits of state, so anyone who sees a few numbers can work out all the others.
 That is why it has no `bytes` and no `uuid`.

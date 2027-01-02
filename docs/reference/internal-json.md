@@ -135,7 +135,8 @@ invalid JSON (line 1, column 2)
 
 Without a type, `parse` gives an `any` ([types](types.md#any-a-value-of-any-type)): JSON objects become
 `Map<string, any>` (use `get` and `has`), arrays become `any[]`, and numbers, strings, booleans
-and `null` stay as they are (a whole number, even written `2.0`, is an `integer`).
+and `null` stay as they are (a whole number, even written `2.0`, is an `integer`; `-0` is the
+`number` -0.0, and `1e400`, which no `number` reaches, is infinity).
 
 ```aevium
 import * as json from internal.json

@@ -1,12 +1,15 @@
-# Contracts: `requires` and `ensures`
+# Contracts: `requires`, `ensures` and `invariant`
 
 > **In short.** `requires` says what must be true when a function is called, `ensures` what it promises when it
-> returns. Both stand between the signature and the body. While you test, a broken rule stops the program; with
-> `contracts = "ignore"` nothing of them is in the program. (Since `av` 0.11.0.)
+> returns. Both stand between the signature and the body. `invariant` says what is true at every turn of a loop. While
+> you test, a broken rule stops the program; with `contracts = "prove"` the compiler looks for a proof of each rule, and
+> a proved rule is not in the program. (Since `av` 0.11.0; `invariant` and `"prove"` since 0.11.3.)
 
 - [Writing rules](#writing-rules)
 - [What a function changed: `old`](#what-a-function-changed-old)
+- [What stays true in a loop: `invariant`](#what-stays-true-in-a-loop-invariant)
 - [Which rules are checked: `contracts`](#which-rules-are-checked-contracts)
+- [Rules that are proved: `"prove"`](#rules-that-are-proved-prove)
 - [Mistakes found while building](#mistakes-found-while-building)
 - [What a rule may be](#what-a-rule-may-be)
 - [Contract, `if` or `assert`?](#contract-if-or-assert)
@@ -96,21 +99,125 @@ print(a.balance)
 object as at the end, with the changes in it, so `old(xs)` is an error: keep the part the rule is about, such as
 `old(xs.length)`.
 
+## What stays true in a loop: `invariant`
+
+`invariant <condition>` stands at the start of a loop's body, before everything else. It says what is true whenever a
+turn starts:
+
+```aevium
+function sumOfOdd(n: integer): integer
+    requires n >= 0 && n < 1000
+    ensures result >= n
+{
+    let sum = 0
+    for (const i of 0..n) {
+        invariant sum >= i
+        sum += 2 * i + 1
+    }
+    return sum
+}
+
+print(sumOfOdd(5))
+```
+
+```text
+25
+```
+
+- It works in every loop: `for`, `while` and `do`. A loop may have any number of them, one after the other.
+- It is checked at the start of each turn. A broken one stops the program and points at the rule.
+- It can use the variables of the function and the variable of the loop. `old` and `result` have no meaning here.
+- `invariant` means this only there. `invariant(x)`, without a space, is a call of a function of that name.
+- While a loop checks a rule as it runs, it keeps the checks of its indexes too, and is slower than without one. With `"prove"` (when
+  the rule is proved), `"requires"` or `"ignore"` the rule is not in the loop, and the compiler leaves out what it can.
+- It is there for proofs: without it, a proof knows nothing of what a loop changes.
+
 ## Which rules are checked: `contracts`
 
 A setting in `control/config.avc`, for the whole program:
 
-| `contracts` | `requires` | `ensures` | For |
+| `contracts` | `requires` | `ensures`, `invariant` | For |
 |---|---|---|---|
+| `"prove"` | checked where not proved | checked where not proved | programs that have to be right |
 | `"force"` (default) | checked | checked | writing and testing |
 | `"requires"` | checked | left out | most programs in use |
 | `"ignore"` | left out | left out | programs where every bit of speed counts |
 
 - What is left out is not in the program at all: it costs neither time nor space.
 - `--contracts ignore` chooses for one `av run` or `av build`.
-- `av test` always checks both.
+- `av test` always checks every rule, also one that `"prove"` proves.
 - With a rule left out, the compiler does not assume that it holds. Its own checks (bounds, null, division by zero)
   stay.
+
+## Rules that are proved: `"prove"`
+
+With `contracts = "prove"` in `control/config.avc`, `av build` and `av check` look for a proof of each rule: of each
+`requires` at every call, of each `ensures` at every `return`, and of each `invariant` for every turn.
+
+- **Proved:** the check is not in the program. It costs nothing, and it cannot fail.
+- **Broken for some values:** an error (E0466), with values that were tried and do break the rule.
+- **Neither:** the rule is checked while the program runs, as with `"force"`, and the build lists it (W0022). It may still
+  hold; the compiler only did not find out. Where it can, the list says what is missing, such as "`size` has no `ensures`, so
+  nothing is known of what it gives back".
+
+`unproved = "error"` beside it makes each rule of the third kind an error (E0467). The default is `"check"`.
+
+```aevium
+function next(n: integer): integer
+    ensures result > n
+    => n + 1
+
+print(next(1))
+```
+
+```text
+2
+```
+
+With `"prove"` this is an error: for the largest `integer`, 9223372036854775807, `n + 1` wraps around to the smallest. With
+`requires n < 1000` the rule holds, and is proved.
+
+### What can be proved
+
+- Whole numbers of every size with `+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `~`, `>>`, `>>>`, `Math.min`, `Math.max`,
+  `Math.abs` and comparisons. Of the bits of a number, only how large it can be is known.
+  `a + b` counts as the sum only where it is certain that it fits. Products of two variables, as in `y * width + x`, often
+  are proved when the limits of both are known; products of three are not.
+- Lengths of arrays and texts, also of `slice`, `map`, `filter` and `concat` of an array; elements that were just read or written;
+  whether a map or set has a key, after `has`, `get`, `set`, `add` or `delete`.
+- `boolean`s, `null`, the variants of an enum, and whether two values are equal.
+- `number` only in comparisons, where a NaN is not above, below or equal to anything.
+- `xs.every(...)` with a condition on numbers, texts or `boolean`s.
+
+To get a proof, say what it needs:
+
+- **Of a call, only its rules are known**, not what is in the function. A function whose result matters needs an `ensures`.
+  Only a function without rules that gives back one short expression, such as `=> n + 1`, is looked into.
+- **Of a loop, only its `invariant`s are known**, what it does not change, and that a variable with nothing but `i += 1` (or
+  another plain number) stays between where it starts and where the loop ends.
+- What a call, another name for the same object, a lambda or a `ref` may have changed is not known any more: fields, lengths,
+  elements. Keep the value in a `const`, or ask again with an `if`.
+- Top-level variables that change are never known.
+- **Interrupts and tasks:** in a kernel, firmware, a shared library, and any program with an interrupt handler, a callback for
+  C, `fnptr`, `asm` or `mem.data`, memory can change between any two steps, so there a field, an element, a length or a
+  captured variable is known only once it is copied into a `const`; tasks have copies of their own, and nothing is known
+  of what comes from another task.
+- `assert(condition)` is always checked, so a proof may use it.
+
+### What a proof says, and what it does not
+
+It says: **if the function returns, the rule holds, for every value its types allow.** It does not say
+
+- that the function returns. It may run forever, call itself without an end, or stop with an error or for want of memory;
+- that the rule is the one you meant. A rule that says too little is easy to prove;
+- anything about `extern` functions, `asm` and memory that devices change: they are taken at their word, or as unknown;
+- that the compiler, the C compiler or the processor makes no mistake. The proof is about the program as it is written.
+
+`av test` still checks every rule. When a test breaks a proved rule, the compiler is wrong: please report it.
+
+In a shared library, a kernel or firmware, other code may call the functions. There each `requires` stays in the program,
+proved or not. For JavaScript, WebAssembly in a browser and Python nothing is proved, because whole numbers do not wrap
+around at 64 bits there; every rule stays checked.
 
 ## Mistakes found while building
 

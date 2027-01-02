@@ -4,7 +4,7 @@
 > environment variables (`env`, `setEnv`, `removeEnv`, `envList`), ending with an exit code (`exit`),
 > the current folder (`cwd`, `chdir`), the system (`platform`, `arch`, `pid`, `exePath`), reading input
 > (`readLine`, `readAll`, `readBytes`, also with a time limit), writing output without a line break or to the error
-> output (`write`, `writeErr`, `printErr`, `flush`, `isTerminal`), and starting other
+> output (`write`, `writeBytes`, `writeErr`, `printErr`, `flush`, `isTerminal`), and starting other
 > programs (`run`, `exec`, `lastOutput`, `lastError`), or keeping one running and talking to it
 > (`spawn`, `writeTo`, `closeInput`, `readLineFrom`, `readBytesFrom`, `wait`, `kill`; the waiting
 > ones with a time limit), and counting the program's allocations (`allocCount`, `allocBytes`).
@@ -14,7 +14,7 @@
 - [The program](#the-program): [`args`](#processargs), [`exit`](#processexitcode), [`platform`](#processplatform), [`arch`](#processarch), [`pid`](#processpid), [`uid`](#processuid), [`exePath`](#processexepath), [`cwd`](#processcwd-and-processchdirpath), [`chdir`](#processcwd-and-processchdirpath)
 - [Environment variables](#environment-variables): [`env`](#processenvname), [`setEnv`](#processsetenvname-value), [`removeEnv`](#processremoveenvname), [`envList`](#processenvlist)
 - [Input](#input): [`readLine`](#processreadline), [`readAll`](#processreadall), [`readBytes`](#processreadbytescount-ms)
-- [Output](#output): [`write`](#processwritetext), [`writeErr`](#processwriteerrtext-and-processprinterrtext), [`printErr`](#processwriteerrtext-and-processprinterrtext), [`flush`](#processflush), [`isTerminal`](#processisterminalstream)
+- [Output](#output): [`write`](#processwritetext), [`writeBytes`](#processwritebytesdata), [`writeErr`](#processwriteerrtext-and-processprinterrtext), [`printErr`](#processwriteerrtext-and-processprinterrtext), [`flush`](#processflush), [`isTerminal`](#processisterminalstream)
 - [Other programs](#other-programs): [`run`](#processruncommand-args), [`exec`](#processexeccommand-args-input-folder-env), [`lastOutput`](#processlastoutput-and-processlasterror), [`lastError`](#processlastoutput-and-processlasterror)
 - [A program that keeps running](#a-program-that-keeps-running): [`spawn`](#processspawncommand-args-input-output-error-folder-env), [`writeTo`](#processwritetochild-text-and-processcloseinputchild), [`closeInput`](#processwritetochild-text-and-processcloseinputchild), [`readLineFrom`](#processreadlinefromchild-stream-ms-and-processreadbytesfromchild-max-stream-ms), [`readBytesFrom`](#processreadlinefromchild-stream-ms-and-processreadbytesfromchild-max-stream-ms), [`wait`](#processwaitchild-ms-and-processkillchild), [`kill`](#processwaitchild-ms-and-processkillchild), [time limits](#time-limits)
 - [Counting allocations](#counting-allocations): [`allocCount`](#processalloccount-and-processallocbytes), [`allocBytes`](#processalloccount-and-processallocbytes)
@@ -186,6 +186,20 @@ while (true) {
 
 `write(text: string)`: writes text to standard output **without** adding a line break (unlike
 `print`), for prompts and progress on one line.
+
+### `process.writeBytes(data)`
+
+`writeBytes(data: u8[])`: writes bytes to standard output as they are, for programs whose output is no text: a picture, packed data, sound.
+What `print` and `write` held back comes before them, and nothing is added or changed, on Windows neither.
+
+```aevium
+import * as process from internal.process
+import * as compress from internal.compress
+import * as text from internal.text
+
+// av run pack.av > hello.gz
+process.writeBytes(compress.gzip(text.toBytes("hello\n")))
+```
 
 ### `process.writeErr(text)` and `process.printErr(text)`
 

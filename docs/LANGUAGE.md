@@ -2286,8 +2286,7 @@ name them when you build (E0914, E0915, E0954, ...), never wrong code:
 - a few rare forms of `raw` types ([targets](reference/targets.md#x86) lists them).
 
 A panic prints the message and the place (`file:line:column`) and ends the program with code 101.
-`**`, `sin`, `exp`, `log` and their relatives can differ from another target's in the last digit, in
-rare cases, because each system rounds these a little differently. A freestanding program that uses
+`**`, `sin`, `exp`, `log` and their relatives give the same bits as on every other target but Python. A freestanding program that uses
 `number` or `f32` must turn SSE on in its boot code.
 
 Memory: strings, arrays and objects live in a heap that grows as needed (a freestanding program has

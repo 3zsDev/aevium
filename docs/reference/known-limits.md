@@ -41,6 +41,7 @@ the targets (numbers, text, messages) have a table of their own in
 | Generic types behind `any` | on the interpreter, JS and wasm, a value made by `new`, a copy or JSON can pass as another instance of its generic type when it is read through an `any` or an interface; compiled programs stop with a message |
 | `==` of two enum values of different generic types, both held in `any` | can be `true` on the interpreter, JS and wasm; `false` in compiled programs |
 | A generic function as a plain value (`const f = id`) | works on the interpreter, JS and wasm; compiled programs refuse it (E0910): write a lambda that names the types |
+| `xs.sort()` of numbers with a NaN (not a number) among them | the order differs between the targets, and on JS, wasm and Python the other numbers can end up out of order: take the NaN out first, `xs.filter(x => !Math.isNan(x))` |
 | `toUpperCase` and `toLowerCase` on firmware | a small table: Georgian, Cherokee, ligatures and some others keep their case |
 
 ## Networking

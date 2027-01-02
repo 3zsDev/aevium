@@ -14,6 +14,7 @@ Language support for the Aevium programming language (`.av` files).
 - **Snippets:** `function`, `class`, `switch`, `for`, `forof`, `importpy`, `staticget`, `destructure`, `jsonparse`, and more.
 
 ## Changelog
+- **0.32.0:** `invariant` at the start of a loop is coloured as a keyword, and the settings `contracts = "prove"` and `unproved` have help in `control/config.avc` (needs `av` 0.11.3).
 - **0.31.0:** `requires`, `ensures` and `allocates nothing` after a function's signature are coloured as keywords, and the setting `contracts` has help in `control/config.avc`.
 - **0.30.0:** warning W0019 at `fs.removeAll(path, true)`, which also deletes folders that `removeAll` otherwise refuses (needs `av` 0.10). Any error or warning can be hidden in the editor: quick fixes hide it on its line (`// av-ignore E0301`), in the file (`// av-ignore-file E0301`), in the project or everywhere (`aevium.hideProblems`). The status bar shows how many are hidden, and `av` still reports them when it builds.
 - **0.29.0 (language 0.9):** `library.` is highlighted as an import source: every library that is not the language's own is imported from it (`from library.shapes`; before: `pkg.shapes`). The settings help for `control/package.avm` names language 0.9.

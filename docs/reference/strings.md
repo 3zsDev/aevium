@@ -615,8 +615,9 @@ Aevium has no ... yet:
 
 ## Differences between targets
 
-None for programs: every target gives the same text. On firmware (`-t thumb`, `-t riscv`), `toUpperCase` and
-`toLowerCase` use a smaller table ([targets](targets.md#known-differences-between-targets)).
+Every target gives the same text, but for `toUpperCase` and `toLowerCase`: on firmware (`-t thumb`, `-t riscv`) they use a
+smaller table, and on JS, wasm and Python an older Node, browser or Python does not know the case of the newest letters
+([targets](targets.md#known-differences-between-targets)).
 
 An empty search text changes nothing: `s.replaceAll("", x)` is `s` (JavaScript puts `x` between all characters).
 

@@ -59,8 +59,225 @@ export class Options {
         site?: string
         /** Asked with the address the connection was made to, before anything is sent: false ends the request with an `Error` (a browser keeps public pages away from private addresses with it, whatever name led there). Not on the JS-hosted targets. */
         allowPeer?: (string) => boolean
+        /** Connections to use again and to keep for later (`Connections`); without them each request has a connection of its own. Not on the JS-hosted targets. */
+        connections?: Connections
+        /** With `connections`: only requests that say the same here share one (a browser names the site that is open, so that no server knows a visitor again by the connection). */
+        partition?: string
     }
 }
+
+/** How many connections are kept, to one place and in all, and how long an unused one, in milliseconds. */
+const MAX_TO_PLACE = 6
+const MAX_CONNECTIONS = 48
+const KEEP_TIME = 20000.0
+
+/** What is known of a connection that is kept, without the connection: pages in a browser have `Options` too, and must not come to sockets by it. */
+class Held {
+    declare {
+        /** Where it leads, and for whom (`Options.partition`). */
+        key: string
+        /** The address at the other end, for `Options.allowPeer`. */
+        peer: string
+        usedAt: number
+        /** The requests that `begin` sent and nobody has waited for yet: their text and the number of the stream. */
+        begun: Map<string, integer>
+        /** HTTP/1.1: the request that `begin` sent on it and nobody has waited for yet; it takes no other until then. */
+        asked: string = ""
+    }
+}
+
+/** One connection that is kept. */
+class Kept extends Held {
+    declare {
+        wire: Wire
+        /** HTTP/2 on it: then it takes many requests at once. */
+        h2: http2.Connection || null
+    }
+}
+
+function whole(k: Held): Kept {
+    if (k is Kept) { return k }
+    throw new Error("http: no connection")
+}
+
+/** A request that waits for a connection of HTTP/1.1: `begin` may be told of more than there are. */
+class Waiting {
+    declare {
+        key: string
+        address: Address
+        head: string
+        timeout: integer
+        may: ((string) => boolean) || null
+    }
+}
+
+/**
+ * Connections that stay open from one request to the next, for a program that asks the same servers again and again: a new one costs several
+ * ways there and back before it says anything. Give it to each request (`Options.connections`) and close it at the end. It belongs to one task.
+ */
+export class Connections {
+    declare {
+        /** For `internal.http` only. */
+        kept: Held[]
+        waiting: Waiting[]
+    }
+
+    constructor() {
+        this.kept = []
+        this.waiting = []
+    }
+
+    /** How many are open. */
+    get size(): integer => this.kept.length
+
+    /** Closes all of them. */
+    function close() {
+        this.waiting = []
+        // (there are none without sockets, and the targets of a browser must not come to them from here)
+        if (comptime target.name == "js" || target.name == "wasm" || target.os == "wasi" || target.freestanding) { return } else {
+            for (const k of this.kept.copy()) { dropKept(this, k) }
+        }
+    }
+}
+
+/** One that can take a request now, or null. */
+function freeKept(c: Connections, key: string, asksOnly: boolean): Kept || null {
+    const now = time.clock()
+    for (const k of c.kept.filter(x => now - x.usedAt > KEEP_TIME && x.begun.size == 0)) { dropKept(c, k) }
+    for (const held of c.kept.copy()) {
+        if (held.key != key) { continue }
+        const k = whole(held)
+        const h = k.h2
+        // (what changes something at the server is not sent where nobody may be listening any more: it cannot be sent twice)
+        if (h == null) {
+            if (asksOnly && k.asked == "") { return k }
+        } else if (h.isGoingAway()) {
+            if (k.begun.size == 0) { dropKept(c, k) }
+        } else if (asksOnly || now - k.usedAt < 2000.0) { return k }
+    }
+    return null
+}
+function addKept(c: Connections, k: Kept) {
+    const there = c.kept.filter(x => x.key == k.key)
+    if (there.length >= MAX_TO_PLACE) {
+        // (one that waits for an answer is worth more than a further free one)
+        const free = there.find(x => x.asked == "" && x.begun.size == 0)
+        if (free == null) {
+            if (k.h2 != null) { k.h2!.close() } else { k.wire.close() }
+            return
+        }
+        dropKept(c, free)
+    } else if (c.kept.length >= MAX_CONNECTIONS) { dropKept(c, c.kept[0]) }
+    c.kept.push(k)
+}
+function takeKept(c: Connections, k: Held) { c.kept = c.kept.filter(x => x !== k) }
+function dropKept(c: Connections, held: Held) {
+    takeKept(c, held)
+    const k = whole(held)
+    const h = k.h2
+    if (h != null) { h.close() } else { k.wire.close() }
+}
+
+/**
+ * Sends a request (without a body) and does not wait: when `send` is asked for the same address with the same options and headers, its answer
+ * is on the way or there already. Only with `connections`. A server that speaks HTTP/2 gets all of them at once; with HTTP/1.1 each connection
+ * takes one, the others wait in line, and when many do, more connections are made (at most six). What goes wrong is told by that later `send`.
+ */
+export function begin(url: string, options: Options) {
+    if (comptime target.name == "js" || target.name == "wasm" || target.os == "wasi" || target.freestanding) { return } else {
+        const pool = options.connections
+        if (pool == null || options.jar != null || options.data != null || options.body != null) { return }
+        const timeout = options.timeout ?? 60000
+        try {
+            const a = parseAddress(url)
+            const method = (options.method ?? "GET").toUpperCase()
+            if (method != "GET" && method != "HEAD") { return }
+            const headers: (string, string)[] = []
+            const given = options.headers
+            if (given != null) { for (const name of given.keys()) { headers.push((name, given.get(name) ?? "")) } }
+            const cache = options.cache
+            if (cache != null) {
+                const d = cache.prepare(method, `${a.origin()}${a.path}`, headerMap(headers))
+                if (d.action == "use" || d.action == "unsatisfiable") { return }
+                if (d.action == "validate") { for (const k of d.conditional.keys()) { headers.push((k, d.conditional.get(k) ?? "")) } }
+            }
+            checkRequest(method, a, headers)
+            const key = placeOf(a, options.partition ?? "")
+            const deadline = if (timeout > 0) { time.clock() + number(timeout) } else { 0.0 }
+            const may = options.allowPeer
+            if (pool.kept.some(x => x.key == key && whole(x).h2 == null)) {
+                askLater(pool, key, a, requestHead(method, a, headers, 0, false), timeout, may ?? null)
+                return
+            }
+            const had = freeKept(pool, key, true)
+            if (had != null && may != null && !may(had.peer)) { return }
+            const k = had ?? opened(pool, a, key, deadline, timeout, may ?? null)
+            const h = k.h2
+            if (h == null) {
+                askLater(pool, key, a, requestHead(method, a, headers, 0, false), timeout, may ?? null)
+                return
+            }
+            const hs = headers2(headers)
+            const what = requestText(method, a.path, hs)
+            if (k.begun.has(what) || k.begun.size >= MAX_BEGUN) { return }
+            h.deadline = deadline
+            k.begun.set(what, h.start(method, a.path, hs, []))
+            k.usedAt = time.clock()
+        } catch (e) { }
+    }
+}
+/** Puts a request in line for the connections of HTTP/1.1, unless it is on its way already. */
+function askLater(c: Connections, key: string, a: Address, head: string, timeout: integer, may: ((string) => boolean) || null) {
+    if (c.kept.some(k => k.key == key && k.asked == head) || c.waiting.some(w => w.key == key && w.head == head) || c.waiting.length >= MAX_WAITING) { return }
+    c.waiting.push(Waiting { key: key, address: a, head: head, timeout: timeout, may: may })
+    sendWaiting(c, key)
+}
+
+function another(c: Connections, w: Waiting, deadline: number): Kept || null {
+    try { return opened(c, w.address, w.key, deadline, w.timeout, w.may) } catch (e) { return null }
+}
+
+/** Gives what waits to the connections that are free, and makes another one when many wait for each. */
+function sendWaiting(c: Connections, key: string) {
+    while (true) {
+        const next = c.waiting.find(w => w.key == key)
+        if (next == null) { return }
+        const deadline = if (next.timeout > 0) { time.clock() + number(next.timeout) } else { 0.0 }
+        const free = freeKept(c, key, true)
+        const may = next.may
+        if (free != null && may != null && !may(free.peer)) { return }
+        const there = c.kept.filter(x => x.key == key).length
+        if (free == null) {
+            if (there >= MAX_TO_PLACE || c.waiting.filter(w => w.key == key).length < 4 * there) { return }
+        }
+        const k = free ?? another(c, next, deadline)
+        // (another server of the same name may speak HTTP/2: what waits is asked for when it is needed)
+        if (k == null || k.h2 != null) { return }
+        c.waiting = c.waiting.filter(w => w !== next)
+        try {
+            k.wire.deadline = deadline
+            k.wire.heard = false
+            k.wire.write(text.toBytes(next.head))
+            k.asked = next.head
+            k.usedAt = time.clock()
+        } catch (e) { dropKept(c, k) }
+    }
+}
+const MAX_WAITING = 200
+
+/** A new connection for `c`. */
+function opened(c: Connections, a: Address, key: string, deadline: number, timeout: integer, may: ((string) => boolean) || null): Kept {
+    const w = connectWire(a, deadline, timeout, may)
+    const sec = w.secure
+    const k = Kept { key: key, wire: w, h2: if (sec != null && sec.alpn == "h2") { http2.open(w.socket, w.secure, a.hostPort(), "https") } else { null }, peer: net.peerAddress(w.socket), usedAt: time.clock(), begun: new Map() }
+    addKept(c, k)
+    return k
+}
+/** So many requests are begun on one connection and not waited for. */
+const MAX_BEGUN = 90
+
+function placeOf(a: Address, partition: string): string => `${a.origin()} ${partition}`
+function requestText(method: string, path: string, headers: (string, string)[]): string => `${method} ${path}\n${headers.map(((k, v)) => `${k.toLowerCase()}: ${v}`).join("\n")}`
 
 /** Makes a request. Without options it is a GET that follows redirects and waits at most 60 seconds. */
 export function send(url: string, options?: Options): Response || Error {
@@ -78,6 +295,8 @@ export function send(url: string, options?: Options): Response || Error {
     let cache: httpCache.Cache || null = null
     let site = ""
     let peerOk: ((string) => boolean) || null = null
+    let pool: Connections || null = null
+    let partition = ""
     const headers: (string, string)[] = []
     if (options != null) {
         const o: Options = options
@@ -134,6 +353,8 @@ export function send(url: string, options?: Options): Response || Error {
         if (o.allowPeer != null) {
             peerOk = o.allowPeer
         }
+        pool = o.connections ?? null
+        partition = o.partition ?? ""
         if (o.headers != null) {
             const hs: Map<string, string> = o.headers
             for (const name of hs.keys()) {
@@ -164,7 +385,7 @@ export function send(url: string, options?: Options): Response || Error {
             return new Error(`request to \`${shown}\` failed: a program built for ${target.os} has no network sockets`)
         } else {
             try {
-                return socketSend(method, url, headers, bytes, follow, timeout, limit, h2c, jar, cache, site, peerOk)
+                return socketSend(method, url, headers, bytes, follow, timeout, limit, h2c, jar, cache, site, peerOk, pool, partition)
             } catch (e) {
                 let why: string = `${e.message}`
                 // "net.connect: could not connect to ..." -> "could not connect to ..."
@@ -712,7 +933,7 @@ function fromStored(s: httpCache.Stored): Response {
  * cache's answer or conditional headers before the network, the answer's `Set-Cookie` lines into the jar and
  * the answer into the cache after it.
  */
-function hopSend(m: string, at: Address, hs: (string, string)[], b: u8[], deadline: number, timeout: integer, limit: integer, h2c: boolean, jar: cookies.CookieJar || null, cache: httpCache.Cache || null, siteKey: string, own: boolean, peerOk: ((string) => boolean) || null): Response {
+function hopSend(m: string, at: Address, hs: (string, string)[], b: u8[], deadline: number, timeout: integer, limit: integer, h2c: boolean, jar: cookies.CookieJar || null, cache: httpCache.Cache || null, siteKey: string, own: boolean, peerOk: ((string) => boolean) || null, pool: Connections || null, partition: string): Response {
     const here = `${at.origin()}${at.path}`
     let ctx: cookies.CookieContext || null = null
     let base = hs
@@ -769,7 +990,7 @@ function hopSend(m: string, at: Address, hs: (string, string)[], b: u8[], deadli
             }
         }
         sentAt = time.now()
-        r = exchange(m, at, sent, b, deadline, timeout, limit, h2c, peerOk)
+        r = exchange(m, at, sent, b, deadline, timeout, limit, h2c, peerOk, pool, partition)
         if (jar != null && ctx != null) {
             const j: cookies.CookieJar = jar
             const k: cookies.CookieContext = ctx
@@ -796,7 +1017,7 @@ function hopSend(m: string, at: Address, hs: (string, string)[], b: u8[], deadli
  * a `jar` every hop sends the jar's cookies and puts its `Set-Cookie` lines into the jar; `site` is the page
  * the request belongs to (default: the request's own site).
  */
-function socketSend(method: string, url: string, headers: (string, string)[], body: u8[], follow: boolean, timeout: integer, limit: integer, h2c: boolean, jar: cookies.CookieJar || null, cache: httpCache.Cache || null, site: string, peerOk: ((string) => boolean) || null): Response {
+function socketSend(method: string, url: string, headers: (string, string)[], body: u8[], follow: boolean, timeout: integer, limit: integer, h2c: boolean, jar: cookies.CookieJar || null, cache: httpCache.Cache || null, site: string, peerOk: ((string) => boolean) || null, pool: Connections || null, partition: string): Response {
     const deadline = if (timeout > 0) { time.clock() + number(timeout) } else { 0.0 }
     let at = parseAddress(url)
     let m = method
@@ -806,7 +1027,7 @@ function socketSend(method: string, url: string, headers: (string, string)[], bo
     const own = site == ""
     const siteKey = if (own) { siteOfHost(at.host) } else { siteOfOption(site) }
     while (true) {
-        const r = if (jar == null && cache == null) { exchange(m, at, hs, b, deadline, timeout, limit, h2c, peerOk) } else { hopSend(m, at, hs, b, deadline, timeout, limit, h2c, jar, cache, siteKey, own, peerOk) }
+        const r = if (jar == null && cache == null) { exchange(m, at, hs, b, deadline, timeout, limit, h2c, peerOk, pool, partition) } else { hopSend(m, at, hs, b, deadline, timeout, limit, h2c, jar, cache, siteKey, own, peerOk, pool, partition) }
         const location = r.header("location")
         const redirect = r.status == 301 || r.status == 302 || r.status == 303 || r.status == 307 || r.status == 308
         if (!follow || !redirect || location == null) {
@@ -836,11 +1057,8 @@ function socketSend(method: string, url: string, headers: (string, string)[], bo
     throw new Error("unreachable")
 }
 
-/**
- * One request and its answer, on a connection of its own (HTTP/1.1 with `Connection: close`, or HTTP/2 when
- * the TLS server picked `h2`, or `h2c` on `http://`).
- */
-function exchange(method: string, a: Address, headers: (string, string)[], data: u8[], deadline: number, timeout: integer, limit: integer, h2c: boolean, peerOk: ((string) => boolean) || null): Response {
+/** Throws when the request has something in it that could end a line or begin another request. */
+function checkRequest(method: string, a: Address, headers: (string, string)[]) {
     if (method == "" || !plain(method, false)) {
         throw new Error("invalid request: the method has a space or control character")
     }
@@ -852,6 +1070,10 @@ function exchange(method: string, a: Address, headers: (string, string)[], data:
             throw new Error("invalid request: a header has a control character")
         }
     }
+}
+
+/** The head of a request with a body of `size` bytes as HTTP/1.1 sends it. */
+function requestHead(method: string, a: Address, headers: (string, string)[], size: integer, closes: boolean): string {
     let head = `${method} ${a.path} HTTP/1.1\r\n`
     if (headerOf(headers, "host") == null) {
         head += `Host: ${a.hostPort()}\r\n`
@@ -869,20 +1091,48 @@ function exchange(method: string, a: Address, headers: (string, string)[], data:
     if (headerOf(headers, "accept") == null) {
         head += "Accept: */*\r\n"
     }
-    if (data.length > 0 || method == "POST" || method == "PUT" || method == "PATCH") {
-        head += `Content-Length: ${data.length}\r\n`
+    if (size > 0 || method == "POST" || method == "PUT" || method == "PATCH") {
+        head += `Content-Length: ${size}\r\n`
     }
-    head += "Connection: close\r\n\r\n"
+    head += if (closes) { "Connection: close\r\n\r\n" } else { "Connection: keep-alive\r\n\r\n" }
+    return head
+}
+
+/**
+ * One request and its answer: on a connection that `pool` kept, or a new one (HTTP/2 when the TLS server picked `h2`, or `h2c` on `http://`;
+ * else HTTP/1.1, with `Connection: close` when there is no pool).
+ */
+function exchange(method: string, a: Address, headers: (string, string)[], data: u8[], deadline: number, timeout: integer, limit: integer, h2c: boolean, peerOk: ((string) => boolean) || null, pool: Connections || null, partition: string): Response {
+    checkRequest(method, a, headers)
+    const head = requestHead(method, a, headers, data.length, pool == null || h2c)
+    const key = placeOf(a, partition)
+    const asksOnly = (method == "GET" || method == "HEAD") && data.length == 0
+    if (pool != null && !h2c) {
+        pool.waiting = pool.waiting.filter(x => !(x.key == key && x.head == head))
+        const sent = pool.kept.find(x => asksOnly && x.key == key && x.asked == head)
+        const k = if (sent != null) { whole(sent) } else { freeKept(pool, key, asksOnly) }
+        if (k != null) {
+            if (peerOk != null && !peerOk(k.peer)) { throw new Error("the address it leads to is not allowed") }
+            try { return again(k, pool, method, a, headers, data, head, deadline, timeout, limit) } catch (e) {
+                dropKept(pool, k)
+                // (the server may have closed it meanwhile: what only asks is asked once more on a new one, when nothing came)
+                if (!asksOnly || !isGone(e, k)) { throw e }
+            }
+        }
+    }
     const w = connectWire(a, deadline, timeout, peerOk)
     w.limit = limit
     const sec = w.secure
     if ((sec != null && sec.alpn == "h2") || (h2c && !a.secure)) {
-        return exchange2(method, a, headers, data, w, deadline, limit)
+        return exchange2(method, a, headers, data, w, deadline, limit, if (h2c) { null } else { pool }, key)
     }
     try {
         w.write(text.toBytes(head).concat(data))
         const r = readAnswer(w, method)
-        w.close()
+        if (pool != null && !h2c && isLasting(w, r)) {
+            addKept(pool, Kept { key: key, wire: w, h2: null, peer: net.peerAddress(w.socket), usedAt: time.clock(), begun: new Map() })
+            sendWaiting(pool, key)
+        } else { w.close() }
         return r
     } catch (e) {
         w.close()
@@ -891,14 +1141,47 @@ function exchange(method: string, a: Address, headers: (string, string)[], data:
     throw new Error("unreachable")
 }
 
-/**
- * One request and its answer over HTTP/2 (internal.http2) on the connection of `w`, which is closed after it.
- * The same headers as HTTP/1.1, names in lowercase; the framing headers are HTTP/2's own.
- */
-function exchange2(method: string, a: Address, headers: (string, string)[], data: u8[], w: Wire, deadline: number, limit: integer): Response {
-    const c = http2.open(w.socket, w.secure, a.hostPort(), if (a.secure) { "https" } else { "http" })
-    c.deadline = deadline
-    c.maxBody = limit
+/** A request on a connection that was used before. */
+function again(k: Kept, pool: Connections, method: string, a: Address, headers: (string, string)[], data: u8[], head: string, deadline: number, timeout: integer, limit: integer): Response {
+    const h = k.h2
+    if (h != null) {
+        const r = ask2(h, k.begun, method, a, headers, data, deadline, limit)
+        k.usedAt = time.clock()
+        return r
+    }
+    // (while it waits for its answer nobody else may use it)
+    takeKept(pool, k)
+    const w = k.wire
+    w.deadline = deadline
+    w.timeout = timeout
+    w.limit = limit
+    // (`begin` may have sent it already: then only its answer is missing)
+    const isSent = k.asked != ""
+    k.asked = ""
+    if (!isSent) {
+        w.heard = false
+        w.write(text.toBytes(head).concat(data))
+    }
+    const r = readAnswer(w, method)
+    k.usedAt = time.clock()
+    if (isLasting(w, r)) {
+        addKept(pool, k)
+        sendWaiting(pool, k.key)
+    } else { w.close() }
+    return r
+}
+
+/** Whether a request failed because the connection was closed before it, and not because of what was answered. */
+function isGone(e: Error, k: Kept): boolean {
+    if (k.h2 == null) { return !k.wire.heard && !e.message.includes(" within ") }
+    return if (e is http2.Http2Error) { e.remote } else { !e.message.includes(" within ") }
+}
+
+/** Whether another request can go over `w` after the answer `r`: HTTP/1.1, read to its end and with nothing behind it, and not closed by the server. */
+function isLasting(w: Wire, r: Response): boolean => w.lasts && !w.ended && w.pos >= w.buf.length && r.status >= 200 && !(r.header("connection") ?? "").toLowerCase().includes("close")
+
+/** The headers of a request over HTTP/2. */
+function headers2(headers: (string, string)[]): (string, string)[] {
     const hs: (string, string)[] = []
     for (const (k, v) of headers) {
         hs.push((k, v))
@@ -909,15 +1192,37 @@ function exchange2(method: string, a: Address, headers: (string, string)[], data
     if (headerOf(headers, "accept") == null) {
         hs.push(("accept", "*/*"))
     }
+    return hs
+}
+
+/**
+ * One request and its answer over HTTP/2 (internal.http2) on the new connection of `w`, which `pool` keeps then, or which is closed.
+ * The same headers as HTTP/1.1, names in lowercase; the framing headers are HTTP/2's own.
+ */
+function exchange2(method: string, a: Address, headers: (string, string)[], data: u8[], w: Wire, deadline: number, limit: integer, pool: Connections || null, key: string): Response {
+    const c = http2.open(w.socket, w.secure, a.hostPort(), if (a.secure) { "https" } else { "http" })
+    const begun: Map<string, integer> = new Map()
     try {
-        const r = c.request(method, a.path, hs, data)
-        c.close()
-        return Response { status: r.status, reason: "", headers: r.headers, body: text.fromBytes(r.data), data: r.data, trailers: r.trailers, setCookies: r.setCookies }
+        const r = ask2(c, begun, method, a, headers, data, deadline, limit)
+        if (pool != null && !c.isGoingAway()) { addKept(pool, Kept { key: key, wire: w, h2: c, peer: net.peerAddress(w.socket), usedAt: time.clock(), begun: begun }) } else { c.close() }
+        return r
     } catch (e) {
         c.close()
         throw e
     }
     throw new Error("unreachable")
+}
+
+/** A request on an open HTTP/2 connection, or the answer of the same one that was begun before. */
+function ask2(c: http2.Connection, begun: Map<string, integer>, method: string, a: Address, headers: (string, string)[], data: u8[], deadline: number, limit: integer): Response {
+    c.deadline = deadline
+    c.maxBody = limit
+    const hs = headers2(headers)
+    const what = requestText(method, a.path, hs)
+    const early = if (data.length == 0) { begun.get(what) } else { null }
+    begun.delete(what)
+    const r = c.wait(early ?? c.start(method, a.path, hs, data))
+    return Response { status: r.status, reason: "", headers: r.headers, body: text.fromBytes(r.data), data: r.data, trailers: r.trailers, setCookies: r.setCookies }
 }
 
 /** Everything of the byte arrays in `parts`, one after the other (one copy of each byte). */
@@ -987,6 +1292,10 @@ class Wire {
         replied: boolean
         /** The most bytes of a body (`maxBody()`, or less: `Options.maxBody`). */
         limit: integer
+        /** Something came for the request that is out now. */
+        heard: boolean
+        /** The last answer was HTTP/1.1: then the connection stays open unless a side says otherwise. */
+        lasts: boolean
     }
 
     constructor(socket: integer, secure: tls.Connection || null, deadline: number, timeout: integer, what: string) {
@@ -1003,6 +1312,8 @@ class Wire {
         this.lineTotal = 0
         this.strict = false
         this.replied = false
+        this.heard = false
+        this.lasts = false
     }
 
     /** The milliseconds left until the deadline (0: no deadline); throws when none are left. */
@@ -1070,6 +1381,7 @@ class Wire {
             this.ended = true
             return false
         }
+        this.heard = true
         // The buffer is only copied while it holds an unread rest: a line being read, at most 64 KiB
         if (this.pos >= this.buf.length) {
             this.buf = part
@@ -1192,6 +1504,7 @@ function readAnswer(w: Wire, method: string): Response {
         if (!first.startsWith("HTTP/1.")) {
             throw new Error("the answer is not an HTTP/1 answer")
         }
+        w.lasts = first.startsWith("HTTP/1.1")
         const sp1 = first.indexOf(" ")
         const after = if (sp1 < 0) { "" } else { first.slice(sp1 + 1) }
         const sp2 = after.indexOf(" ")

@@ -129,6 +129,7 @@ While you test, a broken rule stops the program and points at the rule. For the 
 
 ```
 contracts = "force"       // check every rule (the default)
+contracts = "prove"       // look for a proof of each rule while building; check only the others
 contracts = "requires"    // only what must be true when a function is called
 contracts = "ignore"      // nothing of the rules is in the program: no overhead
 ```

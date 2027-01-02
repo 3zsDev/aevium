@@ -185,7 +185,8 @@ class Clock extends displayio.Group {
   divisor, an index out of range, `pop()` of an empty array and the like stop the program with the interpreter's
   message. Sized types (`u8`, `i32`, `u64`, ...) wrap around at their size; `f32` values are rounded to 32 bits after
   each operation and print with the digits the other targets print.
-- `ref` variables and parameters are small objects whose `v` reads and writes the place; `catch (e: Type)` catches
+- `ref` variables and parameters are small objects whose `v` reads and writes the place (a `ref` to a part of an array's element stays
+  with that element when the array changes while the function runs; the other targets go by the index); `catch (e: Type)` catches
   only that type and passes anything else on; a `value class` object is copied where the other targets copy it and
   compared by its fields; `raw` and `packed` classes are ordinary objects (a literal may leave numbers out: they
   start at 0). A `Set` keeps the order its values were added in.

@@ -320,6 +320,8 @@ print(count)
 
 - A function may use a top-level variable that is made further down the file, as long as the
   function is *called* after that line has run.
+  A `const` with a plain value (a number, string or boolean) is there before any line runs, so a function can always
+  read it (since `av` 0.11.3; before, it was empty or zero until its line).
 - Top-level code itself runs from top to bottom, so it cannot use a variable before its line
   (`print(y)` above `const y = 3` is error E0201).
 - A top-level `const` with a plain value (a number, string or boolean) can be used as a pattern in

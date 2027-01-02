@@ -243,7 +243,8 @@ false true
 
 An `integer` is a whole number from -9223372036854775808 to 9223372036854775807 (−2^63 to
 2^63−1). When a result does not fit, it **wraps around**: going past the largest value continues
-from the smallest, as a car's odometer goes from 999999 to 000000. No error is reported.
+from the smallest, as a car's odometer goes from 999999 to 000000. No error is reported. That
+includes `-x`, `Math.abs(x)` and `x / -1` of the smallest one, which stay the smallest.
 
 ```aevium
 const largest = 9223372036854775807
@@ -429,8 +430,9 @@ The name of a number type, used like a function, converts to that type:
 | `number(x)` | `integer` or sized | the same value as a `number` (rounded above 2^53) |
 | `number(s)` | `string` | the number written in the text |
 | `u8(x)`, `i32(x)`, ... | any whole number | the lowest 8, 32, ... bits: `u8(300)` is `44`, `u8(-1)` is `255`, `i8(200)` is `-56` |
-| `u8(x)`, ... | `number` | the fraction is dropped first, then the low bits are kept |
+| `u8(x)`, ... | `number` | the fraction is dropped first, then the low bits are kept (`inf` and `nan` give 0) |
 | `f32(x)` | `number` or whole | the nearest 32-bit value |
+| `number(b)` | `bigint` | the nearest `number` |
 | `string(x)` | any | the text `print` would show: `string(2.0)` is `"2.0"` |
 
 ```aevium
@@ -686,9 +688,9 @@ bigint: 9223372036854775808 does not fit in an integer
 | `u64` | exact | exact (held as a BigInt) | exact |
 | an `f32` held in an `any`, printed | `0.1` | all digits (`0.10000000149011612`) | all digits |
 
-`+`, `-`, `*`, `/`, `%`, `Math.sqrt`, reading a number from text and its text are the same everywhere. The last
-digit of `Math.sin`, `exp` and the like, and of `x ** y` with a fraction, can differ from target to target
-([targets](targets.md#known-differences-between-targets)).
+Everything else is the same to the last bit on every target but Python: `+`, `-`, `*`, `/`, `%`, `**`, all functions of
+[`Math`](internal-math.md#how-exact-the-results-are), reading a number from text and writing it. Python uses the functions of
+its own `math` ([targets](targets.md#known-differences-between-targets)).
 
 ## What Aevium does not have yet
 

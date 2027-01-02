@@ -34,6 +34,14 @@ switch (certstore.systemRoots()) {
 the system trusts true
 ```
 
+### `certstore.askForRoot(leaf, others)`
+
+`askForRoot(leaf: u8[], others: u8[][]): boolean`: lets Windows look for the root that a server's certificates need (`leaf` and the
+`others` it sent, in DER). The store of a Windows computer holds only the roots that some program has needed so far; Windows fetches a further
+one from its own list when it builds a chain. `true` when the store has more roots than before: read `systemRoots` again and check the chain with
+those, as nothing else is said by it. TLS connections that trust the system's roots do this by themselves, once for each issuer. It can
+take some seconds without a network. Other systems: always `false`.
+
 ### `certstore.refusedCertificates()`
 
 `refusedCertificates(): string[]`: what Windows refuses: the SHA-256 (hex) of the certificates in its "Disallowed" store, and

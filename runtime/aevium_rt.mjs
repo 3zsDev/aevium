@@ -74,14 +74,21 @@ function tieUp(x, s) {
   if (d === m || Number(e) !== x || d.slice(0, -1) !== m.slice(0, -1)) return s;
   return mant.slice(0, -1) + d[d.length - 1] + s.slice(mant.length);
 }
-export function qstr(s) { return JSON.stringify(s); }
+// A text as it is shown inside of a list: JSON's way, but `\b` and `\f` by their numbers, as on the other targets.
+export function qstr(s) {
+  const t = JSON.stringify(s);
+  return /[\b\f]/.test(s) ? t.replace(/\\(.)/g, (m, c) => (c === "b" ? "\\u0008" : c === "f" ? "\\u000c" : m)) : t;
+}
 // An `f32` as text: the shortest digits that read back as the same 32-bit value.
 export function f32str(x) {
   // Zero too: going through text would lose the sign of `-0.0`
   if (!Number.isFinite(x) || x === 0) return fstr(x);
   for (let p = 1; p <= 9; p++) {
-    const s = Number(x.toPrecision(p));
+    const t = x.toExponential(p - 1), s = Number(t);
     if (Math.fround(s) === x) return fstr(s);
+    // At a power of two more room is above than below: the next digits up may do where the nearest do not
+    const [m, e] = t.split("e"), up = Number(`${BigInt(m.replace(".", "")) + (x < 0 ? -1n : 1n)}e${Number(e) - p + 1}`);
+    if (Math.fround(up) === x) return fstr(up);
   }
   return fstr(x);
 }
@@ -95,19 +102,18 @@ export function urem(a, b) {
   if (b === 0n) panic("attempt to calculate the remainder with a divisor of zero");
   return a % b;
 }
+/** The nearest 32-bit value, rounded once: a BigInt's lost bits leave their mark in the last of 53. */
+function single(v) {
+  if (typeof v !== "bigint" || v < 9007199254740992n) return Math.fround(Number(v));
+  return Math.fround(Number((v >> 11n) | (v & 2047n ? 1n : 0n)) * 2048);
+}
 export function conv(kind, v) {
   if (typeof v === "boolean") v = v ? 1 : 0;
-  if (kind === "f32") return Math.fround(Number(v));
+  if (kind === "f32") return single(v);
   const [bits, signed] = CONV[kind] || [64, false];
   const out = (n) => (kind === "u64" ? BigInt.asUintN(64, n) : Number(signed ? BigInt.asIntN(bits, n) : BigInt.asUintN(bits, n)));
   if (typeof v === "bigint") return out(v);
-  if (Number.isNaN(v)) return out(0n);
-  let n;
-  if (Math.abs(v) < 2147483648) n = BigInt(Math.trunc(v));
-  else if (v >= 9223372036854775807) n = 9223372036854775807n;
-  else if (v <= -9223372036854775808) n = -9223372036854775808n;
-  else n = BigInt(Math.trunc(v));
-  return out(n);
+  return out(Number.isFinite(v) ? BigInt(Math.trunc(v)) : 0n);
 }
 // A whole `number` (`1.0`) in an `any`.
 class AvFloat {
@@ -179,7 +185,7 @@ export function ddbg(v) {
   if (v === undefined) return "undefined";
   if (v === null) return "null";
   if (v === NONE) return "";
-  if (typeof v === "string") return JSON.stringify(v);
+  if (typeof v === "string") return qstr(v);
   // A number with a fraction, NaN or an infinity is a float; a whole float is boxed: `fbox`
   if (typeof v === "number") return Number.isInteger(v) ? String(v) : fstr(v);
   if (v instanceof AvFloat) return fstr(v.v);
@@ -243,7 +249,7 @@ export function tpd(f, s) {
   return d;
 }
 
-const errFmt = (v) => `Error { message: ${JSON.stringify(v.message)} }`;
+const errFmt = (v) => `Error { message: ${qstr(v.message)} }`;
 export class AvPanic extends Error {
   constructor(msg) { super(msg); this.name = "panic"; }
   static __fmt(v) { return errFmt(v); }
@@ -300,6 +306,7 @@ function kindName(v) {
 }
 /** An `any` used as a known type: the value itself when `ok` says it fits, else a panic. */
 export function cast(v, ok, want) {
+  if (ok === isInt && ok(v)) return Number(unbox(v)) + 0;
   if (ok(v)) return typeof v === "bigint" ? Number(v) : v instanceof AvFloat ? v.v : v;
   panic(`expected ${want}, found ${kindName(v)}`);
 }
@@ -586,14 +593,19 @@ export function vsame(a, b, da, db) {
 }
 export function ipow(a, b) {
   if (b < 0) panic(`cannot raise an integer to a negative power (${b})`);
-  return a ** b;
+  return fpow(a, b);
 }
+/** `a ** b` of numbers: `lm_pow` at the end of this file (a `u64` is a BigInt). */
+export function fpow(a, b) { return typeof a === "bigint" ? a ** b : lm_pow(a, b); }
+/** An `integer` for WebAssembly: 2^63, what the largest ones are rounded to, would come out below 0. */
+export function big64(x) { return x >= 9223372036854775807 ? 9223372036854775807n : BigInt(x); }
 export function panic(msg) { throw new AvPanic(msg); }
 export function assert(c, msg) { if (!c) throw new AvPanic(msg === undefined ? "assertion failed" : "assertion failed: " + msg); }
 
+// (`+ 0`: a whole number is never JavaScript's -0, which would be seen once it is a `number`)
 export function idiv(a, b) {
   if (b === 0) panic("attempt to divide by zero");
-  return Math.trunc(a / b);
+  return Math.trunc(a / b) + 0;
 }
 // `a / b` on two whole numbers where division is exact (`division = "exact"`): a `number`.
 export function exactDiv(a, b) {
@@ -603,21 +615,21 @@ export function exactDiv(a, b) {
 }
 export function irem(a, b) {
   if (b === 0) panic("attempt to calculate the remainder with a divisor of zero");
-  return a % b;
+  return a % b + 0;
 }
 export function round(x) { return x < 0 ? -Math.round(-x) : Math.round(x); }
 export function ftoi(x) {
-  // The interpreter's check and message: not finite, or outside -2^63 .
-  if (!Number.isFinite(x) || Math.abs(x) >= 9223372036854775808) panic("cannot convert this number to an integer (not finite or out of range)");
-  return Math.trunc(x);
+  // The interpreter's check and message: -2^63 is the least one, 2^63 is too much.
+  if (!(x >= -9223372036854775808 && x < 9223372036854775808)) panic("cannot convert this number to an integer (not finite or out of range)");
+  return Math.trunc(x) + 0;
 }
 export function parseInt_(s) {
   const t = strim(s);
-  if (!/^[+-]?\d+$/.test(t)) panic(`cannot parse ${JSON.stringify(s)} as an integer`);
+  if (!/^[+-]?\d+$/.test(t)) panic(`cannot parse ${qstr(s)} as an integer`);
   // A value outside the range of an `integer` cannot be read, as on the other targets
   const b = BigInt(t.startsWith("+") ? t.slice(1) : t);
-  if (b > 9223372036854775807n || b < -9223372036854775808n) panic(`cannot parse ${JSON.stringify(s)} as an integer`);
-  return Number(t);
+  if (b > 9223372036854775807n || b < -9223372036854775808n) panic(`cannot parse ${qstr(s)} as an integer`);
+  return Number(t) + 0;
 }
 // What every target reads as a number: digits with an optional `.`, fraction and exponent, or `inf`,
 // `infinity`, `nan` (any capitals), with an optional sign.
@@ -627,7 +639,7 @@ export function parseFloat_(s) {
   const t = strim(s);
   const w = NUMBER_WORD.exec(t);
   if (w) return w[2].toLowerCase() === "nan" ? NaN : (w[1] === "-" ? -Infinity : Infinity);
-  if (!NUMBER_TEXT.test(t)) panic(`cannot parse ${JSON.stringify(s)} as a number`);
+  if (!NUMBER_TEXT.test(t)) panic(`cannot parse ${qstr(s)} as a number`);
   return Number(t);
 }
 export function toInt(v) {
@@ -767,7 +779,16 @@ export function pop(a) {
   if (a.length === 0) panic("cannot pop from an empty array");
   return a.pop();
 }
-export function sum(a) { let s = 0; for (const x of a) s += x; return s; }
+export function sum(a) {
+  let s = 0, lost = 0;
+  for (const x of a) {
+    // What an addition rounds away is kept (compiler/modules.av `__fsum`)
+    const v = Number(x), next = s + v, part = next - s;
+    lost += (s - (next - part)) + (v - part);
+    s = next;
+  }
+  return lost - lost !== 0 ? s : s + lost;
+}
 export function sort(a) { a.sort(typeof a[0] === "string" ? scmp : (x, y) => (x < y ? -1 : x > y ? 1 : 0)); }
 export function map(a, f) { return a.map((x) => f(x)); }
 export function filter(a, f) { return a.filter((x) => f(x)); }
@@ -1120,7 +1141,7 @@ function arith(op, jsop) {
     numsOnly(a, b, op === "add");
     const fl = isFl(a) || isFl(b);
     const r = jsop(...sameNums(unbox(a), unbox(b)), fl);
-    return fl ? fbox(r) : r;
+    return fl ? fbox(r) : r === 0 ? 0 : r;
   });
 }
 export const add = arith("add", (a, b) => a + b);
@@ -1135,11 +1156,11 @@ export const gt = ordered("gt", (a, b) => (typeof a === "string" ? scmp(a, b) > 
 export const ge = ordered("ge", (a, b) => (typeof a === "string" ? scmp(a, b) >= 0 : a >= b));
 export const eq = binop("eq", (a, b) => a === b || veq(a, b));
 export const ne = binop("ne", (a, b) => !(a === b || veq(a, b)));
-export const pow = arith("pow", (a, b) => a ** b);
+export const pow = arith("pow", fpow);
 export function neg(a) {
   if (isPy(a)) return pyDecode(pyCall({ op: "neg", a: pyEncode(a) }));
   if (!isNumV(a)) panic(`expected a number, found ${kindName(a)}`);
-  return isFl(a) ? fbox(-unbox(a)) : -a;
+  return isFl(a) ? fbox(-unbox(a)) : a === 0 ? 0 : -a;
 }
 /**
  * `o[k]` through an `any`: an index or a key of typed keys is plain; a key of a Map of `any` keys is the one
@@ -1355,7 +1376,6 @@ function fnName(f) {
 const WASM_TRAPS = {
   "divide by zero": "attempt to divide by zero",
   "remainder by zero": "attempt to calculate the remainder with a divisor of zero",
-  "divide result unrepresentable": "attempt to divide with overflow",
   "float unrepresentable in integer range": "cannot convert this number to an integer (not finite or out of range)",
   "unreachable": "entered unreachable code",
 };
@@ -1483,18 +1503,23 @@ class JObj { constructor(e) { this.e = e; } }
 function jsonWrite(v, ind, pre) {
   const open = (o, c, items) => (items.length === 0 ? o + c : ind === "" ? o + items.join(",") + c : `${o}\n${pre}${ind}${items.join(`,\n${pre}${ind}`)}\n${pre}${c}`);
   if (Array.isArray(v)) return open("[", "]", v.map((x) => jsonWrite(x, ind, pre + ind)));
-  if (v instanceof JObj || (v !== null && typeof v === "object" && !JSON.isRawJSON?.(v))) {
+  if (v instanceof JObj || (v !== null && typeof v === "object")) {
     const es = v instanceof JObj ? v.e : Object.entries(v);
     return open("{", "}", es.map(([k, x]) => JSON.stringify(k) + (ind === "" ? ":" : ": ") + jsonWrite(x, ind, pre + ind)));
   }
-  return JSON.stringify(v);
+  if (typeof v === "bigint") return String(v);
+  return typeof v === "number" ? jsonNumber(v) : JSON.stringify(v);
+}
+// A number as `print` writes it, without the `.0`: every target writes the same digits.
+function jsonNumber(x) {
+  if (Object.is(x, -0)) return "-0";
+  return Number.isInteger(x) && Math.abs(x) < 1e21 ? x.toFixed(0) : fstr(x);
 }
 function toJson(v) {
   if (v === null || v === undefined || v === NONE) return null;
   if (typeof v === "number") return Number.isFinite(v) ? v : null;
   if (v instanceof AvFloat) return v.v;
-  // A `u64` is a BigInt: written out digit for digit
-  if (typeof v === "bigint") return JSON.rawJSON ? JSON.rawJSON(String(v)) : Number(v);
+  // (a `u64` is a BigInt: `jsonWrite` has its digits)
   if (typeof v !== "object") {
     if (typeof v === "function") panic("cannot convert a function to JSON");
     return v;
@@ -1599,7 +1624,8 @@ function fromJson(v) {
     heldTypes.set(m, ANY_MAP);
     return m;
   }
-  return v;
+  // A whole number has no -0: that is a `number`
+  return Object.is(v, -0) ? fbox(v) : v;
 }
 // Typed `json.parse`: checks parsed JSON against a type description and builds the value.
 function jsonKind(v) { return v === null ? "null" : Array.isArray(v) ? "array" : typeof v === "object" ? "object" : typeof v; }
@@ -1609,7 +1635,7 @@ function jsonTyped(v, d, path, types) {
   if (d === "i") {
     if (typeof v !== "number") bad("integer");
     if (!Number.isInteger(v)) panic(`JSON does not match: expected integer at ${path}, found a number with a fraction`);
-    return v;
+    return v + 0;
   }
   if (d === "f") return typeof v === "number" ? v : bad("number");
   if (d === "b") return typeof v === "boolean" ? v : bad("boolean");
@@ -2055,7 +2081,7 @@ export function hostFetch(method, url, headers, body, follow, ms) {
 }
 
 // It works on the text's UTF-8 bytes, as the other targets do.
-const reEnc = new TextEncoder(), reDec = new TextDecoder();
+const reEnc = new TextEncoder(), reDec = new TextDecoder("utf-8", { ignoreBOM: true });
 const RE_CHAR = 0, RE_ANY = 1, RE_CLASS = 2, RE_BOL = 3, RE_EOL = 4, RE_WORDB = 5, RE_NWORDB = 6, RE_GROUP = 7, RE_ALT = 8, RE_CAT = 9, RE_REP = 10;
 let reW = 1; // (the bytes of the character `reCp` read)
 function reCp(p, len, pos) {
@@ -2894,6 +2920,15 @@ function exec(cmd, args, input, folder, env) {
   execLast = [r.stdout ?? "", r.stderr ?? ""];
   return typeof r.status === "number" ? r.status : -1;
 }
+function writeBytes(a) {
+  const b = Uint8Array.from(a, Number);
+  if (!isNode) { write(new TextDecoder("utf-8", { ignoreBOM: true }).decode(b)); return; }
+  flush();
+  let at = 0;
+  while (at < b.length) {
+    try { at += nodeFs.writeSync(1, b, at); } catch (e) { if (e.code !== "EAGAIN") throw e; }
+  }
+}
 function writeErr(s) {
   flush();
   if (isNode) { try { nodeFs.writeSync(2, s); } catch { process.stderr.write(s); } }
@@ -2945,7 +2980,8 @@ export const std = {
     isDigit: everyChar("digit"), isLetter: everyChar("letter"), isAlphanumeric: everyChar("alphanumeric"),
     isSpace: everyChar("space"), isUpper: everyChar("upper"), isLower: everyChar("lower"),
     toBytes: (s) => Array.from(new TextEncoder().encode(s)),
-    fromBytes: (b) => new TextDecoder().decode(Uint8Array.from(b)),
+    // (U+FEFF at the start is a character of the text)
+    fromBytes: (b) => new TextDecoder("utf-8", { ignoreBOM: true }).decode(Uint8Array.from(b)),
     fromCode: (c) => {
       if (!Number.isInteger(c) || c < 0 || c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff)) panic(`invalid character code ${c}`);
       return String.fromCodePoint(c);
@@ -2991,14 +3027,15 @@ export const std = {
   },
   math: {
     PI: Math.PI, TAU: 2 * Math.PI, E: Math.E, INFINITY: Infinity, NAN: NaN,
-    sin: Math.sin, cos: Math.cos, tan: Math.tan, asin: Math.asin, acos: Math.acos, atan: Math.atan,
-    atan2: Math.atan2, exp: Math.exp, log: Math.log, log2: Math.log2, log10: Math.log10,
-    sqrt: Math.sqrt, cbrt: Math.cbrt, hypot: Math.hypot, floor: Math.floor, ceil: Math.ceil,
+    // `lm_...`, at the end of this file: an engine's own differ from the other targets' in the last digits
+    sin: lm_sin, cos: lm_cos, tan: lm_tan, asin: lm_asin, acos: lm_acos, atan: lm_atan,
+    atan2: lm_atan2, exp: lm_exp, log: lm_log, log2: lm_log2, log10: lm_log10,
+    sqrt: Math.sqrt, cbrt: lm_cbrt, hypot: lm_hypot, floor: Math.floor, ceil: Math.ceil,
     round: (x) => (x < 0 ? -Math.round(-x) : Math.round(x)), trunc: Math.trunc, sign: Math.sign,
     clamp: (x, lo, hi) => Math.min(Math.max(x, lo), hi),
     isNan: (x) => Number.isNaN(x), isFinite: (x) => Number.isFinite(x),
-    abs: Math.abs, pow: Math.pow, min: (a, b) => Math.min(a, b), max: (a, b) => Math.max(a, b), random: () => secureFloat(),
-    sinh: Math.sinh, cosh: Math.cosh, tanh: Math.tanh, asinh: Math.asinh, acosh: Math.acosh, atanh: Math.atanh,
+    abs: Math.abs, pow: lm_pow, min: (a, b) => Math.min(a, b), max: (a, b) => Math.max(a, b), random: () => secureFloat(),
+    sinh: lm_sinh, cosh: lm_cosh, tanh: lm_tanh, asinh: lm_asinh, acosh: lm_acosh, atanh: lm_atanh,
     gcd: (a, b) => b64(gcdBig(a, b)),
     lcm: (a, b) => { const g = gcdBig(a, b); return g ? b64((gcdBig(a, 0) / g) * gcdBig(b, 0)) : 0; },
     powMod: (base, exponent, modulus) => {
@@ -3158,6 +3195,7 @@ export const std = {
     platform: () => (!isNode ? "browser" : process.platform === "win32" ? "windows" : process.platform === "darwin" ? "macos" : "linux"),
     arch: () => (!isNode || wasmMeta ? "wasm32" : ({ x64: "x86_64", ia32: "x86", arm64: "aarch64", arm: "arm", riscv64: "riscv64", ppc64: "powerpc64", loong64: "loongarch64", s390x: "s390x" })[process.arch] ?? process.arch),
     write: (s) => { write(s); },
+    writeBytes: (a) => { writeBytes(a); },
     writeErr: (s) => { writeErr(s); },
     printErr: (s) => { writeErr(s + "\n"); },
     flush: () => { flush(); },
@@ -3613,3 +3651,1006 @@ export async function tasksEnd() {
   if (bad) { flush(); stopWith(bad.error); if (!isNode) throw bad.error; }
   tasksOver = true;
 }
+// Math: begin
+// Written by tools/maths/generate.av from runtime/math/functions.av: change that one.
+// The functions of `Math`, the same bits as on every other target.
+const lmNumber = new Float64Array(1), lmWords = new Int32Array(lmNumber.buffer);
+function lm_hi(x) { lmNumber[0] = x; return lmWords[1]; }
+function lm_lo(x) { lmNumber[0] = x; return lmWords[0]; }
+function lm_make(hi, lo) { lmWords[1] = hi; lmWords[0] = lo; return lmNumber[0]; }
+function lm_top(x) { const c = 134217729 * x; return c - (c - x); }
+function lm_int(x) { return x | 0; }
+// 2^(i/128), and the rest of it as a part of it
+const lm_exp_t_ = new Float64Array([
+  1, 0, 1.0054299011128027, 9.447885451727066e-17, 1.0108892860517005, -1.5070669769260386e-17,
+  1.016378314910953, -5.679155082825012e-17, 1.0218971486541166, 4.9997448722726326e-17, 1.0274459491187637, -4.823683599994895e-17,
+  1.0330248790212284, 7.357846871247418e-18, 1.0386341019613787, 5.773230223741951e-17, 1.0442737824274138, 8.189317638195515e-17,
+  1.0499440858006872, 5.326891139980877e-17, 1.0556451783605572, 1.6665881442326749e-18, 1.061377227289262, -1.128113245461828e-17,
+  1.0671404006768237, -7.402825309426177e-17, 1.0729348675259756, -3.578659767309562e-18, 1.0787607977571199, -6.170654745608694e-17,
+  1.0846183622133092, 2.919139999949279e-17, 1.0905077326652577, -2.7939114859515733e-17, 1.0964290818163769, -5.399285355184285e-17,
+  1.102382583307841, 4.776959425256223e-17, 1.1083684117236787, -7.927701432338473e-17, 1.1143867425958924, 9.341710609905046e-17,
+  1.1204377524096067, -5.5345206757074726e-17, 1.1265216186082418, 4.585670326662351e-17, 1.1326385195987192, 2.8582430411116143e-17,
+  1.1387886347566916, 7.826573258636076e-17, 1.1449721444318042, 4.053626906769216e-17, 1.1511892299529827, 2.823784425951061e-17,
+  1.1574400736337511, -7.882802262487991e-17, 1.1637248587775775, 3.2904726646008416e-17, 1.1700437696832502, -1.5792094703347884e-18,
+  1.1763969916502812, 4.721368121170128e-17, 1.182784710984341, 1.3045277096919657e-17, 1.189207115002721, 3.3484623336251524e-17,
+  1.1956643920398273, 3.8611199774925664e-17, 1.202156731452703, 5.52755004850525e-17, 1.2086843236265816, -3.927184172445234e-17,
+  1.215247359980469, -6.346552106729484e-17, 1.2218460329727576, -8.684417614865944e-17, 1.22848053610687, -1.5456342819397733e-17,
+  1.2351510639369334, -8.70763476495455e-17, 1.241857812073484, 3.750854201303127e-17, 1.2486009771892048, -6.616854503526488e-17,
+  1.255380757024691, -5.346099009198751e-18, 1.2621973503942507, -2.4437263210150184e-17, 1.2690509571917332, 2.1023049675215718e-18,
+  1.275941778396392, 7.771067937501065e-17, 1.2828700160787783, 1.335751008883454e-17, 1.2898358734066657, 6.938291696959204e-17,
+  1.2968395546510096, 1.9572585293112036e-17, 1.3038812651919358, 6.632256961675804e-17, 1.3109612115247644, -5.478069123926778e-17,
+  1.318079601266064, -4.140839310392624e-17, 1.3252366431597413, -2.1571477251208756e-17, 1.3324325470831615, -3.8287766552120535e-17,
+  1.339667524053303, 6.663804589232195e-17, 1.3469417862329458, 2.3936187400285285e-17, 1.3542555469368927, 5.68648095791174e-17,
+  1.3616090206382248, 1.1264523354521684e-18, 1.3690024229745905, 7.007875046906996e-17, 1.3764359707545302, -5.0119214278381254e-17,
+  1.383909881963832, -4.8923067513522756e-17, 1.3914243757719262, -3.5260089953269434e-17, 1.3989796725383112, -6.872303720902018e-17,
+  1.4065759938190154, 5.001446664133532e-18, 1.4142135623730951, -6.835808657661923e-17, 1.4218926021691656, -1.1307344092910212e-17,
+  1.42961333839197, -8.416011634717156e-18, 1.4373759974489824, -2.9247977035436566e-17, 1.4451808069770467, -2.0923043818433526e-17,
+  1.4530279958490526, -3.9778645875427124e-17, 1.460917794180647, -3.833464968654295e-17, 1.4688504333369818, 5.763611164480894e-17,
+  1.4768261459394993, -2.3591094770850053e-17, 1.4848451658727524, 7.260074661098576e-17, 1.4929077282912648, 9.50689710108796e-18,
+  1.5010140696264256, -4.272956133839906e-17, 1.5091644275934228, -6.735219232374683e-17, 1.5173590411982147, -2.8396044410430936e-17,
+  1.5255981507445384, -7.226635472101257e-17, 1.533881997840956, 5.786121003395918e-17, 1.5422108254079407, 5.154830117078679e-17,
+  1.550584877685, -9.416257568878152e-18, 1.559004400237837, 2.4253985766689806e-17, 1.567469639965553, -6.604314051707707e-17,
+  1.5759808451078865, -6.432131775424189e-18, 1.5845382652524937, -1.2204007601863921e-17, 1.593142151342267, -6.336161863401293e-17,
+  1.6017927556826934, -3.7800879246373815e-17, 1.6104903319492543, 1.5341410053603723e-17, 1.6192351351948637, 1.2932855580427452e-17,
+  1.6280274218573478, -4.123367330661149e-17, 1.6368674497669644, 4.703083974463456e-17, 1.645755478153965, -6.152602891550265e-17,
+  1.6546917676561943, 5.827849326195279e-17, 1.6636765803267364, 3.540948262646183e-17, 1.6727101796415966, -3.2741571320938764e-17,
+  1.681792830507429, 4.875160526227061e-17, 1.6909247992693053, -5.718569790077838e-17, 1.7001063537185235, -4.719539664590972e-18,
+  1.709337763100463, -5.773451958805706e-17, 1.718619298122478, -1.0772487078934056e-17, 1.7279512309618377, -6.221808618533911e-17,
+  1.7373338352737062, 1.821405440362259e-17, 1.746767386199169, -6.155536546227639e-17, 1.7562521603732995, 1.685487290628973e-17,
+  1.7657884359332727, 5.358124917769481e-17, 1.7753764925265212, 3.621615935336894e-17, 1.785016611318935, 8.588379527574144e-18,
+  1.7947090750031072, 1.0156219011641499e-17, 1.804454167806624, -2.869134889187244e-17, 1.8142521755003989, -5.495118966122004e-17,
+  1.8241033854070534, -5.56965572431627e-17, 1.8340080864093424, 1.7901269076045134e-17, 1.843966568958626, -3.221176634620016e-17,
+  1.8539791250833855, 5.265370768556274e-17, 1.864046048397789, 3.5089866402403033e-17, 1.8741676341103, -3.2669241009013184e-17,
+  1.8843441790323345, -4.365759300807937e-17, 1.8945759815869656, 1.7963932659833022e-17, 1.9048633418176741, 3.4300925275214166e-17,
+  1.9152065613971474, -5.545065618639427e-17, 1.925605943636125, -5.149009745457733e-17, 1.9360617934922943, 5.336805878514151e-17,
+  1.9465744175792332, 3.498978661192973e-17, 1.9571441241754002, 4.5784915277060095e-17, 1.9677712232331759, -5.241934575393899e-17,
+  1.978456026387951, 2.0414278897578303e-17, 1.9891988469672663, 4.124842848606488e-18,
+]);
+function lm_exp_t(i) { return lm_exp_t_[i]; }
+// c near 1/z for 128 ranges of z, and -ln c in two parts
+const lm_log_t_ = new Float64Array([
+  1.4140625, -0.3464667673462145, 5.929407345889625e-15, 1.40625, -0.34092658697056777, -2.544157440035963e-14,
+  1.3984375, -0.3353555419211034, -3.443525940775045e-14, 1.390625, -0.3297532863724655, -2.500123826022799e-15,
+  1.3828125, -0.32411946865420305, -8.929337133850617e-15, 1.375, -0.31845373111855224, 1.7625431312172662e-14,
+  1.3671875, -0.31275571000389846, 1.5688303180062087e-15, 1.359375, -0.3070250352949415, 2.9655274673691784e-14,
+  1.3515625, -0.3012613305781997, 3.7923164802093147e-14, 1.34375, -0.2954642128938758, 3.993416384387844e-14,
+  1.3359375, -0.28963329258306203, 1.9352855826489123e-14, 1.3359375, -0.28963329258306203, 1.9352855826489123e-14,
+  1.328125, -0.28376817313062475, -1.9852665484979036e-14, 1.3203125, -0.27786845100342816, -2.814323765595281e-14,
+  1.3125, -0.2719337154836694, 2.7643769993528702e-14, 1.3046875, -0.2659635484970977, -4.025092402293806e-14,
+  1.296875, -0.25995752443691345, -1.2621729398885316e-14, 1.2890625, -0.25391520998095984, -3.600176732637335e-15,
+  1.2890625, -0.25391520998095984, -3.600176732637335e-15, 1.28125, -0.2478361639045943, 1.3029797173308663e-14,
+  1.2734375, -0.2417199368871934, 4.8230289429940886e-14, 1.265625, -0.23556607131274632, -2.0592242769647135e-14,
+  1.2578125, -0.22937410106487732, 3.149265065191484e-14, 1.25, -0.22314355131425145, 4.169796584527195e-14,
+  1.25, -0.22314355131425145, 4.169796584527195e-14, 1.2421875, -0.21687393830063684, 2.2477465222466186e-14,
+  1.234375, -0.21056476910735, 3.6507188831790577e-16, 1.2265625, -0.2042155414286526, -3.827767260205414e-14,
+  1.2265625, -0.2042155414286526, -3.827767260205414e-14, 1.21875, -0.19782574332987224, -4.7641388950792196e-14,
+  1.2109375, -0.19139485299967873, 4.9278276214647115e-14, 1.203125, -0.18492233849406148, 4.9485167661250996e-14,
+  1.203125, -0.18492233849406148, 4.9485167661250996e-14, 1.1953125, -0.1784076574728033, -1.5003333854266542e-14,
+  1.1875, -0.17185025692663203, -2.7194441649495324e-14, 1.1875, -0.17185025692663203, -2.7194441649495324e-14,
+  1.1796875, -0.1652495728952772, -2.99659267292569e-14, 1.171875, -0.15860503017665906, 2.0472357800461955e-14,
+  1.171875, -0.15860503017665906, 2.0472357800461955e-14, 1.1640625, -0.15191604202584585, 3.879296723063646e-15,
+  1.15625, -0.1451820098444614, -3.6506824353335045e-14, 1.1484375, -0.13840232285906495, -5.4183331379008994e-14,
+  1.1484375, -0.13840232285906495, -5.4183331379008994e-14, 1.140625, -0.131576357788731, 1.1729485484531301e-14,
+  1.140625, -0.131576357788731, 1.1729485484531301e-14, 1.1328125, -0.12470347850091912, -3.811763084710266e-14,
+  1.125, -0.11778303565643, 4.654729747598445e-14, 1.125, -0.11778303565643, 4.654729747598445e-14,
+  1.1171875, -0.11081436634026431, -2.5799991283069902e-14, 1.109375, -0.10379679368168127, 3.7700471749674615e-14,
+  1.109375, -0.10379679368168127, 3.7700471749674615e-14, 1.1015625, -0.09672962645856842, 1.7306161136093256e-14,
+  1.1015625, -0.09672962645856842, 1.7306161136093256e-14, 1.09375, -0.089612158689647, -4.012913552726574e-14,
+  1.0859375, -0.08244366921110213, 2.7541708360737882e-14, 1.0859375, -0.08244366921110213, 2.7541708360737882e-14,
+  1.078125, -0.07522342123763792, 5.0396178134370583e-14, 1.078125, -0.07522342123763792, 5.0396178134370583e-14,
+  1.0703125, -0.06795066190852594, 1.8195060030168815e-14, 1.0625, -0.06062462181648698, 5.213620639136504e-14,
+  1.0625, -0.06062462181648698, 5.213620639136504e-14, 1.0546875, -0.053244514518837605, 2.532168943117445e-14,
+  1.0546875, -0.053244514518837605, 2.532168943117445e-14, 1.046875, -0.045809536031242715, -5.148849572685811e-14,
+  1.046875, -0.045809536031242715, -5.148849572685811e-14, 1.0390625, -0.038318864302141264, 4.6652946995830086e-15,
+  1.0390625, -0.038318864302141264, 4.6652946995830086e-15, 1.03125, -0.03077165866670839, -4.529814257790929e-14,
+  1.03125, -0.03077165866670839, -4.529814257790929e-14, 1.0234375, -0.023167059281490765, -4.361324067851568e-14,
+  1.015625, -0.015504186535963527, -1.7274567499706107e-15, 1.015625, -0.015504186535963527, -1.7274567499706107e-15,
+  1.0078125, -0.0077821404420319595, -2.298941004620351e-14, 1.0078125, -0.0077821404420319595, -2.298941004620351e-14,
+  1, 0, 0, 1, 0, 0,
+  0.9921875, 0.007843177461040796, -1.4902732911301337e-14, 0.984375, 0.01574835696817445, -3.527980389655325e-14,
+  0.9765625, 0.023716526617363343, -4.730054772033249e-14, 0.96875, 0.03174869831457272, 7.580310369375161e-15,
+  0.9609375, 0.039845908547249564, -4.9893776716773285e-14, 0.953125, 0.048009219186383234, -2.262629393030674e-14,
+  0.9453125, 0.056239718322899535, -2.345674491018699e-14, 0.94140625, 0.06038051098892083, -1.3352588834854848e-14,
+  0.93359375, 0.06871389254808946, -3.765296820388875e-14, 0.92578125, 0.07711730334438016, 5.1128335719851986e-14,
+  0.91796875, 0.08559193033545398, -5.046674438470119e-14, 0.9140625, 0.08985632912185793, 3.1218748807418837e-15,
+  0.90625, 0.09844007281321865, 3.3871241029241416e-14, 0.8984375, 0.10709813555638448, -1.7376727386423858e-14,
+  0.89453125, 0.11145544092528326, 3.957125899799804e-14, 0.88671875, 0.12022742699821265, -5.2849453521890294e-14,
+  0.8828125, 0.12464244520731427, -3.767012502308738e-14, 0.875, 0.13353139262449076, 3.1859736349078334e-14,
+  0.87109375, 0.13800567301939282, 5.0900642926060466e-14, 0.86328125, 0.14701474296180095, 8.710783796122478e-15,
+  0.859375, 0.15154989812720032, 6.157896229122976e-16, 0.8515625, 0.16068238169043525, 3.821577743916796e-14,
+  0.84765625, 0.16528009093906348, 3.9440046718453496e-14, 0.83984375, 0.17453941635187675, 2.2924522154618074e-14,
+  0.8359375, 0.17920142945774842, -3.742530094732263e-14, 0.83203125, 0.18388527877016259, -2.5223102140407338e-14,
+  0.82421875, 0.1933193110035063, -1.0320443688698849e-14, 0.8203125, 0.19806991376208316, 1.0634128304268335e-14,
+  0.8125, 0.20763936477828793, -4.3425422595242564e-14, 0.80859375, 0.21245865121420593, -1.2527395755711364e-14,
+  0.8046875, 0.21730127569003344, -5.204008743405884e-14, 0.80078125, 0.22216746534115828, -3.979844515951702e-15,
+  0.79296875, 0.2319714654378231, -4.7955860343296286e-14, 0.7890625, 0.2369097470783572, 5.015686013791602e-16,
+  0.78515625, 0.24187253642048745, -7.252318953240293e-16, 0.78125, 0.2468600779315011, 2.4688324156011588e-14,
+  0.7734375, 0.2569104137850218, 5.465121253624792e-15, 0.76953125, 0.26197371574153294, 4.102651071698446e-14,
+  0.765625, 0.2670627852490952, -4.996736502345936e-14, 0.76171875, 0.27217788591576664, 4.903580708156347e-14,
+  0.7578125, 0.27731928541618345, 5.089628039500759e-14, 0.75390625, 0.28248725557466514, 1.1782016386565151e-14,
+  0.74609375, 0.29290401643288533, 4.727452940514406e-14, 0.7421875, 0.29815337231912054, -4.4204083338755686e-14,
+  0.73828125, 0.3034304294199046, 1.548345993498083e-14, 0.734375, 0.30873548164959175, 2.1522127491642888e-14,
+  0.73046875, 0.3140688276249648, 1.1054030169005386e-14, 0.7265625, 0.31943077076641657, -5.534326352070679e-14,
+  0.72265625, 0.3248216194012912, -5.351646604259541e-14, 0.71875, 0.33024168687052224, 5.4612144489920215e-14,
+  0.71484375, 0.3356912916381134, 2.8136969901227338e-14, 0.7109375, 0.3411707574027787, -1.156568624616423e-14,
+]);
+function lm_log_t(i) { return lm_log_t_[i]; }
+// sin(i/32) and cos(i/32), each as 26 bits and the rest
+const lm_trig_t_ = new Float64Array([
+  0, 0, 1, 0, 0.031244914047420025, -6.209394613224505e-11,
+  0.9995117634534836, -4.968347212301739e-9, 0.06245931796729565, -1.2491544808279897e-10, 0.9980475157499313, -5.0498321858183515e-9,
+  0.09361273050308228, 7.324306176199947e-10, 0.9956086874008179, -9.42816125348686e-10, 0.1246747337281704, -3.4294270494001825e-10,
+  0.9921976625919342, 4.637394849047534e-9, 0.15561499446630478, -1.6927487378428138e-9, 0.9878177791833878, 4.633084187752847e-9,
+  0.1864032968878746, -1.2560471871910438e-10, 0.9824733138084412, -7.071859046220473e-10, 0.21700958162546158, -5.304514216085625e-10,
+  0.9761694669723511, 6.896284202505239e-9, 0.24740396067500114, -1.420478214812331e-9, 0.9689124226570129, -9.463681553085295e-10,
+  0.27755675464868546, -3.002349129400242e-9, 0.9607092440128326, -9.97270738534903e-10, 0.30743851512670517, -5.463243190072314e-10,
+  0.9515679478645325, 1.8363973144236322e-10, 0.33702006936073303, -3.3847995596528075e-10, 0.9414974600076675, 3.120213527140605e-9,
+  0.36627253144979477, -2.3637472079142e-9, 0.9305076152086258, 6.703688497692446e-9, 0.3951673284173012, 1.823633058266317e-9,
+  0.918609157204628, -1.4097097228848313e-9, 0.4236762598156929, -2.611754891249644e-9, 0.905813679099083, 4.326853473967173e-9,
+  0.45177146792411804, 3.5675657345895013e-9, 0.8921336978673935, 1.4996009110715564e-9, 0.4794255420565605, -3.452357516084134e-9,
+  0.8775825649499893, -3.0596166027313748e-9, 0.5066114515066147, 3.3076426825837023e-9, 0.8621744811534882, -1.218607654812525e-9,
+  0.5333026796579361, -6.121915922862275e-9, 0.8459244966506958, 2.580372153678473e-9, 0.5594731271266937, 4.120673151798906e-9,
+  0.8288484811782837, 6.431042043403922e-9, 0.5850972682237625, 4.716699642598368e-9, 0.8109631240367889, -4.531571038240153e-9,
+  0.610150083899498, -6.823706614566102e-9, 0.7922858595848083, 9.237019353212632e-11, 0.6346070766448975, 3.3703718359128098e-9,
+  0.7728349417448044, 4.407667162486633e-9, 0.6584444046020508, -4.691483239660416e-9, 0.7526293694972992, 2.9207672817186037e-9,
+  0.6816387623548508, -2.331516602309727e-9, 0.7316888719797134, -3.1058925536295675e-9, 0.704167515039444, -3.584910296946503e-9,
+  0.7100338786840439, 4.8820357906967775e-9,
+]);
+function lm_trig_t(i) { return lm_trig_t_[i]; }
+// arctan(i/16) in two parts
+const lm_atan_t_ = new Float64Array([
+  0, 0, 0.06241880999595735, -1.5490756308295046e-18, 0.12435499454676144, -3.1253241424539383e-18,
+  0.18534794999569476, 4.180692268843079e-18, 0.24497866312686414, 1.0698755618734451e-17, 0.3028848683749714, -1.1010827903001369e-17,
+  0.35877067027057225, -2.4623815582638635e-17, 0.4124104415973873, -1.587652227770689e-17, 0.4636476090008061, 2.2698777452961687e-17,
+  0.5123894603107377, -2.5462781472855804e-17, 0.5585993153435624, -5.4556305485916264e-18, 0.6022873461349642, 2.950430737228402e-17,
+  0.6435011087932844, 1.5834785051444286e-17, 0.6823165548747481, 6.943223671560008e-18, 0.7188299996216245, -2.1478388444456983e-17,
+  0.7531512809621944, -2.4256934659182068e-17, 0.7853981633974483, 3.061616997868383e-17,
+]);
+function lm_atan_t(i) { return lm_atan_t_[i]; }
+// 2/pi, 24 bits at a time
+const lm_pi_t_ = new Float64Array([
+  10680707, 7228996, 1387004, 2578385, 16069853, 12639074,
+  9804092, 4427841, 16666979, 11263675, 12935607, 2387514,
+  4345298, 14681673, 3074569, 13734428, 16653803, 1880361,
+  10960616, 8533493, 3062596, 8710556, 7349940, 6258241,
+  3772886, 3769171, 3798172, 8675211, 12450088, 3874808,
+  9961438, 366607, 15675153, 9132554, 7151469, 3571407,
+  2607881, 12013382, 4155038, 6285869, 7677882, 13102053,
+  15825725, 473591, 9065106, 15363067, 6271263, 9264392,
+  5636912, 4652155, 7056368,
+]);
+function lm_pi_t(i) { return lm_pi_t_[i]; }
+// 2^n for n from -1022 to 1023.
+function lm_two(n) {
+  return lm_make((n + 1023) << 20, 0);
+}
+function lm_sign_of(minus) {
+  if (minus) {
+    return -1.0;
+  }
+  return 1.0;
+}
+// e^(x + tail), negated with `minus`. `tail` is small next to `x`.
+function lm_expt(x, tail, minus) {
+  const sign = lm_sign_of(minus);
+  if ((lm_hi(x) & 0x7FFFFFFF) < 0x3C900000) {
+    return sign * (1.0 + x);
+  }
+  if (x > 710.0) {
+    return sign * lm_make(0x7FF00000, 0);
+  }
+  if (x < -746.0) {
+    return sign * 0.0;
+  }
+  // x + tail = k ln2/128 + r
+  const shifted = (x + tail) * 184.6649652337873 + 6755399441055744.0;
+  const k = lm_lo(shifted);
+  const kd = shifted - 6755399441055744.0;
+  const r = ((x + kd * -0.005415212348111709) + kd * -1.2864023111638346e-14) + tail;
+  const i = k & 127;
+  const e = (k - i) >> 7;
+  const s = lm_exp_t(2 * i);
+  const r2 = r * r;
+  const t = ((lm_exp_t(2 * i + 1) + r) + r2 * (0.49999999999996786 + r * 0.16666666666665886)) + (r2 * r2) * (0.0416666808410674 + r * 0.008333335853059549);
+  if (e > 1000) {
+    // 2^e itself may be too large where the result is not
+    const big = s * lm_two(e - 1);
+    return (sign * (big + big * t)) * 2.0;
+  }
+  if (e > -960) {
+    const scale = s * lm_two(e);
+    return sign * (scale + scale * t);
+  }
+  // Worked out 2^1022 times as large; below the normal numbers the sum is rounded once, at its last place
+  const low = s * lm_two(e + 1022);
+  let y = low + low * t;
+  if (y < 1.0) {
+    const rest = (low - y) + low * t;
+    const h = 1.0 + y;
+    y = (h + (((1.0 - h) + y) + rest)) - 1.0;
+  }
+  return (sign * y) * 2.2250738585072014e-308;
+}
+// ln(x * 2^more) + tail, times m + ml; with `power` e to that power, negated with `minus`. x is positive and normal.
+function lm_lnmul(x, more, tail, m, ml, power, minus) {
+  const hx = lm_hi(x);
+  const lx = lm_lo(x);
+  const above = hx - 0x3FE69555;
+  const i = (above >> 13) & 127;
+  const k = above >> 20;
+  const kd = (k + more);
+  // z = x / 2^k, and c near 1/z with few digits: r = z c - 1 is exact in two parts
+  const hz = hx - (k << 20);
+  const z = lm_make(hz, lx);
+  const zh = lm_make(hz + ((lx >> 31) & 1), 0);
+  const c = lm_log_t(3 * i);
+  const rh = zh * c - 1.0;
+  const rl = (z - zh) * c;
+  const r = rh + rl;
+  const t1 = kd * 0.6931471805598903 + lm_log_t(3 * i + 1);
+  const t2 = t1 + r;
+  const a = -0.5 * r;
+  const a2 = r * a;
+  const a3 = r * a2;
+  const ah = -0.5 * rh;
+  const ah2 = rh * ah;
+  const h = t2 + ah2;
+  const p = a3 * ((-0.6666666666666679 + r * 0.5000000000000007) + a2 * ((0.7999999995323976 + r * -0.6666666663487739) + a2 * (-1.142909628459501 + r * 1.0000415263675542)));
+  const l = ((((kd * 5.497923018708371e-14 + lm_log_t(3 * i + 2)) + ((t1 - t2) + r)) + rl * (a + ah)) + ((t2 - h) + ah2)) + (p + tail);
+  if (!power && m == 1.0) {
+    return h + l;
+  }
+  const mh = lm_top(m);
+  const ht = lm_top(h);
+  const eh = mh * ht;
+  const el = ((m - mh) * ht + m * ((h - ht) + l)) + ml * h;
+  if (power) {
+    return lm_expt(eh, el, minus);
+  }
+  return eh + el;
+}
+function lm_exp(x) {
+  if (x != x) {
+    return x;
+  }
+  return lm_expt(x, 0.0, false);
+}
+// The logarithm of x times m + ml.
+function lm_logs(x, m, ml) {
+  if (x != x) {
+    return x;
+  }
+  if (x <= 0.0) {
+    if (x == 0.0) {
+      return -lm_make(0x7FF00000, 0);
+    }
+    return lm_make(0x7FF80000, 0);
+  }
+  if (lm_hi(x) >= 0x7FF00000) {
+    return x;
+  }
+  if (lm_hi(x) < 0x00100000) {
+    return lm_lnmul(x * 18014398509481984.0, -54, 0.0, m, ml, false, false);
+  }
+  return lm_lnmul(x, 0, 0.0, m, ml, false, false);
+}
+function lm_log(x) {
+  return lm_logs(x, 1.0, 0.0);
+}
+function lm_log2(x) {
+  return lm_logs(x, 1.4426950408889634, 2.0355273740931033e-17);
+}
+function lm_log10(x) {
+  return lm_logs(x, 0.4342944819032518, 1.098319650216765e-17);
+}
+// a ** n for a > 0 and n >= 1 as often squared as it takes, with twice the digits (1 over it with `under`); NaN or 0 where
+// that leaves the range of the numbers.
+function lm_whole_pow(a, n0, under) {
+  let n = n0;
+  let b = a;
+  let bl = 0.0;
+  let r = 0.0;
+  let rl = 0.0;
+  while (n > 0) {
+    const bt = lm_top(b);
+    const bu = b - bt;
+    if ((n & 1) != 0) {
+      if (r == 0.0) {
+        r = b;
+        rl = bl;
+      } else {
+        const rt = lm_top(r);
+        const ru = r - rt;
+        const p = r * b;
+        const e = ((((rt * bt - p) + rt * bu) + ru * bt) + ru * bu) + (r * bl + rl * b);
+        r = p + e;
+        rl = (p - r) + e;
+      }
+    }
+    n = n >> 1;
+    if (n > 0) {
+      const s = b * b;
+      const f = (((bt * bt - s) + (2.0 * bt) * bu) + bu * bu) + (2.0 * b) * bl;
+      b = s + f;
+      bl = (s - b) + f;
+    }
+  }
+  if (!(r > 1e-280 && r < 1.7976931348623157e+308)) {
+    return 0.0;
+  }
+  if (under && r > 1e+200) {
+    // So that the small parts of the quotient are numbers still
+    return lm_quotient(1.0, 0.0, r * lm_two(-200), rl * lm_two(-200)) * lm_two(-200);
+  }
+  if (under) {
+    return lm_quotient(1.0, 0.0, r, rl);
+  }
+  return r;
+}
+// x ** y, with the special cases of IEEE 754's pow.
+function lm_pow(x, y) {
+  if (y == 0.0 || x == 1.0) {
+    return 1.0;
+  }
+  if (x != x || y != y) {
+    return x + y;
+  }
+  if (y == 1.0) {
+    return x;
+  }
+  if (y == 2.0) {
+    return x * x;
+  }
+  const ax = Math.abs(x);
+  const ay = Math.abs(y);
+  // From 2^53 on every number is even
+  const whole = ay >= 9007199254740992.0 || Math.floor(ay) == ay;
+  const odd = whole && ay < 9007199254740992.0 && Math.floor(ay * 0.5) * 2.0 != ay;
+  const minus = odd && lm_hi(x) < 0;
+  if (ax == 0.0 || lm_hi(ax) >= 0x7FF00000) {
+    if ((ax == 0.0) == (y < 0.0)) {
+      return lm_sign_of(minus) * lm_make(0x7FF00000, 0);
+    }
+    return lm_sign_of(minus) * 0.0;
+  }
+  if (ax == 1.0 && whole) {
+    return lm_sign_of(minus);
+  }
+  if (x < 0.0 && !whole) {
+    return lm_make(0x7FF80000, 0);
+  }
+  if (whole && ay <= 1024.0) {
+    const w = lm_whole_pow(ax, lm_int(ay), y < 0.0);
+    if (w > 0.0) {
+      return lm_sign_of(minus) * w;
+    }
+  }
+  if (ay >= 18446744073709551616.0) {
+    if ((ax > 1.0) == (y > 0.0)) {
+      return lm_make(0x7FF00000, 0);
+    }
+    return 0.0;
+  }
+  if (ay < 2.7105054312137611e-20) {
+    return 1.0;
+  }
+  if (lm_hi(ax) < 0x00100000) {
+    return lm_lnmul(ax * 18014398509481984.0, -54, 0.0, y, 0.0, true, minus);
+  }
+  return lm_lnmul(ax, 0, 0.0, y, 0.0, true, minus);
+}
+// (ah + al) / (bh + bl), rounded once.
+function lm_quotient(ah, al, bh, bl) {
+  const q = ah / bh;
+  const qh = lm_top(q);
+  const ql = q - qh;
+  const th = lm_top(bh);
+  const tl = bh - th;
+  const rest = (((ah - qh * th) - qh * tl) - ql * th) - ql * tl;
+  return q + (rest + (al - q * bl)) / (bh + bl);
+}
+// sinh (way 0), cosh (1) and tanh (2).
+function lm_hyper(x, way) {
+  const a = Math.abs(x);
+  if (x != x) {
+    return x;
+  }
+  if (a < 1e-9) {
+    if (way == 1) {
+      return 1.0;
+    }
+    return x;
+  }
+  const z = a * a;
+  if (way == 0 && a < 0.35) {
+    return x + (x * z) * (0.16666666666666666 + z * (0.008333333333333333 + z * (0.0001984126984126984 + z * (2.7557319223985893e-06 + z * (2.505210838544172e-08 + z * (1.6059043836821613e-10 + z * 7.647163731819816e-13))))));
+  }
+  if (way == 2 && a < 0.125) {
+    return x + (x * z) * (-0.3333333333333333 + z * (0.13333333333333333 + z * (-0.05396825396825397 + z * (0.021869488536155203 + z * (-0.008863235529902197 + z * (0.003592128036572481 + z * (-0.0014558343870513183 + z * 0.000590027440945586)))))));
+  }
+  const sign = lm_sign_of(way != 1 && x < 0.0);
+  if (way == 2 && a > 22.0) {
+    return sign;
+  }
+  if (a > 711.0) {
+    return sign * lm_make(0x7FF00000, 0);
+  }
+  // e^a = s1 (1 + t1) and e^-a = s2 (1 + t2), halved
+  const shifted = a * 184.6649652337873 + 6755399441055744.0;
+  const k = lm_lo(shifted);
+  const kd = shifted - 6755399441055744.0;
+  const r = (a + kd * -0.005415212348111709) + kd * -1.2864023111638346e-14;
+  const i = k & 127;
+  const r2 = r * r;
+  const even = r2 * (0.49999999999996786 + r2 * 0.0416666808410674);
+  const odd = (r * r2) * (0.16666666666665886 + r2 * 0.008333335853059549);
+  const t1 = (lm_exp_t(2 * i + 1) + r) + (even + odd);
+  if (a > 22.0) {
+    const most = lm_exp_t(2 * i) * lm_two(((k - i) >> 7) - 2);
+    return (sign * (most + most * t1)) * 2.0;
+  }
+  const s1 = lm_exp_t(2 * i) * lm_two(((k - i) >> 7) - 1);
+  const j = (0 - k) & 127;
+  const s2 = lm_exp_t(2 * j) * lm_two(((0 - k - j) >> 7) - 1);
+  const t2 = (lm_exp_t(2 * j + 1) - r) + (even - odd);
+  const p1 = s1 * t1;
+  const p2 = s2 * t2;
+  const ch = s1 + s2;
+  const cl = ((s1 - ch) + s2) + (p1 + p2);
+  if (way == 1) {
+    return ch + cl;
+  }
+  const sh = s1 - s2;
+  const sl = ((s1 - sh) - s2) + (p1 - p2);
+  if (way == 0) {
+    return sign * (sh + sl);
+  }
+  return sign * lm_quotient(sh, sl, ch, cl);
+}
+function lm_sinh(x) {
+  return lm_hyper(x, 0);
+}
+function lm_cosh(x) {
+  return lm_hyper(x, 1);
+}
+function lm_tanh(x) {
+  return lm_hyper(x, 2);
+}
+// arcsin x for z = x^2 and arsinh x for z = -x^2, |x| up to 1/16.
+function lm_arc_small(x, z) {
+  if (Math.abs(z) < 1e-18) {
+    return x;
+  }
+  return x + (x * z) * (0.16666666666666666 + z * (0.075 + z * (0.044642857142857144 + z * (0.030381944444444444 + z * (0.022372159090909092 + z * (0.017352764423076924 + z * 0.01396484375))))));
+}
+// What to add to root = sqrt(s) for the root of s + sl.
+function lm_root_rest(s, sl, root) {
+  const h = lm_top(root);
+  const l = root - h;
+  return ((((s - h * h) - (2.0 * h) * l) - l * l) + sl) / (2.0 * root);
+}
+// ln(x + sqrt(x^2 + one)) for one = 1 and -1.
+function lm_arc_grown(x, one) {
+  if (x >= 268435456.0) {
+    return lm_lnmul(x, 1, (one * 0.25 / x) / x, 1.0, 0.0, false, false);
+  }
+  const xh = lm_top(x);
+  const xl = x - xh;
+  const p = x * x;
+  const pl = ((xh * xh - p) + (2.0 * xh) * xl) + xl * xl;
+  const s = p + one;
+  let sl = ((p - s) + one) + pl;
+  if (p < 1.0) {
+    sl = ((one - s) + p) + pl;
+  }
+  const root = Math.sqrt(s);
+  const rl = lm_root_rest(s, sl, root);
+  const h = x + root;
+  let l = ((x - h) + root) + rl;
+  if (root > x) {
+    l = ((root - h) + x) + rl;
+  }
+  return lm_lnmul(h, 0, l / h, 1.0, 0.0, false, false);
+}
+function lm_asinh(x) {
+  const a = Math.abs(x);
+  if (x != x || lm_hi(a) >= 0x7FF00000) {
+    return x;
+  }
+  if (a < 0.0625) {
+    return lm_arc_small(x, -(x * x));
+  }
+  return lm_sign_of(x < 0.0) * lm_arc_grown(a, 1.0);
+}
+function lm_acosh(x) {
+  if (x != x) {
+    return x;
+  }
+  if (x < 1.0) {
+    return lm_make(0x7FF80000, 0);
+  }
+  if (x == 1.0) {
+    return 0.0;
+  }
+  if (lm_hi(x) >= 0x7FF00000) {
+    return x;
+  }
+  return lm_arc_grown(x, -1.0);
+}
+function lm_atanh(x) {
+  const a = Math.abs(x);
+  if (x != x || a < 1e-9) {
+    return x;
+  }
+  if (a < 0.0625) {
+    const z = a * a;
+    return x + (x * z) * (0.3333333333333333 + z * (0.2 + z * (0.14285714285714285 + z * (0.1111111111111111 + z * (0.09090909090909091 + z * (0.07692307692307693 + z * (0.06666666666666667 + z * 0.058823529411764705)))))));
+  }
+  if (a >= 1.0) {
+    if (a == 1.0) {
+      return lm_sign_of(x < 0.0) * lm_make(0x7FF00000, 0);
+    }
+    return lm_make(0x7FF80000, 0);
+  }
+  // ln((1 + a) / (1 - a)) / 2
+  const u = 1.0 + a;
+  const ul = (1.0 - u) + a;
+  const d = 1.0 - a;
+  const dl = (1.0 - d) - a;
+  const q = u / d;
+  const qh = lm_top(q);
+  const ql = q - qh;
+  const dh = lm_top(d);
+  const dm = d - dh;
+  const rest = ((((u - qh * dh) - qh * dm) - ql * dh) - ql * dm) + (ul - q * dl);
+  return lm_sign_of(x < 0.0) * lm_lnmul(q, 0, rest / u, 0.5, 0.0, false, false);
+}
+// n quarter turns and `sign` times the angle s + sl.
+function lm_turned(s, sl, n, sign) {
+  if (n == 0.0) {
+    return s + sl;
+  }
+  const turn = n * 1.5707963267948966;
+  const h = turn + sign * s;
+  return h + (((turn - h) + sign * s) + (n * 6.123233995736766e-17 + sign * sl));
+}
+// n quarter turns and `sign` times the angle of the point (x0, y0), both 0 or more.
+function lm_angle(y0, x0, n0, sign0) {
+  let y = y0;
+  let x = x0;
+  let n = n0;
+  let sign = sign0;
+  if (y > x) {
+    y = x0;
+    x = y0;
+    n = n + sign;
+    sign = -sign;
+  }
+  // c = i/16 near y/x: arctan(y/x) = arctan c + arctan z, z = (y - c x) / (x + c y)
+  let q = y;
+  if (x != 1.0) {
+    q = y / x;
+  }
+  const i = lm_int(q * 16.0 + 0.5);
+  const c = (i) * 0.0625;
+  const xa = lm_top(x);
+  const ya = lm_top(y);
+  const u = (y - c * xa) - c * (x - xa);
+  const cy = c * y;
+  const d = x + cy;
+  const dl = ((x - d) + cy) + ((c * ya - cy) + c * (y - ya));
+  const one = 1.0 / d;
+  const z = u * one;
+  const zh = lm_top(z);
+  const zl = z - zh;
+  const dh = lm_top(d);
+  const dm = d - dh;
+  const rest = ((((u - zh * dh) - zh * dm) - zl * dh) - zl * dm) - z * dl;
+  const z2 = z * z;
+  const t = rest * one + (z * z2) * (-0.3333333333333333 + z2 * (0.2 + z2 * (-0.14285714285714285 + z2 * (0.1111111111111111 + z2 * (-0.09090909090909091 + z2 * 0.07692307692307693)))));
+  const a = lm_atan_t(2 * i);
+  const s = a + z;
+  return lm_turned(s, ((a - s) + z) + (lm_atan_t(2 * i + 1) + t), n, sign);
+}
+function lm_atan(x) {
+  const a = Math.abs(x);
+  if (x != x || a < 1e-9) {
+    return x;
+  }
+  if (a < 0.03125) {
+    const z = x * x;
+    return x + (x * z) * (-0.3333333333333333 + z * (0.2 + z * (-0.14285714285714285 + z * (0.1111111111111111 + z * (-0.09090909090909091 + z * 0.07692307692307693)))));
+  }
+  if (a > 1e17) {
+    return lm_sign_of(x < 0.0) * 1.5707963267948966;
+  }
+  return lm_sign_of(x < 0.0) * lm_angle(a, 1.0, 0.0, 1.0);
+}
+// The angle of the point (x, y), from -pi to pi.
+function lm_atan2(y, x) {
+  if (x != x || y != y) {
+    return x + y;
+  }
+  const sign = lm_sign_of(lm_hi(y) < 0);
+  const left = lm_hi(x) < 0;
+  let ax = Math.abs(x);
+  let ay = Math.abs(y);
+  const far = lm_hi(ax) >= 0x7FF00000;
+  if (lm_hi(ay) >= 0x7FF00000) {
+    if (far && left) {
+      return sign * 2.356194490192345;
+    }
+    if (far) {
+      return sign * 0.7853981633974483;
+    }
+    return sign * 1.5707963267948966;
+  }
+  const gap = (lm_hi(ay) >> 20) - (lm_hi(ax) >> 20);
+  if (ay == 0.0 || far || gap < -64) {
+    if (left) {
+      return sign * 3.141592653589793;
+    }
+    if (ay == 0.0 || far) {
+      return sign * 0.0;
+    }
+    return sign * (ay / ax);
+  }
+  if (ax == 0.0 || gap > 64) {
+    return sign * 1.5707963267948966;
+  }
+  // Away from the ends of the range, where the small parts would be lost
+  if (lm_hi(ay) >= 0x5F300000) {
+    ax = ax * lm_two(-700);
+    ay = ay * lm_two(-700);
+  }
+  if (lm_hi(ay) < 0x20000000) {
+    ax = ax * lm_two(500);
+    ay = ay * lm_two(500);
+  }
+  if (left) {
+    return sign * lm_angle(ay, ax, 2.0, -1.0);
+  }
+  return sign * lm_angle(ay, ax, 0.0, 1.0);
+}
+// arcsin and arccos of a from 0 to 1 (of -a with `minus`), by the smaller of a and sqrt(1 - a^2).
+function lm_arc(a, cosine, minus) {
+  if (a > 1.0) {
+    return lm_make(0x7FF80000, 0);
+  }
+  const ah = lm_top(a);
+  const al = a - ah;
+  const p = a * a;
+  const pl = ((ah * ah - p) + (2.0 * ah) * al) + al * al;
+  const s = 1.0 - p;
+  const sl = ((1.0 - s) - p) - pl;
+  let root = 0.0;
+  let rl = 0.0;
+  if (a < 1.0) {
+    root = Math.sqrt(s);
+    rl = lm_root_rest(s, sl, root);
+  }
+  // u = sin v and w = cos v, v up to pi/4
+  const near = a > root;
+  let u = a;
+  let ul = 0.0;
+  let w = root;
+  let wl = rl;
+  if (near) {
+    u = root;
+    ul = rl;
+    w = a;
+    wl = 0.0;
+  }
+  // b = i/32 near v: sin(v - b) = sin v cos b - cos v sin b
+  const u2 = u * u;
+  const g = (u + (u * u2) * (0.1667 + u2 * 0.105)) + 211106232532992.0;
+  const i = lm_lo(g);
+  const b = g - 211106232532992.0;
+  const sh = lm_trig_t(4 * i);
+  const sr = lm_trig_t(4 * i + 1);
+  const ch = lm_trig_t(4 * i + 2);
+  const cr = lm_trig_t(4 * i + 3);
+  const uh = lm_top(u);
+  const wh = lm_top(w);
+  const d = uh * ch - wh * sh;
+  const e = ((u - uh) * ch - (w - wh) * sh) + ((u * cr - w * sr) + (ul * ch - wl * sh));
+  const t = d + e;
+  const t2 = t * t;
+  const tl = ((d - t) + e) + (t * t2) * (0.16666666666666666 + t2 * (0.075 + t2 * (0.044642857142857144 + t2 * 0.030381944444444444)));
+  const v = b + t;
+  const vl = ((b - v) + t) + tl;
+  if (cosine == near) {
+    if (minus) {
+      return lm_turned(v, vl, 2.0, -1.0);
+    }
+    return v + vl;
+  }
+  if (minus) {
+    return lm_turned(v, vl, 1.0, 1.0);
+  }
+  return lm_turned(v, vl, 1.0, -1.0);
+}
+function lm_asin(x) {
+  const a = Math.abs(x);
+  if (x != x) {
+    return x;
+  }
+  if (a < 0.0625) {
+    return lm_arc_small(x, x * x);
+  }
+  return lm_sign_of(x < 0.0) * lm_arc(a, false, false);
+}
+function lm_acos(x) {
+  if (x != x) {
+    return x;
+  }
+  return lm_arc(Math.abs(x), true, x < 0.0);
+}
+// 24 bits of x times 24 bits of 2/pi, the pieces `at` places from the point, added up: below 2^50.
+function lm_pio2_piece(x0, x1, x2, at) {
+  let q = x0 * lm_pi_t(at);
+  if (at >= 1) {
+    q = q + x1 * lm_pi_t(at - 1);
+  }
+  if (at >= 2) {
+    q = q + x2 * lm_pi_t(at - 2);
+  }
+  return q;
+}
+// sin (way 0), cos (1) or tan (2) of n quarter turns and x + xl, |x| up to pi/4.
+function lm_trig_near(x, xl, way, n) {
+  const z = x * x;
+  const q = (way + n) & 3;
+  if (z < 0.000244140625) {
+    if (way == 2 && (n & 1) == 0) {
+      return x + (xl + (x * z) * (0.3333333333333333 + z * (0.13333333333333333 + z * (0.05396825396825397 + z * 0.021869488536155203))));
+    }
+    if (way != 2) {
+      let y = 0.0;
+      if ((q & 1) == 0) {
+        y = x + (xl * (1.0 - 0.5 * z) + (x * z) * (-0.16666666666666666 + z * (0.008333333333333333 + z * -0.0001984126984126984)));
+      } else {
+        const half = 0.5 * z;
+        const w = 1.0 - half;
+        y = w + (((1.0 - w) - half) + ((z * z) * (0.041666666666666664 + z * (-0.001388888888888889 + z * 2.48015873015873e-05)) - x * xl));
+      }
+      if (q >= 2) {
+        return -y;
+      }
+      return y;
+    }
+  }
+  const minus = lm_hi(x) < 0;
+  let a = x;
+  let b = xl;
+  if (minus) {
+    a = -x;
+    b = -xl;
+  }
+  // a = i/32 + t, by a number so large that its last place is 1/32; t = th + tl, th a multiple of 2^-33. The table
+  // has sin and cos of i/32, each as 26 bits and the rest
+  const g = a + 211106232532992.0;
+  const i = lm_lo(g);
+  const t = a - (g - 211106232532992.0);
+  const th = (t + 786432.0) - 786432.0;
+  const tl = t - th;
+  const t2 = t * t;
+  const st = (t * t2) * (-0.16666666666666666 + t2 * (0.008333333333333333 + t2 * -0.0001984126984126984));
+  const ct = t2 * (-0.5 + t2 * (0.041666666666666664 + t2 * -0.001388888888888889));
+  const sh = lm_trig_t(4 * i);
+  const sl = lm_trig_t(4 * i + 1);
+  const ch = lm_trig_t(4 * i + 2);
+  const cl = lm_trig_t(4 * i + 3);
+  const sin = sh + sl;
+  const cos = ch + cl;
+  let s = 0.0;
+  let sr = 0.0;
+  if (way == 2 || (q & 1) == 0) {
+    const p = ch * th;
+    s = sh + p;
+    sr = ((sh - s) + p) + (sl + ((ch * tl + cl * t) + ((cos * st + sin * ct) + b * (cos - sin * t))));
+    if (way != 2) {
+      return lm_sign_of(minus != (q >= 2)) * (s + sr);
+    }
+  }
+  const m = sh * th;
+  const c = ch - m;
+  const cr = ((ch - c) - m) + (cl - ((sh * tl + sl * t) + ((sin * st - cos * ct) + b * (sin + cos * t))));
+  if (way != 2) {
+    return lm_sign_of(q >= 2) * (c + cr);
+  }
+  if ((n & 1) == 0) {
+    return lm_sign_of(minus) * lm_quotient(s, sr, c, cr);
+  }
+  // (next to 0 all of the sine may be in the second part)
+  const s2 = s + sr;
+  return lm_sign_of(!minus) * lm_quotient(c, cr, s2, (s - s2) + sr);
+}
+// sin, cos or tan of x from 2^21 on, less the nearest multiple of pi/2 by M. Payne and R. Hanek's way: only the bits of
+// 2/pi that matter are used.
+function lm_trig_far(x, way) {
+  const a = Math.abs(x);
+  const ha = lm_hi(a);
+  // a = (x0 + x1 / 2^24 + x2 / 2^48) 2^e
+  const e = (ha >> 20) - 1046;
+  const z0 = lm_make(ha - (e << 20), lm_lo(a));
+  const x0 = Math.floor(z0);
+  const z1 = (z0 - x0) * 16777216.0;
+  const x1 = Math.floor(z1);
+  const x2 = (z1 - x1) * 16777216.0;
+  // The pieces before `at` are whole multiples of 8 quarter turns
+  let at = 0;
+  while (e - 24 * (at + 1) >= 3) {
+    at = at + 1;
+  }
+  const unit = lm_two(e - 24 * (at + 1));
+  // Eight pieces as digits of 24 bits
+  const small = 5.9604644775390625e-08;
+  const q7 = lm_pio2_piece(x0, x1, x2, at + 7);
+  const c7 = Math.floor(q7 * small);
+  const q6 = lm_pio2_piece(x0, x1, x2, at + 6) + c7;
+  const c6 = Math.floor(q6 * small);
+  const q5 = lm_pio2_piece(x0, x1, x2, at + 5) + c6;
+  const c5 = Math.floor(q5 * small);
+  const q4 = lm_pio2_piece(x0, x1, x2, at + 4) + c5;
+  const c4 = Math.floor(q4 * small);
+  const q3 = lm_pio2_piece(x0, x1, x2, at + 3) + c4;
+  const c3 = Math.floor(q3 * small);
+  const q2 = lm_pio2_piece(x0, x1, x2, at + 2) + c3;
+  const c2 = Math.floor(q2 * small);
+  const q1 = lm_pio2_piece(x0, x1, x2, at + 1) + c2;
+  const c1 = Math.floor(q1 * small);
+  const q0 = lm_pio2_piece(x0, x1, x2, at) + c1;
+  const w = q0 * unit;
+  const t = (w - 8.0 * Math.floor(w * 0.125)) + ((q1 - c1 * 16777216.0) * unit) * small;
+  const n = Math.floor(t + 0.5);
+  const turns = lm_int(n) & 3;
+  // What is left, from -1/2 to 1/2 quarter turns: f1 + p2 + p3 + p4, each exact
+  const f1 = t - n;
+  const s48 = (unit * small) * small;
+  const p2 = ((q2 - c2 * 16777216.0) * 16777216.0 + (q3 - c3 * 16777216.0)) * (s48 * small);
+  const s96 = (s48 * small) * small;
+  const p3 = ((q4 - c4 * 16777216.0) * 16777216.0 + (q5 - c5 * 16777216.0)) * (s96 * small);
+  const s144 = (s96 * small) * small;
+  const p4 = ((q6 - c6 * 16777216.0) * 16777216.0 + (q7 - c7 * 16777216.0)) * (s144 * small);
+  const g1 = p3 + p4;
+  const g1l = (p3 - g1) + p4;
+  const g2 = f1 + p2;
+  const v2 = g2 - f1;
+  const g2l = (f1 - (g2 - v2)) + (p2 - v2);
+  const g3 = g2 + g1;
+  const v3 = g3 - g2;
+  const g3l = (g2 - (g3 - v3)) + (g1 - v3);
+  const l0 = g3l + (g2l + g1l);
+  const fh = g3 + l0;
+  const fl = (g3 - fh) + l0;
+  // Times pi/2
+  const fa = lm_top(fh);
+  const fb = fh - fa;
+  const p = fh * 1.5707963267948966;
+  const pl = (((fa * 1.5707963109016418 - p) + fa * 1.5893254712295857e-08) + fb * 1.5707963109016418) + fb * 1.5893254712295857e-08;
+  const l = pl + (fh * 6.123233995736766e-17 + fl * 1.5707963267948966);
+  const y = p + l;
+  const yl = (p - y) + l;
+  if (x < 0.0) {
+    return lm_trig_near(-y, -yl, way, (4 - turns) & 3);
+  }
+  return lm_trig_near(y, yl, way, turns);
+}
+function lm_trig(x, way) {
+  const size = lm_hi(x) & 0x7FFFFFFF;
+  if (size >= 0x7FF00000) {
+    return lm_make(0x7FF80000, 0);
+  }
+  if (size < 0x3E000000) {
+    if (way == 1) {
+      return 1.0;
+    }
+    return x;
+  }
+  if (size <= 0x3FE921FB) {
+    return lm_trig_near(x, 0.0, way, 0);
+  }
+  if (size >= 0x41400000) {
+    return lm_trig_far(x, way);
+  }
+  // x less n pi/2, in pieces whose products with n are exact: a, then b + bl, then c + cl
+  const near = x * 0.6366197723675814 + 6755399441055744.0;
+  const n = near - 6755399441055744.0;
+  const a = x - n * 1.5707963267341256;
+  const w = n * 6.077100506303966e-11;
+  const b = a - w;
+  const bv = a - b;
+  const bl = (bv - w) + (a - (b + bv));
+  const v = n * 2.0222662487111665e-21;
+  const c = b - v;
+  const cv = b - c;
+  const cl = (cv - v) + (b - (c + cv));
+  const l = (bl + cl) - n * 8.4784276603689e-32;
+  if (Math.abs(c) < 1e-6) {
+    // So much went that l is not small next to what is left
+    const y = c + l;
+    return lm_trig_near(y, (c - y) + l, way, lm_lo(near) & 3);
+  }
+  return lm_trig_near(c, l, way, lm_lo(near) & 3);
+}
+function lm_sin(x) {
+  return lm_trig(x, 0);
+}
+function lm_cos(x) {
+  return lm_trig(x, 1);
+}
+function lm_tan(x) {
+  return lm_trig(x, 2);
+}
+function lm_cbrt(x) {
+  if (x != x || x == 0.0 || lm_hi(Math.abs(x)) >= 0x7FF00000) {
+    return x;
+  }
+  let a = Math.abs(x);
+  let scale = lm_sign_of(x < 0.0);
+  // Away from the ends of the range, where parts of a would be lost
+  if (lm_hi(a) < 0x07B00000) {
+    a = a * lm_two(300);
+    scale = scale * lm_two(-100);
+  }
+  if (lm_hi(a) >= 0x7E000000) {
+    a = a * lm_two(-300);
+    scale = scale * lm_two(100);
+  }
+  // A third of the exponent, then a polynomial: 20 bits (its numbers are those of FreeBSD's s_cbrt.c)
+  const g = lm_make(lm_int((lm_hi(a)) * 0.3333333333333333) + 715094163, 0);
+  const r = (g * g) * (g / a);
+  const g2 = g * ((1.87595182427177 + r * (-1.8849797954337717 + r * 1.6214297201053545)) + ((r * r) * r) * (-0.758397934778766 + r * 0.14599619288661245));
+  const t = lm_make(lm_hi(g2) + ((lm_lo(g2) >> 31) & 1), 0);
+  // Halley's step, with a / t^2 in two parts
+  const s = t * t;
+  const q = a / s;
+  const qh = lm_top(q);
+  const ql = q - qh;
+  const sh = lm_top(s);
+  const sl = s - sh;
+  const rest = (((a - qh * sh) - qh * sl) - ql * sh) - ql * sl;
+  return scale * (t + t * (((q - t) + rest / s) / ((t + t) + q)));
+}
+function lm_hypot(x, y) {
+  let a = Math.abs(x);
+  let b = Math.abs(y);
+  if (lm_hi(a) >= 0x7FF00000 || lm_hi(b) >= 0x7FF00000) {
+    if (a == lm_make(0x7FF00000, 0) || b == lm_make(0x7FF00000, 0)) {
+      return lm_make(0x7FF00000, 0);
+    }
+    return a + b;
+  }
+  if (a < b) {
+    const other = a;
+    a = b;
+    b = other;
+  }
+  if (b == 0.0 || (lm_hi(a) >> 20) - (lm_hi(b) >> 20) > 60) {
+    return a + b;
+  }
+  let scale = 1.0;
+  if (lm_hi(a) >= 0x5F300000) {
+    a = a * lm_two(-600);
+    b = b * lm_two(-600);
+    scale = lm_two(600);
+  }
+  if (lm_hi(b) < 0x23D00000) {
+    a = a * lm_two(600);
+    b = b * lm_two(600);
+    scale = lm_two(-600);
+  }
+  const ah = lm_top(a);
+  const al = a - ah;
+  const bh = lm_top(b);
+  const bl = b - bh;
+  const p = a * a;
+  const pl = ((ah * ah - p) + (2.0 * ah) * al) + al * al;
+  const q = b * b;
+  const ql = ((bh * bh - q) + (2.0 * bh) * bl) + bl * bl;
+  const s = p + q;
+  const root = Math.sqrt(s);
+  return scale * (root + lm_root_rest(s, ((p - s) + q) + (pl + ql), root));
+}
+// Math: end

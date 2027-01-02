@@ -18,10 +18,12 @@ import { sendObjectFn, sendClassDef } from "./cgen_tasks.av"
 import { fitsInstance } from "./check_genifaces.av"
 import { typeDepth, MAX_TYPE_DEPTH } from "./check_growth.av"
 import { quietCode, quietExpr } from "./cgen_growth.av"
+import { needsPlace, withoutFrame } from "./cgen_places.av"
+import * as facts from "./facts.av"
 import { CAUGHT_PREFIX, CHANNEL_TYPE, TASK_TYPE, OR_TYPE } from "./ast.av"
 import { sizeText } from "./interp.av"
 import { Arm, UnOp, exprAny, refPlace, REF } from "./ast.av"
-import { isSubclass, fits, heldAlike, asmChanges, EXTERN_SYMBOL, externSymbol, TO_FNPTR, FNPTR_AT, OFFSET_OF, BYTES, textBytes, unify, stdTy, STR_METHODS } from "./check.av"
+import { isSubclass, fits, heldAlike, asmChanges, EXTERN_SYMBOL, externSymbol, TO_FNPTR, FNPTR_AT, OFFSET_OF, BYTES, textBytes, chosenTypes, unify, stdTy, STR_METHODS } from "./check.av"
 import { escapeDebug, floatDebug } from "./dump.av"
 import { lambdaKey, MAIN_TASK } from "./check_tasks.av"
 import { isHiddenField } from "./check_genops.av"
@@ -40,9 +42,14 @@ import * as fw from "./firmware.av"
 import { atLeast } from "./fix.av"
 import { removedSpelling } from "./diag.av"
 
+// The C of a 32-bit result cut down to `k` (`AV_S8`, `AV_S16`: aevium_rt.h).
+function narrow(k: NumKind, c: string): string => if (k == NumKind.I8) { `AV_S8(${c})` } else if (k == NumKind.I16) { `AV_S16(${c})` } else { `((${numCtype(k)})(${c}))` }
+
 function rtText(which: string): string {
     switch (which) {
-        case "rt": return text.fromBytes(embedBytes("../runtime/aevium_rt.h"))
+        case "rt": return text.fromBytes(embedBytes("../runtime/aevium_rt.h")).replaceAll("/* (here: aevium_math.h) */\n", rt("math"))
+        // The functions of `Math`, the same on every target (tools/maths/generate.av)
+        case "math": return text.fromBytes(embedBytes("../runtime/aevium_math.h"))
         case "free": return text.fromBytes(embedBytes("../runtime/aevium_free.h"))
         // The case tables of `toUpperCase` / `toLowerCase` (generated: `cgen_case.av`); hosted programs only.
         case "case": return text.fromBytes(embedBytes("../runtime/aevium_case.h"))
@@ -346,6 +353,11 @@ export function setDebugBuild(on: boolean) {
     DEBUG_ASKED = on
 }
 // The optimization flag for a gcc / clang / zig cc command line.
+// The most expressions of a loop that is written twice, with and without its index checks (`Gen.planned`).
+const MOST_COPIED = 400
+// Every index checked where it stands, to compare with.
+const NO_FACTS = process.env("AEVIUM_C_NO_FACTS") != null
+
 function optFlag(): string => if (RELEASE) { "-O3" } else { "-O2" }
 
 // Are `T || Error` values held without a box?
@@ -387,6 +399,11 @@ class FnptrMl {
         proto: string
         body: string
     }
+}
+
+// An array read once before a loop: the C variables with its elements and its length, the C type of an element.
+class Held {
+    declare { data: string, count: string, ct: string }
 }
 
 export class Gen {
@@ -495,6 +512,12 @@ export class Gen {
         prog: Program || null = null
         // The code that leaves every array as long as it is (cgen_growth.av), worked out at the first need
         quiet: Set<string> || null = null
+        // What is known of the loops around this place (facts.av): arrays read once, by `facts.baseKey`, and the
+        // indexes that need no check; `plainCopy`: inside the copy of a loop whose tests have failed
+        facts: facts.Facts || null = null
+        held: Map<string, Held> = new Map()
+        cleared: Set<integer> = new Set()
+        plainCopy: boolean = false
         // The next method body gets its object as an `AvRef` (`placed`)
         placedNext: boolean = false
         // For `recv?.method()`: the receiver, already checked for null (C expression and type).
@@ -558,10 +581,7 @@ export class Gen {
         }
         self.line(d)
     }
-    function at(sp: Span): string {
-        const (l, c) = self.sources.get(sp.file).lineCol(sp.lo)
-        return `AV_AT(${self.site(sp.file, l, c)})`
-    }
+    function at(sp: Span): string => `AV_AT(${self.siteAt(sp)})`
     // The row of `av_sites` for a place of the frame being written (`frameFn`): a frame records only this
     // number (aevium_rt.h `AvFrame`).
     function site(file: integer, l: integer, c: integer): integer {
@@ -687,8 +707,10 @@ export class Gen {
     // into one.
     function sizedOptHelpers(k: NumKind): (string, string) {
         const ct = numCtype(k)
-        const eq = `av_opt_eq_${ct}`
-        const from = `av_any_opt_${ct}`
+        // (`float` there is the name of a `number`)
+        const name = if (k.isFloat()) { "f32" } else { ct }
+        const eq = `av_opt_eq_${name}`
+        const from = `av_any_opt_${name}`
         if (!self.fmtNames.has(eq)) {
             self.fmtNames.set(eq, "")
             const conv = if (k.isFloat()) { "(float)av_any_to_float(j)" } else { `(${ct})av_any_to_int(j)` }
@@ -1269,7 +1291,7 @@ export class Gen {
         if (ret is Ty.Void) {
             self.line("AV_LEAVE();")
         }
-        const body = self.lines
+        const body = if (debugLines()) { self.lines } else { withoutFrame(self.lines) }
         self.lines = []
         self.scopes = self.scopes.slice(0, savedScopes)
         self.frameFn = savedFrameFn
@@ -1478,8 +1500,10 @@ export class Gen {
 
     // Declares local `name` (declared at `decl`) with initial value `init`; variables captured by a lambda go
     // into a heap box.
-    function local(name: string, decl: Span, ty: Ty, init: string) {
+    function local(name: string, decl: Span, ty: Ty, init0: string) {
         const ct = self.cty(ty)
+        // A variable of a generator, set when its `let` is reached: a value starts with nothing in it
+        const init = if (init0 == "NULL" && self.isValue(ty)) { `(${ct}){0}` } else { init0 }
         const c = self.bind(name)
         if (self.boxed.has(spanKey(decl))) {
             // The value is computed after the box is made, and may make blocks itself: the barrier
@@ -3744,6 +3768,8 @@ export class Gen {
         } else if (ft is Ty.Nullable(inner) && (inner is Ty.Int || inner is Ty.Float || inner is Ty.Bool || inner is Ty.Str)) {
             const fk = if (inner is Ty.Int) { "int" } else if (inner is Ty.Float) { "float" } else if (inner is Ty.Bool) { "bool" } else { "str" }
             return `av_opt_eq_${fk}(${x}, ${y})`
+        } else if (ft is Ty.Nullable(inner) && inner is Ty.Num(k)) {
+            return `${self.sizedOptHelpers(k).0}(${x}, ${y})`
         } else if (ft is Ty.Struct(s) && self.info.valueTypes.has(s)) {
             // A `value class` value is a C struct: field by field, `valueEqTy`
             self.valueEqTy(s)
@@ -3767,8 +3793,8 @@ export class Gen {
     function byAnyRule(t: Ty): boolean {
         const plain = nonNullTy(t)
         let fits = false
-        if (plain is Ty.Array(x)) {
-            fits = !self.isValue(x)
+        if (plain is Ty.Array) {
+            fits = true
         } else if (plain is Ty.App(n, _)) {
             fits = isTuple(n) || n == "Map" || n == "Set"
         } else if (plain is Ty.Struct(c)) {
@@ -3839,10 +3865,17 @@ export class Gen {
             self.srcLine(t.span)
             // The last expression of a block is a statement to the reader
             const at = self.at(t.span)
+            const from = self.lines.length
             self.line(`${at};`)
             self.exprInto(t, sink)
+            self.dropPlace(from)
         }
         self.scopes.pop()
+    }
+
+    // Takes back the `AV_AT` at line `at` when nothing since then can read it.
+    function dropPlace(at: integer) {
+        if (!debugLines() && !needsPlace(self.lines, at + 1)) { self.lines[at] = "" }
     }
 
     function braced(b: Block, sink: Sink) {
@@ -3930,7 +3963,113 @@ export class Gen {
     function stmt(s: Stmt) {
         self.srcLine(s.span())
         const at = self.at(s.span())
+        const from = self.lines.length
         self.line(`${at};`)
+        if (!self.planned(s)) { self.stmtInner(s) }
+        self.dropPlace(from)
+    }
+
+    // A loop with what facts.av knows of it: its arrays read once before it, and, when the tests made there come out
+    // true, a copy without the checks they make needless. False (and nothing written): any other statement.
+    function planned(s: Stmt): boolean {
+        if (!(s.kind is StmtKind.For || s.kind is StmtKind.CFor || s.kind is StmtKind.While)) { return false }
+        if (debugLines() || nativeOpts().freestanding || NO_FACTS) { return false }
+        if (self.facts == null) { self.facts = facts.Facts.create(self.prog!, self.info, self.sources) }
+        const plan = self.facts!.plan(s, self.cleared)
+        if (plan == null) { return false }
+        const fresh: (string, string, Held)[] = []
+        for (const b of plan.bases) {
+            if (self.held.has(b.key)) { continue }
+            const ct = self.elementC(self.ty(b.expr))
+            if (ct == null) { return false }
+            fresh.push((b.key, self.fresh("a"), Held { data: self.fresh("d"), count: self.fresh("n"), ct: ct }))
+        }
+        // Two copies of a large loop cost more room than the checks cost time
+        const two = plan.tests.length > 0 || plan.within.length > 0
+        const clears = plan.reasons.length > 0 && (!two || (!self.plainCopy && plan.size <= MOST_COPIED))
+        if (fresh.length == 0 && !clears) { return false }
+        self.line("{")
+        self.indent += 1
+        for (const (key, arr, h) of fresh) {
+            const b = plan.bases.find((x) => x.key == key)!
+            self.line(`AvArr* ${arr} = ${self.expr(b.expr)};`)
+            // (a field or a top-level variable may not be set yet: then the loop reads nothing of it)
+            self.line(`${h.ct}* ${h.data} = ${arr} ? (${h.ct}*)${arr}->data : 0; int64_t ${h.count} = ${arr} ? ${arr}->len : 0;`)
+        }
+        for (const (key, _, h) of fresh) { self.held.set(key, h) }
+        if (clears) {
+            if (facts.logs()) {
+                for (const r of plan.reasons) { process.printErr(`facts: ${self.frameFn}: ${facts.shown(r)}`) }
+            }
+            if (two) {
+                self.line(`if (${self.testsC(plan)}) {`)
+                self.indent += 1
+            }
+            for (const r of plan.reasons) { self.cleared.add(r.at.id) }
+            self.stmtInner(s)
+            for (const r of plan.reasons) { self.cleared.delete(r.at.id) }
+            if (two) {
+                self.indent -= 1
+                self.line("} else {")
+                self.indent += 1
+                self.plainCopy = true
+                self.stmtInner(s)
+                self.plainCopy = false
+                self.indent -= 1
+                self.line("}")
+            }
+        } else {
+            self.stmtInner(s)
+        }
+        for (const (key, _, _) of fresh) { self.held.delete(key) }
+        self.indent -= 1
+        self.line("}")
+        return true
+    }
+
+    // The tests of a plan as a C condition.
+    function testsC(plan: facts.Plan): string {
+        const factor = (f: facts.Factor): string => {
+            switch (f) {
+                case facts.Factor.Length(k): return self.held.get(k)!.count
+                case facts.Factor.Value(e): return `(int64_t)(${self.expr(e)})`
+            }
+        }
+        const all: string[] = []
+        for (const f of plan.within) { all.push(`AV_WITHIN(${factor(f)})`) }
+        for (const t of plan.tests) {
+            const parts = t.terms.map((m) => `${m.times} * ${m.of.map(factor).join(" * ")}`)
+            parts.push(`INT64_C(${t.add})`)
+            all.push(`${parts.join(" + ")} >= 0`)
+        }
+        return all.join(" && ")
+    }
+
+    // The C type of the elements of an array of type `t`, when it is known to be what the array was made with.
+    function elementC(t: Ty): string || null {
+        if (nonNullTy(self.sub(t)) is Ty.Array(x)) {
+            const st = self.sub(x)
+            if (!(st is Ty.Never || st is Ty.Void || st is Ty.Err || st is Ty.Infer || st is Ty.Param || st is Ty.Null)) { return self.cty(st) }
+        }
+        return null
+    }
+
+    // `base[idx]` of an array read once before the loop; null: another one.
+    function heldAt(e: Expr, base: Expr, idx: Expr): string || null {
+        if (self.held.size == 0) { return null }
+        const h = self.held.get(facts.baseKey(self.info, base))
+        if (h == null || h.ct != self.cty(self.ty(e))) { return null }
+        const i = self.expr(idx)
+        if (self.cleared.has(e.id)) { return `${h.data}[${i}]` }
+        return `${h.data}[av_ck(&av__f, ${self.siteAt(e.span)}, ${h.count}, ${i})]`
+    }
+
+    function siteAt(sp: Span): integer {
+        const (l, c) = self.sources.get(sp.file).lineCol(sp.lo)
+        return self.site(sp.file, l, c)
+    }
+
+    function stmtInner(s: Stmt) {
         switch (s.kind) {
             case StmtKind.Let(id: id, mutable: mutable, name: name, value: value):
                 self.stmtLet(id, mutable, name, value)
@@ -4129,7 +4268,7 @@ export class Gen {
         // A plain local is read where it is written, unless the value has statements that may change it
         const valueStmts = hasStmts(value)
         for (const p of parts) {
-            if (self.constant(p)) {
+            if (self.constant(p) || (self.held.size > 0 && self.held.has(facts.baseKey(self.info, p)))) {
                 continue
             }
             const c = self.expr(p)
@@ -4143,9 +4282,12 @@ export class Gen {
             self.pre.set(p.id, t)
             pinned.push(p.id)
         }
+        const runs = self.hasEffects(value)
+        // `xs[i].f = f()`: a missing element stops before `f()` runs
+        if (runs && holder.kind is ExprKind.Index && !(target.kind is ExprKind.Index)) { self.line(`(void)&(${self.lvalue(holder)});`) }
         let v = if (op == null) { self.exprAs(value, place) } else { self.expr(value) }
         // Computed before the target is read or its element looked up
-        if ((op != null || target.kind is ExprKind.Index) && self.hasEffects(value)) {
+        if ((op != null || holder.kind is ExprKind.Index) && runs) {
             const vt = if (op == null) { place } else { self.ty(value) }
             const t = self.fresh("s")
             self.storage.set(t, vt)
@@ -4633,26 +4775,22 @@ export class Gen {
             return fe!
         }
         if (target.kind is ExprKind.Index(base, idx)) {
-            const et = self.ty(target)
-            const ct = self.cty(et)
+            const once = self.heldAt(target, base, idx)
+            if (once != null) { return once }
             const b = self.expr(base)
             const i = self.expr(idx)
-            return `(*(${ct}*)(${self.at(target.span)}, ${self.arrAt(self.ty(base), et, b, i)}))`
+            return self.arrAt(target.span, self.ty(base), self.ty(target), b, i)
         }
         return self.expr(target)
     }
 
-    // The address of element `i` of array `b` (a `T[]`, elements of type `et`): `av_arr_atz` with the
-    // element's `sizeof` when the C type is known, else `av_arr_at`.
-    function arrAt(bt: Ty, et: Ty, b: string, i: string): string {
-        // The array's own element type: what its `esz` was made from
-        if (nonNullTy(self.sub(bt)) is Ty.Array(x)) {
-            const st = self.sub(x)
-            if (!(st is Ty.Never || st is Ty.Void || st is Ty.Err || st is Ty.Infer || st is Ty.Param || st is Ty.Null) && self.cty(st) == self.cty(self.sub(et))) {
-                return `av_arr_atz(${b}, ${i}, sizeof(${self.cty(st)}))`
-            }
-        }
-        return `av_arr_at(${b}, ${i})`
+    // Element `i` of array `b` (a `T[]`, elements of type `et`), at `sp`: `av_arr_atk` with the element's `sizeof` when
+    // the C type is known, else `av_arr_at`.
+    function arrAt(sp: Span, bt: Ty, et: Ty, b: string, i: string): string {
+        const ct = self.cty(et)
+        const st = self.elementC(bt)
+        if (st != null && st == self.cty(self.sub(et))) { return `(*(${ct}*)av_arr_atk(&av__f, ${self.siteAt(sp)}, ${b}, ${i}, sizeof(${st})))` }
+        return `(*(${ct}*)(${self.at(sp)}, av_arr_at(${b}, ${i})))`
     }
 
     function checkedCast(e: Expr): boolean => self.info.casts.has(e.id) && !self.raw.has(e.id) && self.messageTy(e) == null
@@ -5222,6 +5360,8 @@ export class Gen {
                 if (self.fixedElementOk(e)) {
                     return self.fixedElement(e) ?? ""
                 }
+                const once = self.heldAt(e, base, idx)
+                if (once != null) { return once }
                 const b = self.expr(base)
                 const i = self.expr(idx)
                 const at = self.at(e.span)
@@ -5233,8 +5373,7 @@ export class Gen {
                     const i2 = self.coerce(self.ty(idx), Ty.Dyn, i)
                     return `(${at}, av_dyn_index(${b}, ${i2}))`
                 }
-                const ct = self.cty(et)
-                return `(*(${ct}*)(${at}, ${self.arrAt(bt, et, b, i)}))`
+                return self.arrAt(e.span, bt, et, b, i)
             case ExprKind.Field(base, f): return self.fieldExpr(base, f)
             case ExprKind.If(cond, then, els): return self.ifExpr(e, cond, then, els)
             case ExprKind.Block(b):
@@ -5481,7 +5620,7 @@ export class Gen {
                 if (xt is Ty.Num(k)) {
                     if (k == NumKind.U64) { return `(UINT64_C(0) - ${c})` }
                     if (k == NumKind.USize) { return `((uintptr_t)0 - ${c})` }
-                    if (!k.isFloat()) { return `((${numCtype(k)})(0u - (uint32_t)(${c})))` }
+                    if (!k.isFloat()) { return narrow(k, `0u - (uint32_t)(${c})`) }
                 }
                 return `(-${c})`
             case UnOp.Not: return `(!${c})`
@@ -5634,8 +5773,8 @@ export class Gen {
             }
         }
         const r = self.binop(op, self.ty(a), self.ty(b), ac, bc)
-        if ((op == BinOp.Div || op == BinOp.Rem) && self.ty(a) is Ty.Int) {
-            return `(${self.at(e.span)}, ${r})`
+        if (r.includes("av_idiv(") || r.includes("av_irem(") || r.includes("av_udiv(") || r.includes("av_urem(")) {
+            if (op == BinOp.Div || op == BinOp.Rem) { return `(${self.at(e.span)}, ${r})` }
         }
         return r
     }
@@ -5958,14 +6097,14 @@ export class Gen {
             if (op == BinOp.Div && k.wide()) { return `((${numCtype(k)})av_udiv(${a}, ${b}))` }
             if (op == BinOp.Rem && k.wide()) { return `((${numCtype(k)})av_urem(${a}, ${b}))` }
             if ((op == BinOp.Add || op == BinOp.Sub || op == BinOp.Mul) && !k.isFloat() && !k.wide()) {
-                return `((${numCtype(k)})((uint32_t)(${a}) ${op.symbol()} (uint32_t)(${b})))`
+                return narrow(k, `(uint32_t)(${a}) ${op.symbol()} (uint32_t)(${b})`)
             }
             if ((op == BinOp.Div || op == BinOp.Rem) && !k.isFloat()) {
                 return `((${numCtype(k)})av_${if (op == BinOp.Div) { "idiv" } else { "irem" }}((int64_t)(${a}), (int64_t)(${b})))`
             }
         }
         if (op == BinOp.Pow && ta is Ty.Int) { return `av_ipow(${a}, ${b})` }
-        if (op == BinOp.Pow) { return `pow(${a}, ${b})` }
+        if (op == BinOp.Pow) { return `av_lm_pow(${a}, ${b})` }
         if (op == BinOp.Coalesce) { return a }
         if (ta is Ty.Str) {
             if (op == BinOp.Eq) { return `av_str_eq(${a}, ${b})` }
@@ -6081,6 +6220,7 @@ export class Gen {
     function genericCall(e: Expr, callee: Expr, args: Arg[], name: string): string {
         const sig = self.info.fns.get(name)!.copy()
         const map: Map<string, Ty> = new Map()
+        chosenTypes(self.info, e.id, map, (t) => self.sub(t))
         for (let i = 0; i < sig.params.length; i++) {
             if (i < args.length) {
                 unify(sig.params[i].1, self.ty(args[i].value), map)
@@ -6190,25 +6330,23 @@ export class Gen {
     function stdText(e: Expr, f: StdFn, tys: Ty[], cs: string[]): string || null {
         const at = self.at(e.span)
         const a = (i: integer): string => if (i < cs.length) { cs[i] } else { "0" }
-        // A freestanding program has no C library: its own routines, `av_lm_...` of aevium_free.h
-        const lm = (m: string): string => if (nativeOpts().freestanding && !(m == "sqrt" || m == "floor" || m == "ceil" || m == "round")) { `av_lm_${m}` } else { m }
         const name = f.name
         if (f.module == "math") {
             switch (name) {
-                // hosted: `av_cbrt` of aevium_rt.h, the C library's cbrt rounded to the nearest double
-                case "cbrt": return if (nativeOpts().freestanding) { `av_lm_cbrt(${a(0)})` } else { `av_cbrt(${a(0)})` }
-                case "sin": case "cos": case "tan": case "asin": case "acos": case "atan": case "exp": case "log2": case "log10": case "sqrt": case "floor": case "ceil": case "round": case "trunc":
+                // aevium_math.h: no C library's, whose last digits differ
+                case "sin": case "cos": case "tan": case "asin": case "acos": case "atan": case "exp": case "log": case "log2": case "log10": case "cbrt":
                 case "sinh": case "cosh": case "tanh": case "asinh": case "acosh": case "atanh":
-                    return `${lm(name)}(${a(0)})`
+                    return `av_lm_${name}(${a(0)})`
+                case "sqrt": case "floor": case "ceil": case "round": return `${name}(${a(0)})`
+                case "trunc": return `${if (nativeOpts().freestanding) { "av_lm_trunc" } else { "trunc" }}(${a(0)})`
                 case "gcd": case "lcm": return `av_${name}(${a(0)}, ${a(1)})`
                 case "powMod": return `(${at}, av_pow_mod(${a(0)}, ${a(1)}, ${a(2)}))`
-                case "log": return `${lm("log")}(${a(0)})`
                 case "abs": return `fabs(${a(0)})`
-                case "pow": return `pow(${a(0)}, ${a(1)})`
+                case "pow": return `av_lm_pow(${a(0)}, ${a(1)})`
                 case "min": return `av_fminnum(${a(0)}, ${a(1)})`
                 case "max": return `av_fmaxnum(${a(0)}, ${a(1)})`
                 case "random": return "av_secure_random()"
-                case "atan2": case "hypot": return `${lm(name)}(${a(0)}, ${a(1)})`
+                case "atan2": case "hypot": return `av_lm_${name}(${a(0)}, ${a(1)})`
                 case "sign": return `av_sign(${a(0)})`
                 case "clamp": return `av_fclamp(${a(0)}, ${a(1)}, ${a(2)})`
                 case "isNan": return `(bool)isnan(${a(0)})`
@@ -6255,6 +6393,7 @@ export class Gen {
             case "fs.tempDir": return "av_temp_dir()"
             case "fs.makeTempDir": return `(${at}, av_make_temp_dir(${if (cs.length > 0) { a(0) } else { "AV_S(\"av\")" }}))`
             case "process.write": return `av_write(${a(0)})`
+            case "process.writeBytes": return `av_write_bytes(${a(0)})`
             case "process.writeErr": return `av_write_err(${a(0)}, 0)`
             case "process.printErr": return `av_write_err(${a(0)}, 1)`
             case "process.flush": return "av_flush()"
@@ -6802,7 +6941,7 @@ export class Gen {
             // Exact division of two whole numbers (`check.EXACT_DIV`): a `number`, or a stop at zero.
             case "__exact_div": return `(${at}, av_exact_div((double)(${cs[0]}), (double)(${cs[1]})))`
             case "sqrt": case "floor": case "ceil": case "round": return `${b}(${cs[0]})`
-            case "pow": return `pow(${cs[0]}, ${cs[1]})`
+            case "pow": return `av_lm_pow(${cs[0]}, ${cs[1]})`
             case "abs": return `${num(tys[0], "av_iabs", "fabs")}(${cs[0]})`
             case "min": return `${num(tys[0], "av_imin", "av_fmin")}(${cs[0]}, ${cs[1]})`
             case "max": return `${num(tys[0], "av_imax", "av_fmax")}(${cs[0]}, ${cs[1]})`
@@ -7062,6 +7201,7 @@ export class Gen {
         if (rty is Ty.App(_, xs)) {
             for (let k = 0; k < classTps.length && k < xs.length; k++) { map.set(classTps[k], xs[k]) }
         }
+        chosenTypes(self.info, e.id, map, (t) => self.sub(t))
         for (let i = 0; i < sig.params.length; i++) {
             if (i < args.length) {
                 unify(sig.params[i].1, self.ty(args[i].value), map)
@@ -7108,7 +7248,12 @@ export class Gen {
         const elem = if (rty is Ty.Array(t)) { t } else { Ty.Err }
         const ct = self.cty(elem)
         switch (m) {
-            case "len": return `(${r})->len`
+            case "len":
+                if (self.held.size > 0 && e.kind is ExprKind.MethodCall(recv: recv)) {
+                    const h = self.held.get(facts.baseKey(self.info, recv))
+                    if (h != null) { return h.count }
+                }
+                return `(${r})->len`
             case "push": return `av_arr_push(${r}, (${ct}[]){ ${a[0]} })`
             case "pop": return `(*(${ct}*)(${at}, ${if (holdsPtr(elem)) { "av_arr_pop_z" } else { "av_arr_pop" }}(${r})))`
             case "reverse": return `av_arr_reverse(${r})`
@@ -9765,12 +9910,7 @@ function generateAll(prog: Program, info: Info, sources: Sources): string || CgF
         out.push("  return av_main();\n}\n")
     }
     out[sitesAt] = g.sitesTable()
-    let s = out.join("")
-    // Calls through a `fnptr`, `Gen.fnptrMl`: through their wrapper with the main lock, else as before
-    for (let n = 0; n < g.fnptrMl.length; n++) {
-        const x = g.fnptrMl[n]
-        s = s.replaceAll(`@AVFPA${n}@`, if (ml) { x.aMl } else { x.aPlain }).replaceAll(`@AVFPB${n}@`, if (ml) { x.bMl } else { x.bPlain })
-    }
+    const s = fnptrCalls(g, out.join(""), ml)
     // Every operand placeholder of `Gen.expr` must have been replaced by its code
     if (s.includes("\u{1}")) {
         const bytes = text.toBytes(s)
@@ -9782,6 +9922,25 @@ function generateAll(prog: Program, info: Info, sources: Sources): string || CgF
         return new CgFail([Diagnostic.error("E0910", `internal error in the native code generator: an operand was left unplaced near \`${near.replaceAll("\u{1}", "@")}\``)])
     }
     return s
+}
+
+// Fills in the calls through a `fnptr` (`Gen.fnptrMl`): through their wrapper with the main lock, else as before.
+function fnptrCalls(g: Gen, s: string, ml: boolean): string {
+    if (g.fnptrMl.length == 0) { return s }
+    const pieces = s.split("@AVFP")
+    for (let i = 1; i < pieces.length; i++) {
+        const p = pieces[i]
+        const end = p.indexOf("@")
+        const n = if (end > 1 && (p.startsWith("A") || p.startsWith("B"))) { integer(number(p.slice(1, end)) else -1) } else { -1 }
+        if (n < 0 || n >= g.fnptrMl.length) {
+            pieces[i] = `@AVFP${p}`
+            continue
+        }
+        const x = g.fnptrMl[n]
+        const filled = if (p.startsWith("A")) { if (ml) { x.aMl } else { x.aPlain } } else { if (ml) { x.bMl } else { x.bPlain } }
+        pieces[i] = filled + p.slice(end + 1)
+    }
+    return pieces.join("")
 }
 
 function anyTables(g: Gen, info: Info, protos: string[], bodies: string[]) {
@@ -10658,24 +10817,42 @@ function blockHasExit(b: Block): boolean {
     return v.found
 }
 
-// The inner visitor of `findTryVars`: variables assigned inside a `try` and declared outside it.
+// May a value of this type be kept in the variable itself, field by field? (A type parameter may stand for such a type.)
+function inPlace(t: Ty): boolean => t is Ty.Param || (t is Ty.Struct && boxedKind(t))
+
+// The variable that holds the place `e` itself: `v` of `v`, and of `v.a.b` and `v.a[i]` when `v` is a value.
+function placeRoot(info: Info, e: Expr): Expr || null {
+    if (e.kind is ExprKind.Ident) { return e }
+    let at = e
+    while (!(at.kind is ExprKind.Ident)) {
+        if (at.kind is ExprKind.Field(x, _)) { at = x } else if (at.kind is ExprKind.Index(x, _)) { at = x } else { return null }
+    }
+    return if (inPlace(nonNullTy(info.ty(at.id)))) { at } else { null }
+}
+
+// The inner visitor of `findTryVars`: variables that are changed inside a `try` and declared outside it: assigned, given
+// as a `ref`, or values whose method is called.
 class AssignedIn implements Visit {
     declare {
         info: Info
         outer: Span
         out: Set<string>
     }
+    function changed(place: Expr, set: boolean) {
+        const root = placeRoot(self.info, place)
+        if (root == null) { return }
+        const d = self.info.defs.get(root.id)
+        if (d == null || (d.file == self.outer.file && d.lo >= self.outer.lo && d.hi <= self.outer.hi)) { return }
+        const made = self.info.decls.get(spanKey(d))
+        if (set || made == null || made.1) { self.out.add(spanKey(d)) }
+    }
     function stmt(s: Stmt) {
-        if (s.kind is StmtKind.Assign(target: target)) {
-            const d0 = self.info.defs.get(target.id)
-            if (d0 != null) {
-                const d = d0!
-                const inside = d.file == self.outer.file && d.lo >= self.outer.lo && d.hi <= self.outer.hi
-                if (!inside) {
-                    self.out.add(spanKey(d))
-                }
-            }
-        }
+        if (s.kind is StmtKind.Assign(target: target)) { self.changed(target, true) }
+    }
+    function expr(e: Expr) {
+        const place = refPlace(e)
+        if (place != null) { self.changed(place, true) }
+        if (e.kind is ExprKind.MethodCall(recv, _, _) && inPlace(nonNullTy(self.info.ty(recv.id)))) { self.changed(recv, false) }
     }
 }
 
@@ -10685,13 +10862,17 @@ class TryFinder implements Visit {
         info: Info
         boxed: Set<string>
         catchVars: Set<string>
+        // Of the function gone through: does it have a `try`, and what has a second name (`ref r = v`)
+        tries: boolean = false
+        named: AssignedIn
     }
     function stmt(s: Stmt) {
-        if (s.kind is StmtKind.Try(body, handler, _, span)) {
+        if (s.kind is StmtKind.Try(body, handler, finallyBlock, span)) {
+            self.tries = true
             const a = AssignedIn { info: self.info, outer: span, out: new Set() }
-            for (const st of body.stmts) {
-                visitStmt(st, a)
-            }
+            visitBlock(body, a)
+            // (`finally` runs after an error in `catch` too)
+            if (handler != null && finallyBlock != null) { visitBlock(handler.1, a) }
             for (const k of a.out.values()) { self.boxed.add(k) }
             if (handler != null) {
                 const v = handler!.0
@@ -10709,22 +10890,31 @@ class TryFinder implements Visit {
             if (caught && lt != null && lt! is Ty.Dyn) {
                 self.catchVars.add(spanKey(name.span))
             }
+            const place = refPlace(value)
+            if (place != null) { self.named.changed(place, true) }
         }
+    }
+    function ended() {
+        if (self.tries) { for (const k of self.named.out.values()) { self.boxed.add(k) } }
+        self.tries = false
+        self.named.out.clear()
     }
 }
 
-// Variables assigned inside a `try` but declared outside it must not live in registers across
+// Variables changed inside a `try` but declared outside it must not live in registers across
 // `setjmp`/`longjmp`, so they are boxed.
 function findTryVars(prog: Program, info: Info): (Set<string>, Set<string>) {
-    const v = TryFinder { info: info, boxed: new Set(), catchVars: new Set() }
+    const v = TryFinder { info: info, boxed: new Set(), catchVars: new Set(), named: AssignedIn { info: info, outer: Span { file: 0, lo: 0, hi: 0 }, out: new Set() } }
     for (const it of prog.items) {
         switch (it) {
             case Item.Fn(fd):
-                for (const s of fd.body.stmts) { visitStmt(s, v) }
+                visitBlock(fd.body, v)
+                v.ended()
                 break
             case Item.Impl(im):
                 for (const m of im.methods) {
-                    for (const s of m.body.stmts) { visitStmt(s, v) }
+                    visitBlock(m.body, v)
+                    v.ended()
                 }
                 break
             case Item.Stmt(s):
@@ -10734,6 +10924,7 @@ function findTryVars(prog: Program, info: Info): (Set<string>, Set<string>) {
                 break
         }
     }
+    v.ended()
     return (v.boxed, v.catchVars)
 }
 

@@ -18,6 +18,7 @@
 - [Whole numbers](#mathgcda-b-and-mathlcma-b): `gcd`, `lcm`, `powMod`
 - [Random](#mathrandom): `random`
 - [`Math` and the built-ins](#math-and-the-built-ins)
+- [How exact the results are](#how-exact-the-results-are)
 - [Differences between targets](#differences-between-targets)
 
 Angles are in **radians**: a full turn is `TAU` (2π, about 6.28), a half turn `PI`. To convert
@@ -141,7 +142,8 @@ All take a `number` and give a whole `number` (still a `number`; use `integer(..
 ### `Math.clamp(x, min, max)`
 
 `clamp(x: number, min: number, max: number): number`: `x` if it is between `min` and `max`,
-otherwise the nearer limit. If `min` is greater than `max`, the result is `max`.
+otherwise the nearer limit. If `min` is greater than `max`, the result is `max`; if one of the three is
+`nan`, it is `nan`.
 
 ### `Math.min(a, b)` and `Math.max(a, b)`
 
@@ -253,10 +255,45 @@ true
 prefix; `abs`, `min` and `max` keep whole numbers whole, while the `Math.` versions always give a
 `number`.
 
+## How exact the results are
+
+Most exact results have endless digits, so a `number` can only come near them. The error is counted
+in units of the last digit (*ulp*): the distance between a `number` and the next one. The nearest
+`number` is never more than 0.5 ulp away from the exact value, and nothing can do better.
+
+| Function | Largest error measured | Not the nearest `number` |
+|---|---|---|
+| `sqrt` | 0.5 ulp | never |
+| `sin`, `cos`, `tan` | 0.501 ulp | 1 in 10 000 |
+| `asin`, `acos`, `atan`, `atan2` | 0.501 ulp | less than 1 in 10 000 |
+| `log`, `log2`, `log10` | 0.501 ulp | less than 1 in 10 000 |
+| `exp` | 0.507 ulp | 1 in 1000 |
+| `pow`, `**` | 0.506 ulp | 1 in 1000 |
+| `sinh`, `cosh` | 0.513 ulp | 2 in 1000 |
+| `tanh` | 0.53 ulp | 2 in 1000 |
+| `asinh`, `atanh` | 0.501 ulp | 1 in 10 000 |
+| `acosh` | 0.516 ulp | 1 in 10 000 |
+| `cbrt`, `hypot` | 0.501 ulp | 1 in 10 000 |
+
+**How this was measured.** Each function was called with 36 000 to 60 000 random arguments, a million in
+all: evenly spread ones in the usual ranges and ones of every size a `number` can have. Each result was compared with the
+exact value worked out with whole numbers of any size to more than 30 digits. These are the largest errors found, not a
+proof that no argument anywhere gives a larger one. `tools/maths/measure.av` in Aevium's source
+does it again.
+
+Some results are exact where the exact value is a `number`, tested one by one: `log2` of every power of two,
+`log10` of every power of ten from 1e-307 to 1e308, `10.0 ** n` for the same `n` (the `number` you get by
+writing `1e23` is the one `10.0 ** 23.0` gives), `cbrt` of cubes and `sqrt` of squares of the whole numbers up to 2000. Arguments of any size
+work: `Math.sin(1e22)` is as exact as `Math.sin(1.0)`.
+
+What is not exact is the argument: `0.1` is not quite one tenth, and `Math.PI` not quite π. That is why
+`Math.sin(Math.PI)` is not `0.0`: it is the right sine of the `number` `Math.PI`.
+
 ## Differences between targets
 
-The functions give the same results on every target for the examples above. Values beyond 2^53
-(such as `gcd` of the smallest `integer`) are rounded on JS and wasm, as everywhere
+The functions give the same bits on every target but Python, which uses the C library of the
+system it runs on. `pow(1.0, nan)` and `pow(1.0, inf)` are 1.0 on every target, as the standard for numbers
+(IEEE 754) has it; in JavaScript itself, `Math.pow` gives `NaN` there. Values beyond 2^53 (such as `gcd` of the smallest `integer`) are rounded on JS and wasm, as everywhere
 ([numbers](numbers.md#differences-between-targets)).
 
 See also: [numbers](numbers.md), [built-in functions](builtins.md), [internal.random](internal-random.md),

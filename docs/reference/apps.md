@@ -521,6 +521,18 @@ opened nothing
 dropped on drop: C:\a.txt
 ```
 
+### The app's own screen and keys
+
+What a browser does not have, for apps that are a desktop, a recorder of steps or a keyboard of their own:
+
+| | |
+|---|---|
+| `window.picture(x, y, width, height)` | what the app's window shows now, as the bytes of a PNG in the screen's pixels: a part of it in CSS pixels, or all without arguments; `[]` when nothing of the part is in the window |
+| `window.zoom = 1.25` | shows the whole page larger or smaller, on top of the screen's own scale; `window.width` and `height` follow |
+| `document.typeKey("a")` | does what that key of the keyboard does, in this app and for what has the focus: a sign, `"Enter"`, `"Backspace"`, `"Space"`, with others held `"Shift+Tab"`, `"Ctrl+z"` |
+
+They reach only the app itself, never another window or program.
+
 ### Canvas and games
 
 A `<canvas width="320" height="240">` has its own pixels (300 x 150 without the attributes),

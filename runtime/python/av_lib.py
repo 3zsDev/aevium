@@ -303,7 +303,7 @@ def _av_i64(v):
     v &= _AV_M64
     return v - _AV_M64 - 1 if _AV_B63 and v >= _AV_B63 else v
 
-def _av_ushr(a, n):
+def _av_ushr64(a, n):
     return _av_i64((a & _AV_M64) >> (n & 63))
 
 #@ _av_popcount _av_m64
@@ -655,46 +655,8 @@ def _av_tformat1(x, d):
     return "-" + t if neg else t
 
 #@ _av_fs
-# A float as `print` writes it: whole numbers below 1e21 with `.0`, else the shortest digits that
-# read back the same, laid out as JS `Number#toString`.
-def _av_fs(x):
-    if x != x:
-        return "nan"
-    if x == _AV_INF:
-        return "inf"
-    if x == -_AV_INF:
-        return "-inf"
-    neg = x < 0 or (x == 0 and math.copysign(1.0, x) < 0)
-    a = -x if neg else x
-    sign = "-" if neg else ""
-    if a < 1e21 and a % 1.0 == 0:
-        try:
-            return sign + str(int(a)) + ".0"
-        except (OverflowError, ValueError):
-            return sign + ("%.0f" % a) + ".0"
-    r = _av_repr(a)
-    e = 0
-    at = r.find("e")
-    if at >= 0:
-        e = int(r[at + 1:])
-        r = r[:at]
-    dot = r.find(".")
-    ip = r if dot < 0 else r[:dot]
-    digits = ip + ("" if dot < 0 else r[dot + 1:])
-    st = digits.lstrip("0")
-    n = len(ip) + e - (len(digits) - len(st))
-    digits = st.rstrip("0") or "0"
-    k = len(digits)
-    if k <= n <= 21:
-        body = digits + "0" * (n - k)
-    elif 0 < n <= 21:
-        body = digits[:n] + "." + digits[n:]
-    elif -6 < n <= 0:
-        body = "0." + "0" * (-n) + digits
-    else:
-        x1 = n - 1
-        body = digits[:1] + ("." + digits[1:] if k > 1 else "") + "e" + ("+" if x1 >= 0 else "-") + str(abs(x1))
-    return sign + body
+# A float as `print` writes it: `_av_f` of compiler/python_prelude.av.
+_av_fs = _av_f
 
 #@ _av_path
 # File paths as text: `/` and `\` both separate parts, `C:` at the start is a drive, the
@@ -1249,6 +1211,8 @@ class _AvJ:
         if whole:
             try:
                 v = int(s[first:self.pos])
+                if neg and v == 0:
+                    return -0.0
                 if not neg and v <= (1 << 63) - 1:
                     return v
                 if neg and v <= (1 << 63):
@@ -1256,10 +1220,7 @@ class _AvJ:
             except OverflowError:
                 pass
         x = float(s[start:self.pos])
-        if x == _AV_INF or x == -_AV_INF:
-            self.odd = True
-            return 0
-        if abs(x) < 9007199254740992.0 and x % 1.0 == 0:
+        if abs(x) < 9007199254740992.0 and x % 1.0 == 0 and not (neg and x == 0):
             try:
                 return int(x)
             except (OverflowError, ValueError):
@@ -1379,6 +1340,8 @@ def _av_jto(v, d, path, tab):
         if type(v) is int:
             return v
         if type(v) is float:
+            if v == 0:
+                return 0
             _av_panic("JSON does not match: expected integer at " + path + ", found a number with a fraction")
         _av_jbad("integer", path, v)
     if d == "f":
@@ -1778,6 +1741,15 @@ def _av_pflush():
         sys.stdout.flush()
     except Exception:
         pass
+
+def _av_pwbytes(data):
+    _av_pflush()
+    out = getattr(sys.stdout, "buffer", None)
+    if out is None:
+        sys.stdout.write(bytes(data).decode("utf-8", "replace"))
+    else:
+        out.write(bytes(data))
+        out.flush()
 
 def _av_pwerr(s):
     _av_pflush()

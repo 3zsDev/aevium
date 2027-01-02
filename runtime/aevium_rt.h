@@ -2083,13 +2083,22 @@ static void av_fib_suspend(void) {
 }
 #endif
 
+/* The low 8 or 16 bits with their sign. Microsoft's compiler (19.5x) forgets to extend the sign of a plain cast where it
+ * puts a function in place: `i8(-128) - i8(1)` was -129. */
+#if defined(_MSC_VER) && !defined(__clang__)
+#define AV_S8(x) ((int8_t)((((uint32_t)(x) & 0xFFu) ^ 0x80u) - 0x80u))
+#define AV_S16(x) ((int16_t)((((uint32_t)(x) & 0xFFFFu) ^ 0x8000u) - 0x8000u))
+#else
+#define AV_S8(x) ((int8_t)(x))
+#define AV_S16(x) ((int16_t)(x))
+#endif
 static int64_t av_add(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
 static int64_t av_sub(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
 static int64_t av_mul(int64_t a, int64_t b) { return (int64_t)((uint64_t)a * (uint64_t)b); }
 static int64_t av_neg(int64_t a) { return (int64_t)(0 - (uint64_t)a); }
 static int64_t av_idiv(int64_t a, int64_t b) {
   if (b == 0) av_panic("attempt to divide by zero");
-  if (a == INT64_MIN && b == -1) av_panic("attempt to divide with overflow");
+  if (b == -1) return av_neg(a); /* (the smallest one wraps around) */
   return a / b;
 }
 /* `a / b` on two whole numbers where division is exact (`division = "exact"`). */
@@ -2123,7 +2132,7 @@ static double av_fmax(double a, double b) { return a > b ? a : b; }
 static double av_fminnum(double a, double b) { return a != a ? b : b != b ? a : (b < a ? b : a); }
 static double av_fmaxnum(double a, double b) { return a != a ? b : b != b ? a : (b > a ? b : a); }
 static int64_t av_ftoi(double x) {
-  if (!(x == x) || x >= 9.2233720368547758e18 || x <= -9.2233720368547758e18) av_panic("cannot convert this number to an integer (not finite or out of range)");
+  if (!(x == x) || x >= 9.2233720368547758e18 || x < -9.2233720368547758e18) av_panic("cannot convert this number to an integer (not finite or out of range)");
   return (int64_t)x;
 }
 
@@ -2291,6 +2300,7 @@ static AvStr av_istr(int64_t v) {
   return av_copy(p, b + sizeof b - p);
 }
 static AvStr av_bstr(bool v) { return v ? AV_S("true") : AV_S("false"); }
+/* (here: aevium_math.h) */
 /* Numbers as text, hosted and freestanding (without the C library, whose `strtod` and `%g` are only close
  * there). */
 #define AV_BN 36
@@ -2409,6 +2419,95 @@ static AvStr av_fm_layout(int neg) {
   while (nr) out[o++] = rev[--nr];
   return av_copy(out, o);
 }
+/* A decimal text as a `number`, for what the C library's strtod gets wrong or is not there for. Big numbers of
+ * 32-bit words, `n` of them in use. */
+#define AV_DN 180
+typedef struct { int n; uint32_t w[AV_DN]; } AvDn;
+static AV_TLS AvDn av_dn_a, av_dn_b;
+static void av_dn_mul(AvDn* x, uint32_t by, uint32_t add) {
+  uint64_t carry = add;
+  for (int i = 0; i < x->n; i++) { uint64_t p = (uint64_t)x->w[i] * by + carry; x->w[i] = (uint32_t)p; carry = p >> 32; }
+  if (carry) x->w[x->n++] = (uint32_t)carry;
+}
+static void av_dn_pow10(AvDn* x, int k) { while (k >= 9) { av_dn_mul(x, 1000000000u, 0); k -= 9; } while (k-- > 0) av_dn_mul(x, 10, 0); }
+static void av_dn_shl(AvDn* x, int by) {
+  int w = by / 32;
+  av_dn_mul(x, 1u << (by % 32), 0);
+  for (int i = x->n - 1; i >= 0; i--) x->w[i + w] = x->w[i];
+  for (int i = 0; i < w; i++) x->w[i] = 0;
+  x->n += w;
+}
+/* DIGITS * 10^k against m * 2^e: -1, 0, 1. DIGITS are the `n` from `p` on, a point skipped; `more`: others that
+ * are not all 0 follow. */
+static int av_dec_cmp(const char* p, int n, int more, int k, uint64_t m, int e) {
+  AvDn *a = &av_dn_a, *b = &av_dn_b;
+  a->n = 0;
+  for (int i = 0; i < n; p++) if (*p != '.') { av_dn_mul(a, 10, (uint32_t)(*p - '0')); i++; }
+  b->w[0] = (uint32_t)m; b->w[1] = (uint32_t)(m >> 32); b->n = b->w[1] ? 2 : 1;
+  av_dn_pow10(k >= 0 ? a : b, k >= 0 ? k : -k);
+  av_dn_shl(e >= 0 ? b : a, e >= 0 ? e : -e);
+  if (a->n != b->n) return a->n < b->n ? -1 : 1;
+  for (int i = a->n - 1; i >= 0; i--) if (a->w[i] != b->w[i]) return a->w[i] < b->w[i] ? -1 : 1;
+  return more;
+}
+/* The nearest number to a text of digits with an optional sign, point and exponent, halfway the even one. */
+static double av_dec_read(const char* s, const char* end) {
+  static const double ten[] = { 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22 };
+  int neg = s < end && *s == '-';
+  if (s < end && (*s == '-' || *s == '+')) s++;
+  const char* first = NULL;
+  int64_t whole = 0, all = 0; /* digits before the point and in all, from the first that is not 0 on; before it after the point: less than 0 */
+  int point = 0, n = 0, more = 0; uint64_t m = 0;
+  for (; s < end && (*s == '.' || (*s >= '0' && *s <= '9')); s++) {
+    if (*s == '.') { point = 1; continue; }
+    if (!first) { if (*s == '0') { if (point) whole--; continue; } first = s; }
+    if (!point) whole++;
+    all++;
+    if (all <= 19) m = m * 10 + (uint64_t)(*s - '0');
+    if (all <= 800) n++; else if (*s != '0') more = 1;
+  }
+  int64_t ex = 0;
+  if (s < end) { /* `e` */
+    s++; int eneg = *s == '-';
+    if (*s == '-' || *s == '+') s++;
+    for (; s < end; s++) if (ex < 1000000000000000ll) ex = ex * 10 + (*s - '0');
+    if (eneg) ex = -ex;
+  }
+  /* The value is 0.DIGITS * 10^top */
+  int64_t top = whole + ex;
+  if (!first || top < -324) return neg ? -0.0 : 0.0;
+  if (top > 310) return neg ? -INFINITY : INFINITY;
+  int k = (int)top - (all < 19 ? (int)all : 19);
+  double v = (double)m;
+  int e = k;
+  while (e > 22) { v *= 1e22; e -= 22; }
+  while (e < -22) { v /= 1e22; e += 22; }
+  if (e >= 0) v *= ten[e]; else v /= ten[-e];
+  if (all <= 15 && k >= -22 && k <= 22) return neg ? -v : v;
+  uint64_t u; memcpy(&u, &v, 8);
+  if (u > 0x7FEFFFFFFFFFFFFFull) u = 0x7FEFFFFFFFFFFFFFull;
+  /* A few units of the last place from it at most: stepped to the nearest */
+  while (u < 0x7FF0000000000000ull) {
+    int x = (int)(u >> 52); uint64_t f = u & 0x000FFFFFFFFFFFFFull;
+    uint64_t g = x ? f | 0x0010000000000000ull : f;
+    int p = x ? x - 1075 : -1074, kk = (int)top - n;
+    int up = av_dec_cmp(first, n, more, kk, g * 2 + 1, p - 1);
+    if (up > 0 || (up == 0 && (g & 1))) { u++; continue; }
+    if (u == 0) break;
+    int down = f == 0 && x > 1 ? av_dec_cmp(first, n, more, kk, g * 4 - 1, p - 2) : av_dec_cmp(first, n, more, kk, g * 2 - 1, p - 1);
+    if (down < 0 || (down == 0 && (g & 1))) u--; else break;
+  }
+  memcpy(&v, &u, 8);
+  return neg ? -v : v;
+}
+/* The same with the C library where it does this right: all but texts of hundreds of digits (Windows' strtod looks at
+ * 768 of them only). `s` ends with a 0. */
+static double av_dec(const char* s, int64_t n) {
+#ifndef AEVIUM_FREESTANDING
+  if (n < 700) return strtod(s, NULL);
+#endif
+  return av_dec_read(s, s + n);
+}
 static AvStr av_free_fstr(double v) {
   uint64_t a; memcpy(&a, &v, 8);
   int neg = (int)(a >> 63), ex = (int)((a >> 52) & 0x7FF);
@@ -2473,16 +2572,16 @@ static AvStr av_f32str(float v) {
   b[o++] = '0'; b[o++] = '.';
   memcpy(b + o, av_fm_digits, (size_t)av_fm_count); o += av_fm_count;
   snprintf(b + o, sizeof b - (size_t)o, "e%d", av_fm_k);
-  return av_fstr(strtod(b, NULL));
+  return av_fstr(av_dec(b, (int64_t)strlen(b)));
 #endif
 }
-/* A float as a whole number: the fraction is dropped; values out of range stop at the largest or smallest
- * 64-bit integer, and not-a-number is 0. */
+/* The low 64 bits of a float without its fraction; infinity and not-a-number are 0. */
 static int64_t av_f2i(double v) {
-  if (v != v) return 0;
-  if (v >= 9223372036854775807.0) return INT64_MAX;
-  if (v <= -9223372036854775808.0) return INT64_MIN;
-  return (int64_t)v;
+  if (v > -9223372036854775808.0 && v < 9223372036854775808.0) return (int64_t)v;
+  uint64_t a; memcpy(&a, &v, 8);
+  int by = (int)((a >> 52) & 0x7FF) - 1075;
+  uint64_t r = by > 63 ? 0 : ((a & 0x000FFFFFFFFFFFFFull) | 0x0010000000000000ull) << by;
+  return (int64_t)(a >> 63 ? 0 - r : r);
 }
 static uint64_t av_udiv(uint64_t a, uint64_t b) { if (b == 0) av_panic("attempt to divide by zero"); return a / b; }
 static uint64_t av_urem(uint64_t a, uint64_t b) { if (b == 0) av_panic("attempt to calculate the remainder with a divisor of zero"); return a % b; }
@@ -2817,9 +2916,9 @@ bad: {
 static double av_parse_float(AvStr s) {
   AvStr t = av_trim(s);
   char* tmp = (char*)av_copy(t.p, t.len).p;
-  char* end;
   /* What every target reads: digits with an optional `.`, fraction and exponent, or `inf`, `infinity`, `nan`. */
   int ok = t.len > 0;
+  double v = 0;
   {
     int64_t i = 0, digits = 0;
     if (i < t.len && (t.p[i] == '+' || t.p[i] == '-')) i++;
@@ -2827,7 +2926,8 @@ static double av_parse_float(AvStr s) {
     int64_t wl = 0;
     for (int64_t k = i; k < t.len && wl < 9; k++) w[wl++] = (char)((t.p[k] >= 'A' && t.p[k] <= 'Z') ? t.p[k] + 32 : t.p[k]);
     int word = (t.len - i == wl) && (strcmp(w, "inf") == 0 || strcmp(w, "infinity") == 0 || strcmp(w, "nan") == 0);
-    if (!word) {
+    if (word) v = w[0] == 'n' ? NAN : t.p[0] == '-' ? -INFINITY : INFINITY;
+    else {
       while (i < t.len && t.p[i] >= '0' && t.p[i] <= '9') { i++; digits++; }
       if (i < t.len && t.p[i] == '.') { i++; while (i < t.len && t.p[i] >= '0' && t.p[i] <= '9') { i++; digits++; } }
       if (digits && i < t.len && (t.p[i] == 'e' || t.p[i] == 'E')) {
@@ -2838,10 +2938,10 @@ static double av_parse_float(AvStr s) {
         if (!ed) ok = 0;
       }
       if (!digits || i != t.len) ok = 0;
+      if (ok) v = av_dec(tmp, t.len);
     }
   }
-  double v = ok ? strtod(tmp, &end) : 0.0;
-  if (!ok || t.len == 0 || *end) {
+  if (!ok) {
     AvStr parts[3] = { AV_S("cannot parse "), av_qstr(s), AV_S(" as a number") };
     av_panic_str(av_cat(3, parts));
   }
@@ -2875,18 +2975,39 @@ static AvArr* av_arr_lit(int64_t esz, int64_t n, const void* init) {
   if (n) memcpy(a->data, init, (size_t)(n * esz));
   return a;
 }
-static AV_NOINLINE AV_COLD void av_arr_oob(AvArr* a, int64_t i) {
+/* (a program that no system runs under may go on after a panic) */
+#if defined(AEVIUM_FREESTANDING) || (defined(_MSC_VER) && !defined(__clang__))
+#define AV_STOPS
+#define AV_NEVER() ((void)0)
+#else
+#define AV_STOPS __attribute__((noreturn))
+#define AV_NEVER() __builtin_unreachable()
+#endif
+static AV_NOINLINE AV_COLD AV_STOPS void av_arr_oob(AvArr* a, int64_t i) {
   av_panicf("index out of bounds: the length is %lld but the index is %lld", (long long)a->len, (long long)i);
+  AV_NEVER();
 }
 static AV_INLINE void* av_arr_at(AvArr* a, int64_t i) {
   if ((uint64_t)i >= (uint64_t)a->len) av_arr_oob(a, i); /* (a call of a cold function: the rare way) */
   return a->data + i * a->esz;
 }
-/* The same where the generated code knows the element's C type: `sz` is its `sizeof`. */
-static AV_INLINE void* av_arr_atz(AvArr* a, int64_t i, size_t sz) {
-  if ((uint64_t)i >= (uint64_t)a->len) av_arr_oob(a, i);
+/* The same where the generated code knows the element's C type (`sz` is its `sizeof`) and its place `k`, which is
+ * noted only when the index is out of range. */
+static AV_INLINE void* av_arr_atk(AvFrame* f, int k, AvArr* a, int64_t i, size_t sz) {
+  if ((uint64_t)i >= (uint64_t)a->len) { f->at = k; av_arr_oob(a, i); }
   return a->data + i * (int64_t)sz;
 }
+/* An index of an array whose length `n` was read before the loop. */
+static AV_NOINLINE AV_COLD AV_STOPS void av_ck_oob(int64_t n, int64_t i) {
+  av_panicf("index out of bounds: the length is %lld but the index is %lld", (long long)n, (long long)i);
+  AV_NEVER();
+}
+static AV_INLINE int64_t av_ck(AvFrame* f, int k, int64_t n, int64_t i) {
+  if ((uint64_t)i >= (uint64_t)n) { f->at = k; av_ck_oob(n, i); }
+  return i;
+}
+/* Within 2^30 of 0: sums and products of such numbers do not overflow (compiler/facts.av `FACTOR_LIMIT`). */
+#define AV_WITHIN(x) ((uint64_t)((x) + (INT64_C(1) << 30)) <= (UINT64_C(1) << 31))
 /* A `ref`: a plain address, or an array and an index that are looked up again at each use. */
 typedef struct { void* p; AvArr* a; int64_t i; int64_t off; } AvRef;
 static inline void* av_ref_at(AvRef r) { return r.a ? (char*)av_arr_at(r.a, r.i) + r.off : r.p; }
@@ -2991,7 +3112,13 @@ static int64_t av_sum_sized(AvArr* a, int kind) {
   return s;
 }
 static double av_sum_f32(AvArr* a) { double s = 0; for (int64_t i = 0; i < a->len; i++) s += ((float*)a->data)[i]; return s; }
-static double av_sum_f64(AvArr* a) { double s = 0; for (int64_t i = 0; i < a->len; i++) s += ((double*)a->data)[i]; return s; }
+/* What an addition rounds away is kept in *lost (compiler/modules.av `__fsum`). */
+static void av_sum_add(double* sum, double* lost, double x) {
+  double next = *sum + x, part = next - *sum;
+  *lost += (*sum - (next - part)) + (x - part); *sum = next;
+}
+static double av_sum_end(double sum, double lost) { return lost - lost != 0 ? sum : sum + lost; }
+static double av_sum_f64(AvArr* a) { double s = 0, l = 0; for (int64_t i = 0; i < a->len; i++) av_sum_add(&s, &l, ((double*)a->data)[i]); return av_sum_end(s, l); }
 static int64_t av_index_raw(AvArr* a, const void* v) {
   for (int64_t i = 0; i < a->len; i++) if (memcmp(a->data + i * a->esz, v, (size_t)a->esz) == 0) return i;
   return -1;
@@ -3094,7 +3221,7 @@ static AvArr* av_lines(AvStr s) {
   for (int64_t i = 0; i <= s.len; i++) {
     if (i == s.len || s.p[i] == '\n') {
       int64_t end = i; if (end > start && s.p[end - 1] == '\r') end--;
-      if (!(i == s.len && start == s.len)) { AvStr line = av_copy(s.p + start, end - start); av_arr_push(a, &line); }
+      if (!(i == s.len && end == start)) { AvStr line = av_copy(s.p + start, end - start); av_arr_push(a, &line); }
       start = i + 1;
     }
   }
@@ -3708,34 +3835,6 @@ static char** av_argv = NULL;
 #endif /* !AEVIUM_FREESTANDING (`internal.math` below is in freestanding programs too) */
 
 static double av_sign(double x) { return (x > 0) ? 1.0 : (x < 0) ? -1.0 : x; }
-#ifndef AEVIUM_FREESTANDING /* (freestanding: cgen calls av_lm_cbrt; no fma / nextafter there) */
-/* C^3 - x with the rounding errors of the two products kept (fma): exact enough to pick the nearer of two
- * neighbours. */
-static double av_cbrt_miss(double c, double x) {
-  double c2 = c * c, e2 = fma(c, c, -c2);
-  double c3 = c2 * c, e3 = fma(c2, c, -c3);
-  return ((c3 - x) + e3) + e2 * c;
-}
-/* Math.cbrt rounded to the nearest double. */
-static double av_cbrt_near(double x) {
-  double y = cbrt(x);
-  if (!isfinite(y) || y == 0) return y;
-  for (int i = 0; i < 4; i++) {
-    double r = av_cbrt_miss(y, x);
-    if (r == 0) break;
-    double z = nextafter(y, r > 0 ? -INFINITY : INFINITY);
-    if (fabs(av_cbrt_miss(z, x)) < fabs(r)) y = z; else break;
-  }
-  return y;
-}
-static double av_cbrt(double x) {
-  double a = fabs(x);
-  /* 2^-900, 2^300, 2^-100; 2^900, 2^-300, 2^100 */
-  if (a != 0 && a < 1.1830521861667747e-271) return av_cbrt_near(x * 2.037035976334486e+90) * 7.888609052210118e-31;
-  if (a > 8.452712498170644e+270 && isfinite(a)) return av_cbrt_near(x * 4.909093465297727e-91) * 1.2676506002282294e+30;
-  return av_cbrt_near(x);
-}
-#endif
 static double av_fclamp(double x, double lo, double hi) { return fmin(fmax(x, lo), hi); }
 
 #ifndef AEVIUM_FREESTANDING
@@ -4190,7 +4289,7 @@ enum { AVJ_NULL, AVJ_BOOL, AVJ_NUM, AVJ_STR, AVJ_ARR, AVJ_OBJ, AVJ_REF };
 /* `elem`: for a typed array held in an `any`, the function that gives one element as an `any`. */
 typedef struct AvJ { int kind; bool b; int is_int; int64_t i; double num; AvStr s; struct AvJ** items; AvStr* keys; int64_t n; void* ref; AvStr (*show)(void*); struct AvJ* (*elem)(void*); const void* aux; } AvJ;
 typedef struct { struct AvJ* (*k)(void*); struct AvJ* (*v)(void*); void (*tk)(struct AvJ*, void*); void (*tv)(struct AvJ*, void*); } AvMapConv;
-/* `soft`: text that is well formed but not accepted, such as a lone surrogate or an infinite number. */
+/* `soft`: text that is well formed but not accepted, such as a lone surrogate. */
 typedef struct { const char* p; int64_t len, pos; int soft; int bail; } AvJP;
 static void av_json_fail(AvJP* jp) {
   int64_t line = 1, col = 1;
@@ -4324,14 +4423,14 @@ static AvJ* av_json_value(AvJP* jp, int depth) {
   if (is_int && jp->pos - start <= 18) {
     const char* q = jp->p + start; int neg = *q == '-'; uint64_t acc = 0;
     for (q += neg; q < jp->p + jp->pos; q++) acc = acc * 10 + (uint64_t)(*q - '0');
-    j->kind = AVJ_NUM; j->is_int = 1; j->i = neg ? (int64_t)(0 - acc) : (int64_t)acc; j->num = (double)j->i;
+    /* (a whole number has no -0: that is a `number`) */
+    j->kind = AVJ_NUM; j->is_int = !(neg && acc == 0); j->i = neg ? (int64_t)(0 - acc) : (int64_t)acc; j->num = neg ? -(double)acc : (double)acc;
     return j;
   }
   /* The whole number is read, however long */
   int64_t n = jp->pos - start; char* nb = av_alloc((size_t)n + 1);
   memcpy(nb, jp->p + start, (size_t)n); nb[n] = 0;
-  j->kind = AVJ_NUM; j->num = strtod(nb, NULL);
-  if (j->num - j->num != 0.0) jp->soft = 1; /* (infinite) */ /* (`1e999`: the interpreter refuses it) */
+  j->kind = AVJ_NUM; j->num = av_dec(nb, n);
   j->is_int = 0;
   if (is_int) {
     /* (no `errno`: this parser is also built freestanding) a whole number that fits 64 bits is read exactly */
@@ -4341,7 +4440,7 @@ static AvJ* av_json_value(AvJP* jp, int depth) {
     if (fits && (neg ? acc <= 9223372036854775808ULL : acc <= 9223372036854775807ULL)) { j->is_int = 1; j->i = neg ? (int64_t)(0 - acc) : (int64_t)acc; }
   }
   if (j->is_int) { }
-  else if (j->num == floor(j->num) && fabs(j->num) < 9e15) { j->is_int = 1; j->i = (int64_t)j->num; } /* (`2.0` in JSON is the whole number 2: it prints `2`, as on the other targets) */
+  else if (j->num == floor(j->num) && fabs(j->num) < 9007199254740992.0 && !(j->num == 0 && jp->p[start] == '-')) { j->is_int = 1; j->i = (int64_t)j->num; } /* (`2.0` in JSON is the whole number 2: it prints `2`, as on the other targets) */
   return j;
 }
 static AvJ* av_json_parse(AvStr text) {
@@ -4423,13 +4522,11 @@ static double av_jq_num(AvJP* jp, int d) {
   if (whole && n <= 18) {
     const char* q = jp->p + s; int neg = *q == '-'; uint64_t acc = 0;
     for (q += neg; q < jp->p + jp->pos; q++) acc = acc * 10 + (uint64_t)(*q - '0');
-    return (double)(neg ? (int64_t)(0 - acc) : (int64_t)acc);
+    return neg ? -(double)acc : (double)acc;
   }
   if (n >= 64) { jp->bail = 1; return 0; }
   char nb[64]; memcpy(nb, jp->p + s, (size_t)n); nb[n] = 0;
-  double x = strtod(nb, NULL);
-  if (x - x != 0.0) { jp->bail = 1; return 0; }
-  return x;
+  return av_dec(nb, n);
 }
 static bool av_jq_bool(AvJP* jp, int d) {
   av_json_ws(jp);
@@ -5219,6 +5316,19 @@ static void av_remove_all(AvStr p, bool force) {
   if (av_remove_tree(p) != 0) av_fs_fail("cannot remove", p);
 }
 
+/* `process.writeBytes`: the bytes of an array as they are; a file or pipe of Windows gets no line ends added. */
+static void av_write_bytes(AvArr* a) {
+  if (!a->len) return;
+#ifdef AEVIUM_FREESTANDING
+  fwrite(a->data, 1, (size_t)a->len, stdout);
+#else
+  AV_OUT_LOCK();
+  av_flush_held();
+  fwrite(a->data, 1, (size_t)a->len, stdout);
+  fflush(stdout);
+  AV_OUT_UNLOCK();
+#endif
+}
 static void av_write_err(AvStr s, int newline) {
   av_flush();
   fwrite(s.p, 1, (size_t)s.len, stderr);
@@ -6480,7 +6590,7 @@ static void av_dyn_json(AvBuf* b, AvJ* j, int64_t ind, int64_t depth) {
       break;
     case AVJ_NULL: av_buf_add(b, AV_S("null")); break;
     case AVJ_BOOL: av_buf_add(b, av_bstr(j->b)); break;
-    case AVJ_NUM: if (av_dyn_whole(j)) av_buf_add(b, av_istr(av_dyn_ival(j))); else av_json_num(b, j->num); break;
+    case AVJ_NUM: if (j->is_int) av_buf_add(b, av_istr(j->i)); else av_json_num(b, j->num); break;
     case AVJ_STR: av_json_str(b, j->s); break;
     case AVJ_ARR:
       if (!j->n) { av_buf_add(b, AV_S("[]")); break; }
@@ -6865,14 +6975,15 @@ static bool av_dyn_arr_call(AvJ* r, const char* m, int argc, AvJ** argv, AvJ** o
     *out = NULL; return true;
   }
   if (AV_AM("sum", 0)) {
-    bool fl = n > 0 && av_dyn_kind(av_dyn_item(r, 0)) == AVJ_NUM && !av_dyn_item(r, 0)->is_int;
-    double fs = 0; uint64_t is = 0;
+    bool fl = false; /* one `number` among them makes the sum one */
+    double fs = 0, lost = 0; uint64_t is = 0;
     for (int64_t i = 0; i < n; i++) {
       AvJ* x = av_dyn_item(r, i);
       if (av_dyn_kind(x) != AVJ_NUM) continue;
-      if (fl) { if (!x->is_int) fs += x->num; } else if (x->is_int) is += (uint64_t)x->i;
+      if (!x->is_int) fl = true; else is += (uint64_t)x->i;
+      av_sum_add(&fs, &lost, x->is_int ? (double)x->i : x->num);
     }
-    *out = fl ? av_dyn_float(fs) : av_dyn_int((int64_t)is); return true;
+    *out = fl ? av_dyn_float(av_sum_end(fs, lost)) : av_dyn_int((int64_t)is); return true;
   }
   if (!strcmp(m, "sort") && argc <= 1) {
     AvJ** v = av_alloc((size_t)(n ? n : 1) * sizeof *v); AvJ** tmp = av_alloc((size_t)(n ? n : 1) * sizeof *tmp);
@@ -7126,7 +7237,7 @@ static AvJ* av_dyn_binop(int op, AvJ* a, AvJ* b) {
     }
   }
   double x = av_dyn_to_float(a), y = av_dyn_to_float(b);
-  if (op == 15) return av_dyn_float(pow(x, y));
+  if (op == 15) return av_dyn_float(av_lm_pow(x, y));
   switch (op) {
     case 0: return av_dyn_float(x + y); case 1: return av_dyn_float(x - y); case 2: return av_dyn_float(x * y);
     case 3: return av_dyn_float(x / y); case 4: return av_dyn_float(fmod(x, y));

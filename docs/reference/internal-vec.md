@@ -198,9 +198,8 @@ A GPU usually wants 32-bit floats: convert when uploading (`toArray()` and then 
 
 ## Targets
 
-Every target, including freestanding programs. Results agree to the last digit except after
-`sin`, `cos`, `tan`, `acos` and `atan2`, which may differ in the last digit between targets;
-`toString()` rounds to 4 digits, so printed values agree.
+Every target, including freestanding programs, with the same results to the last digit (on Python
+`sin`, `cos`, `tan`, `acos` and `atan2` may differ there); `toString()` rounds to 4 digits.
 
 See also: [value types](value-types.md), [operators of your own](objects-and-define.md#operators-of-your-own-operator),
 [Math](internal-math.md).

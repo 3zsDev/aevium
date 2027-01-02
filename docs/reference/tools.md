@@ -550,7 +550,7 @@ starting the REPL.)
 
 ```text
 $ av
-Aevium 0.11.2 - type :help for help, :quit to leave
+Aevium 0.11.3 - type :help for help, :quit to leave
 >>> 1 + 2
 3
 >>> const x = 5
@@ -616,7 +616,7 @@ Node `av` downloads when there is none: [environments](projects-and-settings.md#
 
 ## `av version`
 
-Prints the version of `av` and of the language it reads: `aevium 0.11.2 (language 0.9)`.
+Prints the version of `av` and of the language it reads: `aevium 0.11.3 (language 0.9)`.
 
 ## `av asm`
 

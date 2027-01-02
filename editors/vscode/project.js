@@ -61,14 +61,24 @@ const FILES = {
         default: "wrap",
       },
       contracts: {
-        doc: "Which rules of functions (`requires`, `ensures`) does the program check while it runs? `av test` always checks both.",
+        doc: "Which rules (`requires`, `ensures`, `invariant`) does the program check while it runs? `av test` always checks all.",
         kind: "string",
         values: [
-          { text: "force", doc: "Both: a broken rule stops the program with an error." },
+          { text: "prove", doc: "Those that `av build` cannot prove. A proved rule is not in the program; one that some values break is an error." },
+          { text: "force", doc: "All: a broken rule stops the program with an error." },
           { text: "requires", doc: "Only `requires`: what must be true when a function is called." },
           { text: "ignore", doc: "None, and nothing of them is in the program. Never use a contract to check input." },
         ],
         default: "force",
+      },
+      unproved: {
+        doc: "What is a rule that `contracts = \"prove\"` cannot prove?",
+        kind: "string",
+        values: [
+          { text: "check", doc: "It is checked while the program runs, and the build lists it." },
+          { text: "error", doc: "An error: the program is not built." },
+        ],
+        default: "check",
       },
       full_ranges: {
         doc: "Must an inclusive range (`a..=b`) that ends at the largest `integer` end properly on every target? Loops over `..=` are then slower, and each build says so once (warning W0013). One file can choose with a first line `\"use full ranges\"` or `\"use fast ranges\"`.",

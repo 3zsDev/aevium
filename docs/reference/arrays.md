@@ -818,6 +818,21 @@ print(prices.sum(), [0.5, 0.25].sum(), bytes.sum(), empty.sum())
 An `integer` total that does not fit in 64 bits wraps around (see [numbers](numbers.md)); on the
 JS and wasm targets it loses precision instead.
 
+A sum of `number`s or `f32`s keeps what each addition rounds away and adds it at the end, as if it were worked
+out with twice the digits: ten times `0.1` is `1.0`, where a loop with `+=` gives
+`0.9999999999999999`. It takes about twice as long as that loop.
+
+```aevium
+const tenths = [0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1]
+let loop = 0.0
+for (const x of tenths) { loop += x }
+print(tenths.sum(), loop, [1e16, 1.0, 1.0].sum())
+```
+
+```text
+1.0 0.9999999999999999 10000000000000002.0
+```
+
 ### `xs.min()` and `xs.max()`
 
 `xs.min(): T` and `xs.max(): T`: the smallest and the largest item. They work on arrays of

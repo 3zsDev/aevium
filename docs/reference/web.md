@@ -172,7 +172,8 @@ itself without an import: `document`, `window`, `fetch`, `storage`, `after`, `ev
 Other files do not have these: they only exist in a page.
 
 - **Statements at the top of the file** run when the page has loaded; no `main` is needed.
-- **Imports**: from `.av` files, and from the built-in library modules that work in a browser
+- **Imports**: from `.av` files, from other web scripts (`import { Panel } from "./panel.avw"`: a large page
+  is written in parts, and its HTML names only the first one), and from the built-in library modules that work in a browser
   (`json`, `text`, `math`, `time`, `random`, `regex`, `path`, `date`, `csv`, ...).
   `internal.fs`, `internal.process`, `internal.http` and `internal.mem` are E0640; npm packages
   and Python modules are E0641. A JavaScript module is imported by its address:

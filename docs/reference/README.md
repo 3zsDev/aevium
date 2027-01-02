@@ -46,7 +46,7 @@ complete program and is run before each release, so the outputs shown are what t
 - [Pattern matching](pattern-matching.md): `switch` and every pattern form
 - [Errors](errors.md): `throw`, `try` / `catch` / `finally`, `Error`, panics, `assert`
 - [Built-in functions](builtins.md): `print`, `input`, conversions, `min` / `max`, ...
-- [Contracts](contracts.md): `requires`, `ensures`, `old`, the setting `contracts`, `allocates nothing`
+- [Contracts](contracts.md): `requires`, `ensures`, `old`, `invariant`, the setting `contracts`, proofs, `allocates nothing`
 - [Compile time](compile-time.md): `comptime const`, `comptime function`, `staticAssert`, constants as array sizes, `embed`
 - [Concurrency](concurrency.md): tasks (`spawn`), `Channel<T>`, `parallel`, `sleep`
 - [Shaders](shaders.md): `shader vertex function`, `shader fragment function`, `uniform`, `shaderSource` (GLSL, WGSL), `shaderBinary` (SPIR-V)
@@ -530,6 +530,8 @@ their name: `xs.slice` is under "slice"). `xs` stands for an array, `s` for a st
 - `http.put(url, body, headers?)` · [internal.http](internal-http.md#httpputurl-body-headers)
 - `http.patch(url, body, headers?)` · [internal.http](internal-http.md#httppatchurl-body-headers)
 - `http.delete(url, headers?)` · [internal.http](internal-http.md#httpdeleteurl-headers)
+- `http.Connections`: connections that stay open between requests · [internal.http](internal-http.md#httpconnections)
+- `http.begin(url, options)`: sends a request whose answer is taken later · [internal.http](internal-http.md#httpbeginurl-options)
 - `http.revalidate(cache, timeout?)`: sends the revalidations a cache owes · [internal.http](internal-http.md#httprevalidatecache-timeout)
 - `http.serve(listener, handler, count?)`: a small web server · [internal.http](internal-http.md#httpservelistener-handler-count)
 - `http2.connect(url, options?, timeout?, upgrade?)`: an HTTP/2 connection of one's own (`upgrade`: the deprecated `Upgrade: h2c`) · [internal.http2](internal-http2.md#http2connecturl-options-timeout-upgrade)
@@ -672,6 +674,7 @@ their name: `xs.slice` is under "slice"). `xs` stands for an array, `s` for a st
 - `random.int(min, max)` · [internal.random](internal-random.md#randomintmin-max)
 - `integer(value)` · [Built-in functions](builtins.md#integervalue)
 - `interface` · [Interfaces](interfaces.md)
+- `invariant <condition>`: what is true at every turn of a loop · [Contracts](contracts.md#what-stays-true-in-a-loop-invariant)
 - `internal.`: the built-in library · [Modules](modules-and-imports.md#the-built-in-library-internal)
 - `mem.interruptEntry(f)`: interrupt handlers · [Low level](low-level.md#interrupt-handlers-meminterruptentry)
 - `term.inverse(text)` · [internal.term](internal-term.md#termboldtext-termdimtext-termitalictext-termunderlinetext-terminversetext)
@@ -1380,6 +1383,7 @@ their name: `xs.slice` is under "slice"). `xs` stands for an array, `s` for a st
 - `cssSyntax.preprocess(source)` · [internal.cssSyntax](internal-cssSyntax.md#csssyntaxpreprocesssource)
 - `cssSyntax.tokenize(source, unicodeRanges)` · [internal.cssSyntax](internal-cssSyntax.md#csssyntaxtokenizesource-unicoderanges)
 - `cssSyntax.parseStylesheet(source)` · [internal.cssSyntax](internal-cssSyntax.md#csssyntaxparsestylesheetsource)
+- `cssSyntax.SheetText` · [internal.cssSyntax](internal-cssSyntax.md#sheettext)
 - `cssSyntax.parseListOfRules(source)` · [internal.cssSyntax](internal-cssSyntax.md#csssyntaxparselistofrulessource)
 - `cssSyntax.parseRule(source)` · [internal.cssSyntax](internal-cssSyntax.md#csssyntaxparserulesource)
 - `cssSyntax.parseDeclaration(source)` · [internal.cssSyntax](internal-cssSyntax.md#csssyntaxparsedeclarationsource)
@@ -1488,6 +1492,7 @@ their name: `xs.slice` is under "slice"). `xs` stands for an array, `s` for a st
 - several windows of an app · [Apps](apps.md#several-windows)
 - `collections.window(xs, size)` · [internal.collections](internal-collections.md#collectionswindowxs-size)
 - `process.write(text)` · [internal.process](internal-process.md#processwritetext)
+- `process.writeBytes(data)`: bytes to standard output as they are · [internal.process](internal-process.md#processwritebytesdata)
 - `fs.writeBytes(path, data)` · [internal.fs](internal-fs.md#fswritebytespath-data)
 - `process.writeErr(text)` · [internal.process](internal-process.md#processwriteerrtext-and-processprinterrtext)
 - `mem.writeF32(address, value)` · [internal.mem](internal-mem.md#memwritef32address-value-and-memwritef64address-value)
@@ -1525,6 +1530,7 @@ their name: `xs.slice` is under "slice"). `xs` stands for an array, `s` for a st
 
 In alphabetical order of the name after the module.
 
+- `certstore.askForRoot(leaf, others)` · [internal.certstore](internal-certstore.md#certstoreaskforrootleaf-others)
 - `certstore.BUNDLE_FILES` · [internal.certstore](internal-certstore.md#certstoresystemroots)
 - `certstore.bundleFiles(platform?)` · [internal.certstore](internal-certstore.md#certstorebundlefilesplatform)
 - `certstore.refusedCertificates()` · [internal.certstore](internal-certstore.md#certstorerefusedcertificates)
@@ -1922,6 +1928,14 @@ Normalization forms, and the UTS 46 tables internal.cookies works host names wit
 - `browser.noHost()` · [internal.browser](internal-browser.md#browsernohost)
 - `browser.CanvasOp` · [internal.browser](internal-browser.md#canvasop)
 - `browser.Patch` · [internal.browser](internal-browser.md#patch)
+- `browser.pageShown()` · [internal.browser](internal-browser.md#browserpageshownpage)
+- `browser.rules()` · [internal.browser](internal-browser.md#browserrules)
+- `browser.Rules` · [internal.browser](internal-browser.md#rules)
+- `browser.allows()` · [internal.browser](internal-browser.md#browserallowswhat-page)
+- `browser.keptSites()` · [internal.browser](internal-browser.md#browserkeptsites)
+- `browser.Kept` · [internal.browser](internal-browser.md#kept)
+- `browser.forgetSite()` · [internal.browser](internal-browser.md#browserforgetsitesite)
+- `browser.forgetCache()` · [internal.browser](internal-browser.md#browserforgetcache)
 - `browser.Dom` · [internal.browser](internal-browser.md#dom)
 - `browser.urlEncodeForm()` · [internal.browser](internal-browser.md#browserurlencodeformentries)
 - `browser.parseColor()` · [internal.browser](internal-browser.md#browserparsecolorvalue)
